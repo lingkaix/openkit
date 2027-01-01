@@ -11,6 +11,7 @@ import { axe } from 'vitest-axe';
 import { CoreClientProvider } from '../../app/core-client';
 import { NewGoalDialog } from '../../app/StartWorkDialogs';
 import { deferred } from '../../test/deferred';
+import { checkForms, renderForm, textField } from '../../test/form-check';
 import { boardDefaults, firstAssignment, selectedCard } from '../../test/goal-fixtures';
 import { coreFailure } from '../../test/operation-failure';
 import {
@@ -335,7 +336,7 @@ function mountGoal(
   };
   const client = { operations } as unknown as CoreClient;
   const mount = () =>
-    render(
+    renderForm(
       <QueryClientProvider client={queryClient}>
         <CoreClientProvider client={client}>
           <MemoryRouter initialEntries={[`/w/${WS}/t/${GOAL_THREAD}`]}>
@@ -738,6 +739,7 @@ describe('Goal Web — Coordinator permission (#6)', () => {
     expect(revise).toHaveBeenCalledOnce();
 
     await grantPermission(user, screen.getByRole('region', { name: 'Coordinator permission' }));
+    expect(screen.queryAllByRole('alert').map((alert) => alert.textContent)).toEqual([]);
     expect(screen.queryByText(/The Goal was created without Coordinator permission/)).toBeNull();
     expect(revise).toHaveBeenCalledTimes(2);
     expect(create).toHaveBeenCalledOnce();
@@ -3636,3 +3638,235 @@ it('holds the settings and no card while a pause has no answer, also after comin
   expect(operations['goal.settings.update']).not.toHaveBeenCalled();
   expect(operations['goal.pause']).toHaveBeenCalledOnce();
 });
+
+const boardTarget = { workspaceId: WS, threadId: GOAL_THREAD, goalId: 'g1' };
+checkForms(
+  [
+    {
+      id: 'edit-intent',
+      compare: true,
+      operation: 'goal.intent.revise',
+      async open(user) {
+        const mounted = mountGoal(baseView());
+        const { operations } = mounted;
+        const write = operations['goal.intent.revise'];
+        await screen.findByLabelText('Revised intent');
+        const intent = textField(user, 'Revised intent');
+        let revision = 0;
+        return {
+          newer: {
+            async refresh() {
+              const next = baseView();
+              next.goal = {
+                ...next.goal!,
+                intent: 'Revised elsewhere',
+                intentRevision: 1,
+                changeRevision: 2,
+              };
+              mounted.setServerView(next);
+              revision = 1;
+              await act(() =>
+                mounted.queryClient.invalidateQueries({ queryKey: ['goal', WS, GOAL_THREAD] })
+              );
+            },
+            check() {
+              expect(intent.read()).toBe('Guide to maps');
+            },
+          },
+          visit: { mounted, fields: () => [intent.field()] },
+          calls: write.mock.calls,
+          reject: (e) => write.mockRejectedValueOnce(e),
+          fill: (pass) => intent.fill(pass === 1 ? 'Guide to maps' : 'Guide to rivers'),
+          read: () => ({ ...boardTarget, expectedRevision: revision, intent: intent.read() }),
+          press: () => user.click(screen.getByRole('button', { name: 'Save intent' })),
+        };
+      },
+    },
+    {
+      id: 'new-card',
+      operation: 'goal.card.create',
+      oneField: true,
+      async open(user, oneField) {
+        const mounted = mountGoal(baseView());
+        const { operations } = mounted;
+        const write = operations['goal.card.create'];
+        await screen.findByLabelText('New card description');
+        const description = textField(user, 'New card description');
+        const line = textField(user, 'Line (optional)');
+        const labels = textField(user, 'Labels (optional, comma-separated)');
+        return {
+          visit: { mounted, fields: () => [description.field(), line.field(), labels.field()] },
+          calls: write.mock.calls,
+          reject: (e) => write.mockRejectedValueOnce(e),
+          async fill(pass) {
+            await description.fill(pass === 1 ? 'Mark elevations' : 'Add rivers');
+            if (pass === 2 && oneField) {
+              expect(line.read()).toBe('Mountains');
+              expect(labels.read()).toBe('snow, hiking');
+              return;
+            }
+            await line.fill(pass === 1 ? 'Mountains' : 'Waters');
+            await labels.fill(pass === 1 ? 'snow, hiking' : 'trout, boats');
+          },
+          read: () => ({
+            ...boardTarget,
+            description: description.read(),
+            line: line.read(),
+            labels: labels.read().split(', '),
+          }),
+          press: () => user.click(screen.getByRole('button', { name: 'Add card' })),
+        };
+      },
+    },
+    {
+      id: 'edit-card',
+      operation: 'goal.card.edit',
+      oneField: true,
+      async open(user, oneField) {
+        const mounted = mountGoal(baseView());
+        const { operations, setServerView, queryClient } = mounted;
+        const write = operations['goal.card.edit'];
+        const row = await screen.findByRole('listitem', { name: 'Draft trail map sheet' });
+        await user.click(within(row).getByRole('button', { name: 'Details' }));
+        const description = textField(user, 'Card description');
+        const line = textField(user, 'Line');
+        const order = textField(user, 'Board order');
+        const labels = textField(user, 'Labels (comma-separated)');
+        const disposition = () => screen.getByLabelText('Disposition') as HTMLSelectElement;
+        const reason = textField(user, 'Park reason');
+        let revision = 1;
+        return {
+          visit: {
+            mounted,
+            fields: () => [
+              description.field(),
+              line.field(),
+              order.field(),
+              labels.field(),
+              disposition(),
+              reason.field(),
+            ],
+            async reopen() {
+              const row = await screen.findByRole('listitem', { name: 'Draft trail map sheet' });
+              if (!screen.queryByLabelText('Card description'))
+                await user.click(within(row).getByRole('button', { name: 'Details' }));
+            },
+          },
+          calls: write.mock.calls,
+          reject: (e) => write.mockRejectedValueOnce(e),
+          async fill(pass) {
+            await description.fill(pass === 1 ? 'Check contour lines' : 'Check landmarks');
+            if (oneField) {
+              expect(line.read()).toBe(pass === 1 ? 'Maps' : 'Routes');
+              return;
+            }
+            await line.fill(pass === 1 ? 'North' : 'South');
+            await order.fill(pass === 1 ? '2' : '3');
+            await labels.fill(pass === 1 ? 'hills, trails' : 'villages, roads');
+            const next = pass === 1 ? 'parked' : 'backlog';
+            await user.selectOptions(disposition(), next);
+            expect(disposition()).toHaveValue(next);
+            if (pass === 1) await reason.fill('Await survey');
+          },
+          read: () => ({
+            ...boardTarget,
+            cardId: 'c_map',
+            expectedRevision: revision,
+            description: description.read(),
+            line: line.read(),
+            boardOrder: Number(order.read()),
+            labels: labels.read().split(', '),
+            disposition: disposition().value,
+            dispositionReason: disposition().value === 'parked' ? reason.read() : null,
+          }),
+          press: () => user.click(screen.getByRole('button', { name: 'Save card' })),
+          async after() {
+            if (!oneField) return;
+            const next = baseView();
+            next.goal = { ...next.goal!, changeRevision: 2 };
+            next.cards = [{ ...next.cards[0]!, line: 'Routes', revision: 2 }, next.cards[1]!];
+            setServerView(next);
+            revision = 2;
+            await act(async () => {
+              await queryClient.invalidateQueries({ queryKey: ['goal', WS, GOAL_THREAD] });
+            });
+            await user.click(
+              await screen.findByRole('button', { name: 'Keep my draft on newer version' })
+            );
+          },
+        };
+      },
+    },
+    {
+      id: 'goal-settings',
+      operation: 'goal.settings.update',
+      oneField: true,
+      async open(user, oneField) {
+        const mounted = mountGoal(goalWithTwoTasks());
+        const { operations, setServerView, queryClient } = mounted;
+        const write = operations['goal.settings.update'];
+        await user.click(await screen.findByRole('button', { name: 'Goal settings' }));
+        const limit = textField(user, taskLimit);
+        const returns = textField(user, 'Max formal returns before stop (blank for unlimited)');
+        const cadence = textField(user, 'Review cadence in seconds (blank for off)');
+        const policy = () =>
+          screen.getByLabelText('Board change approval policy') as HTMLSelectElement;
+        let revision = 1;
+        return {
+          visit: {
+            mounted,
+            fields: () => [limit.field(), returns.field(), cadence.field(), policy()],
+            async reopen() {
+              await screen.findByLabelText('New card description');
+              if (!screen.queryByLabelText(taskLimit))
+                await user.click(screen.getByRole('button', { name: 'Goal settings' }));
+            },
+          },
+          calls: write.mock.calls,
+          reject: (e) => write.mockRejectedValueOnce(e),
+          async fill(pass) {
+            await limit.fill(pass === 1 ? '4' : '6');
+            if (oneField) {
+              expect(returns.read()).toBe(pass === 1 ? '' : '7');
+              return;
+            }
+            await returns.fill(pass === 1 ? '3' : '5');
+            await cadence.fill(pass === 1 ? '300' : '600');
+            const next = pass === 1 ? 'structural-only' : 'coordinator-direct';
+            await user.selectOptions(policy(), next);
+            expect(policy()).toHaveValue(next);
+          },
+          read: () => ({
+            ...boardTarget,
+            expectedRevision: revision,
+            settings: {
+              maxConcurrentTasks: Number(limit.read()),
+              maxReturnsBeforeStop: Number(returns.read()) || null,
+              reviewCadenceSeconds: Number(cadence.read()) || null,
+              approvalPolicy: { boardChanges: policy().value },
+            },
+          }),
+          press: () => user.click(screen.getByRole('button', { name: 'Save settings' })),
+          async after() {
+            if (!oneField) return;
+            const next = goalWithTwoTasks();
+            next.goal = {
+              ...next.goal!,
+              changeRevision: 2,
+              settings: { ...next.goal!.settings, maxReturnsBeforeStop: 7 },
+            };
+            setServerView(next);
+            revision = 2;
+            await act(async () => {
+              await queryClient.invalidateQueries({ queryKey: ['goal', WS, GOAL_THREAD] });
+            });
+            await user.click(
+              await screen.findByRole('button', { name: 'Keep my draft on newer version' })
+            );
+          },
+        };
+      },
+    },
+  ],
+  { revisit: true }
+);

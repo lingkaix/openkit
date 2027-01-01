@@ -216,6 +216,7 @@ it('declines an addressed offer at the displayed revision', async () => {
   expect(await screen.findByText('Invitation declined.')).toBeVisible();
   expect(operations['workspace.my-invitation-decline']).toHaveBeenCalledExactlyOnceWith({
     invitationId: 'invite',
+    requestId: expect.any(String),
     expectedRevision: 9,
   });
   expect(operations['workspace.invitation-redeem']).not.toHaveBeenCalled();
@@ -272,7 +273,7 @@ it.each([
     await coreFailure(409, 'invitation_not_pending', 'Workspace invitation is no longer pending.'),
     /used.*expired.*ask for a new invitation/i,
   ],
-  [new TypeError('diagnostic'), /couldn’t confirm/i],
+  [new TypeError('diagnostic'), "We don't know if you joined the Workspace."],
 ] as const)(
   'never repeats a failed acceptance or shows stale details for %s',
   async (error, guidance) => {
@@ -327,7 +328,9 @@ it('does not claim an addressed decline after a lost response', async () => {
   const decline = operations['workspace.my-invitation-decline'];
   decline.mockRejectedValueOnce(new TypeError('diagnostic'));
   await user.click(await screen.findByRole('button', { name: 'Decline' }));
-  expect(await screen.findByRole('alert')).toHaveTextContent(/couldn’t confirm/i);
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    "We don't know if the invitation was declined."
+  );
   expect(screen.queryByText('Invitation declined.')).toBeNull();
   expect(screen.queryByRole('button', { name: 'Decline' })).toBeNull();
   expect(decline).toHaveBeenCalledTimes(1);

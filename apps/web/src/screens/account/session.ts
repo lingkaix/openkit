@@ -91,12 +91,6 @@ export async function reuseAdmissionList(
 /** Invitation list for this account. */
 export const myInvitationsKey = ['account', 'my-workspace-invitations'] as const;
 
-/** Invitation decisions for this account. */
-export const myInvitationDecisionMutationKey = [
-  'account',
-  'my-workspace-invitation-decision',
-] as const;
-
 /** One administrator-token lifetime. The form offers this duration and no alternative. */
 export const BOOTSTRAP_ADMIN_TOKEN_DURATION_MS = 90 * 24 * 60 * 60 * 1000;
 
@@ -311,6 +305,26 @@ export function accountOriginFailure(error: unknown) {
     : undefined;
 }
 
+type Email = CoreClient['auth']['email'];
+type ProfileChange = {
+  [K in 'changePassword' | 'updateDisplayName' | 'completeRegistration']: {
+    method: K;
+    input: Parameters<Email[K]>[0];
+  };
+}['changePassword' | 'updateDisplayName' | 'completeRegistration'];
+
+/** Profile changes use the current account directly. Keep credentials out of visit drafts. */
+export function changeProfile(client: CoreClient, change: ProfileChange) {
+  switch (change.method) {
+    case 'changePassword':
+      return client.auth.email.changePassword(change.input);
+    case 'completeRegistration':
+      return client.auth.email.completeRegistration(change.input);
+    case 'updateDisplayName':
+      return client.auth.email.updateDisplayName(change.input);
+  }
+}
+
 /** The only errors returned to the form are local messages, not server diagnostics. */
 function authFailure(operation: AccountMutationRequest['operation'], error: unknown) {
   const reason = notSentMessage(error) ?? accountOriginFailure(error);
@@ -318,7 +332,7 @@ function authFailure(operation: AccountMutationRequest['operation'], error: unkn
   if (error instanceof ApiCallError && error.status === 429) {
     return new Error('Too many attempts. Wait a little, then try again.');
   }
-  if (error instanceof TypeError) {
+  if (!(error instanceof ApiCallError) || error.status >= 500 || error.status === 408) {
     return new Error(`Couldn't confirm the result. Check your connection and try again.`);
   }
   if (operation === 'signIn' && error instanceof ApiCallError) {

@@ -1,7 +1,7 @@
 import { ApiCallError, type CoreClient, type GetArtifactResponse } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
@@ -10,6 +10,7 @@ import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
 import { SURFACES } from '../../app/surfaces';
 import { deferred } from '../../test/deferred';
+import { checkForms, renderForm, textField } from '../../test/form-check';
 import { coreFailure } from '../../test/operation-failure';
 import {
   leaveChange,
@@ -200,11 +201,11 @@ function materialPath(materialId: string | null = MATERIAL_ID): string {
 }
 
 /** Render the registered Material route with isolated server state and client transport. */
-function renderMaterial(
+function mountMaterial(
   client: CoreClient,
   materialId: string | null = MATERIAL_ID,
   initialPath = materialPath(materialId)
-): QueryClient {
+) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const wrapper = (children: ReactNode) => (
     <QueryClientProvider client={queryClient}>
@@ -213,8 +214,11 @@ function renderMaterial(
       </CoreClientProvider>
     </QueryClientProvider>
   );
-  render(wrapper(<AppRoutes />));
-  return queryClient;
+  const mounted = renderForm(wrapper(<AppRoutes />));
+  return { mounted, queryClient };
+}
+function renderMaterial(...args: Parameters<typeof mountMaterial>) {
+  return mountMaterial(...args).queryClient;
 }
 
 beforeEach(() => {
@@ -313,6 +317,7 @@ describe('Material route identity', () => {
 
       expect(readMaterial.mock.calls).toEqual([[{ workspaceId, materialId }]]);
       expect(client.operations['material.bind']).toHaveBeenCalledWith({
+        requestId: expect.any(String),
         workspaceId,
         threadId,
         materialId,
@@ -481,7 +486,7 @@ describe('Workspace Material Plane 1 S11', () => {
     const user = userEvent.setup();
     const createWorkspaceMaterial = vi
       .fn()
-      .mockRejectedValueOnce(new Error('create unavailable'))
+      .mockRejectedValueOnce(await coreFailure(403, 'forbidden', 'Creation refused.'))
       .mockResolvedValueOnce({ materialId: 'mat_00000000-0000-72a5-8964-fa2b62341db0' });
     const client = makeClient({ operations: { 'material.create': createWorkspaceMaterial } });
     renderMaterial(client);
@@ -492,12 +497,12 @@ describe('Workspace Material Plane 1 S11', () => {
     await user.click(screen.getByLabelText(/restricted/i));
     await user.click(screen.getByRole('button', { name: /create material/i }));
 
-    await screen.findByRole('button', { name: /try again/i });
+    await screen.findByRole('alert');
     expect(screen.getByRole('textbox', { name: /title/i })).toHaveValue('Launch brief');
     expect(screen.getByLabelText(/plain text/i)).toBeChecked();
     expect(screen.getByLabelText(/restricted/i)).toBeChecked();
 
-    await user.click(screen.getByRole('button', { name: /try again/i }));
+    await user.click(screen.getByRole('button', { name: /create material/i }));
 
     await waitFor(() => expect(createWorkspaceMaterial).toHaveBeenCalledTimes(2));
     expect(createWorkspaceMaterial).toHaveBeenNthCalledWith(
@@ -505,6 +510,7 @@ describe('Workspace Material Plane 1 S11', () => {
       expect.objectContaining({
         workspaceId: WORKSPACE_ID,
         title: 'Launch brief',
+        requestId: expect.any(String),
         kind: 'text',
         sensitivity: 'restricted',
       })
@@ -514,9 +520,13 @@ describe('Workspace Material Plane 1 S11', () => {
       expect.objectContaining({
         workspaceId: WORKSPACE_ID,
         title: 'Launch brief',
+        requestId: expect.any(String),
         kind: 'text',
         sensitivity: 'restricted',
       })
+    );
+    expect(createWorkspaceMaterial.mock.calls[1]![0].requestId).not.toBe(
+      createWorkspaceMaterial.mock.calls[0]![0].requestId
     );
     expect(client.operations['turn.start']).not.toHaveBeenCalled();
     expect(client.operations['conversation.submit']).not.toHaveBeenCalled();
@@ -1697,6 +1707,50 @@ describe('Workspace Material Plane 1 S12', () => {
     });
   });
 
+  it.each([
+    ['Bind Material', 'material.bind', null, THREAD_MATERIAL, 'Unbind'],
+    ['Unbind', 'material.unbind', THREAD_MATERIAL, null, 'Bind Material'],
+    [
+      'Exclude',
+      'material.exclude',
+      THREAD_MATERIAL,
+      { ...THREAD_MATERIAL, inclusionState: 'excluded' },
+      'Restore',
+    ],
+    [
+      'Restore',
+      'material.restore',
+      { ...THREAD_MATERIAL, inclusionState: 'excluded' },
+      THREAD_MATERIAL,
+      'Exclude',
+    ],
+  ] as const)(
+    'holds %s after confirmation and retries only the failed Thread Material read',
+    async (name, operation, before, after, next) => {
+      const user = userEvent.setup();
+      const pending = deferred<unknown>();
+      const read = vi
+        .fn()
+        .mockResolvedValueOnce({ material: before })
+        .mockReturnValueOnce(pending.promise)
+        .mockResolvedValue({ material: after });
+      const client = makeClient({ operations: { 'material.thread-read': read } });
+      renderMaterial(client);
+      const panel = within(await screen.findByRole('region', { name: 'Thread Material' }));
+      await user.click(await panel.findByRole('button', { name }));
+      await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+      expect(client.operations[operation]).toHaveBeenCalledOnce();
+      expect.soft(panel.getByRole('button', { name })).toBeDisabled();
+      pending.reject(new TypeError('Read failed'));
+      const retry = await panel.findByRole('button', { name: /try again|look again/i });
+      expect.soft(panel.getByRole('button', { name })).toBeDisabled();
+      await user.click(retry);
+      await waitFor(() => expect(panel.getByRole('button', { name: next })).toBeEnabled());
+      expect(read).toHaveBeenCalledTimes(3);
+      expect(client.operations[operation]).toHaveBeenCalledOnce();
+    }
+  );
+
   it('refetches the authoritative Thread Material projection after a successful bind without local advancement', async () => {
     const user = userEvent.setup();
     let resolveAuthoritativeRead:
@@ -1732,6 +1786,7 @@ describe('Workspace Material Plane 1 S12', () => {
 
     await waitFor(() =>
       expect(bindThreadMaterial).toHaveBeenCalledWith({
+        requestId: expect.any(String),
         workspaceId: WORKSPACE_ID,
         threadId: THREAD_ID,
         materialId: MATERIAL_ID,
@@ -1842,6 +1897,7 @@ describe('Workspace Material Plane 1 S12', () => {
     await pressReady(/^bind material$/i);
     await waitFor(() => expect(getThreadMaterial).toHaveBeenCalledTimes(2));
     expect(bindThreadMaterial).toHaveBeenCalledWith({
+      requestId: expect.any(String),
       workspaceId: WORKSPACE_ID,
       threadId: THREAD_ID,
       materialId: MATERIAL_ID,
@@ -1867,6 +1923,7 @@ describe('Workspace Material Plane 1 S12', () => {
     await pressReady(/exclude/i);
     await waitFor(() => expect(getThreadMaterial).toHaveBeenCalledTimes(3));
     expect(excludeThreadMaterial).toHaveBeenCalledWith({
+      requestId: expect.any(String),
       workspaceId: WORKSPACE_ID,
       threadId: THREAD_ID,
       materialId: MATERIAL_ID,
@@ -1883,6 +1940,7 @@ describe('Workspace Material Plane 1 S12', () => {
     await pressReady(/restore/i);
     await waitFor(() => expect(getThreadMaterial).toHaveBeenCalledTimes(4));
     expect(restoreThreadMaterial).toHaveBeenCalledWith({
+      requestId: expect.any(String),
       workspaceId: WORKSPACE_ID,
       threadId: THREAD_ID,
       materialId: MATERIAL_ID,
@@ -1901,6 +1959,7 @@ describe('Workspace Material Plane 1 S12', () => {
     await pressReady(/unbind/i);
     await waitFor(() => expect(getThreadMaterial).toHaveBeenCalledTimes(5));
     expect(unbindThreadMaterial).toHaveBeenCalledWith({
+      requestId: expect.any(String),
       workspaceId: WORKSPACE_ID,
       threadId: THREAD_ID,
       materialId: MATERIAL_ID,
@@ -1918,7 +1977,7 @@ describe('Workspace Material Plane 1 S12', () => {
     const getThreadMaterial = vi.fn().mockResolvedValue({ material: THREAD_MATERIAL });
     const excludeThreadMaterial = vi
       .fn()
-      .mockRejectedValue(new ApiCallError(409, 'Mutation rejected.', { code: 'conflict' }));
+      .mockRejectedValue(await coreFailure(409, 'conflict', 'Mutation rejected.'));
     const client = makeClient({
       operations: {
         'material.thread-read': getThreadMaterial,
@@ -2200,3 +2259,131 @@ describe('exact Material proposal text', () => {
     );
   });
 });
+
+checkForms(
+  [
+    {
+      id: 'material-save',
+      compare: true,
+      operation: 'material.revision-save',
+      async open(user) {
+        const next = {
+          ...REVISION_2,
+          revisionId: 'mrev_00000000-0000-7d6b-9c3a-1a2dc21c80d1',
+          parentRevisionId: REVISION_2.revisionId,
+          content: 'A newer text',
+          contentDigest: 'sha256:' + 'c'.repeat(64),
+        };
+        let head = REVISION_2.revisionId;
+        const client = makeClient({
+          operations: {
+            'material.read': vi.fn(async () => ({
+              material: { ...MATERIAL, currentRevisionId: head },
+            })),
+            'material.revision-read': vi.fn(async ({ revisionId }) => ({
+              revision:
+                revisionId === next.revisionId
+                  ? next
+                  : revisionId === REVISION_1.revisionId
+                    ? REVISION_1
+                    : REVISION_2,
+            })),
+          },
+        });
+        const save = vi.mocked(client.operations['material.revision-save']);
+        const { mounted, queryClient } = mountMaterial(client);
+        await screen.findByRole('textbox', { name: MATERIAL.title });
+        const editor = textField(user, MATERIAL.title);
+        return {
+          newer: {
+            async refresh() {
+              head = next.revisionId;
+              await act(() =>
+                queryClient.invalidateQueries({
+                  queryKey: materialKeys.material(WORKSPACE_ID, MATERIAL_ID),
+                })
+              );
+            },
+            check() {
+              expect(editor.read()).toBe('North');
+            },
+          },
+          visit: { mounted, fields: () => [editor.field()] },
+          calls: save.mock.calls,
+          reject: (e) => save.mockRejectedValueOnce(e),
+          fill: (pass) => editor.fill(pass === 1 ? 'North' : 'South'),
+          read: () => ({
+            workspaceId: WORKSPACE_ID,
+            materialId: MATERIAL_ID,
+            expectedRevisionId: head,
+            content: editor.read(),
+            contentDigest:
+              editor.read() === 'North'
+                ? 'sha256:43f853bbb592860098a76140c1770ee2add66f4720453d64dcf225178e238e57'
+                : 'sha256:0dd2dae4dd83ae3085cd80ac1bfc28e8d76ba51ddfd972c269fe9f98a85c099a',
+          }),
+          press: () => user.click(screen.getByRole('button', { name: 'Save' })),
+        };
+      },
+    },
+  ],
+  { revisit: true }
+);
+
+checkForms(
+  [
+    {
+      id: 'New Material',
+      operation: 'material.create',
+      oneField: true,
+      async open(user, oneField) {
+        const write = vi.fn().mockRejectedValue(new TypeError('Lost answer'));
+        const { mounted } = mountMaterial(makeClient({ operations: { 'material.create': write } }));
+        await user.click(await screen.findByRole('button', { name: /new material/i }));
+        const title = () => screen.getByRole('textbox', { name: /title/i });
+        return {
+          visit: {
+            mounted,
+            fields: () => [
+              title(),
+              screen.getByLabelText(/plain text/i),
+              screen.getByLabelText(/restricted/i),
+            ],
+            async reopen() {
+              if (!screen.queryByRole('textbox', { name: /title/i }))
+                await user.click(await screen.findByRole('button', { name: /new material/i }));
+            },
+          },
+          calls: write.mock.calls,
+          reject: (e) => write.mockRejectedValueOnce(e),
+          async fill(pass) {
+            await user.clear(title());
+            await user.type(title(), pass === 1 ? 'Brief' : 'Changed brief');
+            if (!oneField || pass === 1) {
+              await user.click(screen.getByLabelText(pass === 1 ? /plain text/i : /markdown/i));
+              await user.click(screen.getByLabelText(pass === 1 ? /restricted/i : /internal/i));
+            }
+            expect(
+              screen.getByLabelText(pass === 1 || oneField ? /plain text/i : /markdown/i)
+            ).toBeChecked();
+            expect(
+              screen.getByLabelText(pass === 1 || oneField ? /restricted/i : /internal/i)
+            ).toBeChecked();
+          },
+          read: () => ({
+            workspaceId: WORKSPACE_ID,
+            title: (title() as HTMLInputElement).value,
+            kind: (screen.getByLabelText(/plain text/i) as HTMLInputElement).checked
+              ? 'text'
+              : 'markdown',
+            sensitivity: (screen.getByLabelText(/restricted/i) as HTMLInputElement).checked
+              ? 'restricted'
+              : 'internal',
+          }),
+          press: () => user.click(screen.getByRole('button', { name: /create material/i })),
+        };
+      },
+    },
+  ],
+  { revisit: true }
+);

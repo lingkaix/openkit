@@ -171,6 +171,7 @@ export const comparisonCreation = defineForm<
 >()({
   id: 'create-comparison',
   operation: 'evaluation.candidate-set-create',
+  creates: true,
   identity: candidateList,
   things: (t) => [candidateList(t)],
   words: 'the candidate set was created',

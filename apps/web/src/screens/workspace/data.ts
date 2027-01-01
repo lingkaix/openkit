@@ -19,7 +19,14 @@ import {
   useQueryClient,
 } from '@tanstack/react-query';
 import { useEffect, useRef, useSyncExternalStore } from 'react';
+import {
+  defineForm,
+  type FormDefinition,
+  type ReadSource,
+  readProjection,
+} from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
+import { sentChanges, useSentChanges } from '../../app/sent-change';
 import { isObservedAccessDenied, useObservedQuery } from '../../primitives';
 import { workspaceReadSignal } from '../account/leave-scope';
 import {
@@ -32,6 +39,12 @@ import {
 } from '../chat/data';
 import { isDeniedRead } from '../chat/timeline/degraded';
 import { attentionRefFromRow, resolve } from '../chat/timeline/resolve';
+import {
+  composeUserAuthoredKnowledgePage,
+  type KnowledgePageState,
+  patchKnowledgePageTitleBody,
+  readKnowledgePageDisplay,
+} from './knowledge-okf';
 
 /**
  * Workspace / Overview data hooks (WP-6). Needs you, Agents, Knowledge, and
@@ -233,45 +246,10 @@ export function readKnowledgeProposal(
   }
   throw new Error('This Knowledge Proposal belongs to an unsupported notebook.');
 }
-/** Exact replayable Notebook page create bound to one Workspace. */
-export type CreateKnowledgeCommand = {
-  workspaceId: string;
-  input: Omit<Parameters<CoreClient['operations']['knowledge.notebook.create']>[0], 'workspaceId'>;
-};
-/** Exact replayable Notebook page update bound to one Workspace. */
-export type UpdateKnowledgeCommand = {
-  workspaceId: string;
-  input: Omit<Parameters<CoreClient['operations']['knowledge.notebook.update']>[0], 'workspaceId'>;
-};
-/** Exact replayable Notebook page delete bound to one Workspace. */
-export type DeleteKnowledgeCommand = {
-  workspaceId: string;
-  input: Omit<Parameters<CoreClient['operations']['knowledge.notebook.delete']>[0], 'workspaceId'>;
-};
 /** Active or lifted Notebook mask metadata returned by `knowledge.notebook.masks`. */
 export type WorkspaceNotebookMask = Awaited<
   ReturnType<CoreClient['operations']['knowledge.notebook.masks']>
 >['masks'][number];
-/** Exact replayable Workspace Knowledge mask command. */
-export type MaskKnowledgePageCommand = {
-  workspaceId: string;
-  input: Omit<Parameters<CoreClient['operations']['knowledge.notebook.mask']>[0], 'workspaceId'>;
-};
-/** Exact replayable Workspace Knowledge bulk unmask command. */
-export type UnmaskKnowledgePagesCommand = {
-  workspaceId: string;
-  input: Omit<Parameters<CoreClient['operations']['knowledge.notebook.unmask']>[0], 'workspaceId'>;
-};
-/** Exact replayable Workspace Knowledge restore command. */
-export type RestoreKnowledgeNotebookCommand = {
-  workspaceId: string;
-  input: Omit<Parameters<CoreClient['operations']['knowledge.notebook.restore']>[0], 'workspaceId'>;
-};
-/** Exact replayable Knowledge Source registration bound to one Workspace. */
-export type RegisterKnowledgeSourceCommand = {
-  workspaceId: string;
-  input: Omit<Parameters<CoreClient['operations']['knowledge.source.register']>[0], 'workspaceId'>;
-};
 /** Exact Knowledge Source read bound to one Workspace identity. */
 export type ReadKnowledgeSourceCommand = {
   workspaceId: string;
@@ -783,19 +761,6 @@ export function useKnowledgeIndexes(workspaceId: string | null) {
   });
 }
 
-/** @returns Mutation that registers one Knowledge Source without claiming list settlement. */
-export function useRegisterKnowledgeSource() {
-  const client = useCoreClient();
-  return useMutation({
-    mutationFn: (command: RegisterKnowledgeSourceCommand) =>
-      client.operations['knowledge.source.register']({
-        workspaceId: command.workspaceId,
-        ...command.input,
-      }),
-    retry: false,
-  });
-}
-
 /** @returns Mutation that reads one Knowledge Source identity. */
 export function useReadKnowledgeSource() {
   const client = useCoreClient();
@@ -814,7 +779,7 @@ export function useRetrieveKnowledge() {
   const client = useCoreClient();
   return useMutation({
     mutationFn: (command: RetrieveKnowledgeCommand) =>
-      client.operations['knowledge.retrieval']({
+      sentChanges(client).retrieveKnowledge({
         workspaceId: command.workspaceId,
         ...command.input,
       }),
@@ -827,7 +792,7 @@ export function usePrepareKnowledgeContext() {
   const client = useCoreClient();
   return useMutation({
     mutationFn: (command: PrepareKnowledgeContextCommand) =>
-      client.operations['knowledge.context.prepare']({
+      sentChanges(client).prepareKnowledge({
         workspaceId: command.workspaceId,
         ...command.input,
       }),
@@ -871,163 +836,343 @@ export function useCheckKnowledgeHealth() {
   });
 }
 
-/** Submit one Knowledge Proposal decision to its exact owning notebook without claiming settlement. */
+const proposalPath = ({ source }: KnowledgeProposalDecisionInput) => [
+  'knowledge-proposal',
+  knowledgeProposalOwnerScopeKey(source.ownerScope),
+  source.knowledgeProposalId,
+];
+
+export const proposalHome = (workspaceId: string) =>
+  JSON.stringify(['knowledge-proposals', workspaceId]);
+
+const proposalChange = {
+  id: 'proposal',
+  operation: 'knowledge.proposal.decide',
+  identity: (t) => [...proposalPath(t), t.source.candidateRevision ?? '', t.decision],
+  things: (t) => [proposalPath(t)],
+  home: ({ source }) => proposalHome(source.workspaceId),
+  verb: ({ decision }) => decision,
+  words: 'your proposal decision was recorded',
+  refusal: "Couldn't submit that proposal decision.",
+  labels: {},
+  input: ({ source, decision }, _, { revision }) => ({
+    workspaceId: source.workspaceId,
+    proposalId: source.knowledgeProposalId,
+    candidateRevision: revision,
+    decision,
+  }),
+  refresh: async (cache, { source, decision }) => {
+    if (decision === 'accepted' && isWorkspaceKnowledgeProposalSource(source, source.workspaceId)) {
+      void cache.invalidateQueries({ queryKey: workspaceKeys.knowledge(source.workspaceId) });
+      void cache.invalidateQueries({
+        queryKey: workspaceKeys.knowledgeIndexes(source.workspaceId),
+      });
+    }
+    await readProjection(cache, workspaceKeys.attention(source.workspaceId));
+  },
+} satisfies FormDefinition<
+  KnowledgeProposalDecisionInput,
+  Record<never, never>,
+  string,
+  'knowledge.proposal.decide'
+>;
+
+function personalProposal({ source, decision }: KnowledgeProposalDecisionInput) {
+  if (!source.candidateRevision) throw new Error('A current proposal is required.');
+  return {
+    proposalId: source.knowledgeProposalId,
+    candidateRevision: source.candidateRevision,
+    decision,
+  };
+}
+
+const personalDecision = defineForm<KnowledgeProposalDecisionInput, Record<never, never>, string>()(
+  {
+    ...proposalChange,
+    operation: 'memory.proposal.decide',
+    input: personalProposal,
+  }
+);
+const serverDecision = defineForm<KnowledgeProposalDecisionInput, Record<never, never>, string>()({
+  ...proposalChange,
+  operation: 'knowledge.server.proposal.decide',
+  input: personalProposal,
+});
+
 export function useSubmitKnowledgeProposalDecision() {
-  const client = useCoreClient();
-  return useMutation({
-    mutationFn: async (input: KnowledgeProposalDecisionInput): Promise<unknown> => {
-      const { candidateRevision } = input.source;
-      if (!candidateRevision) {
-        throw new Error('This Knowledge Proposal requires recovery and cannot be decided.');
-      }
-      const scope = input.source.ownerScope as
-        | { readonly kind?: unknown; readonly workspaceId?: unknown; readonly userId?: unknown }
-        | undefined;
-      const requestId = createRequestId();
-      if (scope?.kind === 'workspace' && scope.workspaceId === input.source.workspaceId) {
-        return client.operations['knowledge.proposal.decide']({
-          workspaceId: input.source.workspaceId,
-          proposalId: input.source.knowledgeProposalId,
-          candidateRevision,
-          decision: input.decision,
-          requestId,
-        });
-      }
-      if (scope?.kind === 'user' && typeof scope.userId === 'string' && scope.userId.length > 0) {
-        return client.operations['memory.proposal.decide']({
-          proposalId: input.source.knowledgeProposalId,
-          candidateRevision,
-          decision: input.decision,
-          requestId,
-        });
-      }
-      if (scope?.kind === 'server') {
-        return client.operations['knowledge.server.proposal.decide']({
-          proposalId: input.source.knowledgeProposalId,
-          candidateRevision,
-          decision: input.decision,
-          requestId,
-        });
-      }
-      throw new Error('This Knowledge Proposal belongs to an unsupported notebook.');
+  const changes = useSentChanges(useCoreClient());
+  const cache = useQueryClient();
+  return {
+    changes,
+    hasReadRetry(workspaceId: string) {
+      return changes
+        .read()
+        .some(
+          (state) => state.home === proposalHome(workspaceId) && changes.forms.retryRead(state)
+        );
     },
-    retry: false,
-  });
-}
-
-/** @returns Mutation that creates one Notebook page from a Workspace-bound command. */
-export function useCreateKnowledge() {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (command: CreateKnowledgeCommand) =>
-      client.operations['knowledge.notebook.create']({
-        workspaceId: command.workspaceId,
-        ...command.input,
-      }),
-    retry: false,
-    onSuccess: (_data, command) => {
-      void queryClient.invalidateQueries({
-        queryKey: workspaceKeys.knowledge(command.workspaceId),
-      });
+    bind(source: KnowledgeProposalSource, decision: KnowledgeProposalDecision = 'accepted') {
+      const current =
+        source.candidateRevision && isSupportedKnowledgeProposalOwnerScope(source)
+          ? { revision: source.candidateRevision, values: {} }
+          : undefined;
+      const def =
+        source.ownerScope?.kind === 'user'
+          ? personalDecision
+          : source.ownerScope?.kind === 'server'
+            ? serverDecision
+            : proposalChange;
+      return changes.forms.bind(def, { source, decision }, current, cache);
     },
-  });
+  };
 }
 
-/** @returns Mutation that updates one Notebook page from a Workspace-bound command. */
-export function useUpdateKnowledge() {
-  const client = useCoreClient();
-  return useMutation({
-    mutationFn: (command: UpdateKnowledgeCommand) =>
-      client.operations['knowledge.notebook.update']({
-        workspaceId: command.workspaceId,
-        ...command.input,
-      }),
-    retry: false,
-  });
+export const pageHome = (id: string) => JSON.stringify(['notebook', id]);
+export const notebookPage = (workspaceId: string, path: string) => [
+  'notebook-page',
+  workspaceId,
+  path,
+];
+type Notebook = Awaited<ReturnType<CoreClient['operations']['knowledge.notebook.list']>>;
+const readNotebook: ReadSource = (cache, key) => {
+  if (key.length !== 2 || key[0] !== 'knowledge' || typeof key[1] !== 'string') return [];
+  const book = cache.getQueryData<Notebook>(key);
+  return book?.notebookRevision
+    ? [{ thing: workspaceKeys.knowledge(key[1]), revision: book.notebookRevision }]
+    : [];
+};
+export function refreshNotebook(cache: QueryClient, workspaceId: string) {
+  return cache.invalidateQueries(
+    { queryKey: workspaceKeys.knowledge(workspaceId), exact: true, refetchType: 'all' },
+    { throwOnError: true }
+  );
 }
 
-/** @returns Mutation that deletes one Notebook page from a Workspace-bound command. */
-export function useDeleteKnowledge() {
-  const client = useCoreClient();
-  return useMutation({
-    mutationFn: (command: DeleteKnowledgeCommand) =>
-      client.operations['knowledge.notebook.delete']({
-        workspaceId: command.workspaceId,
-        ...command.input,
-      }),
-    retry: false,
-  });
+export async function refreshPublishedNotebook(cache: QueryClient, workspaceId: string) {
+  void cache.invalidateQueries({ queryKey: workspaceKeys.knowledgeMasks(workspaceId) });
+  void cache.invalidateQueries({ queryKey: workspaceKeys.knowledgeIndexes(workspaceId) });
+  void cache.invalidateQueries({ queryKey: workspaceKeys.attention(workspaceId) });
+  await readProjection(cache, workspaceKeys.knowledge(workspaceId));
 }
 
-/** @returns Mutation that masks one Workspace Knowledge page (preview or confirmed write). */
-export function useMaskKnowledgePage() {
-  const client = useCoreClient();
-  return useMutation({
-    mutationFn: (command: MaskKnowledgePageCommand) =>
-      client.operations['knowledge.notebook.mask']({
-        workspaceId: command.workspaceId,
-        ...command.input,
-      }),
-    retry: false,
-  });
-}
+export const blankPage = {
+  path: '',
+  title: '',
+  content: '',
+  sourceReference: null as string | null,
+  state: 'stable' as KnowledgePageState,
+};
+export const createPage = defineForm<string, typeof blankPage, string>()({
+  id: 'new-notebook-page',
+  creates: true,
+  operation: 'knowledge.notebook.create',
+  words: 'the notebook page was created',
+  refusal: "Couldn't save that entry.",
+  identity: (id) => [id],
+  home: pageHome,
+  things: (id, v) => [notebookPage(id, v.path)],
+  reference: (_, v) => v.path,
+  labels: {
+    path: 'Page',
+    title: 'Title',
+    content: 'Content',
+    sourceReference: 'Registered source',
+    state: 'Page state',
+  },
+  duringSave: 'separate',
+  context: (_, v) => v,
+  input: (workspaceId, v, base) => ({
+    workspaceId,
+    baseRevision: base.revision,
+    path: v.path,
+    content: composeUserAuthoredKnowledgePage({
+      workspaceId,
+      path: v.path,
+      title: v.title.trim(),
+      body: v.content,
+      state: v.state,
+      ...(v.sourceReference ? { sourceRefs: [v.sourceReference] } : {}),
+    }),
+    summary: `Create ${v.path}`,
+  }),
+  refresh: refreshNotebook,
+});
 
-/** @returns Mutation that lifts one or more active Workspace Knowledge masks. */
-export function useUnmaskKnowledgePages() {
-  const client = useCoreClient();
-  return useMutation({
-    mutationFn: (command: UnmaskKnowledgePagesCommand) =>
-      client.operations['knowledge.notebook.unmask']({
-        workspaceId: command.workspaceId,
-        ...command.input,
-      }),
-    retry: false,
-  });
-}
+type PageTarget = { workspaceId: string; path: string };
+const pageEdit = {
+  operation: 'knowledge.notebook.update' as const,
+  overwrites: true,
+  identity: (t: PageTarget) => [t.workspaceId, t.path],
+  things: (t: PageTarget) => [notebookPage(t.workspaceId, t.path)],
+  home: (t: PageTarget) => pageHome(t.workspaceId),
+  reference: (t: PageTarget) => t.path,
+  words: (t: PageTarget) => 'the changes to ' + t.path + ' were saved',
+  refusal: "Couldn't save those changes.",
+  resultRevision: (result: { notebookRevision: string }) => result.notebookRevision,
+  reads: readNotebook,
+  readFrom: (t: PageTarget) => workspaceKeys.knowledge(t.workspaceId),
+  refresh: (cache: QueryClient, t: PageTarget) => refreshNotebook(cache, t.workspaceId),
+};
 
-/** @returns Mutation that restores selected historical Workspace Knowledge pages. */
-export function useRestoreKnowledgeNotebook() {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (command: RestoreKnowledgeNotebookCommand) =>
-      client.operations['knowledge.notebook.restore']({
-        workspaceId: command.workspaceId,
-        ...command.input,
-      }),
-    retry: false,
-    onSuccess: async (_result, command) => {
-      await Promise.allSettled([
-        queryClient.invalidateQueries({ queryKey: workspaceKeys.knowledge(command.workspaceId) }),
-        queryClient.invalidateQueries({
-          queryKey: workspaceKeys.knowledgeMasks(command.workspaceId),
-        }),
-        queryClient.invalidateQueries({
-          queryKey: workspaceKeys.knowledgeIndexes(command.workspaceId),
-        }),
-        queryClient.invalidateQueries({ queryKey: workspaceKeys.attention(command.workspaceId) }),
-      ]);
-    },
-  });
-}
+export type DocumentEdit = { content: string; summary: string };
+export const saveDocument = defineForm<PageTarget, DocumentEdit, string>()({
+  ...pageEdit,
+  id: 'edit-notebook-document',
+  labels: { content: 'Page text', summary: 'Edit summary' },
+  context: (_, values) => values,
+  input: (t, { content, summary }, base) => ({
+    workspaceId: t.workspaceId,
+    baseRevision: base.revision,
+    changes: [{ path: t.path, content }],
+    summary,
+  }),
+  refresh(cache, t) {
+    void cache.invalidateQueries({ queryKey: workspaceKeys.knowledgeIndexes(t.workspaceId) });
+    void cache.invalidateQueries({ queryKey: workspaceKeys.attention(t.workspaceId) });
+    return refreshNotebook(cache, t.workspaceId);
+  },
+});
 
-/** Create a workspace from the first-run / new-workspace form. */
+// The original bytes belong to the read, never to the set of editable fields.
+type PartsTarget = PageTarget & { original: string };
+export function pageFields(path: string, original: string) {
+  const { title, body, state } = readKnowledgePageDisplay(path, original);
+  return { title, content: body, state };
+}
+export type PageFields = ReturnType<typeof pageFields>;
+function publication(t: PartsTarget, v: PageFields, base: PageFields) {
+  return {
+    content: patchKnowledgePageTitleBody({
+      path: t.path,
+      content: t.original,
+      ...(v.title !== base.title ? { title: v.title.trim() } : {}),
+      ...(v.content !== base.content ? { body: v.content } : {}),
+      ...(v.state !== null && v.state !== base.state ? { state: v.state } : {}),
+    }),
+    summary: 'Edit ' + t.path,
+  };
+}
+export const savePageParts = defineForm<PartsTarget, PageFields, string>()({
+  ...pageEdit,
+  id: 'edit-notebook-parts',
+  labels: { title: 'Title', content: 'Content', state: 'Page state' },
+  context: (t, v, base) => publication(t, v, base.values),
+  input(t, v, base) {
+    const { content, summary } = publication(t, v, base.values);
+    return {
+      workspaceId: t.workspaceId,
+      baseRevision: base.revision,
+      changes: [{ path: t.path, content }],
+      summary,
+    };
+  },
+});
+export const saveBrowserPage = defineForm<PartsTarget, PageFields, string>()({
+  ...savePageParts,
+  id: 'edit-browser-page',
+  duringSave: 'separate',
+});
+
+export const removePage = defineForm<
+  { workspaceId: string; path: string; digest: string },
+  Record<never, never>,
+  string
+>()({
+  id: 'remove-notebook-page',
+  operation: 'knowledge.notebook.delete',
+  identity: (t) => [t.workspaceId, t.path],
+  things: (t) => [['remove-page', t.workspaceId, t.path]],
+  alsoBlocks: (t) => [notebookPage(t.workspaceId, t.path)],
+  home: (t) => pageHome(t.workspaceId),
+  reference: (t) => t.path,
+  words: (t) => 'the page ' + t.path + ' was removed',
+  refusal: "Couldn't remove that entry.",
+  labels: {},
+  input: (t, _, base) => ({
+    workspaceId: t.workspaceId,
+    baseRevision: base.revision,
+    path: t.path,
+    expectedContentDigest: t.digest,
+    confirmRemoval: true,
+    summary: 'Remove ' + t.path,
+  }),
+  refresh: (cache, t) => readProjection(cache, workspaceKeys.knowledge(t.workspaceId)),
+});
+
+export type RestoreGroup = { fromRevision: string; pageIds: readonly string[] };
+export type LiftedPages = {
+  remaining: readonly RestoreGroup[];
+  restored: number;
+  present: readonly string[];
+  combined: boolean;
+};
+type RestoreSelection = { paths: string[]; summary: string; confirmRemoval: boolean };
+type RestoreTarget = {
+  workspaceId: string;
+  fromRevision: string;
+  batch?: LiftedPages & { first: string };
+};
+export const restoreNotebook = defineForm<RestoreTarget, RestoreSelection, string>()({
+  id: 'restore-notebook',
+  operation: 'knowledge.notebook.restore',
+  identity: (t) => [
+    t.workspaceId,
+    t.batch ? 'lifted' : 'history',
+    t.batch?.first ?? t.fromRevision,
+  ],
+  editableTarget: true,
+  things: (t, v) => v.paths.map((path) => notebookPage(t.workspaceId, path)),
+  labels: { paths: 'Pages to restore', summary: 'Restore summary', confirmRemoval: 'Remove pages' },
+  words: 'the selected pages were restored',
+  refusal: "Couldn't restore those pages.",
+  home: (t) => pageHome(t.workspaceId),
+  verb: (t) => (t.batch ? 'Restore lifted pages' : 'Restore from history'),
+  context: (t, v, base) => ({
+    ...v,
+    fromRevision: t.fromRevision,
+    baseRevision: base.revision,
+    batch: t.batch,
+  }),
+  input: (t, v, base) => ({
+    workspaceId: t.workspaceId,
+    baseRevision: base.revision,
+    fromRevision: t.fromRevision,
+    pageIds: v.paths.map((path) => path.slice(0, -3)),
+    summary: v.summary,
+    ...(v.confirmRemoval ? { confirmRemoval: true as const } : {}),
+  }),
+  refresh: async (cache, { workspaceId }) => {
+    await refreshPublishedNotebook(cache, workspaceId);
+  },
+});
+
+const workspaceCreation = defineForm<null, { name: string }, null>()({
+  id: 'new-workspace',
+  creates: true,
+  operation: 'workspace.create',
+  identity: () => ['new-workspace'],
+  things: () => [['new-workspace']],
+  words: 'the Workspace was created',
+  refusal: "Couldn't create that workspace.",
+  labels: { name: 'Name' },
+  input: (_, v) => ({ name: v.name.trim() }),
+  install(cache, _, workspace) {
+    cache.setQueryData<WorkspaceRecord[]>(chatKeys.workspaces, (current = []) =>
+      current.some((item) => item.id === workspace.id) ? current : [...current, workspace]
+    );
+  },
+  refresh: (cache) =>
+    cache.invalidateQueries({ queryKey: chatKeys.workspaces }, { throwOnError: true }),
+});
 export function useCreateWorkspace() {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (name: string): Promise<WorkspaceRecord> =>
-      client.operations['workspace.create']({ name, requestId: createRequestId() }),
-    onSuccess: (workspace) => {
-      queryClient.setQueryData<WorkspaceRecord[]>(chatKeys.workspaces, (current) => {
-        if (!current) return [workspace];
-        if (current.some((item) => item.id === workspace.id)) return current;
-        return [...current, workspace];
-      });
-      void queryClient.invalidateQueries({ queryKey: chatKeys.workspaces });
-    },
-  });
+  const changes = useSentChanges(useCoreClient());
+  const form = changes.forms.bind(
+    workspaceCreation,
+    null,
+    { revision: null, values: { name: '' } },
+    useQueryClient()
+  );
+  return { changes, form };
 }
 
 /** A conversation route can open on an attention anchor. Artifact and material routes cannot. */

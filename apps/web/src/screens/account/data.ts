@@ -1,13 +1,15 @@
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import { useIsFetching, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useRef, useState } from 'react';
+import { type QueryClient, useIsFetching, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { defineForm, type FormDefinition } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { operationFailure } from '../../app/operation-failure';
+import { type ChangeSnapshot, held, useSentChanges } from '../../app/sent-change';
 import { chatKeys, useCurrentWorkspaceId } from '../chat/data';
 import { parseWorkspaceFreezeRefusal } from '../workspace-freeze';
 import { useWorkspaceStore } from '../workspace-store';
 import { useAccountVisit } from './AccountScope';
-import { RequestNotSentError } from './account-visit';
+import { notSentMessage, RequestNotSentError } from './account-visit';
 import {
   beginWorkspaceLeave,
   completeWorkspaceLeave,
@@ -17,7 +19,6 @@ import {
 } from './leave-scope';
 import {
   accountAdmissionKey,
-  myInvitationDecisionMutationKey,
   myInvitationsKey,
   useAccountAdmission,
   waitForSetupAnswer,
@@ -38,34 +39,9 @@ export type AccountWorkspaceInvitation = Awaited<
   ReturnType<CoreClient['operations']['workspace.invitation-list']>
 >['items'][number];
 
-/** Authoritative invitation mutation response. */
-type InvitationMutationResponse = Awaited<
-  ReturnType<CoreClient['operations']['workspace.invitation-create']>
->;
-
-/** Authoritative member mutation response. */
-type MemberMutationResponse = Awaited<
-  ReturnType<CoreClient['operations']['workspace.member-remove']>
->;
-
-/** Authoritative ownership-transfer response. */
-type OwnershipMutationResponse = Awaited<
-  ReturnType<CoreClient['operations']['workspace.ownership-transfer']>
->;
-
 /** Authoritative current-user invitation collection. */
 type MyInvitationCollection = Awaited<
   ReturnType<CoreClient['operations']['workspace.my-invitation-list']>
->;
-
-/** Authoritative current-user invitation decision response. */
-type MyInvitationMutationResponse = Awaited<
-  ReturnType<CoreClient['operations']['workspace.my-invitation-accept']>
->;
-
-/** Authoritative current-user membership leave response. */
-type LeaveWorkspaceMutationResponse = Awaited<
-  ReturnType<CoreClient['operations']['workspace.leave']>
 >;
 
 /** Safe client projection of one failed sharing operation. */
@@ -123,6 +99,8 @@ export const memberManagementKeys = {
 
 /** Keep only the public reason and the code needed to reload sharing or admission. */
 function safeSharingFailure(error: unknown): WorkspaceSharingFailure {
+  const local = notSentMessage(error);
+  if (local) return { code: 'not_sent', message: local };
   const refusal = parseWorkspaceFreezeRefusal(error);
   if (refusal?.retryable) {
     return {
@@ -159,12 +137,37 @@ function safeSharingFailure(error: unknown): WorkspaceSharingFailure {
   return { code, message: result.reason ?? fallback };
 }
 
-function refreshAfterFailure(error: WorkspaceSharingFailure) {
-  return (
-    error.code === 'unknown' ||
-    error.code === 'revision_conflict' ||
-    error.code === 'invitation_not_pending'
-  );
+/** Project only the public sharing message from the live refusal. A later
+ * decision about the same invitation gets a different request ID. */
+function useSharingReplies(changes: ReturnType<typeof useSentChanges>, scope: string) {
+  const [failures, setFailures] = useState<Record<string, string>>({});
+  const target = useRef(new AbortController());
+  useLayoutEffect(() => {
+    if (!scope) return;
+    const controller = new AbortController();
+    target.current = controller;
+    return () => controller.abort();
+  }, [scope]);
+  return {
+    failures,
+    callbacks(
+      key: string,
+      confirmed?: () => void,
+      onRefusal?: (failure: WorkspaceSharingFailure) => void
+    ) {
+      return {
+        signal: target.current.signal,
+        confirmed,
+        refused(error: unknown) {
+          const state = changes.get(key);
+          if (state?.phase !== 'refused') return;
+          const failure = safeSharingFailure(error);
+          setFailures((prev) => ({ ...prev, [state.requestId]: failure.message }));
+          onRefusal?.(failure);
+        },
+      };
+    },
+  };
 }
 
 function needsAccessCheck(error: WorkspaceSharingFailure) {
@@ -222,7 +225,7 @@ function replaceInvitation(
   return current
     ? {
         items: current.items.map((item) =>
-          item.invitationId === invitation.invitationId
+          item.invitationId === invitation.invitationId && item.revision <= invitation.revision
             ? mergeProjectedInvitation(item, invitation)
             : item
         ),
@@ -259,6 +262,137 @@ export function shareableWorkspace(row: AccountWorkspaceSummary) {
   );
 }
 
+// The registry write changes ownership, not the membership revisions.
+function settleOwnership(queryClient: QueryClient, workspace: AccountWorkspaceSummary) {
+  const id = workspace.workspace.id;
+  const latest = queryClient
+    .getQueryData<{ items: AccountWorkspaceSummary[] }>(accountAdmissionKey)
+    ?.items.find((row) => row.workspace.id === id);
+  if (latest && latest.registryRevision > workspace.registryRevision) return;
+  queryClient.setQueryData<Awaited<ReturnType<CoreClient['operations']['workspace.list']>>>(
+    accountAdmissionKey,
+    (current) =>
+      current && {
+        items: current.items.map((item) => (item.workspace.id === id ? workspace : item)),
+      }
+  );
+  queryClient.setQueryData<Awaited<ReturnType<CoreClient['operations']['workspace.member-list']>>>(
+    memberManagementKeys.members(id),
+    (current) =>
+      current && {
+        items: current.items.map((item) =>
+          item.status === 'active'
+            ? { ...item, isOwner: item.userId === workspace.ownerUserId }
+            : item
+        ),
+      }
+  );
+}
+
+type Invitations = Awaited<ReturnType<CoreClient['operations']['workspace.invitation-list']>>;
+const memberHome = (id: string) => JSON.stringify(['sharing', id]);
+const ready = { revision: null, values: {} };
+function installInvitation(
+  cache: QueryClient,
+  workspaceId: string,
+  invitation: AccountWorkspaceInvitation
+) {
+  cache.setQueryData<Invitations>(memberManagementKeys.invitations(workspaceId), (current) => ({
+    items: current?.items.some((item) => item.invitationId === invitation.invitationId)
+      ? current.items.map((item) =>
+          item.invitationId === invitation.invitationId && item.revision <= invitation.revision
+            ? mergeProjectedInvitation(item, invitation)
+            : item
+        )
+      : [invitation, ...(current?.items ?? [])],
+  }));
+}
+const addressInvitation = defineForm<string, Record<never, never>, null>()({
+  id: 'addressed-invitation',
+  operation: 'workspace.invitation-create',
+  words: 'the invitation was created',
+  refusal: "Couldn't create that invitation.",
+  identity: (id) => [id],
+  things: (id) => [['addressed-invitation', id]],
+  labels: {},
+  home: memberHome,
+  input: (workspaceId) => ({ workspaceId }),
+  install: (cache, id, { invitation }) => installInvitation(cache, id, invitation),
+  answerIsRead: true,
+  refresh: async () => {},
+});
+
+export const revokeInvitation = defineForm<RevokeInvitationVariables, Record<never, never>, null>()(
+  {
+    id: 'withdraw-invitation',
+    operation: 'workspace.invitation-revoke',
+    words: 'the invitation was withdrawn',
+    refusal: "Couldn't revoke that invitation.",
+    reference: (t) => t.invitationId,
+    identity: (t) => [t.workspaceId, t.invitationId],
+    things: (t) => [['withdraw-invitation', t.workspaceId, t.invitationId]],
+    labels: {},
+    home: (t) => memberHome(t.workspaceId),
+    input: (t) => t,
+    install: (cache, t, { invitation }) => installInvitation(cache, t.workspaceId, invitation),
+    answerIsRead: true,
+    refresh: async () => {},
+  }
+);
+
+const removeMember = defineForm<RemoveMemberVariables, Record<never, never>, null>()({
+  id: 'remove-member',
+  operation: 'workspace.member-remove',
+  words: 'the member was removed',
+  refusal: "Couldn't remove that member.",
+  reference: (t) => t.userId,
+  identity: (t) => [t.workspaceId, t.userId],
+  things: (t) => [['remove-member', t.workspaceId, t.userId]],
+  alsoBlocks: (t) => [['membership', t.workspaceId, t.userId]],
+  labels: {},
+  home: (t) => memberHome(t.workspaceId),
+  input: ({ workspaceId, userId, expectedRevision }) => ({
+    workspaceId,
+    targetUserId: userId,
+    expectedRevision,
+  }),
+  install(cache, { workspaceId }, { member }) {
+    const queryKey = memberManagementKeys.members(workspaceId);
+    void cache.cancelQueries({ queryKey, exact: true });
+    cache.setQueryData<Awaited<ReturnType<CoreClient['operations']['workspace.member-list']>>>(
+      queryKey,
+      (current) =>
+        current && {
+          items: current.items.map((item) =>
+            item.userId === member.userId && item.revision <= member.revision
+              ? mergeProjectedMember(item, member)
+              : item
+          ),
+        }
+    );
+  },
+  answerIsRead: true,
+  refresh: async () => {},
+});
+
+const transferOwnership = defineForm<TransferOwnershipVariables, Record<never, never>, null>()({
+  id: 'transfer-ownership',
+  operation: 'workspace.ownership-transfer',
+  words: 'ownership was transferred',
+  refusal: "Couldn't transfer ownership.",
+  reference: (t) => t.targetUserId,
+  identity: (t) => [t.workspaceId],
+  things: (t) => [
+    ['ownership', t.workspaceId],
+    ['membership', t.workspaceId, t.targetUserId],
+  ],
+  labels: {},
+  home: (t) => memberHome(t.workspaceId),
+  input: (t) => t,
+  install: (cache, _, { workspace }) => settleOwnership(cache, workspace),
+  answerIsRead: true,
+  refresh: async () => {},
+});
 /** Owns the selected-Workspace member reads and four exact member mutations. */
 export function useWorkspaceMemberManagement() {
   const client = useCoreClient();
@@ -294,190 +428,6 @@ export function useWorkspaceMemberManagement() {
     }
   }
 
-  // Only the Workspace enters the mutation cache. Consume the address once, before awaiting Core.
-  const address = useRef('');
-  const createInvitation = useMutation<InvitationMutationResponse, WorkspaceSharingFailure, string>(
-    {
-      mutationKey: ['account', 'createInvitation', selectedWorkspaceId],
-      retry: false,
-      networkMode: 'always',
-      mutationFn: async (workspaceId) => {
-        const request = { workspaceId, inviteeEmail: address.current };
-        address.current = '';
-        try {
-          return await client.operations['workspace.invitation-create'](request);
-        } catch (error) {
-          throw safeSharingFailure(error);
-        }
-      },
-      onMutate: () => setActionRefusal(null),
-      onError: async (error, workspaceId) => {
-        rememberAccessRefusal(error, workspaceId);
-        refreshAccess(error);
-        if (refreshAfterFailure(error)) {
-          await queryClient.invalidateQueries({
-            queryKey: memberManagementKeys.invitations(workspaceId),
-          });
-        }
-      },
-      onSuccess: ({ invitation }, workspaceId) => {
-        queryClient.setQueryData<
-          Awaited<ReturnType<CoreClient['operations']['workspace.invitation-list']>>
-        >(memberManagementKeys.invitations(workspaceId), (current) => ({
-          items: current
-            ? current.items.some((item) => item.invitationId === invitation.invitationId)
-              ? current.items.map((item) =>
-                  item.invitationId === invitation.invitationId ? invitation : item
-                )
-              : [invitation, ...current.items]
-            : [invitation],
-        }));
-      },
-    }
-  );
-
-  const revokeInvitation = useMutation<
-    InvitationMutationResponse,
-    WorkspaceSharingFailure,
-    RevokeInvitationVariables
-  >({
-    mutationKey: ['account', 'revokeInvitation', selectedWorkspaceId],
-    retry: false,
-    mutationFn: async (variables: RevokeInvitationVariables) => {
-      try {
-        return await client.operations['workspace.invitation-revoke']({
-          workspaceId: variables.workspaceId,
-          invitationId: variables.invitationId,
-          expectedRevision: variables.expectedRevision,
-        });
-      } catch (error) {
-        throw safeSharingFailure(error);
-      }
-    },
-    onSuccess: ({ invitation }, variables) => {
-      queryClient.setQueryData<
-        Awaited<ReturnType<CoreClient['operations']['workspace.invitation-list']>>
-      >(memberManagementKeys.invitations(variables.workspaceId), (current) =>
-        current
-          ? {
-              items: current.items.map((item) =>
-                item.invitationId === invitation.invitationId
-                  ? mergeProjectedInvitation(item, invitation)
-                  : item
-              ),
-            }
-          : current
-      );
-    },
-    onMutate: () => setActionRefusal(null),
-    onError: (error, variables) => {
-      rememberAccessRefusal(error, variables.workspaceId);
-      refreshAccess(error);
-      if (refreshAfterFailure(error))
-        void queryClient.invalidateQueries({
-          queryKey: memberManagementKeys.invitations(variables.workspaceId),
-        });
-    },
-  });
-
-  const removeMember = useMutation<
-    MemberMutationResponse,
-    WorkspaceSharingFailure,
-    RemoveMemberVariables
-  >({
-    mutationKey: ['account', 'removeMember', selectedWorkspaceId],
-    retry: false,
-    mutationFn: async (variables: RemoveMemberVariables) => {
-      try {
-        return await client.operations['workspace.member-remove']({
-          workspaceId: variables.workspaceId,
-          targetUserId: variables.userId,
-          expectedRevision: variables.expectedRevision,
-        });
-      } catch (error) {
-        throw safeSharingFailure(error);
-      }
-    },
-    onSuccess: async ({ member }, variables) => {
-      const queryKey = memberManagementKeys.members(variables.workspaceId);
-      await queryClient.cancelQueries({ queryKey, exact: true });
-      queryClient.setQueryData<
-        Awaited<ReturnType<CoreClient['operations']['workspace.member-list']>>
-      >(queryKey, (current) =>
-        current
-          ? {
-              items: current.items.map((item) =>
-                item.userId === member.userId ? mergeProjectedMember(item, member) : item
-              ),
-            }
-          : current
-      );
-    },
-    onMutate: () => setActionRefusal(null),
-    onError: (error, variables) => {
-      rememberAccessRefusal(error, variables.workspaceId);
-      refreshAccess(error);
-      if (refreshAfterFailure(error))
-        void queryClient.invalidateQueries({
-          queryKey: memberManagementKeys.members(variables.workspaceId),
-        });
-    },
-  });
-
-  // The registry write changes ownership, not the membership revisions.
-  function settleOwnership(workspace: AccountWorkspaceSummary) {
-    const id = workspace.workspace.id;
-    queryClient.setQueryData<Awaited<ReturnType<CoreClient['operations']['workspace.list']>>>(
-      accountAdmissionKey,
-      (current) =>
-        current && {
-          items: current.items.map((item) => (item.workspace.id === id ? workspace : item)),
-        }
-    );
-    queryClient.setQueryData<
-      Awaited<ReturnType<CoreClient['operations']['workspace.member-list']>>
-    >(
-      memberManagementKeys.members(id),
-      (current) =>
-        current && {
-          items: current.items.map((item) =>
-            item.status === 'active'
-              ? { ...item, isOwner: item.userId === workspace.ownerUserId }
-              : item
-          ),
-        }
-    );
-  }
-
-  const transferOwnership = useMutation<
-    OwnershipMutationResponse,
-    WorkspaceSharingFailure,
-    TransferOwnershipVariables
-  >({
-    mutationKey: ['account', 'transferOwnership', selectedWorkspaceId],
-    retry: false,
-    mutationFn: async (variables: TransferOwnershipVariables) => {
-      try {
-        return await client.operations['workspace.ownership-transfer']({
-          workspaceId: variables.workspaceId,
-          expectedRegistryRevision: variables.expectedRegistryRevision,
-          targetUserId: variables.targetUserId,
-        });
-      } catch (error) {
-        throw safeSharingFailure(error);
-      }
-    },
-    onSuccess: ({ workspace }) => settleOwnership(workspace),
-    onMutate: () => setActionRefusal(null),
-    onError: (error, { workspaceId }) => {
-      refreshAccess(error);
-      if (refreshAfterFailure(error)) {
-        void queryClient.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
-        void queryClient.invalidateQueries({ queryKey: memberManagementKeys.members(workspaceId) });
-      }
-    },
-  });
-
   const members = useQuery({
     queryKey: memberManagementKeys.members(selectedWorkspaceId ?? ''),
     queryFn: () =>
@@ -491,33 +441,128 @@ export function useWorkspaceMemberManagement() {
     enabled: Boolean(selectedWorkspaceId) && canManage,
   });
 
+  const changes = useSentChanges(client);
+  const id = selectedWorkspaceId ?? '';
+  const createInvitation = changes.forms.bind(addressInvitation, id, ready, queryClient);
+  const attempts = changes.read().filter((s) => s.home === memberHome(id));
+  const replies = useSharingReplies(changes, id);
+  function refresh(change: ChangeSnapshot) {
+    const queryKey =
+      change.operation === 'workspace.member-remove' ||
+      change.operation === 'workspace.ownership-transfer'
+        ? memberManagementKeys.members(id)
+        : memberManagementKeys.invitations(id);
+    return Promise.all([
+      queryClient.invalidateQueries({ queryKey }, { throwOnError: true }),
+      change.operation === 'workspace.ownership-transfer'
+        ? queryClient.invalidateQueries(
+            { queryKey: accountAdmissionKey, exact: true },
+            { throwOnError: true }
+          )
+        : undefined,
+    ]);
+  }
+  function callbacks(key: string, onSuccess?: () => void) {
+    setActionRefusal(null);
+    return replies.callbacks(key, onSuccess, (failure) => {
+      rememberAccessRefusal(failure, id);
+      refreshAccess(failure);
+    });
+  }
+  async function check(result: Promise<ChangeSnapshot | undefined> | undefined) {
+    const state = await result;
+    if (
+      !changes.ended &&
+      state &&
+      (state.phase === 'unknown' ||
+        state.code === 'revision_conflict' ||
+        state.code === 'invitation_not_pending')
+    )
+      void refresh(state).catch(() => {});
+  }
+  function action<
+    T extends RevokeInvitationVariables | TransferOwnershipVariables | RemoveMemberVariables,
+    K extends
+      | 'workspace.invitation-revoke'
+      | 'workspace.ownership-transfer'
+      | 'workspace.member-remove',
+  >(definition: FormDefinition<T, Record<never, never>, null, K>, variables: T) {
+    const form = changes.forms.bind(definition, variables, ready, queryClient);
+    if (!form.send || !canManage || connection.failed) return;
+    const send = form.send;
+    return () => void check(send(undefined, callbacks(form.key)));
+  }
   return {
     actionRefusal,
     createInvitation,
+    changes,
+    attempts,
+    failures: replies.failures,
+    refresh,
     sendInvitation(inviteeEmail: string, onSuccess: () => void) {
-      if (
-        !canManage ||
-        !selectedWorkspaceId ||
-        connection.failed ||
-        createInvitation.isPending ||
-        address.current
-      )
-        return;
-      address.current = inviteeEmail;
-      createInvitation.mutate(selectedWorkspaceId, { onSuccess });
+      if (!canManage || !id || connection.failed || !inviteeEmail || !createInvitation.send) return;
+      void check(createInvitation.send(inviteeEmail, callbacks(createInvitation.key, onSuccess)));
     },
     writesPaused: connection.failed,
     effectiveWorkspace,
     invitations,
     canManage,
     members,
-    removeMember,
-    revokeInvitation,
     selectedWorkspaceId,
-    transferOwnership,
+    remove: (userId: string, expectedRevision: number) =>
+      action(removeMember, { workspaceId: id, userId, expectedRevision }),
+    withdraw: (invitationId: string, expectedRevision: number) =>
+      action(revokeInvitation, { workspaceId: id, invitationId, expectedRevision }),
+    transfer: (targetUserId: string, expectedRegistryRevision: number) =>
+      action(transferOwnership, { workspaceId: id, targetUserId, expectedRegistryRevision }),
   };
 }
+type InvitationTarget = { invitationId: string; expectedRevision: number };
+export const invitationDecisionPath = (t: InvitationTarget) => ['my-invitation', t.invitationId];
+const decide = defineForm<InvitationTarget, Record<never, never>, null>();
+function decisionDefinition(
+  operation: 'workspace.my-invitation-accept' | 'workspace.my-invitation-decline'
+) {
+  return decide({
+    id: 'my-invitation',
+    operation,
+    identity: invitationDecisionPath,
+    things: (t) => [invitationDecisionPath(t)],
+    words:
+      operation === 'workspace.my-invitation-accept'
+        ? 'the invitation was accepted'
+        : 'the invitation was declined',
+    refusal: "Couldn't save your invitation decision.",
+    home: () => 'my-invitations',
+    reference: (t) => t.invitationId,
+    labels: {},
+    input: ({ invitationId, expectedRevision }) => ({ invitationId, expectedRevision }),
+    validate({ invitation }) {
+      if (
+        invitation.effectiveStatus !==
+        (operation === 'workspace.my-invitation-accept' ? 'accepted' : 'declined')
+      )
+        throw new Error();
+    },
+    install(cache, _, { invitation }) {
+      cache.setQueryData<MyInvitationCollection>(myInvitationsKey, (current) =>
+        replaceInvitation(current, invitation)
+      );
+    },
+    answerIsRead: true,
+    refresh: async () => {},
+  });
+}
 
+export const declineInvitation = decisionDefinition('workspace.my-invitation-decline');
+const acceptInvitation = decisionDefinition('workspace.my-invitation-accept');
+
+export function refreshMyInvitations(cache: QueryClient) {
+  return Promise.all([
+    cache.invalidateQueries({ exact: true, queryKey: myInvitationsKey }, { throwOnError: true }),
+    cache.invalidateQueries({ exact: true, queryKey: accountAdmissionKey }, { throwOnError: true }),
+  ]);
+}
 /** Owns the account-level current-user invitation read and exact pending-row decisions. */
 export function useMyWorkspaceInvitations() {
   const client = useCoreClient();
@@ -537,49 +582,54 @@ export function useMyWorkspaceInvitations() {
     staleTime: Number.POSITIVE_INFINITY,
     structuralSharing: false,
   });
-  const decision = useMutation<
-    MyInvitationMutationResponse,
-    WorkspaceSharingFailure,
-    MyInvitationDecisionVariables
-  >({
-    mutationKey: myInvitationDecisionMutationKey,
-    retry: false,
-    // The core-client transport already waits out a capture fence; a refusal here is final.
-    mutationFn: async (variables) => {
-      try {
-        const input = { expectedRevision: variables.expectedRevision };
-        return variables.operation === 'accept'
-          ? await client.operations['workspace.my-invitation-accept']({
-              invitationId: variables.invitationId,
-              ...input,
-            })
-          : await client.operations['workspace.my-invitation-decline']({
-              invitationId: variables.invitationId,
-              ...input,
-            });
-      } catch (error) {
-        throw safeSharingFailure(error);
-      }
+  const changes = useSentChanges(client);
+  // A link can outlive its page. Show its unanswered join here without
+  // turning its eventual result into a decision made from this list.
+  const attempts = changes
+    .read()
+    .filter(
+      (s) =>
+        s.home === 'my-invitations' && (s.operation !== 'workspace.invitation-redeem' || held(s))
+    );
+  const state = attempts.at(-1);
+  const replies = useSharingReplies(changes, 'account');
+  const decision = {
+    failures: replies.failures,
+    changes,
+    attempts,
+    state,
+    status:
+      state?.phase === 'confirmed'
+        ? 'success'
+        : state?.phase === 'sending'
+          ? 'pending'
+          : state
+            ? 'error'
+            : 'idle',
+    refresh: () => refreshMyInvitations(queryClient),
+    blocked(invitationId: string) {
+      return attempts.some((s) => s.reference === invitationId && held(s));
     },
-    onSuccess: ({ invitation }) => {
-      queryClient.setQueryData<MyInvitationCollection>(myInvitationsKey, (current) =>
-        replaceInvitation(current, invitation)
+    async mutate({ operation, ...target }: MyInvitationDecisionVariables) {
+      const form = changes.forms.bind(
+        operation === 'accept' ? acceptInvitation : declineInvitation,
+        target,
+        { revision: null, values: {} },
+        queryClient
       );
-    },
-    onError: (error) => {
-      if (needsAccessCheck(error)) {
+      const answer = await form.send?.(undefined, replies.callbacks(form.key));
+      if (!answer || answer.phase === 'confirmed' || changes.ended) return;
+      if (answer.status === 401 || answer.status === 403)
         void queryClient.invalidateQueries({ exact: true, queryKey: accountAdmissionKey });
-      }
       if (
-        needsAccessCheck(error) ||
-        refreshAfterFailure(error) ||
-        error.code === 'idempotency_key_conflict'
-      ) {
+        answer.phase === 'unknown' ||
+        answer.status === 409 ||
+        answer.status === 401 ||
+        answer.status === 403
+      )
         void queryClient.invalidateQueries({ exact: true, queryKey: myInvitationsKey });
-      }
     },
-  });
-
+  };
   return { decision, invitations };
 }
 
@@ -627,51 +677,72 @@ export function useSelfLeave() {
     void queryClient.refetchQueries({ exact: true, queryKey: chatKeys.workspaces });
   }
 
-  const leave = useMutation<
-    LeaveWorkspaceMutationResponse,
-    WorkspaceSharingFailure,
-    LeaveWorkspaceVariables
-  >({
-    retry: false,
-    mutationFn: async (variables) => {
-      if (visit.ended) throw safeSharingFailure(new RequestNotSentError());
-      // Every read scoped to this Workspace stops before membership changes.
-      // Discovery lists are included because they recheck admission and otherwise finish as a 403.
+  const changes = useSentChanges(client);
+  const leaveWorkspace = defineForm<LeaveWorkspaceVariables, Record<never, never>, null>()({
+    id: 'workspace.leave',
+    operation: 'workspace.leave',
+    identity: (v) => [v.workspaceId],
+    things: (v) => [['leave-workspace', v.workspaceId]],
+    words: 'you left the Workspace',
+    home: () => 'my-memberships',
+    reference: (v) => v.workspaceId,
+    refusal: 'OpenKit refused the change. Check the current Workspace records.',
+    labels: {},
+    async input({ workspaceId, expectedRevision }) {
+      if (visit.ended) throw new RequestNotSentError();
       watchWorkspaceLeave(queryClient);
-      const scoped = workspaceQueryFilter(variables.workspaceId);
-      const cancelled = queryClient.cancelQueries(scoped);
-      beginWorkspaceLeave(variables.workspaceId);
+      const cancelled = queryClient.cancelQueries(workspaceQueryFilter(workspaceId));
+      beginWorkspaceLeave(workspaceId);
       await cancelled;
       await queryClient.cancelQueries({ queryKey: accountAdmissionKey, exact: true });
       await queryClient.cancelQueries({ queryKey: chatKeys.workspaces, exact: true });
-      try {
-        return await client.operations['workspace.leave']({
-          workspaceId: variables.workspaceId,
-          expectedRevision: variables.expectedRevision,
-        });
-      } catch (error) {
-        throw safeSharingFailure(error);
-      }
+      if (visit.ended) throw new RequestNotSentError();
+      return { workspaceId, expectedRevision };
     },
-    onSettled: (result, error, { workspaceId }) => {
-      if (visit.ended) return;
+    install(cache, { workspaceId }, { member }) {
+      completeWorkspaceLeave(workspaceId);
+      void cache.cancelQueries({ queryKey: accountAdmissionKey, exact: true });
+      void cache.cancelQueries({ queryKey: chatKeys.workspaces, exact: true });
+      cache.removeQueries(workspaceQueryFilter(workspaceId));
+      settleMembership(member);
+    },
+    answerIsRead: true,
+    refresh: async () => {},
+  });
+  const attempts = changes.read().filter((change) => change.operation === 'workspace.leave');
+  const state = attempts.findLast((change) => change.reference === selectedWorkspaceId);
+  const leave = {
+    changes,
+    state,
+    attempts,
+    async refresh() {
+      await queryClient.invalidateQueries(
+        { queryKey: accountAdmissionKey, exact: true },
+        { throwOnError: true }
+      );
+      await queryClient.invalidateQueries({ queryKey: chatKeys.workspaces, exact: true });
+    },
+    async mutate(variables: LeaveWorkspaceVariables) {
+      const { workspaceId } = variables;
+      const form = changes.forms.bind(
+        leaveWorkspace,
+        variables,
+        { revision: null, values: {} },
+        queryClient
+      );
+      const answer = await form.send?.();
+      if (!answer || visit.ended || answer.phase === 'confirmed') return;
       const scoped = workspaceQueryFilter(workspaceId);
-      if (result || error?.code === 'revision_conflict') {
-        // Keep the previous membership's data closed until fresh admission allows reads again.
+      if (answer.code === 'revision_conflict') {
         completeWorkspaceLeave(workspaceId);
         queryClient.removeQueries(scoped);
       } else {
         resumeWorkspaceReads(workspaceId);
         void queryClient.invalidateQueries(scoped);
       }
-      if (result) settleMembership(result.member);
-      else {
-        void queryClient.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
-        void queryClient.invalidateQueries({ queryKey: chatKeys.workspaces, exact: true });
-      }
+      void leave.refresh().catch(() => {});
     },
-  });
-
+  };
   const canLeave = selectedWorkspace?.membershipStatus === 'active' && !selectedWorkspace.isOwner;
 
   return { canLeave, leave, selectedWorkspace, selectedWorkspaceId };

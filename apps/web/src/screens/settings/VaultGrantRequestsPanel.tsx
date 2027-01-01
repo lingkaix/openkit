@@ -663,6 +663,7 @@ const grantRequest = defineForm<
 >()({
   ...grantScope,
   operation: 'vault.grant-request',
+  creates: true,
   words: 'the credential request was submitted',
   dependsOn: {
     destination: ['visibility'],

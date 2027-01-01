@@ -2,6 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { checkForms, type FormCheck, renderForm, textField } from '../../test/form-check';
 import { coreFailure } from '../../test/operation-failure';
 import { MaterialJudgements } from './MaterialJudgements';
 
@@ -156,3 +157,99 @@ it('annotates the selected exact range without requesting a correction', async (
   });
   expect(correct).not.toHaveBeenCalled();
 });
+
+checkForms(
+  [true, false].map(
+    (correcting): FormCheck => ({
+      id: correcting ? 'Range correction' : 'Range assessment',
+      operation: correcting ? 'material.range-correct' : 'evaluation.judgement-add',
+      oneField: true,
+      async open(user, oneField) {
+        const mounted = renderForm(
+          <QueryClientProvider client={client}>
+            <MaterialJudgements
+              workspaceId="workspace-a"
+              revision={revision}
+              disabled={false}
+              onRefresh={async () => true}
+            />
+          </QueryClientProvider>
+        );
+        await user.click(screen.getByRole('button', { name: 'Assess selected revision' }));
+        const write = correcting ? correct : add;
+        const note = textField(user, correcting ? 'Correction note' : 'Assessment note');
+        const replacement = textField(user, 'Replacement text');
+        const start = textField(user, 'Range start');
+        const end = textField(user, 'Range end');
+        return {
+          visit: {
+            mounted,
+            fields: () => [note.field(), ...(correcting ? [replacement.field()] : [])],
+            async reopen() {
+              if (!screen.queryByLabelText('Range start'))
+                await user.click(
+                  await screen.findByRole('button', { name: 'Assess selected revision' })
+                );
+            },
+          },
+          calls: write.mock.calls,
+          reject: (e) => write.mockRejectedValueOnce(e),
+          async after(lost) {
+            if (!lost)
+              await user.click(
+                await screen.findByRole('button', {
+                  name: 'Refresh before editing refused request',
+                })
+              );
+          },
+          async fill(pass) {
+            if (!oneField || pass === 1) {
+              await start.fill(pass === 1 ? '3' : '0');
+              await end.fill(pass === 1 ? '7' : '1');
+              await user.click(screen.getByRole('button', { name: 'Use feedback range' }));
+              if (correcting)
+                await replacement.fill(pass === 1 ? 'First correction' : 'Another correction');
+            }
+            expect(
+              screen.getByText(
+                pass === 1 || oneField ? /Feedback range: 3–7/ : /Feedback range: 0–1/
+              )
+            ).toBeVisible();
+            if (oneField && correcting) expect(replacement.read()).toBe('First correction');
+            await note.fill(pass === 1 ? 'One opinion' : 'Another opinion');
+          },
+          read() {
+            const target = {
+              kind: 'material-range',
+              materialId: 'material-a',
+              revisionId: 'revision-1',
+              contentDigest: digest,
+              ...(screen.queryByText(/Feedback range: 3–7/)
+                ? { start: 3, end: 7, originalText: '😀e\u0301' }
+                : { start: 0, end: 1, originalText: 'A' }),
+            };
+            const common = { target, extensions: {}, note: note.read() };
+            return correcting
+              ? {
+                  workspaceId: 'workspace-a',
+                  ...common,
+                  decision: 'apply',
+                  replacementText: replacement.read(),
+                }
+              : {
+                  workspaceId: 'workspace-a',
+                  judgement: { ...common, kind: 'reject', choice: null },
+                };
+          },
+          press: () =>
+            user.click(
+              screen.getByRole('button', {
+                name: correcting ? 'Apply range correction' : 'Record reject assessment',
+              })
+            ),
+        };
+      },
+    })
+  ),
+  { revisit: true }
+);

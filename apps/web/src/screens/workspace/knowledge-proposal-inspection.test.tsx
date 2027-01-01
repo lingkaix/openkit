@@ -6,6 +6,7 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { expect, it } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { leaveChange, lookLabel, unknownOutcome } from '../../test/sent-change';
 import { type AttentionRow, useHumanAttention, useSubmitKnowledgeProposalDecision } from './data';
 import { KnowledgeProposalReview } from './KnowledgeProposalRow';
 
@@ -166,12 +167,17 @@ it('requires every part and page, then checks current state after an uncertain a
   const { user, writes, inventories } = renderProposal();
   await inspect(user);
   await user.keyboard('{Enter}');
-  expect(await screen.findByRole('alert')).toHaveTextContent(/couldn't confirm/i);
+  expect(await screen.findByRole('alert')).toHaveTextContent(unknownOutcome.proposal);
+  expect(screen.getByText('You sent: accepted.')).toBeVisible();
   for (const label of ['Accept', 'Reject', 'Defer']) expect(button(label)).toBeDisabled();
-  button('Check status').focus();
+  button(lookLabel).focus();
   await user.keyboard('{Enter}');
   await waitFor(() => expect(inventories()).toBe(2));
+  for (const label of ['Accept', 'Reject', 'Defer']) expect(button(label)).toBeDisabled();
+  expect(writes).toHaveLength(1);
+  await leaveChange(user);
   await waitFor(() => expect(button('Reject')).toBeEnabled());
+  expect(button('Defer')).toBeEnabled();
   expect(button('Accept')).toBeDisabled();
   expect(writes).toEqual([
     {

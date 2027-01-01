@@ -1,10 +1,12 @@
 import type { OperationInput, OperationOutput } from '@openkit/app-api-schemas';
 import { ApiCallError } from '@openkit/core-client';
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { ChangeStatus } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
-import { operationFailureMessage } from '../../app/operation-failure';
+import { useSentChanges } from '../../app/sent-change';
 import { Button, Card, InlineAlert, Picker, RadioGroup, Skeleton } from '../../primitives';
 import { AccountBoundary, AccountFrame } from './SignInScreen';
 import { useAccountAdmission, useAccountIdentity } from './session';
@@ -59,6 +61,36 @@ function Visit({ query }: { query: string }) {
 
 type Result = OperationOutput<'mcp.oauth-approve'>;
 
+type Authorization = { visit: string; resource: string; approve: boolean; expires: string };
+type Choice = { selected: string[]; access: string; days: string };
+function expiry(expires: string, days: string) {
+  return new Date(Date.parse(expires) - (30 - Number(days)) * 86400000).toISOString();
+}
+
+const consentForm = defineForm<Authorization, Choice, null>()({
+  id: 'authorize-client',
+  operation: 'mcp.oauth-approve',
+  answerIsRead: true,
+  words: (t) =>
+    t.approve ? 'access was granted to the client' : 'access was denied to the client',
+  refusal: 'OpenKit declined this decision. Check the connection request in your client.',
+  identity: (t) => [t.visit],
+  things: (t) => [['client-consent', t.visit]],
+  labels: { selected: 'Workspaces', access: 'Access', days: 'Access ends' },
+  input({ approve, resource, expires }, { selected, access, days }) {
+    const choice: OperationInput<'mcp.oauth-approve'>['choice'] = approve
+      ? {
+          decision: 'approve',
+          workspaceIds: selected,
+          access: access === 'write' ? 'write' : 'read',
+          expiresAt: expiry(expires, days),
+        }
+      : { decision: 'deny' };
+    return { resource, choice };
+  },
+  refresh: async () => {},
+});
+
 function Decision({
   query,
   userId,
@@ -72,9 +104,6 @@ function Decision({
   const connection = useConnection();
   const visit = useId();
   const consent = useRef('');
-  const [selected, setSelected] = useState<string[]>([]);
-  const [access, setAccess] = useState('read');
-  const [days, setDays] = useState('30');
   const [completed, setCompleted] = useState<{ result: Result; returnAt: number }>();
   const returned = useRef(false);
   const preview = useQuery({
@@ -94,31 +123,36 @@ function Decision({
     },
   });
   const offer = preview.data;
-  const expiresAt =
-    offer && new Date(Date.parse(offer.expiresAt) - (30 - Number(days)) * 86400000).toISOString();
-  const decision = useMutation({
-    retry: false,
-    gcTime: 0,
-    networkMode: 'always',
-    mutationFn: async (approve: boolean) => {
-      if (!offer || !expiresAt) return;
-      const choice: OperationInput<'mcp.oauth-approve'>['choice'] = approve
-        ? {
-            decision: 'approve',
-            workspaceIds: selected,
-            access: access === 'write' ? 'write' : 'read',
-            expiresAt,
-          }
-        : { decision: 'deny' };
-      // Neither the signed consent nor the returned code belongs in a query or mutation cache.
-      const result = await client.operations['mcp.oauth-approve']({
-        resource: offer.resource,
-        consentToken: consent.current,
-        choice,
-      });
-      setCompleted({ result, returnAt: Date.now() + 5000 });
-    },
-  });
+  const changes = useSentChanges(client);
+  const cache = useQueryClient();
+  const active = useRef<AbortController | null>(null);
+  useEffect(() => () => active.current?.abort(), []);
+  const bind = (approve: boolean) =>
+    changes.forms.bind(
+      consentForm,
+      {
+        visit,
+        approve,
+        resource: offer?.resource ?? '',
+        expires: offer?.expiresAt ?? '',
+      },
+      { revision: null, values: { selected: [], access: 'read', days: '30' } },
+      cache
+    );
+  const decision = bind(true);
+  const { selected, access, days } = decision.values;
+  const expiresAt = offer && expiry(offer.expiresAt, days);
+  function decide(approve: boolean) {
+    if (!offer || checking || !consent.current || !decision.send) return;
+    const controller = new AbortController();
+    active.current = controller;
+    const once = consent.current;
+    consent.current = '';
+    void bind(approve).send?.(once, {
+      signal: controller.signal,
+      confirmed: (result) => setCompleted({ result, returnAt: Date.now() + 5000 }),
+    });
+  }
   const returnToClient = useCallback(() => {
     if (!completed || checking || returned.current) return;
     returned.current = true;
@@ -193,7 +227,7 @@ function Decision({
     return <InlineAlert message={message} />;
   }
   if (!offer || !expiresAt) return <Skeleton lines={5} />;
-  const busy = decision.isPending || connection.failed;
+  const busy = !decision.send || !consent.current || connection.failed;
   const choices = tokenWorkspaceChoices(offer.workspaces);
   return (
     <>
@@ -213,7 +247,11 @@ function Decision({
           Approve only if you started this connection and recognize the address.
         </p>
       </div>
-      <fieldset disabled={busy} className="flex flex-col gap-2">
+      <fieldset
+        data-held={decision.locked || undefined}
+        disabled={busy}
+        className="flex flex-col gap-2"
+      >
         <legend className="mb-1 font-bold">Choose Workspaces</legend>
         {offer.workspaces.length === 0 && <p>Join a Workspace before connecting this client.</p>}
         {choices.length < offer.workspaces.length && (
@@ -228,9 +266,11 @@ function Decision({
               type="checkbox"
               checked={selected.includes(id)}
               onChange={(event) =>
-                setSelected(
-                  event.target.checked ? [...selected, id] : selected.filter((item) => item !== id)
-                )
+                decision.edit({
+                  selected: event.target.checked
+                    ? [...selected, id]
+                    : selected.filter((item) => item !== id),
+                })
               }
             />
             <span className="break-words">{label}</span>
@@ -240,7 +280,7 @@ function Decision({
       <RadioGroup
         label="Access"
         value={access}
-        onChange={setAccess}
+        onChange={(access) => decision.edit({ access })}
         isDisabled={busy}
         items={[
           { id: 'read', label: 'Read-only' },
@@ -254,7 +294,7 @@ function Decision({
       <Picker
         label="Access ends"
         selectedKey={days}
-        onSelectionChange={(value) => setDays(String(value))}
+        onSelectionChange={(value) => decision.edit({ days: String(value) })}
         isDisabled={busy}
         items={[1, 7, 30].map((value) => ({
           id: String(value),
@@ -263,24 +303,23 @@ function Decision({
         description={new Date(expiresAt).toLocaleString()}
       />
       {connection.failed && connectionAlert}
-      {decision.isError && (
-        <InlineAlert
-          message={operationFailureMessage(
-            decision.error,
-            'OpenKit declined this decision. Check the connection request in your client.',
-            'Couldn’t confirm your decision. Check Access Tokens before starting again.'
-          )}
-        />
-      )}
+      <ChangeStatus
+        changes={changes}
+        state={decision.state}
+        current="Check Access Tokens before starting again."
+      />
+      {!consent.current && !decision.locked && !completed ? (
+        <p>Start the connection again in your client.</p>
+      ) : null}
       <div className="flex justify-end gap-2">
-        <Button variant="secondary" isDisabled={busy} onPress={() => decision.mutate(false)}>
+        <Button variant="secondary" isDisabled={busy} onPress={() => decide(false)}>
           Deny
         </Button>
-        <Button isDisabled={busy || !selected.length} onPress={() => decision.mutate(true)}>
+        <Button isDisabled={busy || !selected.length} onPress={() => decide(true)}>
           Approve
         </Button>
       </div>
-      {decision.isPending && <p role="status">Confirming your decision…</p>}
+      {decision.state?.phase === 'sending' && <p role="status">Confirming your decision…</p>}
     </>
   );
 }

@@ -230,6 +230,11 @@ export function GenerativePresentationView({
         <ChangeStatus
           changes={changes}
           state={actionState}
+          refused={
+            actionState?.code === 'conflict' ? (
+              <InlineAlert message="This record changed. Check the latest version." />
+            ) : undefined
+          }
           refresh={() =>
             queryClient.invalidateQueries({ queryKey: presentationKey }, { throwOnError: true })
           }

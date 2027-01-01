@@ -357,6 +357,7 @@ export const importArtifact = defineForm<
   identity: importPath,
   things: (t) => [importPath(t)],
   operation: 'artifact.import',
+  creates: true,
   words: 'the Artifact was imported',
   labels: { title: 'Title', mediaType: 'Media type', content: 'Content', file: 'File' },
   async input(t, { title, mediaType, content, file }) {

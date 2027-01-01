@@ -68,8 +68,9 @@ export function beginWorkspaceLeave(workspaceId: string): void {
   haltWorkspaceReads(workspaceId);
 }
 
-/** Settles a confirmed departure while keeping reads leave().halted until fresh admission. */
+/** A late confirmation must also stop reads resumed while the outcome was unknown. */
 export function completeWorkspaceLeave(workspaceId: string): void {
+  haltWorkspaceReads(workspaceId);
   leave().pendingLeaves.delete(workspaceId);
 }
 

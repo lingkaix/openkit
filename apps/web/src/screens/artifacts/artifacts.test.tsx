@@ -23,6 +23,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
 import { deferred } from '../../test/deferred';
+import { checkForms, renderForm, textField } from '../../test/form-check';
 import { coreFailure } from '../../test/operation-failure';
 import { lookAgain, repeatChange, repeatLabel, unknownOutcome } from '../../test/sent-change';
 import { useWorkspaceStore } from '../workspace-store';
@@ -464,8 +465,8 @@ function renderApp(path: string, client: CoreClient) {
       </CoreClientProvider>
     </QueryClientProvider>
   );
-  const { unmount } = render(wrapper(<AppRoutes />));
-  return { client, queryClient, unmount };
+  const mounted = renderForm(wrapper(<AppRoutes />));
+  return { client, queryClient, unmount: mounted.unmount, mounted };
 }
 
 /** Selects one listed option from an accessible combobox or listbox trigger. */
@@ -2574,3 +2575,120 @@ it('withholds Import and Add to conversation on an archived Workspace while keep
   const createNext = within(populatedMain).queryByRole('button', { name: 'Create next version' });
   if (createNext) expect(createNext).toBeDisabled();
 });
+
+checkForms(
+  [
+    {
+      id: 'Artifact import',
+      operation: 'artifact.import',
+      oneField: true,
+      async open(user, oneField) {
+        const write = vi.fn().mockRejectedValue(new TypeError('Lost answer'));
+        const denied = await coreFailure(403, 'workspace_access_denied', 'Access denied.');
+        const { mounted } = renderApp(
+          '/artifacts',
+          makeClient({ operations: { 'artifact.import': write } })
+        );
+        await user.click(await screen.findByRole('button', { name: 'Import' }));
+        const title = textField(user, 'Title');
+        const content = textField(user, 'Content');
+        return {
+          visit: {
+            mounted,
+            fields: () => [title.field(), content.field()],
+            async reopen() {
+              if (!screen.queryByLabelText('Title'))
+                await user.click(await screen.findByRole('button', { name: 'Import' }));
+            },
+          },
+          calls: write.mock.calls,
+          reject: (e) => write.mockRejectedValueOnce(e instanceof TypeError ? e : denied),
+          async after(lost) {
+            if (!lost) await user.click(await screen.findByRole('button', { name: 'Try again' }));
+          },
+          async fill(pass) {
+            await title.fill(pass === 1 ? 'Weekly report' : 'New report');
+            if (!oneField || pass === 1) await content.fill(pass === 1 ? IMPORT_CONTENT : 'beta');
+            expect(content.read()).toBe(pass === 1 || oneField ? IMPORT_CONTENT : 'beta');
+            expect(
+              screen.getByText(pass === 1 || oneField ? 'text/markdown' : 'text/plain')
+            ).toBeVisible();
+          },
+          read: () => ({
+            workspaceId: WORKSPACE.id,
+            title: title.read(),
+            mediaType: screen.getByText(/^text\/(markdown|plain)$/).textContent,
+            byteLength: new TextEncoder().encode(content.read()).length,
+            contentDigest:
+              content.read() === IMPORT_CONTENT
+                ? IMPORT_DIGEST
+                : 'sha256:f44e64e75f3948e9f73f8dfa94721c4ce8cbb4f265c4790c702b2d41cfbf2753',
+          }),
+          request([command]) {
+            const { requestId, ...input } = command as { requestId: string };
+            return { requestId, input };
+          },
+          async press() {
+            const shown = content.read();
+            const next = write.mock.calls.length;
+            await user.click(screen.getByRole('button', { name: 'Import' }));
+            await waitFor(() => expect(write.mock.calls.length).toBe(next + 1));
+            expect(await (write.mock.calls[next]![1] as Blob).text()).toBe(shown);
+          },
+        };
+      },
+    },
+    {
+      id: 'Add to conversation',
+      operation: 'artifact.introduce',
+      async open(user) {
+        const write = vi.fn().mockRejectedValue(new TypeError('Lost answer'));
+        const denied = await coreFailure(403, 'workspace_access_denied', 'Access denied.');
+        const other = { ...THREAD_B, owner: THREAD.owner, name: 'Second discussion' };
+        const { mounted } = renderApp(
+          '/artifacts',
+          makeClient({
+            operations: {
+              'artifact.introduce': write,
+              'thread.list': vi.fn().mockResolvedValue({ items: [THREAD, other] }),
+            },
+          })
+        );
+        await openArtifact(user, IMPORTED_ARTIFACT.title);
+        await screen.findByText(IMPORT_CONTENT);
+        const conversation = () =>
+          screen.getByRole('button', { name: /Conversation$/i, expanded: false });
+        return {
+          visit: {
+            mounted,
+            fields: () => [conversation()],
+            async reopen() {
+              await openArtifact(user, IMPORTED_ARTIFACT.title);
+              await screen.findByText(IMPORT_CONTENT);
+            },
+          },
+          calls: write.mock.calls,
+          reject: (e) => write.mockRejectedValueOnce(e instanceof TypeError ? e : denied),
+          async after(lost) {
+            if (!lost) await user.click(await screen.findByRole('button', { name: 'Try again' }));
+          },
+          async fill(pass) {
+            await waitFor(() => expect(conversation()).toBeEnabled());
+            await user.click(conversation());
+            const name = pass === 1 ? THREAD_NAME : other.name;
+            await user.click(await screen.findByRole('option', { name }));
+            expect(conversation()).toHaveTextContent(name);
+          },
+          read: () => ({
+            workspaceId: WORKSPACE.id,
+            artifactId: IMPORTED_ARTIFACT.id,
+            expectedArtifactVersion: IMPORTED_ARTIFACT.version,
+            threadId: conversation().textContent?.includes(THREAD_NAME) ? THREAD.id : other.id,
+          }),
+          press: () => user.click(screen.getByRole('button', { name: 'Add to conversation' })),
+        };
+      },
+    },
+  ],
+  { revisit: true }
+);

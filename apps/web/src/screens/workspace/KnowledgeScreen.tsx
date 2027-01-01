@@ -1,9 +1,13 @@
-import { ApiCallError, createRequestId } from '@openkit/core-client';
+import { ApiCallError } from '@openkit/core-client';
 import { KnowledgeBrowser } from '@openkit/knowledge-ui';
-import { type QueryClient, useQueryClient } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-aria-components';
-import { useConnection } from '../../app/core-client';
+import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
+import { useConnection, useCoreClient } from '../../app/core-client';
+import { BlockedBy, DraftConflictNotice } from '../../app/DraftConflictNotice';
+import { currentList, useSentChanges } from '../../app/sent-change';
 import {
   ActionButton,
   Button,
@@ -28,9 +32,9 @@ import { useWorkspaceAcceptsChanges } from '../chat/data';
 import { selectAgentProfile } from '../chat/timeline/profiles';
 import {
   type AnswerKnowledgeManagerCommand,
+  blankPage,
   type CheckKnowledgeHealthCommand,
-  type CreateKnowledgeCommand,
-  type DeleteKnowledgeCommand,
+  createPage,
   isWorkspaceKnowledgeProposalSource,
   type KnowledgeNotebookPage,
   type KnowledgeProposalDecisionInput,
@@ -39,46 +43,43 @@ import {
   knowledgePageScopeLabel,
   matchesWorkspaceKnowledgePageReference,
   type PrepareKnowledgeContextCommand,
+  pageFields,
+  pageHome,
   type ReadKnowledgeSourceCommand,
-  type RegisterKnowledgeSourceCommand,
   type RetrieveKnowledgeCommand,
   readKnowledgeCitationEvidence,
+  removePage,
   type SuggestKnowledgeRepairsCommand,
+  savePageParts,
   shouldShowKnowledgeCitationEvidence,
-  type UpdateKnowledgeCommand,
   useAnswerKnowledgeManager,
   useCheckKnowledgeHealth,
-  useCreateKnowledge,
   useCurrentWorkspaceId,
-  useDeleteKnowledge,
   useHumanAttention,
   useKnowledge,
   useKnowledgeIndexes,
   useKnowledgeSources,
   usePrepareKnowledgeContext,
   useReadKnowledgeSource,
-  useRegisterKnowledgeSource,
   useRetrieveKnowledge,
   useSubmitKnowledgeProposalDecision,
   useSuggestKnowledgeRepairs,
-  useUpdateKnowledge,
   useWorkspaceNotebookMasks,
   withoutDeniedReadData,
   workspaceKeys,
   workspaceKnowledgePageScopeId,
 } from './data';
 import { KnowledgeMasksPanel, MaskKnowledgePageModal } from './KnowledgeMasksPanel';
-import { KnowledgeProposalReview } from './KnowledgeProposalRow';
-import { knowledgeSaveUnconfirmed, useOpenKitKnowledgeClient } from './knowledge-client';
+import { KnowledgeProposalReview, UnlistedDecisions } from './KnowledgeProposalRow';
+import { useOpenKitKnowledgeClient } from './knowledge-client';
 import {
-  composeUserAuthoredKnowledgePage,
   isKnowledgePageState,
   KNOWLEDGE_PAGE_STATES,
   type KnowledgePageState,
-  patchKnowledgePageTitleBody,
   readKnowledgePageDisplay,
 } from './knowledge-okf';
 import { NotebookHistoryPanel } from './NotebookHistoryPanel';
+import { displayedPage, PageStatus } from './NotebookPageEditor';
 
 const SOURCE_KIND_LABEL = {
   upload: 'Upload',
@@ -132,16 +133,6 @@ function matchesWorkspace(
   return Boolean(workspaceId && commandWorkspaceId === workspaceId);
 }
 
-function omitWorkspaceFlag(
-  current: Record<string, true>,
-  workspaceId: string
-): Record<string, true> {
-  if (!current[workspaceId]) return current;
-  const next = { ...current };
-  delete next[workspaceId];
-  return next;
-}
-
 function useWorkspaceScoped<T>(
   workspaceId: string | null,
   empty: T
@@ -165,25 +156,6 @@ function useWorkspaceScoped<T>(
   return [value, setValue, clear];
 }
 
-/** Refetch one Workspace catalog, including inactive queries after a Workspace switch. */
-async function refetchWorkspaceCatalog(
-  queryClient: QueryClient,
-  queryKey: readonly unknown[],
-  onSuccess: () => void
-) {
-  try {
-    await queryClient.refetchQueries({ queryKey, type: 'all' });
-  } catch {
-    return;
-  }
-  if (queryClient.getQueryState(queryKey)?.status === 'success') {
-    onSuccess();
-  }
-}
-
-const UNCONFIRMED_SAVE =
-  "Couldn't confirm the save. Choose Try again to repeat the original request without your later changes.";
-
 type SourceDraft = {
   kind: string | null;
   title: string;
@@ -191,70 +163,6 @@ type SourceDraft = {
 };
 
 const EMPTY_SOURCE_DRAFT: SourceDraft = { kind: null, title: '', content: '' };
-
-// A retained draft needs its own receipt even when a different Workspace submits another page.
-function usePageSave<D, C>(workspaceId: string | null, draft: D) {
-  const [receipt, setReceipt, clear] = useWorkspaceScoped<{
-    draft: D;
-    command: C;
-    status: 'saved' | 'unknown' | 'refused';
-  } | null>(workspaceId, null);
-  const saved = receipt?.status === 'saved';
-  const uncertain = receipt?.status === 'unknown';
-  function remember(command: C, status: 'saved' | 'unknown' | 'refused') {
-    const submitted = receipt && receipt.command === command ? receipt.draft : draft;
-    setReceipt({ draft: submitted, command, status });
-    return submitted === draft;
-  }
-  return {
-    clear,
-    retry: saved ? undefined : receipt?.command,
-    uncertain,
-    saved,
-    later: saved && receipt.draft !== draft,
-    onSuccess: (command: C) => remember(command, 'saved'),
-    onError: (error: unknown, command: C) => {
-      remember(command, uncertain || knowledgeSaveUnconfirmed(error) ? 'unknown' : 'refused');
-    },
-  };
-}
-
-type AddDraft = {
-  adding: boolean;
-  baseRevision: string | null;
-  pagePath: string | null;
-  title: string;
-  content: string;
-  sourceReference: string | null;
-  state: KnowledgePageState;
-};
-
-const EMPTY_ADD_DRAFT: AddDraft = {
-  adding: false,
-  baseRevision: null,
-  pagePath: null,
-  title: '',
-  content: '',
-  sourceReference: null,
-  state: 'stable',
-};
-
-type EditDraft = {
-  page: KnowledgeNotebookPage | null;
-  baseRevision: string | null;
-  title: string;
-  content: string;
-  /** Page state the edit selects; `null` while the current bytes carry no selectable state. */
-  state: KnowledgePageState | null;
-};
-
-const EMPTY_EDIT_DRAFT: EditDraft = {
-  page: null,
-  baseRevision: null,
-  title: '',
-  content: '',
-  state: null,
-};
 
 /**
  * Knowledge Store slice (WP-6, board 14).
@@ -266,14 +174,10 @@ export function KnowledgeScreen() {
   const workspaceId = useCurrentWorkspaceId();
   const acceptsChanges = useWorkspaceAcceptsChanges(workspaceId);
   const knowledge = useKnowledge(workspaceId);
-  const knowledgeClient = useOpenKitKnowledgeClient(workspaceId);
   const [maintainOpen, setMaintainOpen] = useState(false);
   const [detailsPageId, setDetailsPageId] = useState<string | null>(null);
   const sourcesCatalog = useKnowledgeSources(workspaceId);
   const indexesCatalog = useKnowledgeIndexes(workspaceId);
-  const create = useCreateKnowledge();
-  const update = useUpdateKnowledge();
-  const remove = useDeleteKnowledge();
   const attention = withoutDeniedReadData(useHumanAttention(workspaceId));
   const masks = withoutDeniedReadData(useWorkspaceNotebookMasks(workspaceId));
   const proposalDecision = useSubmitKnowledgeProposalDecision();
@@ -281,25 +185,102 @@ export function KnowledgeScreen() {
   const [maskedNotice, setMaskedNotice] = useWorkspaceScoped<string | null>(workspaceId, null);
   const { checking, failed } = useConnection();
   const queryClient = useQueryClient();
-  const [addDraft, setAddDraft, clearAddDraft] = useWorkspaceScoped(workspaceId, EMPTY_ADD_DRAFT);
-  const [editDraft, setEditDraft, clearEditDraft] = useWorkspaceScoped(
-    workspaceId,
-    EMPTY_EDIT_DRAFT
+  const changes = useSentChanges(useCoreClient());
+  const id = workspaceId ?? '';
+  const revision = knowledge.data?.notebookRevision;
+  const [reviewedRemoval, setReviewedRemoval] = useState<string>();
+  useLayoutEffect(() => {
+    if (
+      reviewedRemoval &&
+      !knowledge.data?.pages.some(
+        (page) => JSON.stringify([id, page.path, page.contentDigest, revision]) === reviewedRemoval
+      )
+    )
+      setReviewedRemoval(undefined);
+  }, [id, revision, reviewedRemoval, knowledge.data]);
+  const adding = changes.forms.bind(
+    createPage,
+    id,
+    revision ? { revision, values: blankPage } : undefined,
+    queryClient
   );
-  const adding = usePageSave<AddDraft, CreateKnowledgeCommand>(workspaceId, addDraft);
-  const changing = usePageSave<EditDraft, UpdateKnowledgeCommand>(workspaceId, editDraft);
-  const editing = editDraft.page;
-  const writePending =
-    create.isPending || update.isPending || remove.isPending || proposalDecision.isPending;
+  const addDraft = adding.values;
+  const [opened, openEditor] = useWorkspaceScoped<{ id: string; previous?: string } | null>(
+    workspaceId,
+    null
+  );
+  const editing = knowledge.data?.pages?.find((page) => page.id === opened?.id);
+  const changing = changes.forms.bind(
+    savePageParts,
+    { workspaceId: id, path: editing?.path ?? '', original: editing?.content ?? '' },
+    editing && revision
+      ? { revision, values: pageFields(editing.path, editing.content) }
+      : undefined,
+    queryClient
+  );
+  const editDraft = displayedPage(changing);
+  const editState = changing.state;
+  useEffect(() => {
+    if (
+      opened &&
+      editing &&
+      editState?.phase === 'confirmed' &&
+      editState.requestId !== opened.previous &&
+      !changing.behind &&
+      !changing.dirty &&
+      knowledge.isSuccess &&
+      !knowledge.isFetching
+    )
+      openEditor(null);
+  }, [
+    opened,
+    editing,
+    editState,
+    changing.behind,
+    changing.dirty,
+    knowledge.isSuccess,
+    knowledge.isFetching,
+    openEditor,
+  ]);
+  function startEditing(page: KnowledgeNotebookPage) {
+    if (!revision) return;
+    const form = changes.forms.bind(
+      savePageParts,
+      { workspaceId: id, path: page.path, original: page.content },
+      { revision, values: pageFields(page.path, page.content) },
+      queryClient
+    );
+    openEditor({
+      id: page.id,
+      previous: form.state?.phase === 'confirmed' ? form.state.requestId : undefined,
+    });
+  }
+  function stopEditing() {
+    if (!editing || changing.locked) return;
+    changing.discard();
+    returnFocus.current = editButtonRefs.current.get(editing.id) ?? null;
+    openEditor(null);
+  }
+  const removalReadFailed = changes
+    .read()
+    .some(
+      (state) =>
+        state.home === pageHome(id) &&
+        state.operation === removePage.operation &&
+        changes.forms.retryRead(state)
+    );
+  function retryKnowledgeRead() {
+    return knowledge.refetch();
+  }
   const entryWriteBlocked =
     !acceptsChanges ||
     checking ||
     failed ||
-    writePending ||
     knowledge.isError ||
     knowledge.isFetching ||
     !workspaceId ||
     !knowledge.data?.notebookRevision;
+  const knowledgeClient = useOpenKitKnowledgeClient(workspaceId, entryWriteBlocked);
   const proposalWriteBlocked = entryWriteBlocked || attention.isFetching || attention.isError;
   const connectionBlocked = checking || failed;
   const pagePending =
@@ -326,150 +307,6 @@ export function KnowledgeScreen() {
     returnFocus.current = null;
   });
 
-  function resetForm(targetId: string) {
-    clearAddDraft(targetId);
-    adding.clear(targetId);
-  }
-
-  function settleEdit(targetId: string) {
-    clearEditDraft(targetId);
-    changing.clear(targetId);
-  }
-
-  /** Create one page, or replay the exact Workspace-bound command after unknown failure. */
-  function save(command?: CreateKnowledgeCommand) {
-    if (!command && !selectedSourceReady) return;
-    const next =
-      command ??
-      (workspaceId &&
-      addDraft.baseRevision &&
-      addDraft.pagePath &&
-      addDraft.title.trim() &&
-      addDraft.content.trim()
-        ? {
-            workspaceId,
-            input: {
-              requestId: createRequestId(),
-              baseRevision: addDraft.baseRevision,
-              path: addDraft.pagePath,
-              content: composeUserAuthoredKnowledgePage({
-                workspaceId,
-                path: addDraft.pagePath,
-                title: addDraft.title.trim(),
-                body: addDraft.content,
-                state: addDraft.state,
-                ...(addDraft.sourceReference ? { sourceRefs: [addDraft.sourceReference] } : {}),
-              }),
-              summary: `Create ${addDraft.pagePath}`,
-            },
-          }
-        : undefined);
-    if (!next || entryWriteBlocked) return;
-    create.mutate(next, {
-      onError: adding.onError,
-      onSuccess: (_, settled) => {
-        if (adding.onSuccess(settled)) resetForm(settled.workspaceId);
-      },
-    });
-  }
-
-  /** Prefill the edit form from one exact authoritative page. */
-  function startEditing(page: KnowledgeNotebookPage) {
-    if (!knowledge.data?.notebookRevision) return;
-    const display = readKnowledgePageDisplay(page.path, page.content);
-    setEditDraft({
-      page,
-      baseRevision: knowledge.data.notebookRevision,
-      title: display.title,
-      content: display.body,
-      state: display.state,
-    });
-  }
-
-  /** Close the current Workspace edit form and discard its local intent. */
-  function stopEditing() {
-    if (!workspaceId) return;
-    // Detach the discarded form's callbacks. The server may still complete the edit.
-    if (update.variables?.workspaceId === workspaceId) update.reset();
-    if (editing) returnFocus.current = editButtonRefs.current.get(editing.id) ?? null;
-    settleEdit(workspaceId);
-  }
-
-  /** Submit only changed, non-empty fields without stripping meaningful content whitespace, or replay the exact failed command. */
-  function saveEdit(command?: UpdateKnowledgeCommand) {
-    let next = command;
-    if (!next) {
-      if (!workspaceId || !editing || !editDraft.baseRevision) return;
-      const baseline = readKnowledgePageDisplay(editing.path, editing.content);
-      const titleChanged = editDraft.title !== baseline.title;
-      const contentChanged = editDraft.content !== baseline.body;
-      const stateChanged = editDraft.state !== null && editDraft.state !== baseline.state;
-      const nextTitle = editDraft.title.trim();
-      const nextContent = editDraft.content;
-      if (
-        (!titleChanged && !contentChanged && !stateChanged) ||
-        (titleChanged && !nextTitle) ||
-        (contentChanged && !nextContent.trim())
-      )
-        return;
-      const nextPageContent = patchKnowledgePageTitleBody({
-        path: editing.path,
-        content: editing.content,
-        ...(titleChanged ? { title: nextTitle } : {}),
-        ...(contentChanged ? { body: nextContent } : {}),
-        ...(stateChanged && editDraft.state !== null ? { state: editDraft.state } : {}),
-      });
-      next = {
-        workspaceId,
-        input: {
-          requestId: createRequestId(),
-          baseRevision: editDraft.baseRevision,
-          changes: [{ path: editing.path, content: nextPageContent }],
-          summary: `Edit ${editing.path}`,
-        },
-      };
-    }
-    if (entryWriteBlocked) return;
-    update.mutate(next, {
-      onError: changing.onError,
-      onSuccess: async (_, settled) => {
-        const unchanged = changing.onSuccess(settled);
-        await refetchWorkspaceCatalog(
-          queryClient,
-          workspaceKeys.knowledge(settled.workspaceId),
-          () => {
-            if (unchanged) settleEdit(settled.workspaceId);
-          }
-        );
-      },
-    });
-  }
-
-  /** Retry only the authoritative Knowledge read and settle a completed edit after success. */
-  async function retryKnowledgeRead() {
-    const result = await knowledge.refetch();
-    if (result.isSuccess && workspaceId && changing.saved && !changing.later)
-      settleEdit(workspaceId);
-  }
-
-  /** Delete one page, then refresh only through the authoritative Knowledge read. */
-  function removeEntry(command: DeleteKnowledgeCommand) {
-    if (entryWriteBlocked) return;
-    remove.mutate(command, {
-      onSuccess: async (_data, settled) => {
-        await refetchWorkspaceCatalog(
-          queryClient,
-          workspaceKeys.knowledge(settled.workspaceId),
-          () => {}
-        );
-      },
-    });
-  }
-
-  const failedRemove =
-    remove.isError && matchesWorkspace(workspaceId, remove.variables?.workspaceId)
-      ? remove.variables
-      : undefined;
   const editingBaseline = editing ? readKnowledgePageDisplay(editing.path, editing.content) : null;
   const editStateChanged = Boolean(
     editingBaseline && editDraft.state !== null && editDraft.state !== editingBaseline.state
@@ -515,16 +352,12 @@ export function KnowledgeScreen() {
                 ref={addKnowledgeRef}
                 className="shrink-0 whitespace-nowrap"
                 size="sm"
-                isDisabled={entryWriteBlocked || addDraft.adding}
+                isDisabled={entryWriteBlocked || !!addDraft.path}
                 onPress={() => {
-                  const baseRevision = knowledge.data?.notebookRevision;
-                  if (!baseRevision) return;
-                  setAddDraft((current) => ({
-                    ...current,
-                    adding: true,
-                    baseRevision,
-                    pagePath: `notes/${createRequestId()}.md`,
-                  }));
+                  if (revision) {
+                    changes.dismiss(adding.key);
+                    adding.edit({ path: changes.newNotebookPath() });
+                  }
                 }}
               >
                 Add knowledge
@@ -535,45 +368,56 @@ export function KnowledgeScreen() {
       )}
       <div className={pagePending ? 'hidden' : undefined}>
         <NotebookHistoryPanel workspaceId={workspaceId} />
-        {acceptsChanges && addDraft.adding ? (
+        <EarlierChanges home={pageHome(id)} changes={changes} refresh={retryKnowledgeRead} />
+        {acceptsChanges && addDraft.path ? (
           <Card className="flex flex-col gap-3">
             <Eyebrow>New notebook page</Eyebrow>
             <TextField
               label="Title"
               value={addDraft.title}
-              onChange={(title) => setAddDraft((current) => ({ ...current, title }))}
-              isDisabled={entryWriteBlocked}
+              onChange={(title) => adding.edit({ title })}
+              isDisabled={!adding.editable || entryWriteBlocked}
               placeholder="Short name for this knowledge"
             />
             <TextAreaField
               label="Content"
               value={addDraft.content}
-              onChange={(content) => setAddDraft((current) => ({ ...current, content }))}
-              isDisabled={entryWriteBlocked}
+              onChange={(content) => adding.edit({ content })}
+              isDisabled={!adding.editable || entryWriteBlocked}
               rows={6}
               monospace
               placeholder="What should agents remember?"
             />
             <Picker
               label="Registered source"
-              items={[{ id: 'none', label: 'No registered source' }, ...sourceOptions]}
+              items={[
+                { id: 'none', label: 'No registered source' },
+                ...sourceOptions,
+                ...(!selectedSourceAvailable && addDraft.sourceReference
+                  ? [{ id: addDraft.sourceReference, label: addDraft.sourceReference }]
+                  : []),
+              ]}
               selectedKey={addDraft.sourceReference ?? 'none'}
-              isDisabled={entryWriteBlocked || sourcesCatalog.isFetching || sourcesCatalog.isError}
+              isDisabled={
+                !adding.editable ||
+                entryWriteBlocked ||
+                sourcesCatalog.isFetching ||
+                sourcesCatalog.isError
+              }
               onSelectionChange={(key) =>
-                setAddDraft((current) => ({
-                  ...current,
+                adding.edit({
                   sourceReference: key === null || key === 'none' ? null : String(key),
-                }))
+                })
               }
             />
             <Picker
               label="Page state"
               items={PAGE_STATE_OPTIONS}
               selectedKey={addDraft.state}
-              isDisabled={entryWriteBlocked}
+              isDisabled={!adding.editable || entryWriteBlocked}
               onSelectionChange={(key) => {
                 if (isKnowledgePageState(key)) {
-                  setAddDraft((current) => ({ ...current, state: key }));
+                  adding.edit({ state: key });
                 }
               }}
             />
@@ -585,42 +429,43 @@ export function KnowledgeScreen() {
                 The selected source is unavailable. Select a current source before saving.
               </p>
             ) : null}
-            {adding.later ? (
-              <p role="status">
+            <BlockedBy change={adding.by} />
+            <PageStatus
+              changes={changes}
+              state={adding.state}
+              refresh={retryKnowledgeRead}
+              blocked={entryWriteBlocked}
+            />
+            {adding.state?.phase === 'confirmed' && adding.dirty ? (
+              <p>
                 The earlier version was saved. Copy your later changes before closing this draft.
               </p>
-            ) : null}
-            {adding.retry ? (
-              <fieldset disabled={entryWriteBlocked} className="contents">
-                <InlineAlert
-                  message={adding.uncertain ? UNCONFIRMED_SAVE : "Couldn't save that entry."}
-                  onRetry={() => save(adding.retry)}
-                />
-              </fieldset>
             ) : null}
             <div className="flex gap-2">
               <Button
                 size="sm"
                 isDisabled={
                   entryWriteBlocked ||
-                  adding.uncertain ||
-                  adding.later ||
+                  !adding.send ||
+                  adding.state?.phase === 'confirmed' ||
                   !selectedSourceReady ||
                   !addDraft.title.trim() ||
                   !addDraft.content.trim()
                 }
-                onPress={() => save()}
+                onPress={() => void adding.send?.()}
               >
                 Save
               </Button>
               <Button
                 size="sm"
                 variant="secondary"
+                isDisabled={adding.locked}
                 onPress={() => {
                   if (!workspaceId) return;
-                  if (create.variables?.workspaceId === workspaceId) create.reset();
+                  if (adding.locked) return;
                   returnFocus.current = addKnowledgeRef.current;
-                  resetForm(workspaceId);
+                  adding.discard();
+                  changes.dismiss(adding.key);
                 }}
               >
                 Cancel
@@ -629,16 +474,7 @@ export function KnowledgeScreen() {
           </Card>
         ) : null}
 
-        {failedRemove ? (
-          <fieldset disabled={entryWriteBlocked} className="contents">
-            <InlineAlert
-              message="Couldn't remove that entry."
-              onRetry={() => removeEntry(failedRemove)}
-            />
-          </fieldset>
-        ) : null}
-
-        {knowledge.isError ? (
+        {knowledge.isError && !removalReadFailed ? (
           <fieldset disabled={knowledge.isFetching} className="contents">
             <InlineAlert
               message="Couldn't load knowledge."
@@ -650,7 +486,7 @@ export function KnowledgeScreen() {
         {!workspaceId || (knowledge.isLoading && knowledge.data === undefined) ? (
           <Skeleton lines={4} />
         ) : knowledge.data === undefined ? null : pages.length === 0 &&
-          !(acceptsChanges && addDraft.adding) ? (
+          !(acceptsChanges && !!addDraft.path) ? (
           <EmptyState
             icon="book"
             title={acceptsChanges ? 'No notebook pages yet' : 'No notebook pages'}
@@ -673,6 +509,14 @@ export function KnowledgeScreen() {
                   const page = pages.find((candidate) => candidate.id === node.id);
                   if (!page) return null;
                   const display = readKnowledgePageDisplay(page.path, page.content);
+                  const removal = changes.forms.bind(
+                    removePage,
+                    { workspaceId: id, path: page.path, digest: page.contentDigest },
+                    revision ? { revision, values: {} } : undefined,
+                    queryClient
+                  );
+                  const version = JSON.stringify([id, page.path, page.contentDigest, revision]);
+                  const changed = reviewedRemoval !== version;
                   const detailsOpen = detailsPageId === page.id;
                   return (
                     <div>
@@ -693,19 +537,22 @@ export function KnowledgeScreen() {
                               size="sm"
                               isQuiet
                               aria-label={`Edit ${display.title}`}
-                              isDisabled={entryWriteBlocked || !!changing.retry || changing.saved}
+                              isDisabled={entryWriteBlocked}
                               onPress={() => startEditing(page)}
                             >
                               {'Edit '}
                             </ActionButton>
                             <Modal
+                              onOpenChange={(open) =>
+                                setReviewedRemoval(open ? version : undefined)
+                              }
                               trigger={
                                 <Button
                                   size="sm"
                                   variant="negative"
                                   fillStyle="outline"
                                   aria-label={`Remove ${display.title}`}
-                                  isDisabled={entryWriteBlocked}
+                                  isDisabled={entryWriteBlocked || !removal.send}
                                 >
                                   {'Remove '}
                                 </Button>
@@ -713,7 +560,9 @@ export function KnowledgeScreen() {
                             >
                               <Dialog title="Remove knowledge">
                                 <p className="text-sm text-fg-muted">
-                                  This removes the page from the workspace knowledge notebook.
+                                  {changed
+                                    ? 'The notebook changed. Cancel and review the current page before removing it.'
+                                    : 'This removes the page from the workspace knowledge notebook.'}
                                 </p>
                                 <DialogFooter>
                                   <Button slot="close" variant="secondary">
@@ -722,20 +571,9 @@ export function KnowledgeScreen() {
                                   <Button
                                     slot="close"
                                     variant="negative"
-                                    isDisabled={entryWriteBlocked}
+                                    isDisabled={changed || entryWriteBlocked || !removal.send}
                                     onPress={() => {
-                                      if (!workspaceId || !knowledge.data?.notebookRevision) return;
-                                      removeEntry({
-                                        workspaceId,
-                                        input: {
-                                          requestId: createRequestId(),
-                                          baseRevision: knowledge.data.notebookRevision,
-                                          path: page.path,
-                                          expectedContentDigest: page.contentDigest,
-                                          confirmRemoval: true,
-                                          summary: `Remove ${page.path}`,
-                                        },
-                                      });
+                                      if (!changed) void removal.send?.();
                                     }}
                                   >
                                     Remove
@@ -782,21 +620,31 @@ export function KnowledgeScreen() {
                           </p>
                         </div>
                       ) : null}
+                      <ChangeStatus
+                        changes={changes}
+                        state={removal.state}
+                        readError="Couldn't load knowledge."
+                        refresh={retryKnowledgeRead}
+                        current={
+                          removal.state?.looked ? 'The page is still in the notebook.' : undefined
+                        }
+                      />
                       {editing?.id === page.id ? (
-                        <div className="mt-3 flex flex-col gap-3 border-t border-separator pt-3">
+                        <div
+                          data-held={changing.locked || undefined}
+                          className="mt-3 flex flex-col gap-3 border-t border-separator pt-3"
+                        >
                           <TextField
                             label="Title"
                             value={editDraft.title}
-                            onChange={(title) => setEditDraft((current) => ({ ...current, title }))}
-                            isDisabled={entryWriteBlocked}
+                            onChange={(title) => changing.edit({ title })}
+                            isDisabled={entryWriteBlocked || !changing.editable}
                           />
                           <TextAreaField
                             label="Content"
                             value={editDraft.content}
-                            onChange={(content) =>
-                              setEditDraft((current) => ({ ...current, content }))
-                            }
-                            isDisabled={entryWriteBlocked}
+                            onChange={(content) => changing.edit({ content })}
+                            isDisabled={entryWriteBlocked || !changing.editable}
                             rows={8}
                             monospace
                           />
@@ -804,46 +652,43 @@ export function KnowledgeScreen() {
                             label="Page state"
                             items={PAGE_STATE_OPTIONS}
                             selectedKey={editDraft.state}
-                            isDisabled={entryWriteBlocked}
+                            isDisabled={entryWriteBlocked || !changing.editable}
                             placeholder="Unsupported state in current bytes"
                             onSelectionChange={(key) => {
                               if (isKnowledgePageState(key)) {
-                                setEditDraft((current) => ({ ...current, state: key }));
+                                changing.edit({ state: key });
                               }
                             }}
                           />{' '}
-                          {changing.later ? (
-                            <p role="status">
-                              The earlier version was saved. Copy your later changes before closing
-                              this draft.
-                            </p>
-                          ) : null}
-                          {changing.retry ? (
-                            <fieldset disabled={entryWriteBlocked} className="contents">
-                              <InlineAlert
-                                message={
-                                  changing.uncertain
-                                    ? UNCONFIRMED_SAVE
-                                    : "Couldn't save those changes."
-                                }
-                                onRetry={() => saveEdit(changing.retry)}
-                              />
-                            </fieldset>
-                          ) : null}
+                          <BlockedBy change={changing.by} />
+                          <PageStatus
+                            changes={changes}
+                            state={changing.state}
+                            refresh={retryKnowledgeRead}
+                            blocked={entryWriteBlocked}
+                          />
+                          <DraftConflictNotice
+                            form={changing}
+                            label="Page changed"
+                            currentText={display.body}
+                            currentDetail={display.title}
+                            draftText={editDraft.content}
+                            draftDetail={editDraft.title}
+                          />
                           <div className="flex gap-2">
                             <Button
                               size="sm"
-                              isDisabled={
-                                entryWriteBlocked ||
-                                changing.uncertain ||
-                                changing.later ||
-                                !editCanSave
-                              }
-                              onPress={() => saveEdit()}
+                              isDisabled={entryWriteBlocked || !changing.send || !editCanSave}
+                              onPress={() => void changing.send?.()}
                             >
                               Save changes
                             </Button>
-                            <Button size="sm" variant="secondary" onPress={stopEditing}>
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              isDisabled={changing.locked}
+                              onPress={stopEditing}
+                            >
                               Cancel
                             </Button>
                           </div>
@@ -935,7 +780,7 @@ export function KnowledgeScreen() {
 
         {attention.isLoading ? (
           <Skeleton lines={2} />
-        ) : attention.isError ? (
+        ) : attention.isError && !proposalDecision.hasReadRetry(id) ? (
           <fieldset
             disabled={
               (acceptsChanges && entryWriteBlocked) || connectionBlocked || attention.isFetching
@@ -949,6 +794,9 @@ export function KnowledgeScreen() {
           </fieldset>
         ) : null}
 
+        {workspaceId ? (
+          <UnlistedDecisions decision={proposalDecision} workspaceId={workspaceId} />
+        ) : null}
         {recorded && recorded.source.workspaceId === workspaceId ? (
           <p
             ref={receipt}
@@ -980,6 +828,26 @@ export function KnowledgeScreen() {
   );
 }
 
+const registerSource = defineForm<string, SourceDraft, null>()({
+  id: 'register-source',
+  operation: 'knowledge.source.register',
+  creates: true,
+  identity: (id) => [id],
+  things: (id) => [['new-source', id]],
+  words: 'the source was registered',
+  refusal: "Couldn't register that source.",
+  labels: { kind: 'Source kind', title: 'Source title', content: 'Source content' },
+  input(workspaceId, { kind, title, content }) {
+    if (!kind || !isSourceKind(kind)) throw new Error('Choose a source kind.');
+    return { workspaceId, kind, title: title.trim(), content };
+  },
+  refresh: (cache, id) =>
+    cache.refetchQueries(
+      { queryKey: workspaceKeys.knowledgeSources(id), type: 'all' },
+      { throwOnError: true }
+    ),
+});
+
 function KnowledgeSourcesPanel({
   workspaceId,
   connectionBlocked,
@@ -991,74 +859,29 @@ function KnowledgeSourcesPanel({
 }) {
   const queryClient = useQueryClient();
   const sources = useKnowledgeSources(workspaceId);
-  const register = useRegisterKnowledgeSource();
+  const changes = useSentChanges(useCoreClient());
+  const register = changes.forms.bind(
+    registerSource,
+    workspaceId ?? '',
+    { revision: null, values: EMPTY_SOURCE_DRAFT },
+    queryClient
+  );
+  const draft = register.values;
   const read = useReadKnowledgeSource();
-  const [draft, setDraft, clearDraft] = useWorkspaceScoped(workspaceId, EMPTY_SOURCE_DRAFT);
-  const [awaiting, setAwaiting] = useState<Record<string, true>>({});
   const catalogRetryBlocked = connectionBlocked || sources.isFetching;
   const fieldBlocked = connectionBlocked || writeBlocked || !workspaceId || sources.isFetching;
-  const awaitingThisWorkspace = Boolean(workspaceId && awaiting[workspaceId]);
   const submitBlocked =
     fieldBlocked ||
-    register.isPending ||
+    !register.send ||
     sources.isError ||
-    awaitingThisWorkspace ||
-    (register.isSuccess && matchesWorkspace(workspaceId, register.variables?.workspaceId));
+    changes
+      .read()
+      .some(
+        (change) => change.operation === 'knowledge.source.register' && change.phase === 'sending'
+      );
   const registerReady = Boolean(
     draft.kind && isSourceKind(draft.kind) && draft.title.trim() && draft.content.trim()
   );
-
-  function settleRegister(targetId: string) {
-    clearDraft(targetId);
-    setAwaiting((current) => omitWorkspaceFlag(current, targetId));
-    if (register.variables?.workspaceId === targetId) register.reset();
-  }
-
-  /** Register one source, then wait for the authoritative source list. */
-  function submitRegister(command?: RegisterKnowledgeSourceCommand) {
-    const next =
-      command ??
-      (workspaceId &&
-      draft.kind &&
-      isSourceKind(draft.kind) &&
-      draft.title.trim() &&
-      draft.content.trim()
-        ? {
-            workspaceId,
-            input: {
-              requestId: createRequestId(),
-              kind: draft.kind,
-              title: draft.title.trim(),
-              content: draft.content,
-            },
-          }
-        : undefined);
-    if (!next || (!command && submitBlocked)) return;
-    if (command && (fieldBlocked || register.isPending)) return;
-    register.mutate(next, {
-      onSuccess: async (_data, settled) => {
-        setAwaiting((current) => ({ ...current, [settled.workspaceId]: true }));
-        await refetchWorkspaceCatalog(
-          queryClient,
-          workspaceKeys.knowledgeSources(settled.workspaceId),
-          () => settleRegister(settled.workspaceId)
-        );
-      },
-    });
-  }
-
-  /** Retry only the authoritative source list and settle a completed register after success. */
-  async function retrySourcesCatalog() {
-    const result = await sources.refetch();
-    if (
-      result.isSuccess &&
-      workspaceId &&
-      register.isSuccess &&
-      matchesWorkspace(workspaceId, register.variables?.workspaceId)
-    ) {
-      settleRegister(workspaceId);
-    }
-  }
 
   /** Read one listed source through the current Workspace identity. */
   function viewSource(command: ReadKnowledgeSourceCommand) {
@@ -1073,10 +896,6 @@ function KnowledgeSourcesPanel({
     read.mutate(command);
   }
 
-  const failedRegister =
-    register.isError && matchesWorkspace(workspaceId, register.variables?.workspaceId)
-      ? register.variables
-      : undefined;
   const failedRead =
     read.isError && matchesWorkspace(workspaceId, read.variables?.workspaceId)
       ? read.variables
@@ -1094,52 +913,55 @@ function KnowledgeSourcesPanel({
               sources.error,
               "Couldn't load Knowledge Store details."
             )}
-            onRetry={() => void retrySourcesCatalog()}
+            onRetry={() => void sources.refetch()}
           />
         </fieldset>
       ) : null}
       <Card className="flex flex-col gap-3">
-        <Picker
-          label="Source kind"
-          placeholder={
-            draft.kind && isSourceKind(draft.kind) ? SOURCE_KIND_LABEL[draft.kind] : 'Select…'
+        <div className="contents" data-held={register.locked || undefined}>
+          <Picker
+            label="Source kind"
+            placeholder={
+              draft.kind && isSourceKind(draft.kind) ? SOURCE_KIND_LABEL[draft.kind] : 'Select…'
+            }
+            items={SOURCE_KIND_ITEMS}
+            selectedKey={draft.kind ?? null}
+            isDisabled={fieldBlocked || register.locked}
+            onSelectionChange={(key) => register.edit({ kind: key == null ? null : String(key) })}
+          />
+          <TextField
+            label="Source title"
+            value={draft.title}
+            onChange={(title) => register.edit({ title })}
+            isDisabled={fieldBlocked}
+            isReadOnly={register.locked}
+          />
+          <TextAreaField
+            label="Source content"
+            value={draft.content}
+            onChange={(content) => register.edit({ content })}
+            isDisabled={fieldBlocked}
+            isReadOnly={register.locked}
+            rows={6}
+            monospace
+          />
+        </div>
+        <ChangeStatus
+          changes={changes}
+          state={register.state}
+          refresh={register.refresh}
+          current={
+            register.state?.looked
+              ? sources.data?.length
+                ? currentList
+                : 'There are no sources in the list now.'
+              : undefined
           }
-          items={SOURCE_KIND_ITEMS}
-          selectedKey={draft.kind ?? null}
-          isDisabled={fieldBlocked}
-          onSelectionChange={(key) =>
-            setDraft((current) => ({ ...current, kind: key == null ? null : String(key) }))
-          }
         />
-        <TextField
-          label="Source title"
-          value={draft.title}
-          onChange={(title) => setDraft((current) => ({ ...current, title }))}
-          isDisabled={fieldBlocked}
-        />
-        <TextAreaField
-          label="Source content"
-          value={draft.content}
-          onChange={(content) => setDraft((current) => ({ ...current, content }))}
-          isDisabled={fieldBlocked}
-          rows={6}
-          monospace
-        />
-        {failedRegister ? (
-          <fieldset disabled={fieldBlocked || register.isPending} className="contents">
-            <InlineAlert
-              message={knowledgeActionErrorMessage(
-                register.error,
-                "Couldn't register that source."
-              )}
-              onRetry={() => submitRegister(failedRegister)}
-            />
-          </fieldset>
-        ) : null}
         <Button
           size="sm"
           isDisabled={submitBlocked || !registerReady}
-          onPress={() => submitRegister()}
+          onPress={() => void register.send?.()}
         >
           Register source
         </Button>

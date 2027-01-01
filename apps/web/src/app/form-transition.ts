@@ -9,7 +9,7 @@ export type Rules<V> = {
   overwrites?: boolean;
   /** Typing a different destination can resolve a conflict with another form. */
   editableTarget?: boolean;
-  duringSave?: 'editable';
+  duringSave?: 'editable' | 'separate';
 };
 
 type Draft<V, R> = {
@@ -39,19 +39,29 @@ export type FormRecord<V, R> = {
   active?: Attempt<V, R>;
   lost?: boolean;
   pending?: readonly Receipt<V, R>[];
+  // When no revision was returned, the next successful read must have
+  // started after this specific confirmation, including a late one.
+  awaiting?: { attempt: Attempt<V, R>; snapshot: ChangeSnapshot; retry: () => Promise<void> };
   conflict?: boolean;
-  reading?: 'loading' | 'refresh-failed';
+  reading?: 'loading' | 'refresh-failed' | 'denied';
 };
 type Event<V, R> =
   | { kind: 'bind'; current?: Baseline<V, R> }
   | { kind: 'read'; from: string; current: Baseline<V, R>; headOnly: boolean; textOnly: boolean }
   | { kind: 'edit'; patch: Partial<V> }
-  | { kind: 'keep' | 'discard' | 'leave' | 'retry-read' | 'read-failed' | 'read-ended' }
+  | { kind: 'keep' | 'discard' | 'leave' | 'retry-read' | 'read-ended' }
+  | { kind: 'read-failed'; denied: boolean }
   | { kind: 'take'; values: V }
   | { kind: 'press'; things: readonly Path[] }
   | { kind: 'lost'; attempt: Attempt<V, R> }
   | { kind: 'refused'; attempt: Attempt<V, R>; conflict: boolean }
-  | { kind: 'confirmed'; attempt: Attempt<V, R>; receipt?: Receipt<V, R> };
+  | {
+      kind: 'confirmed';
+      attempt: Attempt<V, R>;
+      receipt?: Receipt<V, R>;
+      awaiting?: FormRecord<V, R>['awaiting'];
+    }
+  | { kind: 'refreshed'; awaiting: NonNullable<FormRecord<V, R>['awaiting']> };
 
 function equal(a: unknown, b: unknown) {
   return Object.is(a, b) || hashKey([a]) === hashKey([b]);
@@ -85,8 +95,16 @@ export function viewOf<V extends object, R>(
   older = false
 ) {
   const { current, draft, active } = record;
-  const behind = !!record.pending?.length;
-  const base = active?.base ?? (rules.overwrites ? draft?.base : current) ?? draft?.base ?? current;
+  const behind = !!record.awaiting || !!record.pending?.length;
+  // The returned notebook revision identifies the new original bytes, including
+  // metadata and line endings that were not fields of the preceding edit.
+  const samePage =
+    rules.duringSave === 'separate' && current && equal(draft?.base.revision, current.revision);
+  const base =
+    active?.base ??
+    (rules.overwrites && !samePage ? draft?.base : current) ??
+    draft?.base ??
+    current;
   // Keep the reviewed base for the conflict choice. Only the sent attempt
   // and its pending receipt supply a whole frozen body to the display.
   const sent = active ?? record.pending?.find((r) => r.attempt === draft?.follows)?.attempt;
@@ -120,7 +138,9 @@ export function viewOf<V extends object, R>(
     !!base &&
     !older &&
     !fixedBlock &&
-    (!locked || (rules.duringSave === 'editable' && !record.lost));
+    (!locked ||
+      (rules.duringSave === 'editable' && !record.lost) ||
+      rules.duringSave === 'separate');
   return {
     base: older && !active ? undefined : base,
     values,
@@ -214,14 +234,21 @@ export function transition<V extends object, R>(
             : retained,
       };
     }
+    case 'refreshed':
+      return record.awaiting === event.awaiting
+        ? { ...record, awaiting: undefined, reading: undefined }
+        : record;
     case 'confirmed': {
       // A new note or reason is consumed on acceptance. A saved value stays
       // visible until the corresponding read catches up, even after Leave.
-      const consume = draft?.follows === event.attempt && !(rules.overwrites && event.receipt);
+      const consume =
+        draft?.follows === event.attempt && !draft.typed && !(rules.overwrites && event.receipt);
       return {
         ...record,
         ...(active === event.attempt ? { active: undefined, lost: false } : {}),
         draft: consume ? undefined : draft,
+        reading: event.awaiting ? undefined : record.reading,
+        awaiting: event.awaiting ?? record.awaiting,
         pending: event.receipt ? [...(record.pending ?? []), event.receipt] : record.pending,
       };
     }
@@ -263,7 +290,7 @@ export function transition<V extends object, R>(
     case 'retry-read':
       return { ...record, reading: 'loading' };
     case 'read-failed':
-      return { ...record, reading: 'refresh-failed' };
+      return { ...record, reading: event.denied ? 'denied' : 'refresh-failed' };
     case 'read-ended':
       return { ...record, reading: undefined };
   }

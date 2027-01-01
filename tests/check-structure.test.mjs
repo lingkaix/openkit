@@ -1502,3 +1502,51 @@ test('Web changes and their request identities go through the visit owner', () =
     assert.deepEqual(shrinkBaseline(previous, clean), emptyBaseline());
   }
 });
+
+test('only the seven session commands bypass the visit owner, only in account/session.ts', () => {
+  const session = 'apps/web/src/screens/account/session.ts';
+  const page = 'apps/web/src/screens/account/page.tsx';
+  const commands = [
+    "client.operations['bootstrap.consume'](input);",
+    'client.auth.email.signIn(input);',
+    'client.auth.email.signUp(input);',
+    'client.auth.email.signOut();',
+    'client.auth.email.completeRegistration(input);',
+    'client.auth.email.changePassword(input);',
+    'client.auth.email.updateDisplayName(input);',
+  ].join('\n');
+  const other = "client.operations['thread.archive'](input);";
+  for (const [path, calls, reported] of [
+    [session, commands, []],
+    [session, other, ['thread.archive']],
+    [
+      page,
+      commands,
+      [
+        'bootstrap.consume',
+        'auth.signIn',
+        'auth.signUp',
+        'auth.signOut',
+        'auth.completeRegistration',
+        'auth.changePassword',
+        'auth.updateDisplayName',
+      ],
+    ],
+  ]) {
+    withTree(
+      {
+        'packages/protocol/src/operations.ts': `export const OPERATION_METADATA = deepFreeze({
+        'bootstrap.consume': { mutating: true }, 'thread.archive': { mutating: true }
+      });`,
+        [path]: calls,
+      },
+      (root) => {
+        const { D1 } = analyzeStructure(root).findings;
+        assert.deepEqual(
+          Object.keys(D1).sort(),
+          reported.map((name) => `${path} :: ${name} :: web-change`).sort()
+        );
+      }
+    );
+  }
+});

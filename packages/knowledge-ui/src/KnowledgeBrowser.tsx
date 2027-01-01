@@ -300,6 +300,7 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
           Import file
           <input
             aria-label="Import file"
+            disabled={client.importState?.disabled}
             type="file"
             onChange={(event) => {
               const file = event.currentTarget.files?.[0];
@@ -307,7 +308,7 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
             }}
           />
         </label>
-        {receipt ? <p role="status">{receipt}</p> : null}
+        {client.importState?.notice ?? (receipt ? <p role="status">{receipt}</p> : null)}
         {loadError ? (
           <div role="alert">
             {loadError}
@@ -379,7 +380,12 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
             {reading && extensions?.node ? null : selected.body !== null &&
               !isImage(selected.node.mediaType) &&
               !isPdf(selected.node.mediaType) ? (
-              draft !== null ? (
+              draft !== null && client.renderEditor ? (
+                client.renderEditor(selected, (page) => {
+                  setSelected(page);
+                  setDraft(null);
+                })
+              ) : draft !== null ? (
                 <div>
                   <TextField
                     value={draft}
@@ -396,7 +402,13 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
                   </Button>
                 </div>
               ) : (
-                <Button onPress={() => setDraft(selected.body?.replace(/\r\n?/g, '\n') ?? '')}>
+                <Button
+                  onPress={() =>
+                    setDraft(
+                      client.renderEditor ? '' : (selected.body?.replace(/\r\n?/g, '\n') ?? '')
+                    )
+                  }
+                >
                   Edit
                 </Button>
               )

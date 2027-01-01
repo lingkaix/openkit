@@ -1,7 +1,8 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { checkForms, renderForm, textField } from '../../test/form-check';
 import { repeatChange, unknownOutcome } from '../../test/sent-change';
 import { ArtifactJudgements } from './ArtifactJudgements';
 
@@ -39,7 +40,7 @@ beforeEach(() => {
 });
 afterEach(() => client.clear());
 function mount() {
-  return render(
+  return renderForm(
     <QueryClientProvider client={client}>
       <ArtifactJudgements workspaceId="workspace-a" {...pin} disabled={false} />
     </QueryClientProvider>
@@ -131,3 +132,68 @@ it('retains an unknown assessment request and hides history after a current read
   expect(await screen.findByText("Couldn't load assessment history.")).toBeVisible();
   expect(screen.queryByText('human-reader')).not.toBeInTheDocument();
 });
+
+checkForms(
+  [
+    {
+      id: 'Artifact rating',
+      operation: 'evaluation.judgement-add',
+      oneField: true,
+      async open(user, oneField) {
+        const mounted = mount();
+        await user.click(screen.getByRole('button', { name: 'Assess exact version' }));
+        const value = textField(user, 'Rating value');
+        const low = textField(user, 'Scale lower bound');
+        const high = textField(user, 'Scale upper bound');
+        const note = textField(user, 'Assessment note');
+        return {
+          visit: {
+            mounted,
+            fields: () => [value.field(), low.field(), high.field(), note.field()],
+            async reopen() {
+              if (!screen.queryByLabelText('Rating value'))
+                await user.click(
+                  await screen.findByRole('button', { name: 'Assess exact version' })
+                );
+            },
+          },
+          calls: add.mock.calls,
+          reject: (e) => add.mockRejectedValueOnce(e),
+          async after(lost) {
+            if (!lost)
+              await user.click(
+                await screen.findByRole('button', {
+                  name: 'Refresh before editing refused request',
+                })
+              );
+          },
+          async fill(pass) {
+            if (!oneField || pass === 1) {
+              await value.fill(pass === 1 ? '4' : '6');
+              await low.fill(pass === 1 ? '1' : '2');
+              await high.fill(pass === 1 ? '5' : '8');
+            }
+            if (oneField) expect([value.read(), low.read(), high.read()]).toEqual(['4', '1', '5']);
+            await note.fill(pass === 1 ? 'First rating' : 'New rating');
+          },
+          read: () => ({
+            workspaceId: 'workspace-a',
+            judgement: {
+              kind: 'rate',
+              target: { kind: 'artifact-version', ...pin },
+              choice: {
+                value: Number(value.read()),
+                lowerBound: Number(low.read()),
+                upperBound: Number(high.read()),
+              },
+              note: note.read(),
+              extensions: {},
+            },
+          }),
+          press: () => user.click(screen.getByRole('button', { name: 'Record rating' })),
+        };
+      },
+    },
+  ],
+  { revisit: true }
+);

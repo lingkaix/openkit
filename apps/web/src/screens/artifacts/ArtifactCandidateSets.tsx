@@ -1,6 +1,5 @@
-import type { EvaluationCandidate } from '@openkit/protocol/retained';
 import { useQueryClient } from '@tanstack/react-query';
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import { Link as AriaLink } from 'react-aria-components';
 import { Link, useNavigate } from 'react-router-dom';
 import { ChangeStatus } from '../../app/ChangeStatus';
@@ -30,14 +29,7 @@ import {
 } from './evaluation-data';
 
 /** Exact candidate comparison uses existing unsent Artifact pins; no selection starts work. */
-export function ArtifactCandidateSets(props: {
-  workspaceId: string;
-  draftCandidates: EvaluationCandidate[];
-  disabled: boolean;
-  onRemoveCandidate: (candidate: EvaluationCandidate) => void;
-  onClearDraft?: () => void;
-  onDraftLockedChange?: (locked: boolean) => void;
-}) {
+export function ArtifactCandidateSets(props: { workspaceId: string; disabled: boolean }) {
   const { workspaceId } = props;
   const client = useCoreClient();
   const navigate = useNavigate();
@@ -60,7 +52,7 @@ export function ArtifactCandidateSets(props: {
   const comparison = changes.forms.bind(
     comparisonCreation,
     { workspaceId },
-    { revision: null, values: { candidates: props.draftCandidates } },
+    { revision: null, values: { candidates: [] } },
     cache
   );
   const form = changes.forms.bind(
@@ -85,10 +77,6 @@ export function ArtifactCandidateSets(props: {
   const context = useRef({ workspaceId, selectedId });
   context.current = { workspaceId, selectedId };
   const creationLocked = comparison.locked || creation?.phase === 'refused';
-  const onDraftLockedChange = props.onDraftLockedChange;
-  useEffect(() => {
-    onDraftLockedChange?.(creationLocked);
-  }, [creationLocked, onDraftLockedChange]);
   const current = visibleSet?.judgements.filter((judgement) => judgement.kind === 'select').at(-1);
   const currentCandidate = current?.kind === 'select' ? current.choice : null;
   const authorizedThreads = threads.isSuccess
@@ -138,7 +126,6 @@ export function ArtifactCandidateSets(props: {
       createdFrom.current.selectedId !== selectedId
     )
       return;
-    props.onClearDraft?.();
     setInspection({ workspaceId, candidateSetId: state.reference });
   });
   function recordChoice() {
@@ -246,7 +233,13 @@ export function ArtifactCandidateSets(props: {
                 size="sm"
                 isQuiet
                 isDisabled={creationLocked || props.disabled}
-                onPress={() => props.onRemoveCandidate(candidate)}
+                onPress={() =>
+                  comparison.edit({
+                    candidates: comparison.values.candidates.filter(
+                      (entry) => !sameCandidate(entry, candidate)
+                    ),
+                  })
+                }
               >
                 Remove version {candidate.artifactVersion}
               </ActionButton>

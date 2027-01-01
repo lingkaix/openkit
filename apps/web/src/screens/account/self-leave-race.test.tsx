@@ -1,11 +1,12 @@
 import { type CoreClient, createCoreClient, type GetArtifactResponse } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ChangeStatus } from '../../app/ChangeStatus';
 import { CoreClientProvider, useCoreClient } from '../../app/core-client';
 import { ToastProvider, toastQueue } from '../../primitives';
 import { automationKeys, useAutomationHistory } from '../automations/data';
@@ -307,12 +308,15 @@ function SelectionAndAdmissionProbe() {
   const { leave } = useSelfLeave();
   useAccountAdmission({ enabled: false });
   return (
-    <button
-      type="button"
-      onClick={() => leave.mutate({ expectedRevision: 17, workspaceId: WORKSPACE })}
-    >
-      Leave
-    </button>
+    <>
+      <button
+        type="button"
+        onClick={() => leave.mutate({ expectedRevision: 17, workspaceId: WORKSPACE })}
+      >
+        Leave
+      </button>
+      <ChangeStatus changes={leave.changes} state={leave.attempts.at(-1)} refresh={leave.refresh} />
+    </>
   );
 }
 
@@ -507,7 +511,11 @@ describe('self-leave race', () => {
     transport.settleLeave();
   });
 
-  it('keeps reads halted across Workspace selection during pending leave and after departure until fresh admission', async () => {
+  async function checkLeave(reply: 'timely' | 'unknown' | 'dismissed') {
+    const prior = activeWorkspaceAdmission(WORKSPACE, 'Prior');
+    const prematureRead = vi.fn(() =>
+      Promise.resolve(Response.json({ ...prior, ...prior.workspace }))
+    );
     let admittedItems = [activeWorkspaceAdmission(OTHER, 'Other')];
     const transport = installFetch({
       leaveStatus: 'hold',
@@ -520,34 +528,63 @@ describe('self-leave race', () => {
             })
           );
         }
+        if (
+          url.pathname === '/api/app/operations/workspace.read' &&
+          !admittedItems.some((item) => item.workspace.id === WORKSPACE)
+        )
+          return prematureRead();
         return undefined;
       },
     });
 
     const queryClient = renderWithClient(transport.client, <SelectionAndAdmissionProbe />);
-    await userEvent.click(screen.getByRole('button', { name: 'Leave' }));
-    await waitFor(() => expect(workspaceReadsHalted(WORKSPACE)).toBe(true));
+    const button = screen.getByRole('button', { name: 'Leave' });
+    if (reply === 'timely') await userEvent.click(button);
+    else {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        fireEvent.click(button);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0);
+        });
+        expect(transport.started).toContain(`workspace.leave:${WORKSPACE}`);
+        expect(workspaceReadsHalted(WORKSPACE)).toBe(true);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(30_001);
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(await screen.findByText("We don't know if you left the Workspace.")).toBeVisible();
+      if (reply === 'dismissed')
+        await userEvent.click(screen.getByRole('button', { name: 'Leave it' }));
+    }
+    if (reply === 'timely') {
+      await waitFor(() => expect(workspaceReadsHalted(WORKSPACE)).toBe(true));
 
-    act(() => {
-      useWorkspaceStore.getState().setCurrentWorkspaceId(OTHER);
-      useWorkspaceStore.getState().setCurrentWorkspaceId(WORKSPACE);
-    });
-    expect(workspaceReadsHalted(WORKSPACE)).toBe(true);
-    await expect(
-      transport.client.operations['workspace.read']({ workspaceId: WORKSPACE })
-    ).rejects.toMatchObject({ name: 'AbortError' });
-
+      act(() => {
+        useWorkspaceStore.getState().setCurrentWorkspaceId(OTHER);
+        useWorkspaceStore.getState().setCurrentWorkspaceId(WORKSPACE);
+      });
+      expect(workspaceReadsHalted(WORKSPACE)).toBe(true);
+      await expect(
+        transport.client.operations['workspace.read']({ workspaceId: WORKSPACE })
+      ).rejects.toMatchObject({ name: 'AbortError' });
+    }
+    const marker = ['populated-note', WORKSPACE];
+    queryClient.setQueryData(marker, { retained: true });
     transport.settleLeave();
     await waitFor(() => expect(transport.started).toContain(`workspace.leave:${WORKSPACE}`));
 
+    await waitFor(() => expect(queryClient.getQueryData(marker)).toBeUndefined());
     act(() => {
       useWorkspaceStore.getState().setCurrentWorkspaceId(OTHER);
       useWorkspaceStore.getState().setCurrentWorkspaceId(WORKSPACE);
     });
+    const read = transport.client.operations['workspace.read']({ workspaceId: WORKSPACE });
+    await expect(read).rejects.toMatchObject({ name: 'AbortError' });
+    expect(prematureRead).not.toHaveBeenCalled();
     expect(workspaceReadsHalted(WORKSPACE)).toBe(true);
-    await expect(
-      transport.client.operations['workspace.read']({ workspaceId: WORKSPACE })
-    ).rejects.toMatchObject({ name: 'AbortError' });
     expect(transport.started.filter((key) => key === `workspace.read:${WORKSPACE}`)).toHaveLength(
       0
     );
@@ -578,7 +615,15 @@ describe('self-leave race', () => {
       })
     );
     await expect(resumedRead).resolves.toMatchObject({ id: WORKSPACE });
-  });
+  }
+
+  it('keeps reads halted across Workspace selection during pending leave and after departure until fresh admission', async () =>
+    checkLeave('timely'));
+
+  it.each(['unknown', 'dismissed'] as const)(
+    'halts protected reads after a late departure until fresh admission (%s)',
+    checkLeave
+  );
 
   it('delivers background decision toasts on /settings/account and cancels the subscription when leaving', async () => {
     let attentionCalls = 0;

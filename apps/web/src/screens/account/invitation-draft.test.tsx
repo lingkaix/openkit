@@ -101,11 +101,7 @@ describe('workspace.invitation-create · full membership and a transient address
       409,
       /OpenKit refused the change. Check the current Workspace records/i,
     ],
-    [
-      'recovery_required',
-      500,
-      /We couldn't confirm the change. Check the current records before trying again/i,
-    ],
+    ['recovery_required', 500, "We don't know if the invitation was created."],
   ] as const)(
     'retains only the live field on %s and clears after a confirmed correction',
     async (code, status, outcome) => {
@@ -149,11 +145,15 @@ describe('workspace.invitation-create · full membership and a transient address
       expect(JSON.stringify([localStorage, sessionStorage, location.href]).includes(address)).toBe(
         false
       );
+      if (code === 'recovery_required')
+        await user.click(screen.getByRole('button', { name: 'Leave it' }));
       await user.clear(field);
       await user.type(field, `new-${address}`);
       await user.keyboard('{Enter}');
       await screen.findByText('Invitation created.');
       expect(create).toHaveBeenCalledTimes(2);
+      for (const [body] of create.mock.calls) expect(body.requestId).toEqual(expect.any(String));
+      expect(create.mock.calls[1][0].requestId).not.toBe(create.mock.calls[0][0].requestId);
       expect(create.mock.calls[1][0].inviteeEmail === `new-${address}`).toBe(true);
       expect(field).toHaveValue('');
     }
@@ -174,7 +174,9 @@ describe('workspace.invitation-create · full membership and a transient address
     operations['workspace.invitation-list'].mockResolvedValueOnce({ items: [invitation] });
     await user.type(field, address);
     await user.keyboard('{Enter}');
-    expect(await screen.findByRole('alert')).toHaveTextContent(/couldn't confirm the change/);
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      "We don't know if the invitation was created."
+    );
     expect(await screen.findByRole('button', { name: 'Revoke invitation' })).toBeEnabled();
     expect(operations['workspace.invitation-create']).toHaveBeenCalledTimes(1);
     expect(field).toHaveValue(address);
@@ -235,6 +237,7 @@ describe('workspace.member-list and workspace.ownership-transfer', () => {
     await user.click(screen.getByRole('button', { name: 'Transfer ownership' }));
     await user.click(screen.getByRole('button', { name: 'Confirm' }));
     expect(operations['workspace.ownership-transfer']).toHaveBeenCalledExactlyOnceWith({
+      requestId: expect.any(String),
       workspaceId: team.workspace.id,
       expectedRegistryRevision: 9,
       targetUserId: member.userId,
@@ -244,6 +247,7 @@ describe('workspace.member-list and workspace.ownership-transfer', () => {
     await user.click(await screen.findByRole('button', { name: 'Leave Workspace' }));
     await user.click(screen.getByRole('button', { name: 'Confirm leave' }));
     expect(operations['workspace.leave']).toHaveBeenCalledExactlyOnceWith({
+      requestId: expect.any(String),
       workspaceId: team.workspace.id,
       expectedRevision: 17,
     });
@@ -255,6 +259,9 @@ async function invitePerson(baseUrl = 'https://openkit.example.test') {
   const links = [crypto.randomUUID(), crypto.randomUUID()];
   const denied = { ...team, workspace: { ...team.workspace, id: 'private', name: 'Restricted' } };
   const operations = {
+    'workspace.member-list': vi.fn().mockResolvedValue({
+      items: [{ ...member, userId: team.ownerUserId, isOwner: true }, member],
+    }),
     'credential.list': vi.fn().mockResolvedValue({ items: [], canManageServerCredentials: true }),
     'workspace.list': vi.fn().mockResolvedValue({ items: [team, other, denied] }),
     'worker-environment.list': vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
@@ -262,7 +269,7 @@ async function invitePerson(baseUrl = 'https://openkit.example.test') {
     'user.registration-invite': vi.fn().mockResolvedValue({ code }),
     'workspace.invitation-list': vi.fn(async ({ workspaceId }) => {
       if (workspaceId === denied.workspace.id) throw new ApiCallError(403, 'denied');
-      return { items: [] };
+      return { items: [] as (typeof invitation & { workspaceId: string })[] };
     }),
     'workspace.invitation-create': vi.fn().mockImplementation(async ({ workspaceId }) => ({
       invitation: { ...invitation, workspaceId },
@@ -293,7 +300,14 @@ async function invitePerson(baseUrl = 'https://openkit.example.test') {
     for (const name of names) await user.click(await screen.findByRole('checkbox', { name }));
     await press('Create invitation');
   }
-  return { operations, code, links, press, send, cache, view, user };
+  return { operations, code, links, press, send, cache, view, user, client };
+}
+
+function expectLinkAbsent(cache: QueryClient, code: string) {
+  expect(document.body.innerHTML.includes(code)).toBe(false);
+  for (const store of [cache.getQueryCache(), cache.getMutationCache()]) {
+    expect(JSON.stringify(store.getAll().map((entry) => entry.state)).includes(code)).toBe(false);
+  }
 }
 
 describe('One invitation for a new person', () => {
@@ -422,7 +436,7 @@ describe('One invitation for a new person', () => {
     expect(operations['user.registration-invite']).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps the original request through a refused Finish and replaces a stored link only after withdrawal', async () => {
+  it('keeps the original request through a refused repeat and replaces a stored link only after withdrawal', async () => {
     const { operations, send, press } = await invitePerson();
     const create = operations['workspace.invitation-create'];
     create
@@ -432,13 +446,15 @@ describe('One invitation for a new person', () => {
       )
       .mockResolvedValueOnce({ invitation: { ...invitation, workspaceId: team.workspace.id } });
     await send(/Research/);
-    await press('Finish');
-    expect(await screen.findByText(/couldn’t check the first request/)).toBeVisible();
+    await press('Send the same again');
+    expect(await screen.findByText(/Couldn't check just now/)).toBeVisible();
+    expect(screen.getByText("We don't know if the link for Research was created.")).toBeVisible();
     expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Leave this Workspace out' })).toBeNull();
-    await press('Finish');
+    await press('Send the same again');
     await press('Withdraw link');
-    expect(operations['workspace.invitation-revoke']).toHaveBeenCalledWith({
+    expect(operations['workspace.invitation-revoke']).toHaveBeenCalledExactlyOnceWith({
+      requestId: expect.any(String),
       workspaceId: team.workspace.id,
       invitationId: invitation.invitationId,
       expectedRevision: 1,
@@ -453,13 +469,13 @@ describe('One invitation for a new person', () => {
     expect(attempts[3].requestId).not.toBe(attempts[0].requestId);
   });
 
-  it('never offers to withdraw or replace an accepted link returned by Finish', async () => {
+  it('never offers to withdraw or replace an accepted link returned by a repeat', async () => {
     const { operations, send, press } = await invitePerson();
     operations['workspace.invitation-create']
       .mockRejectedValueOnce(new TypeError('lost'))
       .mockResolvedValueOnce({ invitation: { ...invitation, effectiveStatus: 'accepted' } });
     await send(/Research/);
-    await press('Finish');
+    await press('Send the same again');
     expect(await screen.findByText('Someone joined with this link.')).toBeVisible();
     expect(screen.queryByRole('button', { name: /Withdraw link|Make a new link/ })).toBeNull();
   });
@@ -469,6 +485,10 @@ describe('One invitation for a new person', () => {
     operations['user.registration-invite'].mockRejectedValueOnce(new TypeError('lost'));
     await send();
     expect(await screen.findByText('Setup code — Couldn’t confirm')).toBeVisible();
+    expect(operations['user.registration-invite']).toHaveBeenCalledTimes(1);
+    expect(await screen.findByText("We don't know if the setup code was created.")).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Replace setup code' })).toBeNull();
+    await press('Leave it');
     expect(operations['user.registration-invite']).toHaveBeenCalledTimes(1);
     await press('Replace setup code');
     await press('Copy invitation');
@@ -509,23 +529,27 @@ describe('One invitation for a new person', () => {
     const create = operations['workspace.invitation-create'];
     create
       .mockResolvedValueOnce({ invitation, inviteLink: `/invite/workspace?code=${links[0]}` })
-      .mockRejectedValueOnce(new TypeError('lost'));
+      .mockRejectedValueOnce(
+        await coreFailure(403, 'workspace_access_denied', 'Workspace access denied.')
+      );
     await send(/Research/, /Planning/);
-    const finish = await screen.findByRole('button', { name: 'Finish' });
+    const retry = await screen.findByRole('button', { name: 'Try again' });
     const config = operations['config.read'];
     const refresh = () =>
       cache.invalidateQueries({ queryKey: ['settings', 'configuration', 'entity'] });
     config.mockResolvedValue({ document: { server: { publicBaseUrl: 'http://localhost' } } });
     await act(refresh);
-    await waitFor(() => expect(finish).toBeDisabled());
+    await waitFor(() => expect(retry).toBeDisabled());
     config.mockResolvedValue({
       document: { server: { publicBaseUrl: 'https://current.example.test' } },
     });
     await act(refresh);
-    await waitFor(() => expect(finish).toBeEnabled());
-    await press('Finish');
+    await waitFor(() => expect(retry).toBeEnabled());
+    await press('Try again');
     await screen.findByRole('button', { name: 'Copy invitation' });
-    expect(create.mock.calls[2]?.[0]).toEqual(create.mock.calls[1]?.[0]);
+    expect(create).toHaveBeenCalledTimes(3);
+    expect(create.mock.calls[2][0].requestId).toEqual(expect.any(String));
+    expect(create.mock.calls[2][0].requestId).not.toBe(create.mock.calls[1][0].requestId);
     const shown = screen.getByText(/Join OpenKit/).textContent!;
     expect(shown.match(/https:\/\/current\.example\.test/g)).toHaveLength(3);
     expect(shown.includes('previous.example.test')).toBe(false);
@@ -556,9 +580,7 @@ describe('One invitation for a new person', () => {
   it('checks the original link after a withdrawal conflict without a current offer', async () => {
     const { operations, send, press } = await invitePerson();
     const create = operations['workspace.invitation-create'];
-    create
-      .mockResolvedValueOnce({ invitation: { ...invitation, workspaceId: team.workspace.id } })
-      .mockResolvedValueOnce({ invitation: { ...invitation, effectiveStatus: 'accepted' } });
+    create.mockResolvedValueOnce({ invitation: { ...invitation, workspaceId: team.workspace.id } });
     operations['workspace.invitation-revoke'].mockRejectedValueOnce(
       await coreFailure(409, 'revision_conflict', 'Offer changed')
     );
@@ -566,9 +588,18 @@ describe('One invitation for a new person', () => {
     await press('Withdraw link');
     await screen.findByRole('button', { name: 'Check link' });
     expect(screen.queryByRole('button', { name: 'Withdraw link' })).toBeNull();
+    const list = operations['workspace.invitation-list'];
+    list.mockResolvedValueOnce({
+      items: [
+        { ...invitation, workspaceId: team.workspace.id, revision: 2, effectiveStatus: 'accepted' },
+      ],
+    });
+    const reads = list.mock.calls.length;
     await press('Check link');
+    expect(list.mock.calls.length).toBeGreaterThan(reads);
+    expect(list).toHaveBeenLastCalledWith({ workspaceId: team.workspace.id });
     expect(await screen.findByText('Someone joined with this link.')).toBeVisible();
-    expect(create.mock.calls[1]?.[0]).toEqual(create.mock.calls[0]?.[0]);
+    expect(create).toHaveBeenCalledTimes(1);
   });
 
   it('creates a setup code alone without waiting for optional Workspace access', async () => {
@@ -600,6 +631,10 @@ describe('One invitation for a new person', () => {
         )
       );
     await send();
+    expect(await screen.findByText("We don't know if the setup code was created.")).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Replace setup code' })).toBeNull();
+    await press('Leave it');
+    expect(operations['user.registration-invite']).toHaveBeenCalledTimes(1);
     await press('Replace setup code');
     expect(await screen.findByText(/The replacement was not created/)).toBeVisible();
     expect(screen.getByText('Setup code — Couldn’t confirm')).toBeVisible();
@@ -612,13 +647,17 @@ describe('One invitation for a new person', () => {
   ] as const)(
     'retains the same link request after an uncertain %s response',
     async (status, code) => {
-      const { operations, send, press } = await invitePerson();
+      const { operations, send, press, links, cache } = await invitePerson();
       const create = operations['workspace.invitation-create'];
       create.mockRejectedValueOnce(await coreFailure(status, code, 'Private diagnostic'));
       await send(/Research/);
       expect(await screen.findByText('Research — Couldn’t confirm')).toBeVisible();
-      await press('Finish');
-      expect(create.mock.calls[1]?.[0]).toEqual(create.mock.calls[0]?.[0]);
+      await press('Send the same again');
+      expect(await screen.findByText('The link exists but can’t be shown again.')).toBeVisible();
+      expect(create).toHaveBeenCalledTimes(2);
+      expect(create.mock.calls[1]).toEqual(create.mock.calls[0]);
+      expect(screen.queryByRole('button', { name: 'Copy invitation' })).toBeNull();
+      expectLinkAbsent(cache, links[0]!);
     }
   );
 
@@ -634,12 +673,13 @@ describe('One invitation for a new person', () => {
     expect(await screen.findByText(/Request not sent/)).toBeVisible();
   });
 
-  it('keeps the first link on a second-link timeout and ignores its late response', async () => {
-    const { operations, send, press } = await invitePerson();
+  it('keeps the first link and replaces a late second link only after withdrawal', async () => {
+    const { operations, send, press, cache, code, links } = await invitePerson();
     const late = deferred<unknown>();
+    const lateCode = crypto.randomUUID();
     const create = operations['workspace.invitation-create'];
     create
-      .mockResolvedValueOnce({ invitation, inviteLink: '/invite/workspace?code=example-one' })
+      .mockResolvedValueOnce({ invitation, inviteLink: `/invite/workspace?code=${links[0]}` })
       .mockReturnValueOnce(late.promise);
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldAdvanceTime: true });
     try {
@@ -649,11 +689,30 @@ describe('One invitation for a new person', () => {
       expect(screen.getByText('Research — Created')).toBeVisible();
       expect(screen.getByText('Planning — Couldn’t confirm')).toBeVisible();
       await act(async () =>
-        late.resolve({ invitation, inviteLink: '/invite/workspace?code=late' })
+        late.resolve({
+          invitation: { ...invitation, workspaceId: other.workspace.id },
+          inviteLink: `/invite/workspace?code=${lateCode}`,
+        })
       );
+      expect(await screen.findByRole('button', { name: 'Withdraw link' })).toBeEnabled();
       expect(screen.queryByRole('button', { name: 'Copy invitation' })).toBeNull();
-      await press('Finish');
-      expect(create.mock.calls[2]?.[0]).toEqual(create.mock.calls[1]?.[0]);
+      expectLinkAbsent(cache, lateCode);
+      expect(create).toHaveBeenCalledTimes(2);
+      await press('Withdraw link');
+      expect(operations['workspace.invitation-revoke']).toHaveBeenCalledExactlyOnceWith({
+        workspaceId: other.workspace.id,
+        invitationId: invitation.invitationId,
+        expectedRevision: 1,
+        requestId: expect.any(String),
+      });
+      await press('Make a new link');
+      await press('Copy invitation');
+      const text = await navigator.clipboard.readText();
+      for (const part of [code, ...links]) expect(text.includes(part)).toBe(true);
+      expect(text.includes(lateCode)).toBe(false);
+      expectLinkAbsent(cache, lateCode);
+      expect(create).toHaveBeenCalledTimes(3);
+      expect(create.mock.calls[2][0].requestId).not.toBe(create.mock.calls[1][0].requestId);
       expect(operations['user.registration-invite']).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
@@ -663,19 +722,60 @@ describe('One invitation for a new person', () => {
   it('checks a lost withdrawal before offering a new link', async () => {
     const { operations, send, press } = await invitePerson();
     const create = operations['workspace.invitation-create'];
-    create
-      .mockResolvedValueOnce({ invitation: { ...invitation, workspaceId: team.workspace.id } })
-      .mockResolvedValueOnce({ invitation: { ...invitation, effectiveStatus: 'revoked' } });
-    operations['workspace.invitation-revoke'].mockRejectedValueOnce(
-      await coreFailure(500, 'recovery_required', 'Check outcome')
-    );
+    create.mockResolvedValueOnce({ invitation: { ...invitation, workspaceId: team.workspace.id } });
+    const revoke = operations['workspace.invitation-revoke'];
+    revoke.mockRejectedValueOnce(await coreFailure(500, 'recovery_required', 'Check outcome'));
     await send(/Research/);
     await press('Withdraw link');
-    expect(await screen.findByText(/couldn’t confirm the withdrawal/)).toBeVisible();
+    expect(await screen.findByText("We don't know if the invitation was withdrawn.")).toBeVisible();
     expect(screen.queryByRole('button', { name: 'Make a new link' })).toBeNull();
-    await press('Check link');
-    expect(create.mock.calls[1]?.[0]).toEqual(create.mock.calls[0]?.[0]);
-    expect(await screen.findByRole('button', { name: 'Make a new link' })).toBeVisible();
+    const list = operations['workspace.invitation-list'];
+    list.mockResolvedValueOnce({
+      items: [
+        { ...invitation, workspaceId: team.workspace.id, revision: 2, effectiveStatus: 'revoked' },
+      ],
+    });
+    const reads = list.mock.calls.length;
+    await press('Look again');
+    expect(await screen.findByText('This link was withdrawn.')).toBeVisible();
+    expect(list.mock.calls.length).toBeGreaterThan(reads);
+    expect(list).toHaveBeenLastCalledWith({ workspaceId: team.workspace.id });
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Make a new link' })).toBeDisabled();
+    await press('Leave it');
+    expect(create).toHaveBeenCalledTimes(1);
+    await press('Make a new link');
+    expect(await screen.findByRole('button', { name: 'Copy invitation' })).toBeVisible();
+    expect(revoke).toHaveBeenCalledTimes(1);
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(create.mock.calls[1][0].requestId).not.toBe(create.mock.calls[0][0].requestId);
+  });
+
+  it('creates a link only for Members after cancelling a different Workspace selection in Administration', async () => {
+    const { operations, user, press, view, cache, client } = await invitePerson();
+    const planning = await screen.findByRole('checkbox', { name: /Planning/ });
+    await user.click(planning);
+    expect(planning).toBeChecked();
+    await press('Cancel');
+    view.unmount();
+    cache.setQueryData(accountAdmissionKey, { items: [team, other] });
+    useWorkspaceStore.setState({ currentWorkspaceId: team.workspace.id, selectionUserKey: null });
+    render(
+      <QueryClientProvider client={cache}>
+        <CoreClientProvider client={client}>
+          <MembersScreen />
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+    await screen.findByText('No invitations.');
+    await press('Copy a link');
+    const create = await screen.findByRole('button', { name: 'Create link' });
+    expect(create).toBeEnabled();
+    await user.click(create);
+    expect(operations['workspace.invitation-create']).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ workspaceId: team.workspace.id, requestId: expect.any(String) })
+    );
+    expect(operations['user.registration-invite']).not.toHaveBeenCalled();
   });
 
   it('checks Members access again before sending from an open dialog', async () => {

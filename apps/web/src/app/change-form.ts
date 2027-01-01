@@ -1,5 +1,6 @@
 import type { CoreClient } from '@openkit/core-client';
 import type { QueryClient } from '@tanstack/react-query';
+import { isObservedAccessDenied } from '../primitives/ObservedState';
 import {
   type Baseline,
   type FormRecord,
@@ -32,6 +33,8 @@ export type FormDefinition<T, V extends object, R, K extends Operation> = Rules<
   labels: Readonly<Record<keyof V, string>>;
   identity(target: T): Path;
   things(target: T, values: V, base: Baseline<V, R>): readonly Path[];
+  /** A stop can reserve a resource for ordinary actions without waiting for them. */
+  alsoBlocks?(target: T): readonly Path[];
   verb?(target: T, values: V): string;
   fixedId?: K extends 'administration.configuration-apply' | 'app-update.start'
     ? (target: T, values: V) => Promise<string>
@@ -51,6 +54,10 @@ export type FormDefinition<T, V extends object, R, K extends Operation> = Rules<
     validate: ConfigValidate
   ): Input<K> | Promise<Input<K>>;
   refresh(cache: QueryClient, target: T): Promise<unknown>;
+  /** A consumed creation draft can start another, independent object immediately. */
+  creates?: true;
+  /** The reply contains the full updated state. */
+  answerIsRead?: true;
   resultRevision?(result: Output<K>, target: T): R | undefined;
   followUp?(
     result: Output<K>,
@@ -62,7 +69,11 @@ export type FormDefinition<T, V extends object, R, K extends Operation> = Rules<
   ): ReturnType<NonNullable<Press<K>['followUp']>>;
   install?(cache: QueryClient, target: T, result: Output<K>): void;
   validate?(result: Output<K>, id: string, target: T, values: V, base: Baseline<V, R>): void;
-  duringSave?: K extends 'material.revision-save' ? 'editable' : never;
+  duringSave?: K extends 'material.revision-save'
+    ? 'editable'
+    : K extends 'knowledge.notebook.update' | 'knowledge.notebook.create'
+      ? 'separate'
+      : never;
 };
 
 export function defineForm<T, V extends object, R>() {
@@ -77,6 +88,22 @@ export function defineForm<T, V extends object, R>() {
     return definition;
   }
   return define;
+}
+
+/**
+ * A projection can outlive the screen that requested the write. A missing,
+ * disabled or paused query is not a read. Cancel any fetch that predates
+ * confirmation before asking for a fresh result, including inactive queries.
+ */
+export async function readProjection(cache: QueryClient, queryKey: readonly unknown[]) {
+  const filter = { queryKey, exact: true };
+  const before = cache.getQueryState(queryKey);
+  if (!before) throw new Error('The view is not loaded.');
+  if (before.fetchStatus !== 'idle') await cache.cancelQueries(filter);
+  await cache.refetchQueries({ ...filter, type: 'all' }, { throwOnError: true });
+  const after = cache.getQueryState(queryKey);
+  if (after?.status !== 'success' || after.dataUpdateCount <= before.dataUpdateCount)
+    throw new Error('The view has not been refreshed.');
 }
 
 export function overlap(left: readonly Path[], right: readonly Path[]) {
@@ -194,10 +221,32 @@ export class ChangeForms {
     for (const query of cache.getQueryCache().getAll())
       this.observeCache(cache, reads, query.queryKey);
   }
+  // Leave removes the dispatch entry. Its late read still belongs to the
+  // original home, including when a new press has reused the form key.
+  *awaitingReads() {
+    for (const record of this.records.values()) {
+      if (record.awaiting) yield record.awaiting.snapshot;
+    }
+  }
+  retryRead(state: ChangeSnapshot) {
+    const record = this.records.get(state.key);
+    const awaiting = record?.awaiting;
+    if (
+      (record?.reading === 'refresh-failed' || record?.reading === 'denied') &&
+      awaiting?.snapshot.requestId === state.requestId
+    )
+      return awaiting.retry;
+  }
+  readDenied(state: ChangeSnapshot) {
+    const record = this.records.get(state.key);
+    return record?.reading === 'denied' && record.awaiting?.snapshot.requestId === state.requestId;
+  }
   private blocker(things: readonly Path[], except: string) {
     for (const [key, record] of this.records) {
       if (key === except) continue;
       if (record.active && overlap(record.active.things, things)) return this.port.state(key);
+      if (record.awaiting && overlap(record.awaiting.attempt.things, things))
+        return record.awaiting.snapshot;
       const pending = record.pending?.find((p) => !p.headSeen && overlap(p.attempt.things, things));
       if (pending) return pending.snapshot;
     }
@@ -248,15 +297,23 @@ export class ChangeForms {
       return next;
     };
     const refresh = () => def.refresh(cache, target);
-    const inspect = async () => {
+    const inspect = async (): Promise<void> => {
+      const awaiting = live()?.awaiting;
+      if (awaiting && awaiting.retry !== inspect) return awaiting.retry();
+      if (awaiting && live()?.reading === 'loading') return;
       const started = update({ kind: 'retry-read' });
+      // A previous attempt reading its result must not dismiss a newer refusal.
+      if (awaiting && started) this.port.changed();
       try {
         const result = await refresh();
         if (result && typeof result === 'object' && 'isError' in result && result.isError)
-          throw new Error();
-        if (live()?.reading === started?.reading) update({ kind: 'read-ended' });
-      } catch {
-        if (live()?.reading === started?.reading) update({ kind: 'read-failed' });
+          throw 'error' in result ? result.error : new Error();
+        if (awaiting) update({ kind: 'refreshed', awaiting });
+        else if (live()?.reading === started?.reading && !live()?.awaiting)
+          update({ kind: 'read-ended' });
+      } catch (error) {
+        if (live()?.reading === started?.reading && live()?.awaiting === awaiting)
+          update({ kind: 'read-failed', denied: isObservedAccessDenied(error) });
       }
       if (!this.port.ended()) this.port.changed();
     };
@@ -264,7 +321,8 @@ export class ChangeForms {
       if (direct?.signal.aborted) return Promise.resolve(undefined);
       if (live() !== record || this.port.state(key) !== state || state?.opening)
         return Promise.resolve(undefined);
-      const attempt = update({ kind: 'press', things: freeze(things) })?.active;
+      const reserved = def.alsoBlocks ? [...things, ...def.alsoBlocks(target)] : things;
+      const attempt = update({ kind: 'press', things: freeze(reserved) })?.active;
       if (!attempt) return Promise.resolve(undefined);
       const started = this.readOrder;
       const t = freeze(target);
@@ -291,10 +349,25 @@ export class ChangeForms {
           const result = response as Output<K>;
           const revision = def.resultRevision?.(result, t);
           const from = def.readFrom ? JSON.stringify(def.readFrom(t)) : source;
-          const snapshot = late ? last : this.port.state(key);
+          const snapshot =
+            late && last
+              ? {
+                  ...last,
+                  phase: 'confirmed' as const,
+                  repeatable: false,
+                  reason: undefined,
+                  context: undefined,
+                  checkFailed: false,
+                }
+              : this.port.state(key);
+          const awaiting =
+            snapshot && revision === undefined && !def.creates && !def.answerIsRead
+              ? { attempt, snapshot, retry: inspect }
+              : undefined;
           update({
             kind: 'confirmed',
             attempt,
+            awaiting,
             receipt:
               revision !== undefined && snapshot
                 ? {
@@ -303,9 +376,7 @@ export class ChangeForms {
                     result: { revision: freeze(revision), values: frozen },
                     checkValues: def.duringSave === 'editable',
                     from,
-                    snapshot: late
-                      ? { ...snapshot, phase: 'confirmed', repeatable: false }
-                      : snapshot,
+                    snapshot,
                   }
                 : undefined,
           });
@@ -324,7 +395,8 @@ export class ChangeForms {
               }
             }
           }
-          void def.refresh(cache, t).catch(() => {});
+          if (awaiting) void inspect();
+          else void def.refresh(cache, t).catch(() => {});
           if (late) this.port.changed();
         },
       };
@@ -355,7 +427,7 @@ export class ChangeForms {
     };
     return {
       key,
-      state,
+      state: state ?? record.awaiting?.snapshot,
       by,
       ...view,
       // For the comparison only. The transition owns the values to send.
@@ -366,7 +438,12 @@ export class ChangeForms {
         : record.reading === 'loading'
           ? ('loading' as const)
           : ('refresh-failed' as const),
-      refresh: () => (record.conflict || view.behind ? inspect() : refresh()),
+      refresh: () =>
+        record.awaiting
+          ? record.awaiting.retry()
+          : record.conflict || view.behind
+            ? inspect()
+            : refresh(),
       edit: (patch: Partial<V>) => {
         update({ kind: 'edit', patch: freeze(patch) }, true);
       },

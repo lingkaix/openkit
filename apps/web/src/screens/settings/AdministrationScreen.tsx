@@ -81,6 +81,7 @@ const adminMessage = defineForm<
 >()({
   id: 'administration.conversation-submit',
   operation: 'administration.conversation-submit',
+  creates: true,
   words: 'the administration message was sent',
   refusal: "Couldn't send that administration request.",
   identity: (t) => [t.workspace, t.threadId ?? ''],

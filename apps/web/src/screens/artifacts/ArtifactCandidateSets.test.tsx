@@ -1,11 +1,14 @@
 import type { OperationOutput } from '@openkit/app-api-schemas';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { sentChanges } from '../../app/sent-change';
+import { checkForms, renderForm, textField } from '../../test/form-check';
 import { lookAgain, repeatChange, unknownOutcome } from '../../test/sent-change';
 import { ArtifactCandidateSets } from './ArtifactCandidateSets';
+import { comparisonCreation } from './evaluation-data';
 
 const { create, list, read, select, versionRead, threads, navigation } = vi.hoisted(() => ({
   create: vi.fn(),
@@ -16,8 +19,8 @@ const { create, list, read, select, versionRead, threads, navigation } = vi.hois
   threads: vi.fn(),
   navigation: vi.fn(),
 }));
-const useCoreClient = vi.hoisted(() => vi.fn());
-vi.mock('../../app/core-client', () => ({ useCoreClient }));
+const mockClient = vi.hoisted(() => vi.fn());
+vi.mock('../../app/core-client', () => ({ useCoreClient: mockClient }));
 
 const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
 const artifactId = 'ar_00000000-0000-7000-8000-000000000002';
@@ -70,7 +73,7 @@ afterEach(() => {
 });
 beforeEach(() => {
   vi.clearAllMocks();
-  useCoreClient.mockReturnValue({
+  mockClient.mockReturnValue({
     operations: {
       'evaluation.candidate-set-create': create,
       'evaluation.candidate-set-list': list,
@@ -140,26 +143,24 @@ function DraftHandoff() {
 }
 
 /** Runs real comparison query/mutation and router behavior around controlled public operations. */
-function mount() {
+function mount(candidates = [first, second]) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   clients.push(client);
-  const onClearDraft = vi.fn();
-  render(
+  sentChanges(mockClient())
+    .forms.bind(
+      comparisonCreation,
+      { workspaceId },
+      { revision: null, values: { candidates: [] } },
+      client
+    )
+    .edit({ candidates });
+  const mounted = renderForm(
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={['/artifacts']}>
         <Routes>
           <Route
             path="/artifacts"
-            element={
-              <ArtifactCandidateSets
-                workspaceId={workspaceId}
-                draftCandidates={[first, second]}
-                disabled={false}
-                onRemoveCandidate={vi.fn()}
-                onClearDraft={onClearDraft}
-                onDraftLockedChange={vi.fn()}
-              />
-            }
+            element={<ArtifactCandidateSets workspaceId={workspaceId} disabled={false} />}
           />
           <Route path="/w/:workspaceId/t/:threadId" element={<DraftHandoff />} />
           <Route path="/w/:workspaceId/t/:threadId" element={<DraftHandoff />} />
@@ -167,7 +168,7 @@ function mount() {
       </MemoryRouter>
     </QueryClientProvider>
   );
-  return { client, onClearDraft };
+  return { client, mounted };
 }
 
 describe('exact Artifact candidate comparison', () => {
@@ -278,7 +279,7 @@ describe('exact Artifact candidate comparison', () => {
           settle = resolve;
         })
     );
-    const { onClearDraft } = mount();
+    mount();
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: 'Create comparison' }));
     await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
@@ -286,7 +287,12 @@ describe('exact Artifact candidate comparison', () => {
     await screen.findByText('# First exact original');
     const createdId = create.mock.calls[0][0].requestId;
     await act(async () => settle({ ...set, candidateSetId: createdId }));
-    expect(onClearDraft).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(
+        screen.queryByRole('list', { name: 'New comparison candidates' })
+      ).not.toBeInTheDocument()
+    );
+    expect(screen.getByRole('button', { name: 'Create comparison' })).toBeDisabled();
     expect(read.mock.calls.some(([input]) => input.candidateSetId === createdId)).toBe(false);
     expect(screen.getByText('# First exact original')).toBeInTheDocument();
   });
@@ -508,4 +514,103 @@ it.each(['choice', 'creation'])(
     });
     expect(create.mock.calls[0]![0]).toMatchObject({ workspaceId, candidates: [first, second] });
   }
+);
+
+checkForms(
+  [
+    {
+      id: 'Comparison',
+      operation: 'evaluation.candidate-set-create',
+      async open(user) {
+        const third = { ...second, artifactVersion: 3, contentDigest: 'sha256:' + 'c'.repeat(64) };
+        const { mounted } = mount([first, second, third]);
+        const candidates = () => screen.getByRole('list', { name: 'New comparison candidates' });
+        return {
+          visit: {
+            mounted,
+            fields: () => [screen.getByRole('button', { name: 'Remove version 1' })],
+          },
+          calls: create.mock.calls,
+          reject: (e) => create.mockRejectedValueOnce(e),
+          async after(lost) {
+            if (!lost) {
+              await user.click(await screen.findByRole('button', { name: 'Refresh comparisons' }));
+              await user.click(await screen.findByRole('button', { name: 'Edit refused request' }));
+            }
+          },
+          async fill(pass) {
+            if (pass === 2)
+              await user.click(screen.getByRole('button', { name: 'Remove version 1' }));
+            expect(candidates().querySelectorAll('li')).toHaveLength(pass === 1 ? 3 : 2);
+          },
+          read: () => ({
+            workspaceId,
+            candidates: [first, second, third].filter((c) =>
+              candidates().textContent?.includes('version ' + c.artifactVersion)
+            ),
+          }),
+          async press() {
+            const button = screen.getByRole('button', { name: 'Create comparison' });
+            await waitFor(() => expect(button).toBeEnabled());
+            await user.click(button);
+          },
+        };
+      },
+    },
+    {
+      id: 'Choice',
+      operation: 'evaluation.candidate-set-select',
+      oneField: true,
+      async open(user, oneField) {
+        list.mockResolvedValue({ items: [set] });
+        const { mounted } = mount();
+        await user.click(
+          await screen.findByRole('button', { name: 'Open comparison ' + set.candidateSetId })
+        );
+        await screen.findByText('# First exact original');
+        const picker = () => screen.getByRole('button', { name: /Candidate choice/ });
+        const note = textField(user, 'Choice note');
+        return {
+          visit: {
+            mounted,
+            fields: () => [picker(), note.field()],
+            async reopen() {
+              if (!screen.queryByLabelText('Choice note'))
+                await user.click(
+                  await screen.findByRole('button', {
+                    name: 'Open comparison ' + set.candidateSetId,
+                  })
+                );
+            },
+          },
+          calls: select.mock.calls,
+          reject: (e) => select.mockRejectedValueOnce(e),
+          async after(lost) {
+            if (!lost) {
+              await user.click(await screen.findByRole('button', { name: 'Refresh comparisons' }));
+              await user.click(await screen.findByRole('button', { name: 'Edit refused request' }));
+            }
+          },
+          async fill(pass) {
+            if (!oneField || pass === 1) {
+              await user.click(picker());
+              await user.click(
+                await screen.findByRole('option', { name: new RegExp('Report · version ' + pass) })
+              );
+            }
+            expect(picker()).toHaveTextContent('version ' + (oneField ? 1 : pass));
+            await note.fill(pass === 1 ? 'First choice' : 'Second choice');
+          },
+          read: () => ({
+            workspaceId,
+            candidateSetId: set.candidateSetId,
+            choice: picker().textContent?.includes('version 1') ? first : second,
+            note: note.read(),
+          }),
+          press: () => user.click(screen.getByRole('button', { name: 'Record choice' })),
+        };
+      },
+    },
+  ],
+  { revisit: true }
 );

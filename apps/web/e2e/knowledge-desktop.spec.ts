@@ -226,3 +226,60 @@ test('masks a Knowledge page with impact preview, hides it, and brings it back w
     page.getByRole('list', { name: 'Pages' }).getByText(maskBody, { exact: true })
   ).toBeVisible();
 });
+
+test('keeps a page edit whose answer was lost, and saves it once', async ({ page }) => {
+  test.setTimeout(120_000);
+  await page.setViewportSize({ width: 1280, height: 800 });
+  stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
+  await page.goto(stack.webUrl);
+  const button = (name: string) => page.getByRole('button', { name, exact: true });
+  await page
+    .getByRole('navigation', { name: 'Primary workspace navigation' })
+    .getByRole('button', { name: 'Knowledge', exact: true })
+    .click();
+  await button('Add knowledge').click();
+  await page.getByRole('textbox', { name: 'Title', exact: true }).fill(TITLE);
+  await page.getByRole('textbox', { name: 'Content', exact: true }).fill(BODY);
+  await button('Save').click();
+  await button(`Details for ${TITLE}`).click();
+  const path = (await page.getByText(/^notes\/.+\.md$/).textContent())?.trim() ?? '';
+  expect(path).toMatch(/^notes\/.+\.md$/);
+  const editPath = '**/api/app/operations/knowledge.notebook.update';
+  const attempts: { input: unknown; id: string | undefined }[] = [];
+  await page.route(editPath, async (route) => {
+    const request = route.request();
+    attempts.push({ input: request.postDataJSON(), id: request.headers()['x-openkit-request-id'] });
+    if (attempts.length === 1) {
+      const response = await route.fetch();
+      expect(response.status()).toBe(200);
+      await route.abort('failed');
+    } else await route.continue();
+  });
+  const revised = 'The reading room opens at ten.';
+  await button(`Edit ${TITLE}`).click();
+  await page.getByRole('textbox', { name: 'Content', exact: true }).fill(revised);
+  await button('Save changes').click();
+  await expect(
+    page.getByText(`We don't know if the changes to ${path} were saved.`, { exact: true })
+  ).toBeVisible();
+  await button('Notebook history').click();
+  await page
+    .getByRole('radio', { name: `Create ${path}`, exact: true })
+    .locator('xpath=ancestor::label[1]')
+    .click();
+  await button(`Edit current ${path}`).click();
+  const text = page.getByRole('textbox', { name: 'Page text/Markdown' });
+  await expect(text).toBeDisabled();
+  await expect(text).toHaveValue(new RegExp(revised));
+  expect(attempts).toHaveLength(1);
+  await button('Send the same again').click();
+  await expect(
+    page.getByRole('list', { name: 'Pages' }).getByText(revised, { exact: true })
+  ).toBeVisible();
+  expect(attempts[0]?.id).toBeTruthy();
+  expect(attempts).toHaveLength(2);
+  expect(attempts[1]).toEqual(attempts[0]);
+  await page.reload();
+  await button('Notebook history').click();
+  await expect(page.getByRole('radio', { name: `Edit ${path}`, exact: true })).toHaveCount(1);
+});

@@ -7,10 +7,13 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { renderForm } from '../../test/form-check';
 import {
   knowledgeNotebookPageFixture,
+  knowledgeNotebookPageWithEdits,
   knowledgePageContentDigest,
 } from '../../test/knowledge-fixtures';
+import { leaveChange, repeatChange, repeatLabel, unknownOutcome } from '../../test/sent-change';
 import { useWorkspaceStore } from '../workspace-store';
 import { workspaceKeys } from './data';
 import { KnowledgeScreen } from './KnowledgeScreen';
@@ -791,7 +794,7 @@ function register_knowledge_source_link_test_tsx_2() {
       defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
     });
     queryClients.push(queryClient);
-    render(
+    const mounted = renderForm(
       <QueryClientProvider client={queryClient}>
         <CoreClientProvider client={client}>
           <MemoryRouter initialEntries={['/knowledge']}>
@@ -801,6 +804,7 @@ function register_knowledge_source_link_test_tsx_2() {
       </QueryClientProvider>
     );
     return {
+      mounted,
       creates,
       fetch,
       queryClient,
@@ -1024,6 +1028,41 @@ function register_knowledge_source_link_test_tsx_2() {
       }
     );
 
+    it('keeps a new notebook page and its source through two page visits', async () => {
+      const user = userEvent.setup();
+      const { mounted, creates } = renderKnowledge({ failFirstCreate: true });
+      await openAddForm(user);
+      await fillEntry(user);
+      await user.click(screen.getByRole('button', { name: /Registered source/i }));
+      await user.click(await screen.findByRole('option', { name: SELECTED_SOURCE.title }));
+      await user.click(screen.getByRole('button', { name: 'Save' }));
+      await screen.findByText(unknownOutcome.pageCreate);
+      for (const held of [true, false]) {
+        mounted.remountInSameSession();
+        await screen.findByRole('heading', { name: 'Knowledge', level: 1 });
+        if (!screen.queryByRole('textbox', { name: 'Title' })) await openAddForm(user);
+        await waitFor(() =>
+          expect(screen.getByRole('textbox', { name: 'Title' })).toHaveValue(PAGE.title)
+        );
+        expect(screen.getByRole('textbox', { name: 'Content' })).toHaveValue(CONTENT);
+        expect(screen.getByRole('button', { name: /Registered source/i })).toHaveTextContent(
+          SELECTED_SOURCE.title
+        );
+        const save = screen.getByRole('button', { name: 'Save' });
+        expect(creates).toHaveLength(1);
+        if (held) {
+          expect(save).toBeDisabled();
+          await leaveChange(user);
+        } else {
+          await waitFor(() => expect(save).toBeEnabled());
+          await user.click(save);
+        }
+      }
+      await waitFor(() => expect(creates).toHaveLength(2));
+      expect(creates[1]).toEqual({ ...creates[0], requestId: expect.any(String) });
+      expect(creates[1]?.requestId).not.toBe(creates[0]?.requestId);
+    });
+
     it('retries the exact failed Source-bound command after draft and catalog changes', async () => {
       const fixture = renderKnowledge({ failFirstCreate: true });
       const user = userEvent.setup();
@@ -1032,7 +1071,7 @@ function register_knowledge_source_link_test_tsx_2() {
       await user.click(screen.getByRole('button', { name: /Registered source/i }));
       await user.click(await screen.findByRole('option', { name: SELECTED_SOURCE.title }));
       await user.click(screen.getByRole('button', { name: 'Save' }));
-      expect(await screen.findByText(/couldn't confirm.*save/i)).toBeVisible();
+      expect(await screen.findByText(unknownOutcome.pageCreate)).toBeVisible();
       await user.clear(screen.getByRole('textbox', { name: 'Title' }));
       await user.paste('Changed draft title');
       fixture.setSources([SOURCE_A]);
@@ -1042,8 +1081,8 @@ function register_knowledge_source_link_test_tsx_2() {
         });
       });
       const retry = within(
-        screen.getByText(/couldn't confirm.*save/i).closest<HTMLElement>('[role="alert"]')!
-      ).getByRole('button', { name: 'Try again' });
+        screen.getByText(unknownOutcome.pageCreate).closest<HTMLElement>('[role="alert"]')!
+      ).getByRole('button', { name: repeatLabel });
       await waitFor(() => expect(retry).toBeEnabled());
       await user.click(retry);
 
@@ -1089,10 +1128,24 @@ function register_notebook_history_test_tsx_3() {
     unknownUpdate = false,
     deniedUpdate = false,
     conflictUpdate = false,
+    withPages = false,
+    log = '',
   } = {}) {
     const updates: Array<Record<string, unknown>> = [];
     const restores: Array<Record<string, unknown>> = [];
     const diffs: Array<Record<string, unknown>> = [];
+    const pages = withPages
+      ? ['one', 'two'].map((name) =>
+          knowledgeNotebookPageFixture({
+            id: `notes/${name}`,
+            path: `notes/${name}.md`,
+            title: `Page ${name}`,
+            body: 'Current exact text.',
+            workspaceId: WORKSPACE,
+            timestamp,
+          })
+        )
+      : [];
     let currentRevision = BASE;
     let historyDenied = false;
     let resolveOldDiff: (() => void) | undefined;
@@ -1130,7 +1183,7 @@ function register_notebook_history_test_tsx_3() {
           return Response.json({
             knowledgeBaseId: KNOWLEDGE_BASE_ID,
             notebookRevision: currentRevision,
-            pages: [],
+            pages,
           });
         case operationHttpPath('knowledge.indexes'):
           return Response.json({
@@ -1224,12 +1277,13 @@ function register_notebook_history_test_tsx_3() {
             changes: [
               {
                 path: 'notes/one.md',
-                before: 'Current exact text.',
+                before: pages[0]?.content ?? 'Current exact text.',
                 after: body.forRestore
                   ? 'review_state: user-authored\nEarlier exact text.'
                   : 'review_state: accepted\nEarlier exact text.',
               },
               { path: 'notes/obsolete.md', before: 'Obsolete exact text.', after: null },
+              ...(log ? [{ path: 'log.md', before: log, after: null }] : []),
             ].filter((change) => !body.pageIds || body.pageIds.includes(change.path.slice(0, -3))),
           });
         case operationHttpPath('knowledge.notebook.update'): {
@@ -1260,7 +1314,7 @@ function register_notebook_history_test_tsx_3() {
             ownerScope: { kind: 'workspace', workspaceId: body.workspaceId },
             baseRevision: body.baseRevision,
             notebookRevision: PUBLISHED,
-            changedPageIds: ['notes/one'],
+            changedPageIds: [body.changes[0].path.slice(0, -3)],
             receiptRef: {
               operation: 'knowledge.notebook.update',
               requestId,
@@ -1304,7 +1358,7 @@ function register_notebook_history_test_tsx_3() {
       defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
     });
     clients.push(queryClient);
-    render(
+    const mounted = renderForm(
       <QueryClientProvider client={queryClient}>
         <CoreClientProvider client={client}>
           <MemoryRouter initialEntries={['/knowledge']}>
@@ -1314,6 +1368,11 @@ function register_notebook_history_test_tsx_3() {
       </QueryClientProvider>
     );
     return {
+      mounted,
+      changeNotebook(state?: 'draft') {
+        if (state) pages[0] = knowledgeNotebookPageWithEdits(pages[0]!, { state });
+        currentRevision = 'e'.repeat(64);
+      },
       restores,
       updates,
       diffs,
@@ -1414,11 +1473,9 @@ function register_notebook_history_test_tsx_3() {
       expect(within(dialog).getByText(/notes\/obsolete.md/)).toBeVisible();
       expect(within(dialog).getByText(/remove/i)).toBeVisible();
       await user.click(within(dialog).getByRole('button', { name: 'Confirm restore' }));
-      await screen.findByText(
-        'Restore result is unknown. Retry the same request or inspect history.'
-      );
+      await screen.findByText(unknownOutcome.pagesRestore);
       expect(f.restores).toHaveLength(1);
-      await user.click(screen.getByRole('button', { name: 'Retry restore' }));
+      await repeatChange(user);
       await waitFor(() => expect(f.restores).toHaveLength(2));
       expect(f.restores[1]).toEqual(f.restores[0]);
       expect(f.restores[0]).toMatchObject({
@@ -1457,6 +1514,96 @@ function register_notebook_history_test_tsx_3() {
       for (const client of clients.splice(0)) client.clear();
     });
 
+    async function openCurrent(user: ReturnType<typeof userEvent.setup>) {
+      await user.click(await screen.findByRole('button', { name: 'Notebook history' }));
+      await user.click(await screen.findByRole('radio', { name: 'Earlier human edit' }));
+      await user.click(await screen.findByRole('button', { name: 'Edit current notes/one.md' }));
+      return screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Page text/Markdown' });
+    }
+
+    it.each(['before', 'after'])(
+      'keeps the state in the whole page when someone selects Draft %s Leave it',
+      async (when) => {
+        const user = userEvent.setup();
+        const f = renderNotebook({ unknownUpdate: true, withPages: true });
+        const text = await openCurrent(user);
+        expect(text.value).toContain('status: stable');
+        const edited = text.value.replace('Current exact text.', 'Keep this edit.');
+        fireEvent.change(text, { target: { value: edited } });
+        await user.type(screen.getByLabelText('Edit summary'), 'Change only the body');
+        await user.click(screen.getByRole('button', { name: 'Apply page edit' }));
+        await screen.findByText(unknownOutcome.pageEdit('notes/one.md'));
+        if (when === 'before') {
+          f.changeNotebook('draft');
+          await user.click(await screen.findByRole('button', { name: 'Look again' }));
+        }
+        await leaveChange(user);
+        if (when === 'after') f.changeNotebook('draft');
+        f.mounted.remountInSameSession();
+        const reopened = await openCurrent(user);
+        const comparison = within(await screen.findByRole('region', { name: 'Page changed' }));
+        expect(await comparison.findByText(/status: draft.*Current exact text/)).toBeVisible();
+        expect.soft(comparison.getByText(/Keep this edit/).textContent).toBe(edited);
+        expect(f.updates).toHaveLength(1);
+        await user.click(
+          comparison.getByRole('button', { name: 'Keep my draft on newer version' })
+        );
+        expect(reopened).toHaveValue(edited);
+        expect
+          .soft(screen.getByRole('button', { name: /Page state$/ }))
+          .toHaveTextContent('Stable');
+        await user.click(screen.getByRole('button', { name: 'Apply page edit' }));
+        await waitFor(() => expect(f.updates).toHaveLength(2));
+        expect(f.updates[1]).toEqual({
+          workspaceId: WORKSPACE,
+          baseRevision: 'e'.repeat(64),
+          changes: [{ path: 'notes/one.md', content: edited }],
+          summary: 'Change only the body',
+          requestId: expect.any(String),
+        });
+        expect(f.updates[1]?.requestId).not.toBe(f.updates[0]?.requestId);
+      }
+    );
+
+    it('keeps a cleared Markdown header correctable on return after a Page state selection', async () => {
+      const user = userEvent.setup();
+      const f = renderNotebook({ withPages: true });
+      const text = await openCurrent(user);
+      const original = text.value;
+      await user.type(screen.getByLabelText('Edit summary'), 'Replace page text');
+      const state = () => screen.getByRole('button', { name: /Page state$/ });
+      await user.click(state());
+      await user.click(
+        await screen.findByRole('option', { name: 'Draft — not retrieved by default' })
+      );
+      await user.clear(text);
+      for (const returning of [false, true]) {
+        const field = returning ? await openAgain() : text;
+        expect(field).toHaveValue('');
+        expect(state()).toBeDisabled();
+        expect(
+          within(screen.getByRole('region', { name: 'Edit notes/one.md' })).getByText(
+            /header|front ?matter/i
+          )
+        ).toBeVisible();
+        expect(screen.getByRole('button', { name: 'Apply page edit' })).toBeDisabled();
+        expect(f.updates).toHaveLength(0);
+      }
+      async function openAgain() {
+        f.mounted.remountInSameSession();
+        return openCurrent(user);
+      }
+      const corrected = original.replace('Current exact text.', 'Corrected body.');
+      fireEvent.change(screen.getByLabelText('Page text/Markdown'), {
+        target: { value: corrected },
+      });
+      expect(state()).toBeEnabled();
+      expect(state()).toHaveTextContent('Stable');
+      await user.click(screen.getByRole('button', { name: 'Apply page edit' }));
+      await waitFor(() => expect(f.updates).toHaveLength(1));
+      expect(f.updates[0]?.changes).toEqual([{ path: 'notes/one.md', content: corrected }]);
+    });
+
     it('publishes exact current page bytes and a fixed base through the composed client, then refreshes dependent views', async () => {
       const user = userEvent.setup();
       const f = renderNotebook({ conflictUpdate: true });
@@ -1480,9 +1627,7 @@ function register_notebook_history_test_tsx_3() {
       expect(screen.getByRole('textbox', { name: 'Page text/Markdown' })).toHaveValue(edited);
       expect(screen.getByRole('textbox', { name: 'Page text/Markdown' })).toBeDisabled();
       expect(screen.queryByRole('button', { name: 'Apply page edit' })).not.toBeInTheDocument();
-      expect(
-        screen.queryByRole('button', { name: 'Retry saved page edit' })
-      ).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: repeatLabel })).not.toBeInTheDocument();
       expect(f.updates).toEqual([
         {
           workspaceId: WORKSPACE,
@@ -1497,10 +1642,12 @@ function register_notebook_history_test_tsx_3() {
       );
       await user.click(await screen.findByRole('radio', { name: 'Earlier human edit' }));
       await user.click(await screen.findByRole('button', { name: 'Edit current notes/one.md' }));
-      fireEvent.change(screen.getByRole('textbox', { name: 'Page text/Markdown' }), {
-        target: { value: edited },
-      });
-      await user.type(screen.getByRole('textbox', { name: 'Edit summary' }), 'Correct the page');
+      expect(screen.getByRole('textbox', { name: 'Page text/Markdown' })).toHaveValue(edited);
+      expect(screen.getByRole('textbox', { name: 'Edit summary' })).toHaveValue('Correct the page');
+      await user.click(
+        await screen.findByRole('button', { name: 'Keep my draft on newer version' })
+      );
+      expect(f.updates).toHaveLength(1);
       await user.click(screen.getByRole('button', { name: 'Apply page edit' }));
       await screen.findByText('Page was published in a new revision.');
       expect(f.updates).toHaveLength(2);
@@ -1511,8 +1658,11 @@ function register_notebook_history_test_tsx_3() {
         summary: 'Correct the page',
       });
       expect(f.updates[1]?.requestId).not.toBe(f.updates[0]?.requestId);
+      expect(invalidate).toHaveBeenCalledWith(
+        { queryKey: ['knowledge', WORKSPACE], exact: true, refetchType: 'all' },
+        { throwOnError: true }
+      );
       for (const key of [
-        ['knowledge', WORKSPACE],
         ['knowledge-indexes', WORKSPACE],
         ['attention', WORKSPACE],
       ])
@@ -1520,60 +1670,275 @@ function register_notebook_history_test_tsx_3() {
       expect(screen.queryByRole('textbox', { name: 'Page text/Markdown' })).not.toBeInTheDocument();
     });
 
+    it.each([
+      { from: 'list', newer: false },
+      { from: 'History', newer: false },
+      { from: 'list', newer: true },
+      { from: 'History', newer: true },
+    ])(
+      'keeps the notebook edit in $from through two page visits (newer revision $newer)',
+      async ({ from, newer }) => {
+        const user = userEvent.setup();
+        const { mounted, updates, changeNotebook } = renderNotebook({
+          unknownUpdate: true,
+          withPages: true,
+        });
+        const history = from === 'History';
+        const button = async (name: string) =>
+          user.click(await screen.findByRole('button', { name }));
+        const field = () =>
+          screen.getByRole('textbox', { name: history ? 'Page text/Markdown' : 'Content' });
+        const save = history ? 'Apply page edit' : 'Save changes';
+        async function open() {
+          if (history) {
+            await button('Notebook history');
+            await user.click(await screen.findByRole('radio', { name: 'Earlier human edit' }));
+            await button('Edit current notes/one.md');
+          } else await button('Edit Page one');
+        }
+        await open();
+        const text = (field() as HTMLTextAreaElement).value.replace(
+          'Current exact text.',
+          'Sent from ' + from
+        );
+        expect(text).toContain('Sent from ' + from);
+        fireEvent.change(field(), { target: { value: text } });
+        if (history) await user.type(screen.getByLabelText('Edit summary'), 'A precise edit');
+        await button(save);
+        await screen.findByText(unknownOutcome.pageEdit('notes/one.md'));
+        for (const held of [true, false]) {
+          mounted.remountInSameSession();
+          await open();
+          expect(field()).toHaveValue(text);
+          if (history) expect(screen.getByLabelText('Edit summary')).toHaveValue('A precise edit');
+          expect(updates).toHaveLength(1);
+          if (held) {
+            expect(field()).toBeDisabled();
+            await leaveChange(user);
+            if (newer) changeNotebook();
+          } else {
+            if (newer) {
+              expect(
+                screen.queryByRole('button', { name: save })?.matches(':enabled') ?? false
+              ).toBe(false);
+              await button('Keep my draft on newer version');
+              expect(field()).toHaveValue(text);
+              expect(updates).toHaveLength(1);
+            }
+            await waitFor(() => expect(field()).toBeEnabled());
+            await button(save);
+          }
+        }
+        await waitFor(() => expect(updates).toHaveLength(2));
+        expect(updates[1]).toEqual({
+          ...updates[0],
+          baseRevision: newer ? 'e'.repeat(64) : BASE,
+          requestId: expect.any(String),
+        });
+        expect(updates[1]?.requestId).not.toBe(updates[0]?.requestId);
+        expect(updates[1]).toMatchObject({
+          summary: history ? 'A precise edit' : 'Edit notes/one.md',
+          changes: [
+            { path: 'notes/one.md', content: expect.stringContaining('Sent from ' + from) },
+          ],
+        });
+      }
+    );
+
+    it('keeps the restore selection and summary through two page visits', async () => {
+      const user = userEvent.setup();
+      const { mounted, restores } = renderNotebook();
+      const button = async (name: string) =>
+        user.click(await screen.findByRole('button', { name }));
+      async function open() {
+        await button('Notebook history');
+        await user.click(await screen.findByRole('radio', { name: 'Earlier human edit' }));
+        await button('Prepare restore');
+        return screen.findByLabelText('Restore summary');
+      }
+      async function submit() {
+        await button('Review restore');
+        await button('Confirm restore');
+      }
+      const summary = await open();
+      await user.click(screen.getByRole('checkbox', { name: /obsolete/ }));
+      await user.clear(summary);
+      await user.type(summary, 'Only restore one');
+      await submit();
+      await screen.findByText(unknownOutcome.pagesRestore);
+      for (const held of [true, false]) {
+        mounted.remountInSameSession();
+        await button('Notebook history');
+        await user.click(await screen.findByRole('radio', { name: 'Earlier human edit' }));
+        expect(await screen.findByRole('checkbox', { name: /obsolete/ })).not.toBeChecked();
+        expect(screen.getByRole('checkbox', { name: /one.md/ })).toBeChecked();
+        expect(restores).toHaveLength(1);
+        if (held) {
+          expect(screen.getByRole('button', { name: 'Prepare restore' })).toBeDisabled();
+          expect(
+            await screen.findByText(
+              'From ' + FROM.slice(0, 12) + ' · notes/one.md · Only restore one'
+            )
+          ).toBeVisible();
+          await leaveChange(user);
+        } else {
+          await button('Prepare restore');
+          expect(await screen.findByLabelText('Restore summary')).toHaveValue('Only restore one');
+          await submit();
+        }
+      }
+      await waitFor(() => expect(restores).toHaveLength(2));
+      expect(restores[1]).toEqual({ ...restores[0], requestId: expect.any(String) });
+      expect(restores[1]?.requestId).not.toBe(restores[0]?.requestId);
+      expect(restores[1]).toMatchObject({
+        pageIds: ['notes/one'],
+        summary: 'Only restore one',
+        baseRevision: BASE,
+        fromRevision: FROM,
+      });
+    });
+
+    it.each(['list', 'History'])(
+      'holds one page in every editor after losing the answer in %s',
+      async (from) => {
+        const user = userEvent.setup();
+        const { updates } = renderNotebook({ unknownUpdate: true, withPages: true });
+        const button = async (name: string) =>
+          user.click(await screen.findByRole('button', { name }));
+        const history = async () => {
+          await button('Notebook history');
+          await user.click(await screen.findByRole('radio', { name: 'Earlier human edit' }));
+          await button('Edit current notes/one.md');
+        };
+        const field = (name: string) => screen.getByRole('textbox', { name });
+        const sent = 'One specific revision.';
+        if (from === 'list') {
+          await button('Edit Page one');
+          fireEvent.change(field('Content'), { target: { value: sent } });
+          await button('Save changes');
+        } else {
+          await history();
+          const raw = field('Page text/Markdown') as HTMLTextAreaElement;
+          fireEvent.change(raw, {
+            target: { value: raw.value.replace('Current exact text.', sent) },
+          });
+          await user.type(field('Edit summary'), 'Revise page one');
+          await button('Apply page edit');
+        }
+        await screen.findByText(unknownOutcome.pageEdit('notes/one.md'));
+        expect(updates).toHaveLength(1);
+        const first = updates[0]?.changes as { path: string; content: string }[];
+        expect(first[0]?.content).toContain(sent);
+        if (from === 'list') {
+          await history();
+          expect(field('Page text/Markdown')).toHaveValue(first[0]?.content);
+          expect(field('Page text/Markdown')).toBeDisabled();
+          expect(screen.queryByRole('button', { name: 'Apply page edit' })).toBeNull();
+        } else {
+          await button('Edit Page one');
+          expect(field('Content')).toHaveValue(sent);
+          expect(field('Content')).toBeDisabled();
+          expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+        }
+        expect(updates).toHaveLength(1);
+        await button('Edit Page two');
+        fireEvent.change(field('Content'), { target: { value: 'Unrelated change.' } });
+        await button('Save changes');
+        await waitFor(() => expect(updates).toHaveLength(2));
+        expect(updates[1]).toMatchObject({
+          changes: [
+            { path: 'notes/two.md', content: expect.stringContaining('Unrelated change.') },
+          ],
+        });
+      }
+    );
+
     it('refuses oversized edits without clipping and retries an unknown result with only the saved identical command', async () => {
       const user = userEvent.setup();
-      const f = renderNotebook({ unknownUpdate: true });
-      await user.click(await screen.findByRole('button', { name: 'Notebook history' }));
-      await user.click(await screen.findByRole('radio', { name: 'Earlier human edit' }));
-      await user.click(await screen.findByRole('button', { name: 'Edit current notes/one.md' }));
-      const text = screen.getByRole('textbox', { name: 'Page text/Markdown' });
+      const f = renderNotebook({ unknownUpdate: true, withPages: true });
+      const text = await openCurrent(user);
+      const exact = text.value.replace('Current exact text.', 'Saved exact draft.');
+      expect(exact).toContain('Saved exact draft.');
       const summary = screen.getByRole('textbox', { name: 'Edit summary' });
-      const tooLarge = 'x'.repeat(2 * 1024 * 1024 + 1);
+      const tooLarge = exact + 'x'.repeat(2 * 1024 * 1024);
       fireEvent.change(text, { target: { value: tooLarge } });
       expect(text).toHaveValue(tooLarge);
       expect(screen.getByRole('button', { name: 'Apply page edit' })).toBeDisabled();
-      fireEvent.change(text, { target: { value: 'Saved exact draft.' } });
+      fireEvent.change(text, { target: { value: exact } });
       fireEvent.change(summary, { target: { value: 'é'.repeat(2049) } });
       expect(screen.getByRole('button', { name: 'Apply page edit' })).toBeDisabled();
       fireEvent.change(summary, { target: { value: 'Fixed summary' } });
       await user.click(screen.getByRole('button', { name: 'Apply page edit' }));
-      await screen.findByText(/Page edit result is unknown.*connection or response failure/);
+      await screen.findByText(unknownOutcome.pageEdit('notes/one.md'));
       expect(text).toBeDisabled();
       expect(summary).toBeDisabled();
-      await user.click(screen.getByRole('button', { name: 'Retry saved page edit' }));
+      await user.click(screen.getByRole('button', { name: repeatLabel }));
       await screen.findByText('Page was published in a new revision.');
       expect(f.updates).toHaveLength(2);
       expect(f.updates[1]).toEqual(f.updates[0]);
       expect(f.updates[0]).toMatchObject({
         baseRevision: BASE,
-        changes: [{ path: 'notes/one.md', content: 'Saved exact draft.' }],
+        changes: [{ path: 'notes/one.md', content: exact }],
         summary: 'Fixed summary',
         requestId: expect.any(String),
       });
     });
 
+    it('saves the notebook log without asking for a page header', async () => {
+      const user = userEvent.setup();
+      const log = '# Notebook log\n\n## 2026-10-16\n\n* Opened the notebook.\n';
+      const f = renderNotebook({ log });
+      await user.click(await screen.findByRole('button', { name: 'Notebook history' }));
+      await user.click(await screen.findByRole('radio', { name: 'Earlier human edit' }));
+      await user.click(await screen.findByRole('button', { name: 'Edit current log.md' }));
+      const edited = log + '* Added the opening hours.\n';
+      fireEvent.change(screen.getByRole('textbox', { name: 'Page text/Markdown' }), {
+        target: { value: edited },
+      });
+      await user.type(screen.getByRole('textbox', { name: 'Edit summary' }), 'Record the change');
+      const apply = screen.getByRole('button', { name: 'Apply page edit' });
+      expect(apply).toBeEnabled();
+      expect(
+        within(screen.getByRole('region', { name: 'Edit log.md' })).queryByText(/page header/i)
+      ).toBeNull();
+      await user.click(apply);
+      await waitFor(() =>
+        expect(f.updates).toEqual([
+          {
+            workspaceId: WORKSPACE,
+            baseRevision: BASE,
+            changes: [{ path: 'log.md', content: edited }],
+            summary: 'Record the change',
+            requestId: expect.any(String),
+          },
+        ])
+      );
+    });
+
     it('hides draft and preview bytes on direct denial, refreshed denial and Workspace changes', async () => {
       const user = userEvent.setup();
       const f = renderNotebook({ deniedUpdate: true });
+      const page = (body: string) => `---\ntype: Concept\n---\n${body}\n`;
+      const shown = () => document.body.textContent;
       await user.click(await screen.findByRole('button', { name: 'Notebook history' }));
       await user.click(await screen.findByRole('radio', { name: 'Earlier human edit' }));
       await user.click(await screen.findByRole('button', { name: 'Edit current notes/one.md' }));
       fireEvent.change(screen.getByRole('textbox', { name: 'Page text/Markdown' }), {
-        target: { value: 'PRIVATE-DRAFT-MARKER' },
+        target: { value: page('PRIVATE-DRAFT-MARKER') },
       });
       act(() => useWorkspaceStore.setState({ currentWorkspaceId: OTHER }));
       await user.click(await screen.findByRole('button', { name: 'Notebook history' }));
       expect(screen.queryByRole('textbox', { name: 'Page text/Markdown' })).not.toBeInTheDocument();
-      expect(screen.queryByText('PRIVATE-DRAFT-MARKER')).not.toBeInTheDocument();
+      expect(shown()).not.toContain('PRIVATE-DRAFT-MARKER');
       await user.click(await screen.findByRole('radio', { name: 'Earlier human edit' }));
       await user.click(await screen.findByRole('button', { name: 'Edit current notes/one.md' }));
       fireEvent.change(screen.getByRole('textbox', { name: 'Page text/Markdown' }), {
-        target: { value: 'DENIED-DRAFT-MARKER' },
+        target: { value: page('DENIED-DRAFT-MARKER') },
       });
       await user.type(screen.getByRole('textbox', { name: 'Edit summary' }), 'Correct page');
       await user.click(screen.getByRole('button', { name: 'Apply page edit' }));
       await screen.findByText('Page access was denied. Read current history before another edit.');
-      expect(screen.queryByText('PRIVATE-DRAFT-MARKER')).not.toBeInTheDocument();
+      expect(shown()).not.toContain('PRIVATE-DRAFT-MARKER');
       expect(screen.queryByText('Current exact text.')).not.toBeInTheDocument();
       expect(screen.queryByRole('textbox', { name: 'Page text/Markdown' })).not.toBeInTheDocument();
       await waitFor(() => {
@@ -1581,14 +1946,12 @@ function register_notebook_history_test_tsx_3() {
         expect(screen.getByText(`${FROM} Unavailable`)).toBeVisible();
       });
       expect(f.updates).toHaveLength(1);
-      expect(screen.queryByText('DENIED-DRAFT-MARKER')).not.toBeInTheDocument();
+      expect(shown()).not.toContain('DENIED-DRAFT-MARKER');
       expect(f.updates[0]).toMatchObject({ workspaceId: OTHER });
       act(() => useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE }));
       await user.click(await screen.findByRole('button', { name: 'Notebook history' }));
-      expect(screen.queryByText('PRIVATE-DRAFT-MARKER')).not.toBeInTheDocument();
-      expect(
-        screen.queryByRole('button', { name: 'Retry saved page edit' })
-      ).not.toBeInTheDocument();
+      expect(shown()).not.toContain('PRIVATE-DRAFT-MARKER');
+      expect(screen.queryByRole('button', { name: repeatLabel })).not.toBeInTheDocument();
     });
   });
 }

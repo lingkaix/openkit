@@ -1,9 +1,11 @@
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import type { CoreClient } from '@openkit/core-client';
 import { KnowledgeBrowser } from '@openkit/knowledge-ui';
 import { QueryClient } from '@tanstack/react-query';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
+import { coreFailure } from '../../test/operation-failure';
+import { repeatChange, unknownOutcome } from '../../test/sent-change';
 import { KNOWLEDGE_NOTEBOOK_PAGE_LIMIT, workspaceKeys } from './data';
 import { createOpenKitKnowledgeClient } from './knowledge-client';
 
@@ -139,10 +141,8 @@ describe('OpenKit knowledge cursor', () => {
     const update = vi
       .fn()
       .mockRejectedValueOnce(new TypeError('Reply lost'))
-      .mockRejectedValueOnce(
-        new ApiCallError(401, 'Sign in.', { code: 'core.auth.unauthenticated' })
-      )
-      .mockRejectedValueOnce(new ApiCallError(409, 'Changed.', { code: 'conflict' }))
+      .mockRejectedValueOnce(await coreFailure(401, 'core.auth.unauthenticated', 'Sign in.'))
+      .mockRejectedValueOnce(await coreFailure(409, 'conflict', 'Changed.'))
       .mockResolvedValue({ notebookRevision: 'v2' });
     const adapter = createOpenKitKnowledgeClient({
       core: client({
@@ -162,17 +162,21 @@ describe('OpenKit knowledge cursor', () => {
     const body = screen.getByRole('textbox', { name: 'Page body' });
     await user.type(body, ' to share');
     await click('Save');
-    expect(await screen.findByRole('alert')).toHaveTextContent(/confirm|unknown/i);
+    expect(await screen.findByRole('alert')).toHaveTextContent(unknownOutcome.pageEdit('one.md'));
     await user.type(body, ' later');
-    await click('Retry saved page edit');
-    expect(await screen.findByRole('alert')).toHaveTextContent(/unconfirmed/i);
-    await click('Retry saved page edit');
-    expect(await screen.findByRole('alert')).toHaveTextContent(/other-revision.*unconfirmed/i);
-    await click('Retry saved page edit');
+    expect(body).toHaveValue('Notes to share later');
+    await repeatChange(user);
+    expect(await screen.findByRole('alert')).toHaveTextContent(unknownOutcome.pageEdit('one.md'));
+    expect(body).toHaveValue('Notes to share later');
+    await repeatChange(user);
+    expect(await screen.findByRole('alert')).toHaveTextContent(unknownOutcome.pageEdit('one.md'));
+    expect(body).toHaveValue('Notes to share later');
+    await repeatChange(user);
     await screen.findByRole('button', { name: 'Save' });
     expect(body).toHaveValue('Notes to share later');
     const original = update.mock.calls[0]?.[0];
     expect(original.requestId).toBeTruthy();
+    expect(original.changes[0].content).toMatch(/Notes to share$/);
     expect(update.mock.calls[1]?.[0]).toEqual(original);
     expect(update.mock.calls[2]?.[0]).toEqual(original);
     expect(update.mock.calls[3]?.[0]).toEqual(original);

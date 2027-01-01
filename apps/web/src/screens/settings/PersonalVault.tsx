@@ -661,6 +661,7 @@ const addPersonal = personal({
   ...shared,
   id: 'add-personal',
   operation: 'vault.user-secret-create',
+  creates: true,
   words: 'the secret was saved',
   input: (_, v) => ({
     displayName: v.name,

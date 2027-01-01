@@ -5,6 +5,15 @@ type User = Pick<ReturnType<typeof userEvent.setup>, 'click'>;
 type Scope = Pick<typeof screen, 'findByRole'>;
 
 export const unknownOutcome = {
+  accountResult: "Couldn't confirm the result. Check your connection and try again.",
+  invitationAccepted: "We don't know if the invitation was accepted.",
+  proposal: "We don't know if your proposal decision was recorded.",
+  pageCreate: "We don't know if the notebook page was created.",
+  pageEdit: (path: string) => `We don't know if the changes to ${path} were saved.`,
+  pageRemove: (path: string) => `We don't know if the page ${path} was removed.`,
+  pagesRestore: "We don't know if the selected pages were restored.",
+  masksLift: "We don't know if the selected masks were lifted.",
+
   assistant: "We don't know if the Personal Assistant opened.",
   message: "We don't know if your message arrived.",
   rename: "We don't know if the thread was renamed.",

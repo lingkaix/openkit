@@ -20,12 +20,19 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
 import { deferred } from '../../test/deferred';
+import { checkForms, renderForm } from '../../test/form-check';
 import {
   knowledgeNotebookPageFixture,
   knowledgeNotebookPageWithEdits,
 } from '../../test/knowledge-fixtures';
 import { coreFailure } from '../../test/operation-failure';
-import { leaveChange, repeatChange, unknownOutcome } from '../../test/sent-change';
+import {
+  leaveChange,
+  lookAgain,
+  repeatChange,
+  repeatLabel,
+  unknownOutcome,
+} from '../../test/sent-change';
 import { credentialsKey } from '../account/session';
 import { chatKeys } from '../chat/data';
 import { anchorFromSearch } from '../chat/timeline/window';
@@ -1124,7 +1131,7 @@ function overviewConversation(input: {
   };
 }
 
-function renderApp(path: string, client: CoreClient, options?: { strict?: boolean }) {
+function mountApp(path: string, client: CoreClient, options?: { strict?: boolean }) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const tree = (
     <QueryClientProvider client={queryClient}>
@@ -1135,8 +1142,11 @@ function renderApp(path: string, client: CoreClient, options?: { strict?: boolea
       </CoreClientProvider>
     </QueryClientProvider>
   );
-  render(options?.strict ? <StrictMode>{tree}</StrictMode> : tree);
-  return queryClient;
+  const mounted = renderForm(options?.strict ? <StrictMode>{tree}</StrictMode> : tree);
+  return { queryClient, mounted };
+}
+function renderApp(...args: Parameters<typeof mountApp>) {
+  return mountApp(...args).queryClient;
 }
 
 beforeEach(() => {
@@ -5229,9 +5239,10 @@ describe('Knowledge (board 14)', () => {
     );
   });
 
-  it('keeps a new edit available when a discarded edit fails late', async () => {
+  it('keeps a sent edit until the person leaves it, and only then lets it be discarded', async () => {
     const user = userEvent.setup();
     const pending = deferred<never>();
+    const update = vi.fn(() => pending.promise);
     renderApp(
       '/knowledge',
       makeClient({
@@ -5241,7 +5252,7 @@ describe('Knowledge (board 14)', () => {
             notebookRevision: 'notebook-fixture-revision',
             pages: [KNOWLEDGE_LIST_PAGE],
           }),
-          'knowledge.notebook.update': () => pending.promise,
+          'knowledge.notebook.update': update,
         },
       })
     );
@@ -5249,15 +5260,26 @@ describe('Knowledge (board 14)', () => {
     await user.click(open);
     await user.type(screen.getByRole('textbox', { name: 'Title' }), ' revised');
     await user.click(screen.getByRole('button', { name: 'Save changes' }));
-    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    const cancel = screen.getByRole('button', { name: 'Cancel' });
+    expect(cancel).toBeDisabled();
     await act(async () => pending.reject(new TypeError('Reply lost')));
+    await screen.findByText(unknownOutcome.pageEdit(KNOWLEDGE_LIST_PAGE.path));
+    const title = screen.getByRole('textbox', { name: 'Title' });
+    expect(title).toHaveValue(`${KNOWLEDGE_ENTRY.title} revised`);
+    expect(title).toBeDisabled();
+    expect(cancel).toBeDisabled();
+    await leaveChange(user);
+    expect(title).toBeEnabled();
+    expect(title).toHaveValue(`${KNOWLEDGE_ENTRY.title} revised`);
+    await user.click(cancel);
+    expect(update).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(open).toBeEnabled());
     await user.click(open);
     expect(screen.getByRole('textbox', { name: 'Title' })).toHaveValue(KNOWLEDGE_ENTRY.title);
     expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
   });
 
-  it('keeps the editor base revision when the notebook refreshes before submission', async () => {
+  it('asks before saving over a newer page and keeps the other writer’s body', async () => {
     const user = userEvent.setup();
     const listKnowledge = vi.fn().mockResolvedValue({
       knowledgeBaseId: WORKSPACE_A_KNOWLEDGE_BASE_ID,
@@ -5296,12 +5318,16 @@ describe('Knowledge (board 14)', () => {
       await queryClient.invalidateQueries({ queryKey: ['knowledge', WORKSPACE_A.id] });
     });
     expect(screen.getByRole('textbox', { name: 'Title' })).toHaveValue('My pending exact edit');
+    const keep = await screen.findByRole('button', { name: 'Keep my draft on newer version' });
+    expect(updateKnowledge).not.toHaveBeenCalled();
+    await user.click(keep);
+    expect(updateKnowledge).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: 'Save changes' }));
     await waitFor(() =>
       expect(updateKnowledge).toHaveBeenCalledWith(
         expect.objectContaining({
           workspaceId: WORKSPACE_A.id,
-          baseRevision: 'opaque-base-one',
+          baseRevision: 'opaque-base-two',
           summary: `Edit ${KNOWLEDGE_LIST_PAGE.path}`,
           changes: [
             expect.objectContaining({
@@ -5311,6 +5337,10 @@ describe('Knowledge (board 14)', () => {
           ],
         })
       )
+    );
+    expect(updateKnowledge).toHaveBeenCalledTimes(1);
+    expect(updateKnowledge.mock.calls[0]?.[0].changes[0].content).toContain(
+      'Another writer changed this page.'
     );
   });
 
@@ -5600,6 +5630,7 @@ describe('Knowledge (board 14)', () => {
     const user = userEvent.setup();
     const mutationResponse = {
       ...KNOWLEDGE_ENTRY,
+      notebookRevision: 'updated-notebook',
       title: 'Mutation response is not display authority',
       content: 'Mutation response content',
     };
@@ -5613,7 +5644,7 @@ describe('Knowledge (board 14)', () => {
       .mockRejectedValueOnce(new Error('authoritative read failed'))
       .mockResolvedValueOnce({
         knowledgeBaseId: WORKSPACE_A_KNOWLEDGE_BASE_ID,
-        notebookRevision: 'notebook-fixture-revision',
+        notebookRevision: mutationResponse.notebookRevision,
         pages: [UPDATED_KNOWLEDGE_LIST_PAGE],
       });
     const updateKnowledge = vi.fn().mockResolvedValue(mutationResponse);
@@ -5638,7 +5669,7 @@ describe('Knowledge (board 14)', () => {
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent("Couldn't load knowledge.");
     expect(screen.getByText(KNOWLEDGE_ENTRY.title)).toBeInTheDocument();
-    expect(screen.getByText(KNOWLEDGE_ENTRY.content)).toBeInTheDocument();
+    expect(screen.getByText(KNOWLEDGE_ENTRY.content, { selector: 'p' })).toBeInTheDocument();
     expect(screen.queryByText(mutationResponse.title)).not.toBeInTheDocument();
     expect(screen.queryByText(mutationResponse.content)).not.toBeInTheDocument();
     expect(screen.getByRole('textbox', { name: 'Content' })).toHaveValue('Unsaved local content');
@@ -5650,6 +5681,75 @@ describe('Knowledge (board 14)', () => {
     expect(await screen.findByText(UPDATED_KNOWLEDGE_ENTRY.title)).toBeInTheDocument();
     expect(screen.getByText(UPDATED_KNOWLEDGE_ENTRY.content)).toBeInTheDocument();
     expect(screen.queryByRole('textbox', { name: 'Content' })).not.toBeInTheDocument();
+  });
+
+  it('requires a fresh removal decision when a save changes the page under the open dialog', async () => {
+    const user = userEvent.setup();
+    const saving = deferred<unknown>();
+    const update = vi.fn(() => saving.promise);
+    const remove = vi.fn().mockResolvedValue(undefined);
+    const changed = knowledgeNotebookPageWithEdits(KNOWLEDGE_LIST_PAGE, {
+      body: 'New body for review.',
+    });
+    const list = vi
+      .fn()
+      .mockResolvedValueOnce({
+        knowledgeBaseId: WORKSPACE_A_KNOWLEDGE_BASE_ID,
+        notebookRevision: 'first',
+        pages: [KNOWLEDGE_LIST_PAGE],
+      })
+      .mockResolvedValue({
+        knowledgeBaseId: WORKSPACE_A_KNOWLEDGE_BASE_ID,
+        notebookRevision: 'second',
+        pages: [changed],
+      });
+    renderApp(
+      '/knowledge',
+      makeClient({
+        core: {
+          'knowledge.notebook.list': list,
+          'knowledge.notebook.update': update,
+          'knowledge.notebook.delete': remove,
+        },
+      })
+    );
+    await user.click(await screen.findByRole('button', { name: `Edit ${KNOWLEDGE_ENTRY.title}` }));
+    const content = screen.getByRole('textbox', { name: 'Content' });
+    await user.clear(content);
+    await user.paste(changed.body);
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    expect(update).toHaveBeenCalledOnce();
+    const open = () =>
+      user.click(screen.getByRole('button', { name: `Remove ${KNOWLEDGE_ENTRY.title}` }));
+    await open();
+    const dialog = await screen.findByRole('dialog', { name: 'Remove knowledge' });
+    const confirm = within(dialog).getByRole('button', { name: 'Remove' });
+    expect(confirm).toBeEnabled();
+    await act(async () => saving.resolve({ notebookRevision: 'second' }));
+    await screen.findByText(changed.body, { selector: 'p' });
+    expect(list).toHaveBeenCalledTimes(2);
+    const changedDialog = screen.getByRole('dialog', { name: 'Remove knowledge' });
+    const stale = within(changedDialog).queryByRole('button', { name: 'Remove' });
+    if (stale) await user.click(stale);
+    expect(remove).not.toHaveBeenCalled();
+    expect(changedDialog).toHaveTextContent(/changed|newer version/i);
+    await user.click(within(changedDialog).getByRole('button', { name: /cancel|close/i }));
+    expect(screen.getByText(changed.body, { selector: 'p' })).toBeVisible();
+    await open();
+    await user.click(
+      within(await screen.findByRole('dialog', { name: 'Remove knowledge' })).getByRole('button', {
+        name: 'Remove',
+      })
+    );
+    expect(remove).toHaveBeenCalledExactlyOnceWith({
+      workspaceId: WORKSPACE_A.id,
+      requestId: expect.any(String),
+      baseRevision: 'second',
+      path: changed.path,
+      expectedContentDigest: changed.contentDigest,
+      confirmRemoval: true,
+      summary: `Remove ${changed.path}`,
+    });
   });
 
   it('confirms removal and keeps the row until the authoritative refetch removes it', async () => {
@@ -5755,7 +5855,7 @@ describe('Knowledge (board 14)', () => {
   });
 
   it.each(['update', 'delete'] as const)(
-    'keeps authoritative entry bytes and an explicit retry after a failed %s',
+    'keeps authoritative entry bytes after an unanswered %s',
     async (operation) => {
       const user = userEvent.setup();
       const mutation = vi.fn().mockRejectedValue(new Error(`${operation} failed`));
@@ -5796,28 +5896,87 @@ describe('Knowledge (board 14)', () => {
       }
 
       const alert = await screen.findByRole('alert');
-      expect(alert).toHaveTextContent(/couldn't|failed/i);
-      expect(within(alert).getByRole('button', { name: 'Try again' })).toBeEnabled();
+      expect(alert).toHaveTextContent(
+        operation === 'update'
+          ? unknownOutcome.pageEdit(KNOWLEDGE_LIST_PAGE.path)
+          : unknownOutcome.pageRemove(KNOWLEDGE_LIST_PAGE.path)
+      );
       expect(screen.getByText(KNOWLEDGE_ENTRY.title)).toBeInTheDocument();
       expect(screen.getByText(KNOWLEDGE_ENTRY.content, { selector: 'p' })).toBeInTheDocument();
       expect(mutation).toHaveBeenCalledTimes(1);
-      await user.click(within(alert).getByRole('button', { name: 'Try again' }));
-      await waitFor(() => expect(mutation).toHaveBeenCalledTimes(2));
+      if (operation === 'update') {
+        await repeatChange(user);
+        await waitFor(() => expect(mutation).toHaveBeenCalledTimes(2));
+        expect(mutation.mock.calls[1]).toEqual(mutation.mock.calls[0]);
+      } else {
+        expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+        await leaveChange(user);
+        await removeFirstPage(user);
+        await waitFor(() => expect(mutation).toHaveBeenCalledTimes(2));
+        expectNewRemoval(mutation.mock.calls);
+      }
     }
   );
 
-  it.each(['create', 'update', 'delete'] as const)(
+  async function removeFirstPage(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(
+      await screen.findByRole('button', { name: `Remove ${KNOWLEDGE_ENTRY.title}` })
+    );
+    await user.click(
+      within(await screen.findByRole('dialog', { name: 'Remove knowledge' })).getByRole('button', {
+        name: 'Remove',
+      })
+    );
+  }
+  function expectNewRemoval(calls: unknown[][]) {
+    const first = requestIdFromCall(calls[0]);
+    const next = requestIdFromCall(calls[1]);
+    expect(first).toEqual(expect.any(String));
+    expect(next).toEqual(expect.any(String));
+    expect(next).not.toBe(first);
+    for (const call of calls)
+      expect(call[0]).toMatchObject({
+        workspaceId: WORKSPACE_A.id,
+        path: KNOWLEDGE_LIST_PAGE.path,
+      });
+  }
+
+  it('checks an unanswered removal without repeating it and asks for a new removal after Leave it', async () => {
+    const user = userEvent.setup();
+    const remove = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('delete failed.'))
+      .mockResolvedValue({});
+    const list = vi.fn(async () => ({
+      knowledgeBaseId: WORKSPACE_A_KNOWLEDGE_BASE_ID,
+      notebookRevision: 'notebook-fixture-revision',
+      pages: remove.mock.calls.length < 2 ? [KNOWLEDGE_LIST_PAGE] : [],
+    }));
+    renderApp(
+      '/knowledge',
+      makeClient({ core: { 'knowledge.notebook.list': list, 'knowledge.notebook.delete': remove } })
+    );
+    await removeFirstPage(user);
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(unknownOutcome.pageRemove(KNOWLEDGE_LIST_PAGE.path));
+    expect(alert).not.toHaveTextContent('delete failed.');
+    expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+    const before = list.mock.calls.length;
+    await lookAgain(user);
+    await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(before));
+    expect(remove).toHaveBeenCalledTimes(1);
+    await leaveChange(user);
+    await removeFirstPage(user);
+    await waitFor(() => expect(screen.queryByText(KNOWLEDGE_ENTRY.title)).toBeNull());
+    expect(remove).toHaveBeenCalledTimes(2);
+    expectNewRemoval(remove.mock.calls);
+  });
+
+  it.each(['create', 'update'] as const)(
     'replays the exact Workspace-bound %s command and requestId after an unknown failure',
     async (operation) => {
       const user = userEvent.setup();
       const privateText = `${operation} failed.`;
-      const secondEntry = knowledgeNotebookPageFixture({
-        id: 'mem2',
-        title: 'Second preference',
-        body: 'A later memo.',
-        workspaceId: WORKSPACE_A.id,
-        timestamp: TIMESTAMP_OLD,
-      });
       const laterEntry = knowledgeNotebookPageFixture({
         id: 'mem3',
         title: 'Later preference',
@@ -5828,30 +5987,15 @@ describe('Knowledge (board 14)', () => {
       const mutation = vi
         .fn()
         .mockRejectedValueOnce(operationFailed(privateText))
-        .mockResolvedValueOnce(
-          operation === 'delete'
-            ? undefined
-            : operation === 'update'
-              ? UPDATED_KNOWLEDGE_ENTRY
-              : KNOWLEDGE_ENTRY
-        )
-        .mockResolvedValue(operation === 'delete' ? undefined : laterEntry);
-      const listKnowledge = vi.fn().mockImplementation(() =>
-        Promise.resolve({
-          knowledgeBaseId: WORKSPACE_A_KNOWLEDGE_BASE_ID,
-          notebookRevision: 'notebook-fixture-revision',
-          pages:
-            operation === 'delete'
-              ? mutation.mock.calls.length >= 2
-                ? [secondEntry]
-                : [KNOWLEDGE_LIST_PAGE, secondEntry]
-              : operation === 'create' && mutation.mock.calls.length >= 2
-                ? [KNOWLEDGE_LIST_PAGE]
-                : operation === 'create'
-                  ? []
-                  : [KNOWLEDGE_LIST_PAGE],
-        })
-      );
+        .mockResolvedValueOnce({ notebookRevision: 'published' })
+        .mockResolvedValue({ notebookRevision: 'later' });
+      const listKnowledge = vi.fn(async () => ({
+        knowledgeBaseId: WORKSPACE_A_KNOWLEDGE_BASE_ID,
+        notebookRevision:
+          mutation.mock.calls.length >= 2 ? 'published' : 'notebook-fixture-revision',
+        pages:
+          operation === 'create' && mutation.mock.calls.length < 2 ? [] : [KNOWLEDGE_LIST_PAGE],
+      }));
       renderApp(
         '/knowledge',
         makeClient({
@@ -5870,7 +6014,7 @@ describe('Knowledge (board 14)', () => {
         await user.click(screen.getByRole('textbox', { name: 'Content' }));
         await user.paste('Keep it short.');
         await user.click(screen.getByRole('button', { name: 'Save' }));
-      } else if (operation === 'update') {
+      } else {
         await user.click(
           await screen.findByRole('button', { name: `Edit ${KNOWLEDGE_ENTRY.title}` })
         );
@@ -5879,16 +6023,6 @@ describe('Knowledge (board 14)', () => {
         await user.click(title);
         await user.paste('Unsaved local wording');
         await user.click(screen.getByRole('button', { name: 'Save changes' }));
-      } else {
-        await user.click(
-          await screen.findByRole('button', { name: `Remove ${KNOWLEDGE_ENTRY.title}` })
-        );
-        await user.click(
-          within(await screen.findByRole('dialog', { name: 'Remove knowledge' })).getByRole(
-            'button',
-            { name: 'Remove' }
-          )
-        );
       }
 
       await waitFor(() => expect(mutation).toHaveBeenCalledTimes(1));
@@ -5896,12 +6030,14 @@ describe('Knowledge (board 14)', () => {
       const firstRequestId = requestIdFromCall(firstCall);
       expect(firstCall?.[0]?.workspaceId).toBe(WORKSPACE_A.id);
       expect(typeof firstRequestId).toBe('string');
-      await retryScopedAlert(
-        user,
-        document.body,
-        operation === 'delete' ? /couldn't remove that entry/i : /couldn't confirm.*save/i,
-        privateText
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent(
+        operation === 'create'
+          ? unknownOutcome.pageCreate
+          : unknownOutcome.pageEdit(KNOWLEDGE_LIST_PAGE.path)
       );
+      expect(alert).not.toHaveTextContent(privateText);
+      await repeatChange(user);
       await waitFor(() => expect(mutation).toHaveBeenCalledTimes(2));
       expect(mutation.mock.calls[1]).toEqual(firstCall);
       expect(requestIdFromCall(mutation.mock.calls[1])).toBe(firstRequestId);
@@ -5916,7 +6052,7 @@ describe('Knowledge (board 14)', () => {
         await user.click(screen.getByRole('textbox', { name: 'Content' }));
         await user.paste(laterEntry.content);
         await user.click(screen.getByRole('button', { name: 'Save' }));
-      } else if (operation === 'update') {
+      } else {
         await waitFor(() =>
           expect(screen.queryByRole('button', { name: 'Save changes' })).not.toBeInTheDocument()
         );
@@ -5926,17 +6062,6 @@ describe('Knowledge (board 14)', () => {
         await user.click(title);
         await user.paste(laterEntry.title);
         await user.click(screen.getByRole('button', { name: 'Save changes' }));
-      } else {
-        await waitFor(() =>
-          expect(screen.queryByText(KNOWLEDGE_ENTRY.title)).not.toBeInTheDocument()
-        );
-        await user.click(screen.getByRole('button', { name: `Remove ${secondEntry.title}` }));
-        await user.click(
-          within(await screen.findByRole('dialog', { name: 'Remove knowledge' })).getByRole(
-            'button',
-            { name: 'Remove' }
-          )
-        );
       }
 
       await waitFor(() => expect(mutation).toHaveBeenCalledTimes(3));
@@ -5947,7 +6072,7 @@ describe('Knowledge (board 14)', () => {
     }
   );
 
-  it('blocks a failed mutation retry while a different Knowledge mutation is pending', async () => {
+  it('holds the save of a page while its removal has no answer', async () => {
     const user = userEvent.setup();
     const deleteKnowledge = vi.fn().mockRejectedValue(new Error('delete failed'));
     const pendingUpdate = deferred<unknown>();
@@ -5967,29 +6092,18 @@ describe('Knowledge (board 14)', () => {
       })
     );
 
-    await user.click(
-      await screen.findByRole('button', { name: `Remove ${KNOWLEDGE_ENTRY.title}` })
-    );
-    await user.click(
-      within(await screen.findByRole('dialog', { name: 'Remove knowledge' })).getByRole('button', {
-        name: 'Remove',
-      })
-    );
-    const retry = within(await screen.findByRole('alert')).getByRole('button', {
-      name: 'Try again',
-    });
+    await user.click(await screen.findByRole('button', { name: `Edit ${KNOWLEDGE_ENTRY.title}` }));
+    await user.type(screen.getByRole('textbox', { name: 'Content' }), ' more');
+    await removeFirstPage(user);
+    await screen.findByText(unknownOutcome.pageRemove(KNOWLEDGE_LIST_PAGE.path));
     expect(deleteKnowledge).toHaveBeenCalledTimes(1);
 
-    await user.click(screen.getByRole('button', { name: `Edit ${KNOWLEDGE_ENTRY.title}` }));
-    const content = screen.getByRole('textbox', { name: 'Content' });
-    await user.clear(content);
-    await user.click(content);
-    await user.paste('Pending content change');
-    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    const save = screen.getByRole('button', { name: 'Save changes' });
+    expect(save).toBeDisabled();
+    expect(updateKnowledge).not.toHaveBeenCalled();
+    await leaveChange(user);
+    await user.click(save);
     await waitFor(() => expect(updateKnowledge).toHaveBeenCalledTimes(1));
-
-    expect(retry).toBeDisabled();
-    await user.click(retry);
     expect(deleteKnowledge).toHaveBeenCalledTimes(1);
   });
 
@@ -6024,10 +6138,18 @@ describe('Knowledge (board 14)', () => {
   );
 
   it.each(['create', 'update', 'delete'] as const)(
-    'disables all Knowledge writes while a %s mutation is pending',
+    'holds only conflicting Knowledge writes while a %s mutation is pending',
     async (operation) => {
       const user = userEvent.setup();
       const pending = deferred<unknown>();
+      const other = knowledgeNotebookPageFixture({
+        id: 'mem2',
+        title: 'Second preference',
+        body: 'A later memo.',
+        workspaceId: WORKSPACE_A.id,
+        timestamp: TIMESTAMP_OLD,
+      });
+      const write = vi.fn().mockReturnValue(pending.promise);
       renderApp(
         '/knowledge',
         makeClient({
@@ -6035,9 +6157,9 @@ describe('Knowledge (board 14)', () => {
             'knowledge.notebook.list': vi.fn().mockResolvedValue({
               knowledgeBaseId: WORKSPACE_A_KNOWLEDGE_BASE_ID,
               notebookRevision: 'notebook-fixture-revision',
-              pages: [KNOWLEDGE_LIST_PAGE],
+              pages: [KNOWLEDGE_LIST_PAGE, other],
             }),
-            [`knowledge.notebook.${operation}`]: vi.fn().mockReturnValue(pending.promise),
+            [`knowledge.notebook.${operation}`]: write,
           },
         })
       );
@@ -6067,11 +6189,21 @@ describe('Knowledge (board 14)', () => {
         );
       }
 
-      const writes = screen
-        .getAllByRole('button')
-        .filter((button) => /^(Add knowledge|Edit |Remove|Save)/.test(button.textContent ?? ''));
-      expect(writes.length).toBeGreaterThan(1);
-      for (const write of writes) expect(write).toBeDisabled();
+      const button = (name: string) => screen.getByRole('button', { name });
+      await waitFor(() => expect(write).toHaveBeenCalledTimes(1));
+      expect(button(`Edit ${other.title}`)).toBeEnabled();
+      expect(button(`Remove ${other.title}`)).toBeEnabled();
+      const remove = button(`Remove ${KNOWLEDGE_ENTRY.title}`);
+      if (operation === 'delete') {
+        expect(remove).toBeDisabled();
+        expect(button('Add knowledge')).toBeEnabled();
+        await user.click(button(`Edit ${KNOWLEDGE_ENTRY.title}`));
+      } else {
+        expect(remove).toBeEnabled();
+        if (operation === 'create') expect(button(`Edit ${KNOWLEDGE_ENTRY.title}`)).toBeEnabled();
+      }
+      expect(button(operation === 'create' ? 'Save' : 'Save changes')).toBeDisabled();
+      expect(write).toHaveBeenCalledTimes(1);
     }
   );
 
@@ -6312,7 +6444,9 @@ describe('Knowledge (board 14)', () => {
 
   it('preserves a failed proposal row for explicit fresh-request retry without replay', async () => {
     const user = userEvent.setup();
-    const submitKnowledgeProposalDecision = vi.fn().mockRejectedValue(new Error('decision failed'));
+    const submitKnowledgeProposalDecision = vi
+      .fn()
+      .mockRejectedValue(await coreFailure(403, 'forbidden', 'Access denied.'));
     renderApp(
       '/knowledge',
       makeClient({
@@ -6324,14 +6458,18 @@ describe('Knowledge (board 14)', () => {
     );
 
     await user.click(await screen.findByRole('button', { name: 'Reject' }));
-    const alert = await screen.findByRole('alert');
+    await screen.findByRole('alert');
     expect(screen.getByText(KNOWLEDGE_PROPOSAL_ROW.title)).toBeInTheDocument();
     expect(submitKnowledgeProposalDecision).toHaveBeenCalledTimes(1);
     const firstRequestId = submitKnowledgeProposalDecision.mock.calls[0]?.[0].requestId;
 
-    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+    expect(firstRequestId).toEqual(expect.any(String));
+    await user.click(screen.getByRole('button', { name: 'Reject' }));
     await waitFor(() => expect(submitKnowledgeProposalDecision).toHaveBeenCalledTimes(2));
-    expect(submitKnowledgeProposalDecision.mock.calls[1]?.[0].requestId).not.toBe(firstRequestId);
+    expect(submitKnowledgeProposalDecision.mock.calls[1]).toEqual([
+      { ...submitKnowledgeProposalDecision.mock.calls[0][0], requestId: expect.any(String) },
+    ]);
+    expect(submitKnowledgeProposalDecision.mock.calls[1][0].requestId).not.toBe(firstRequestId);
   });
 
   it('does not render or retry a Workspace A proposal decision failure in Workspace B', async () => {
@@ -6349,7 +6487,7 @@ describe('Knowledge (board 14)', () => {
     };
     const submitKnowledgeProposalDecision = vi
       .fn()
-      .mockRejectedValue(operationFailed('decision failed.'));
+      .mockRejectedValue(new TypeError('decision failed.'));
     const listHumanAttention = vi
       .fn()
       .mockImplementation(({ workspaceId }: { workspaceId: string }) =>
@@ -6383,11 +6521,12 @@ describe('Knowledge (board 14)', () => {
 
     await user.click(await screen.findByRole('button', { name: 'Reject' }));
     const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent(/couldn't submit that proposal decision/i);
+    expect(alert).toHaveTextContent("We don't know if your proposal decision was recorded.");
     expect(alert).not.toHaveTextContent('decision failed.');
     expect(submitKnowledgeProposalDecision).toHaveBeenCalledTimes(1);
     expect(submitKnowledgeProposalDecision.mock.calls[0]?.[0]?.workspaceId).toBe(WORKSPACE_A.id);
     expect(submitKnowledgeProposalDecision.mock.calls[0]?.[0]?.proposalId).toBe('kp_exact');
+    expect(submitKnowledgeProposalDecision.mock.calls[0][0].decision).toBe('rejected');
     const firstRequestId = requestIdFromCall(submitKnowledgeProposalDecision.mock.calls[0]);
     expect(typeof firstRequestId).toBe('string');
 
@@ -6401,24 +6540,12 @@ describe('Knowledge (board 14)', () => {
 
     act(() => useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE_A.id }));
     expect(await screen.findByText(KNOWLEDGE_PROPOSAL_ROW.title)).toBeInTheDocument();
-    await retryScopedAlert(
-      user,
-      document.body,
-      /couldn't submit that proposal decision/i,
-      'decision failed.'
-    );
-    await waitFor(() => expect(submitKnowledgeProposalDecision).toHaveBeenCalledTimes(2));
-    expect(submitKnowledgeProposalDecision.mock.calls[1]).toEqual([
-      expect.objectContaining({
-        workspaceId: WORKSPACE_A.id,
-        proposalId: 'kp_exact',
-        decision: 'rejected',
-      }),
-    ]);
-    const secondRequestId = requestIdFromCall(submitKnowledgeProposalDecision.mock.calls[1]);
-    expect(typeof secondRequestId).toBe('string');
-    expect(secondRequestId).not.toBe(firstRequestId);
-    expect(callsOn(submitKnowledgeProposalDecision, WORKSPACE_A.id)).toHaveLength(2);
+    const returned = await screen.findByRole('alert');
+    expect(returned).toHaveTextContent("We don't know if your proposal decision was recorded.");
+    expect(returned).not.toHaveTextContent('decision failed.');
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+    expect(submitKnowledgeProposalDecision).toHaveBeenCalledTimes(1);
+    expect(callsOn(submitKnowledgeProposalDecision, WORKSPACE_A.id)).toHaveLength(1);
     expect(callsOn(submitKnowledgeProposalDecision, WORKSPACE_B.id)).toHaveLength(0);
   });
 
@@ -7004,42 +7131,110 @@ describe('Knowledge (board 14)', () => {
     expect(checkKnowledgeHealth).toHaveBeenCalledTimes(1);
   });
 
+  async function openRegistration(register: ReturnType<typeof vi.fn>) {
+    const { mounted } = mountApp(
+      '/knowledge',
+      makeClient({
+        app: {
+          'knowledge.source.register': register,
+          'knowledge.source.list': vi.fn().mockResolvedValue({ items: [KNOWLEDGE_SOURCE] }),
+        },
+      })
+    );
+    await screen.findByRole('heading', { level: 1, name: 'Knowledge' });
+    return { panel: knowledgePanel('Sources'), mounted };
+  }
+
+  it('scopes an unanswered knowledge.source.register to the Sources panel without retrying', async () => {
+    const user = userEvent.setup();
+    const register = vi.fn().mockRejectedValue(new TypeError('Source register rejected.'));
+    const { panel } = await openRegistration(register);
+    await selectListedOption(user, panel, 'Source kind', SOURCE_KIND_OPTION);
+    await fillKnowledgeFields(user, panel, [
+      ['Source title', REGISTER_SOURCE_INPUT.title],
+      ['Source content', REGISTER_SOURCE_INPUT.content],
+    ]);
+    await user.click(within(panel).getByRole('button', { name: 'Register source' }));
+    const notice = "We don't know if the source was registered.";
+    expect(await within(panel).findByText(notice)).toBeVisible();
+    expect(screen.getAllByText(notice)).toHaveLength(1);
+    expect(document.body).not.toHaveTextContent('Source register rejected.');
+    expect(within(panel).queryByRole('button', { name: 'Try again' })).toBeNull();
+    expect(within(panel).getByRole('button', { name: 'Register source' })).toBeDisabled();
+    expect(register).toHaveBeenCalledExactlyOnceWith({
+      workspaceId: WORKSPACE_A.id,
+      ...REGISTER_SOURCE_INPUT,
+      requestId: expect.any(String),
+    });
+  });
+
+  checkForms(
+    [
+      {
+        id: 'register-source',
+        operation: 'knowledge.source.register',
+        async open(user) {
+          const register = vi
+            .fn()
+            .mockResolvedValue({ source: REGISTERED_SOURCE, derivedRepresentations: [] });
+          const visit = await openRegistration(register);
+          const mounted = visit.mounted;
+          let panel = visit.panel;
+          let controls = within(panel);
+          const field = (name: string) => controls.getByRole<HTMLInputElement>('textbox', { name });
+          const button = () => controls.getByRole('button', { name: 'Register source' });
+          return {
+            visit: {
+              mounted,
+              fields: () => [
+                field('Source title'),
+                field('Source content'),
+                controls.getByRole('button', { name: /Source kind$/i }),
+              ],
+              async reopen() {
+                await screen.findByRole('heading', { level: 1, name: 'Knowledge' });
+                panel = knowledgePanel('Sources');
+                controls = within(panel);
+              },
+            },
+            calls: register.mock.calls,
+            reject(error) {
+              register.mockRejectedValueOnce(error);
+            },
+            async fill(pass) {
+              if (pass === 2) await waitFor(() => expect(button()).toBeEnabled());
+              const next = pass === 1 ? REGISTER_SOURCE_INPUT : NEXT_REGISTER_SOURCE_INPUT;
+              await selectListedOption(
+                user,
+                panel,
+                'Source kind',
+                pass === 1 ? SOURCE_KIND_OPTION : NEXT_SOURCE_KIND_OPTION
+              );
+              await fillKnowledgeFields(user, panel, [
+                ['Source title', next.title],
+                ['Source content', next.content],
+              ]);
+            },
+            read() {
+              const picker = controls.getByRole('button', { name: /Source kind$/i });
+              const kind = picker.textContent?.trim().toLowerCase();
+              expect([REGISTER_SOURCE_INPUT.kind, NEXT_REGISTER_SOURCE_INPUT.kind]).toContain(kind);
+              return {
+                workspaceId: WORKSPACE_A.id,
+                kind,
+                title: field('Source title').value,
+                content: field('Source content').value,
+              };
+            },
+            press: () => user.click(button()),
+          };
+        },
+      },
+    ],
+    { revisit: true }
+  );
+
   it.each([
-    {
-      method: 'knowledge.source.register',
-      panel: 'Sources' as const,
-      kind: 'failed',
-      privateText: 'Source register rejected.',
-      error: operationFailed('Source register rejected.'),
-      message: /couldn't register/i,
-      action: 'Register source',
-      selects: [{ name: 'Source kind', option: SOURCE_KIND_OPTION }],
-      fields: [
-        ['Source title', REGISTER_SOURCE_INPUT.title],
-        ['Source content', REGISTER_SOURCE_INPUT.content],
-      ] as const,
-      success: {
-        source: { ...REGISTERED_SOURCE, title: 'Mutation source must not become visible' },
-        derivedRepresentations: [],
-      },
-      owner: {
-        method: 'knowledge.source.list' as const,
-        initial: { items: [KNOWLEDGE_SOURCE] },
-        after: { items: [KNOWLEDGE_SOURCE, REGISTERED_SOURCE] },
-      },
-      result: REGISTERED_SOURCE.title,
-      echo: 'Mutation source must not become visible',
-      expected: [
-        [
-          expect.objectContaining({
-            workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
-            kind: REGISTER_SOURCE_INPUT.kind,
-            title: REGISTER_SOURCE_INPUT.title,
-            content: REGISTER_SOURCE_INPUT.content,
-          }),
-        ],
-      ],
-    },
     {
       method: 'knowledge.source.read',
       panel: 'Sources' as const,
@@ -7172,13 +7367,6 @@ describe('Knowledge (board 14)', () => {
       .fn()
       .mockRejectedValueOnce(testCase.error)
       .mockResolvedValue(testCase.success);
-    const owner =
-      'owner' in testCase && testCase.owner
-        ? vi
-            .fn()
-            .mockResolvedValueOnce(testCase.owner.initial)
-            .mockResolvedValue(testCase.owner.after)
-        : undefined;
     const seed = Object.fromEntries(
       Object.entries('seed' in testCase ? (testCase.seed ?? {}) : {}).map(([name, value]) => [
         name,
@@ -7190,9 +7378,6 @@ describe('Knowledge (board 14)', () => {
       makeClient({
         app: {
           ...seed,
-          ...(owner && 'owner' in testCase && testCase.owner
-            ? { [testCase.owner.method]: owner }
-            : {}),
           [testCase.method]: method,
         },
       })
@@ -7200,11 +7385,6 @@ describe('Knowledge (board 14)', () => {
 
     expect(await screen.findByRole('heading', { level: 1, name: 'Knowledge' })).toBeInTheDocument();
     const panel = knowledgePanel(testCase.panel);
-    if ('selects' in testCase && testCase.selects) {
-      for (const item of testCase.selects) {
-        await selectListedOption(user, panel, item.name, item.option);
-      }
-    }
     if ('fields' in testCase && testCase.fields) {
       await fillKnowledgeFields(user, panel, [...testCase.fields]);
     }
@@ -7212,28 +7392,11 @@ describe('Knowledge (board 14)', () => {
       await user.click(within(panel).getByRole('button', { name: testCase.action }));
     }
     await waitFor(() => expect(method).toHaveBeenCalledTimes(1));
-    const firstRequestId = requestIdFromCall(method.mock.calls[0]);
     await retryScopedAlert(user, panel, testCase.message, testCase.privateText);
     await waitFor(() => expect(method).toHaveBeenCalledTimes(2));
     expect(method.mock.calls[0]).toEqual(testCase.expected[0]);
     expect(method.mock.calls[1]).toEqual(method.mock.calls[0]);
-    if (testCase.method === 'knowledge.source.register') {
-      expect(typeof firstRequestId).toBe('string');
-      expect(requestIdFromCall(method.mock.calls[1])).toBe(firstRequestId);
-    }
-    if (owner && 'owner' in testCase && testCase.owner) {
-      await waitFor(() => expect(owner.mock.calls.length).toBeGreaterThanOrEqual(2));
-      expect(
-        owner.mock.calls.every(
-          (call) => call[0]?.workspaceId === 'ws_00000000-0000-73c3-900f-8d310e4ba201'
-        )
-      ).toBe(true);
-    }
-    await proveScopedRetrySettled(
-      panel,
-      testCase.result,
-      'echo' in testCase ? testCase.echo : undefined
-    );
+    await proveScopedRetrySettled(panel, testCase.result);
   });
 
   it('does not keep Workspace A Knowledge drafts submit-capable after switching to Workspace B', async ({

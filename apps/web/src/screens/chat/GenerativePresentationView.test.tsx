@@ -264,107 +264,115 @@ describe('GenerativePresentationView', () => {
     });
   });
 
-  it('allocates a fresh request id after a typed Core failure and a second submit', async () => {
-    const modelMessage = {
-      version: 'v0.9',
-      updateDataModel: {
-        surfaceId: 'surface',
-        path: '/',
-        value: { records: [{ revision: 1, data: { note: 'Saved' } }] },
-      },
-    };
-    const result = {
-      messages: [modelMessage],
-      observedAt: '2026-10-03T00:00:00.000Z',
-      refreshUnavailable: false,
-    };
-    const action = vi
-      .fn()
-      .mockRejectedValueOnce(await coreFailure(409, 'revision_conflict', 'Revision conflict'))
-      .mockResolvedValue(result);
-    const client = {
-      operations: {
-        'generative-ui.get': vi.fn().mockResolvedValue({
-          messages: [
-            {
-              version: 'v0.9',
-              createSurface: {
-                surfaceId: 'surface',
-                catalogId: 'urn:openkit:a2ui:catalog:native:v1',
-                sendDataModel: false,
+  it.each(['revision_conflict', 'conflict'])(
+    'says that the record changed, keeps the text and sends it as a new request (%s)',
+    async (code) => {
+      const modelMessage = {
+        version: 'v0.9',
+        updateDataModel: {
+          surfaceId: 'surface',
+          path: '/',
+          value: { records: [{ revision: 1, data: { note: 'Saved' } }] },
+        },
+      };
+      const result = {
+        messages: [modelMessage],
+        observedAt: '2026-10-03T00:00:00.000Z',
+        refreshUnavailable: false,
+      };
+      const action = vi
+        .fn()
+        .mockRejectedValueOnce(await coreFailure(409, code, 'Revision conflict'))
+        .mockResolvedValue(result);
+      const client = {
+        operations: {
+          'generative-ui.get': vi.fn().mockResolvedValue({
+            messages: [
+              {
+                version: 'v0.9',
+                createSurface: {
+                  surfaceId: 'surface',
+                  catalogId: 'urn:openkit:a2ui:catalog:native:v1',
+                  sendDataModel: false,
+                },
               },
-            },
-            {
-              version: 'v0.9',
-              updateComponents: {
-                surfaceId: 'surface',
-                components: [
-                  { id: 'root', component: 'Column', children: ['note', 'save'] },
-                  {
-                    id: 'note',
-                    component: 'TextField',
-                    label: 'Draft note',
-                    value: { path: '/records/0/data/note' },
-                  },
-                  {
-                    id: 'save',
-                    component: 'Button',
-                    child: 'save-label',
-                    action: {
-                      event: {
-                        name: 'save',
-                        context: {
-                          expectedRecordRevision: { path: '/records/0/revision' },
-                          values: { path: '/records/0/data' },
+              {
+                version: 'v0.9',
+                updateComponents: {
+                  surfaceId: 'surface',
+                  components: [
+                    { id: 'root', component: 'Column', children: ['note', 'save'] },
+                    {
+                      id: 'note',
+                      component: 'TextField',
+                      label: 'Draft note',
+                      value: { path: '/records/0/data/note' },
+                    },
+                    {
+                      id: 'save',
+                      component: 'Button',
+                      child: 'save-label',
+                      action: {
+                        event: {
+                          name: 'save',
+                          context: {
+                            expectedRecordRevision: { path: '/records/0/revision' },
+                            values: { path: '/records/0/data' },
+                          },
                         },
                       },
                     },
-                  },
-                  { id: 'save-label', component: 'Text', text: 'Save proof' },
-                ],
+                    { id: 'save-label', component: 'Text', text: 'Save proof' },
+                  ],
+                },
               },
-            },
-            modelMessage,
-          ],
-          actions: [{ name: 'save', componentId: 'save', kind: 'kernel-record-update' }],
-        }),
-        'generative-ui.action': action,
-      },
-    } as unknown as CoreClient;
-    const getPresentation = vi.mocked(client.operations['generative-ui.get']);
-    const queryClient = presentationQueries();
-    const rendered = render(
-      <Providers client={client} queryClient={queryClient}>
-        <GenerativePresentationView item={ITEM} />
-      </Providers>
-    );
-    const note = await screen.findByRole('textbox', { name: 'Draft note' });
-    fireEvent.change(note, { target: { value: 'Corrected draft' } });
-    fireEvent.click(await screen.findByRole('button', { name: 'Save proof' }));
-    expect(await screen.findByText('This record changed. Check the latest version.')).toBeVisible();
-    expect(screen.queryByText(/Revision conflict/)).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Save proof' }));
-    await waitFor(() => expect(action).toHaveBeenCalledTimes(2));
-    expect(action.mock.calls[0][0].requestId).toBeTruthy();
-    expect(action.mock.calls[1][0].requestId).toBeTruthy();
-    expect(action.mock.calls[1][0].requestId).not.toBe(action.mock.calls[0][0].requestId);
+              modelMessage,
+            ],
+            actions: [{ name: 'save', componentId: 'save', kind: 'kernel-record-update' }],
+          }),
+          'generative-ui.action': action,
+        },
+      } as unknown as CoreClient;
+      const getPresentation = vi.mocked(client.operations['generative-ui.get']);
+      const queryClient = presentationQueries();
+      const rendered = render(
+        <Providers client={client} queryClient={queryClient}>
+          <GenerativePresentationView item={ITEM} />
+        </Providers>
+      );
+      const note = await screen.findByRole('textbox', { name: 'Draft note' });
+      fireEvent.change(note, { target: { value: 'Corrected draft' } });
+      fireEvent.click(await screen.findByRole('button', { name: 'Save proof' }));
+      expect(
+        await screen.findByText('This record changed. Check the latest version.')
+      ).toBeVisible();
+      expect(screen.queryByText(/Revision conflict/)).not.toBeInTheDocument();
+      expect(note).toHaveValue('Corrected draft');
+      fireEvent.click(screen.getByRole('button', { name: 'Save proof' }));
+      await waitFor(() => expect(action).toHaveBeenCalledTimes(2));
+      expect(action.mock.calls[0][0].requestId).toBeTruthy();
+      expect(action.mock.calls[1][0].requestId).toBeTruthy();
+      expect(action.mock.calls[1][0].requestId).not.toBe(action.mock.calls[0][0].requestId);
 
-    // The command starts verification; deny that read so the owner remains denied.
-    getPresentation.mockRejectedValueOnce(new ApiCallError(403, 'private read denial'));
-    action.mockImplementationOnce(
-      deniedCommands(
-        queryClient,
-        coreFailure(403, 'workspace_access_denied', 'private submit denial')
-      )['generative-ui.action']
-    );
-    fireEvent.click(screen.getByRole('button', { name: 'Save proof' }));
-    await waitFor(() =>
-      expect(screen.queryByRole('textbox', { name: 'Draft note' })).not.toBeInTheDocument()
-    );
-    expect(within(rendered.container).queryByText('Fresh')).not.toBeInTheDocument();
-    expect(within(rendered.container).queryByText('Retained')).not.toBeInTheDocument();
-    expect(within(rendered.container).queryByText(/private submit denial/)).not.toBeInTheDocument();
-  });
+      // The command starts verification; deny that read so the owner remains denied.
+      getPresentation.mockRejectedValueOnce(new ApiCallError(403, 'private read denial'));
+      action.mockImplementationOnce(
+        deniedCommands(
+          queryClient,
+          coreFailure(403, 'workspace_access_denied', 'private submit denial')
+        )['generative-ui.action']
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Save proof' }));
+      await waitFor(() =>
+        expect(screen.queryByRole('textbox', { name: 'Draft note' })).not.toBeInTheDocument()
+      );
+      expect(within(rendered.container).queryByText('Fresh')).not.toBeInTheDocument();
+      expect(within(rendered.container).queryByText('Retained')).not.toBeInTheDocument();
+      expect(
+        within(rendered.container).queryByText(/private submit denial/)
+      ).not.toBeInTheDocument();
+    }
+  );
 
   it('holds an unanswered Save until the person leaves it and makes a new change', async () => {
     const modelMessage = {

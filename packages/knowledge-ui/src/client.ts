@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 /** Folder, notebook page, or imported file. Mounts in omni are folders. */
 export type KnowledgeNodeKind = 'folder' | 'page' | 'file';
 
@@ -48,10 +49,13 @@ export class UnknownKnowledgeSave extends Error {
 
 /** Host adapter. OpenKit and omni each implement this and nothing else. */
 export interface KnowledgeClient {
+  /** A host with shared drafts supplies the whole editor, including its save and recovery actions. */
+  renderEditor?(page: KnowledgeRead, saved: (page: KnowledgeRead) => void): ReactNode;
   list(parentId: string | null, cursor?: string): Promise<KnowledgeListPage>;
   read(id: string): Promise<KnowledgeRead>;
   search(query: string, cursor?: string): Promise<KnowledgeSearchPage>;
   saveText(id: string, body: string, expectedVersion: string): Promise<{ version: string }>;
+  readonly importState?: { disabled: boolean; notice: ReactNode };
   importFile(parentId: string | null, file: Blob): Promise<KnowledgeNode>;
 }
 

@@ -235,6 +235,7 @@ function createSession({
     const definition = defineForm<string[], Fields, string | null>()({
       id: operation,
       operation,
+      creates: kind === 'add' || kind === 'pair-propose' ? true : undefined,
       identity: (t) => [user, ...t, kind],
       home: () => home,
       context: () => pair,

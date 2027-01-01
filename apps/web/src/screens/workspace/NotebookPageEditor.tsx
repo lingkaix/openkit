@@ -1,7 +1,16 @@
-import { ApiCallError, type CoreClient, createRequestId } from '@openkit/core-client';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { useState } from 'react';
+import type { CoreClient } from '@openkit/core-client';
+import { editedKnowledgeText, type KnowledgeRead } from '@openkit/knowledge-ui';
+import { type QueryClient, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useState } from 'react';
+import { ChangeStatus } from '../../app/ChangeStatus';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import { BlockedBy, DraftConflictNotice } from '../../app/DraftConflictNotice';
+import {
+  type ChangeSnapshot,
+  currentList,
+  useChangeResult,
+  useSentChanges,
+} from '../../app/sent-change';
 import {
   ActionButton,
   Button,
@@ -11,19 +20,20 @@ import {
   TextAreaField,
   TextField,
 } from '../../primitives';
-import { workspaceKeys } from './data';
-import { knowledgeSaveUnconfirmed } from './knowledge-client';
+import {
+  type DocumentEdit,
+  type PageFields,
+  pageFields,
+  saveBrowserPage,
+  saveDocument,
+} from './data';
 import {
   isKnowledgePageState,
   KNOWLEDGE_PAGE_STATES,
   type KnowledgePageState,
   patchKnowledgePageTitleBody,
-  readKnowledgePageDisplay,
+  readPageHeader,
 } from './knowledge-okf';
-
-type EditCommand = Parameters<CoreClient['operations']['knowledge.notebook.update']>[0] & {
-  requestId: string;
-};
 
 /** Human-facing label for one selectable OKF 0.3 page status. */
 const PAGE_STATE_LABEL = {
@@ -49,76 +59,54 @@ interface NotebookPageEditorProps {
   onPublished: () => void;
 }
 
+// Each surface displays a peer's pending bytes without adopting them as its own draft.
+function submitted(change?: ChangeSnapshot) {
+  if (change?.operation === saveDocument.operation && change.context)
+    return change.context as DocumentEdit;
+}
+
+export function displayedPage(form: { by?: ChangeSnapshot; values: PageFields }) {
+  const peer = submitted(form.by);
+  return peer && form.by?.reference ? pageFields(form.by.reference, peer.content) : form.values;
+}
+
 /** One volatile human edit; the server owns OKF validation, source authority and publication. */
 export function NotebookPageEditor(props: NotebookPageEditorProps) {
   const client = useCoreClient();
   const queryClient = useQueryClient();
   const connection = useConnection();
-  // Freeze the source tuple on mount. Refreshed projections cannot retarget a draft or saved request.
-  const [base] = useState(() => ({
-    workspaceId: props.workspaceId,
-    baseRevision: props.baseRevision,
-    path: props.path,
-    content: props.content,
-    state: readKnowledgePageDisplay(props.path, props.content).state,
-  }));
-  const [content, setContent] = useState(base.content);
-  const [state, setState] = useState<KnowledgePageState | null>(base.state);
-  const [summary, setSummary] = useState('');
-  const [intent, setIntent] = useState<EditCommand | null>(null);
-  const update = useMutation({
-    mutationFn: (command: EditCommand) => client.operations['knowledge.notebook.update'](command),
-    onError: (error) => {
-      if (error instanceof ApiCallError && (error.status === 401 || error.status === 403))
-        props.onDenied();
-    },
-    onSuccess: async (_result, command) => {
-      props.onPublished();
-      await Promise.allSettled([
-        queryClient.invalidateQueries({ queryKey: workspaceKeys.knowledge(command.workspaceId) }),
-        queryClient.invalidateQueries({
-          queryKey: workspaceKeys.knowledgeIndexes(command.workspaceId),
-        }),
-        queryClient.invalidateQueries({ queryKey: workspaceKeys.attention(command.workspaceId) }),
-      ]);
-    },
-    retry: false,
+  const changes = useSentChanges(client);
+  const target = { workspaceId: props.workspaceId, path: props.path };
+  const current = { revision: props.baseRevision, values: { content: props.content, summary: '' } };
+  const form = changes.forms.bind(saveDocument, target, current, queryClient);
+  const { content, summary } = submitted(form.by) ?? form.values;
+  const base = { path: props.path, content: form.base?.values.content ?? props.content };
+  // Logs and nested indexes have no page metadata. The saved document,
+  // never the in-progress text, determines whether a header is required.
+  const requiresHeader = base.content.startsWith('---\n');
+  const header = requiresHeader ? readPageHeader(content) : undefined;
+  const unfinished = requiresHeader && !header;
+  useChangeResult(changes, form.key, saveDocument.operation, (answer) => {
+    if (answer.phase === 'confirmed') props.onPublished();
   });
-  // Compose the exact published bytes here so the diff shows the state change too.
-  const editedContent =
-    state === null || state === base.state
-      ? content
-      : patchKnowledgePageTitleBody({ path: base.path, content, state });
-  const pageTooLarge = new TextEncoder().encode(editedContent).length > 2 * 1024 * 1024;
+  useEffect(() => {
+    if (form.state?.phase === 'refused' && form.state.status === 403) {
+      form.discard();
+      props.onDenied();
+    }
+  }, [form, props]);
+  const stalePreview = form.phase === 'check' && !form.differs;
+  const pageTooLarge = new TextEncoder().encode(content).length > 2 * 1024 * 1024;
   const summaryTooLarge = new TextEncoder().encode(summary).length > 4096;
-  const blocked = connection.checking || connection.failed || update.isPending;
-  const frozen = intent !== null;
-  const unchanged = editedContent === base.content;
-  const unknownResult = update.isError && knowledgeSaveUnconfirmed(update.error);
-  const cause =
-    update.error instanceof ApiCallError
-      ? update.error.code === 'recovery_required'
-        ? 'publication evidence is unavailable'
-        : `server error ${update.error.status}`
-      : 'connection or response failure';
-
-  /** Save the exact command before dispatch; uncertain retries cannot take current form values. */
-  function apply() {
-    if (blocked || frozen || pageTooLarge || summaryTooLarge || !summary.trim() || unchanged)
-      return;
-    const command: EditCommand = {
-      workspaceId: base.workspaceId,
-      requestId: createRequestId(),
-      baseRevision: base.baseRevision,
-      changes: [{ path: base.path, content: editedContent }],
-      summary,
-    };
-    setIntent(command);
-    update.mutate(command);
-  }
-
+  const blocked = connection.checking || connection.failed;
+  const frozen = stalePreview || !form.editable || form.phase === 'sent';
+  const unchanged = content === base.content;
   return (
-    <section aria-label={`Edit ${base.path}`} className="flex flex-col gap-3">
+    <section
+      data-held={form.locked || undefined}
+      aria-label={`Edit ${base.path}`}
+      className="flex flex-col gap-3"
+    >
       <p className="font-bold text-fg-strong">Edit {base.path}</p>
       <p className="text-sm text-fg-muted">
         Edit the complete page text and choose its state. Publication checks the current schema and
@@ -128,31 +116,34 @@ export function NotebookPageEditor(props: NotebookPageEditorProps) {
       <TextAreaField
         label="Page text/Markdown"
         value={content}
-        onChange={setContent}
+        onChange={(content) => form.edit({ content })}
         isDisabled={blocked || frozen}
         isInvalid={pageTooLarge}
         rows={12}
         monospace
       />
-      <Picker
-        label="Page state"
-        items={PAGE_STATE_OPTIONS}
-        selectedKey={state}
-        isDisabled={blocked || frozen}
-        placeholder="Unsupported state in current bytes"
-        onSelectionChange={(key) => {
-          if (isKnowledgePageState(key)) setState(key);
-        }}
-      />
-      {state === null ? (
-        <p className="text-xs text-fg-muted">
-          This page carries no selectable state. Choosing one publishes that state with the edit.
-        </p>
-      ) : null}
+      {requiresHeader && (
+        <Picker
+          label="Page state"
+          items={PAGE_STATE_OPTIONS}
+          selectedKey={header?.state ?? null}
+          isDisabled={blocked || frozen || !header}
+          placeholder="Unsupported state in current bytes"
+          onSelectionChange={(key) => {
+            if (header && isKnowledgePageState(key) && key !== header.state)
+              form.edit({
+                content: patchKnowledgePageTitleBody({ path: props.path, content, state: key }),
+              });
+          }}
+        />
+      )}
+      {unfinished && (
+        <p role="status">Finish the page header before choosing a state or applying the edit.</p>
+      )}
       <TextField
         label="Edit summary"
         value={summary}
-        onChange={setSummary}
+        onChange={(summary) => form.edit({ summary })}
         isDisabled={blocked || frozen}
         isInvalid={summaryTooLarge}
       />
@@ -165,7 +156,7 @@ export function NotebookPageEditor(props: NotebookPageEditorProps) {
       {!pageTooLarge ? (
         <DiffView
           before={base.content}
-          after={editedContent}
+          after={content}
           beforeLabel="Current page text"
           afterLabel="Edited page text"
         />
@@ -173,53 +164,173 @@ export function NotebookPageEditor(props: NotebookPageEditorProps) {
       <div className="flex gap-2">
         {!frozen ? (
           <>
-            <ActionButton size="sm" isQuiet isDisabled={blocked} onPress={props.onClose}>
+            <ActionButton
+              size="sm"
+              isQuiet
+              isDisabled={blocked}
+              onPress={() => {
+                form.discard();
+                props.onClose();
+              }}
+            >
               Cancel edit
             </ActionButton>
             <Button
               size="sm"
               isDisabled={
-                blocked || pageTooLarge || summaryTooLarge || !summary.trim() || unchanged
+                blocked ||
+                unfinished ||
+                !form.send ||
+                pageTooLarge ||
+                summaryTooLarge ||
+                !summary.trim() ||
+                unchanged
               }
-              onPress={apply}
+              onPress={() => void form.send?.()}
             >
               Apply page edit
             </Button>
           </>
         ) : null}
-        {update.isError ? (
-          <ActionButton size="sm" isQuiet isDisabled={blocked} onPress={props.onInspect}>
-            Close edit and inspect current history
-          </ActionButton>
-        ) : null}
-        {unknownResult && intent ? (
-          <Button
-            size="sm"
-            variant="secondary"
-            isDisabled={blocked}
-            onPress={() => update.mutate(intent)}
-          >
-            Retry saved page edit
-          </Button>
-        ) : null}
       </div>
-      {update.isPending ? <p role="status">Publishing page edit…</p> : null}
-      {update.isError ? (
-        <p className="text-sm text-fg-muted">
-          Inspecting history closes this draft. It does not undo the saved request.
-        </p>
-      ) : null}
-      {update.isError ? (
-        <InlineAlert
-          message={
-            unknownResult
-              ? `Page edit result is unknown (${cause}). Retry the saved request or inspect current history before another edit.`
-              : update.error instanceof ApiCallError && update.error.code === 'conflict'
-                ? 'The Notebook changed. This edit was refused. Inspect current history and start a new edit.'
-                : 'Page edit was refused. Inspect current history before starting another edit.'
-          }
-        />
+      <BlockedBy change={form.by} />
+      {stalePreview ? (
+        <InlineAlert message="The Notebook changed. This edit was refused. Inspect current history and start a new edit." />
+      ) : (
+        <>
+          <DraftConflictNotice
+            form={form}
+            label="Page changed"
+            currentText={props.content}
+            draftText={content}
+          />
+          <PageStatus
+            changes={changes}
+            state={form.state}
+            refresh={form.refresh}
+            blocked={blocked}
+          />
+        </>
+      )}
+      {form.state?.phase === 'sending' ? <p role="status">Publishing page edit…</p> : null}
+      {form.state?.phase === 'refused' || form.state?.phase === 'unknown' ? (
+        <ActionButton size="sm" isQuiet isDisabled={blocked} onPress={props.onInspect}>
+          Close edit and inspect current history
+        </ActionButton>
       ) : null}
     </section>
+  );
+}
+
+export function PageStatus({
+  changes,
+  state,
+  refresh,
+  blocked,
+}: {
+  changes: ReturnType<typeof useSentChanges>;
+  state?: ChangeSnapshot;
+  refresh: () => unknown;
+  blocked: boolean;
+}) {
+  const sent = state?.context as
+    | {
+        content?: string;
+        title?: string;
+        summary?: string;
+        sourceReference?: string;
+        state?: string;
+      }
+    | undefined;
+  return (
+    <ChangeStatus
+      changes={changes}
+      state={state}
+      refresh={refresh}
+      allowRepeat={!blocked}
+      current={
+        <>
+          {sent && (
+            <details>
+              <summary>What you sent</summary>
+              <pre className="max-h-64 overflow-auto whitespace-pre-wrap">
+                {[sent.title, sent.content, sent.state, sent.sourceReference, sent.summary]
+                  .filter(Boolean)
+                  .join('\n')}
+              </pre>
+            </details>
+          )}
+          {state?.looked ? <p>{currentList}</p> : null}
+        </>
+      }
+    />
+  );
+}
+
+export function BrowserPageEditor({
+  core,
+  cache,
+  workspaceId,
+  path,
+  raw,
+  revision,
+  opened,
+  saved,
+  refresh,
+  disabled,
+}: {
+  core: CoreClient;
+  cache: QueryClient;
+  workspaceId: string;
+  path: string;
+  raw: string;
+  revision: string;
+  opened: KnowledgeRead;
+  saved: (read: KnowledgeRead) => void;
+  refresh: () => Promise<void>;
+  disabled: boolean;
+}) {
+  const changes = useSentChanges(core);
+  const current = { revision, values: pageFields(path, raw) };
+  const form = changes.forms.bind(
+    { ...saveBrowserPage, refresh },
+    { workspaceId, path, original: raw },
+    current,
+    cache
+  );
+  const [previous] = useState(form.state?.phase === 'confirmed' ? form.state.requestId : undefined);
+  const answer = form.state;
+  useEffect(() => {
+    if (
+      answer?.phase === 'confirmed' &&
+      previous !== answer.requestId &&
+      !form.dirty &&
+      !form.behind
+    )
+      saved({ ...opened, version: revision, body: current.values.content });
+  }, [answer, previous, form.dirty, form.behind, opened, saved, revision, current.values.content]);
+  return (
+    <div data-held={form.locked || undefined}>
+      <TextAreaField
+        label="Page body"
+        rows={10}
+        value={displayedPage(form).content.replace(/\r\n?/g, '\n')}
+        onChange={(text) =>
+          form.edit({ content: editedKnowledgeText(form.base?.values.content ?? '', text) })
+        }
+        isDisabled={disabled || !form.editable}
+      />
+      <BlockedBy change={form.by} />
+      <DraftConflictNotice
+        form={form}
+        label="Page changed"
+        currentText={current.values.content}
+        draftText={form.values.content}
+      />
+      <PageStatus changes={changes} state={answer} refresh={refresh} blocked={disabled} />
+      <Button isDisabled={disabled || !form.send || !form.dirty} onPress={() => void form.send?.()}>
+        Save
+      </Button>
+    </div>
   );
 }

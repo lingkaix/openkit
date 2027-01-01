@@ -13,6 +13,7 @@ import { CoreClientProvider } from '../../app/core-client';
 import { DisconnectedBanner } from '../../app/DisconnectedBanner';
 import { readSentChanges, sentChanges } from '../../app/sent-change';
 import { deferred } from '../../test/deferred';
+import { unknownOutcome } from '../../test/sent-change';
 import { AccountScope } from '../account/AccountScope';
 import { AccountBoundary } from '../account/SignInScreen';
 import {
@@ -236,7 +237,7 @@ describe('a change of the account', () => {
         await screen.findByText('Offered: Private plans');
       }
       await userEvent.click(screen.getByRole('button', { name: operation }));
-      expect(await screen.findByRole('alert')).toHaveTextContent('The account operation failed.');
+      expect(await screen.findByRole('alert')).toHaveTextContent(unknownOutcome.accountResult);
 
       page.reopen();
       await openSandboxes();

@@ -4,6 +4,7 @@ import { ChangeStatus } from '../../app/ChangeStatus';
 import { useConnection } from '../../app/core-client';
 import { DraftConflictNotice } from '../../app/DraftConflictNotice';
 import { useSurfaceParams } from '../../app/route-params';
+import { currentList, useChangeResult } from '../../app/sent-change';
 import {
   ActionButton,
   Button,
@@ -21,8 +22,6 @@ import { capInlineOutput, utf8ByteLength } from '../../primitives/inline-output'
 import { MaterialEditorField } from '../../primitives/MaterialEditor';
 import { useCurrentWorkspaceId, useWorkspaces } from '../chat/data';
 import {
-  type MaterialKind,
-  type MaterialSensitivity,
   useCreateWorkspaceMaterial,
   useSaveWorkspaceMaterialRevision,
   useWorkspaceMaterial,
@@ -35,56 +34,57 @@ import { MaterialJudgements } from './MaterialJudgements';
 import { RevisionHistory } from './RevisionHistory';
 import { ThreadMaterialPanel } from './ThreadMaterialPanel';
 
-/** Input accepted by the explicit New Material flow. */
-interface NewMaterialInput {
-  /** Required user-visible Material title. */
-  title: string;
-  /** One of the two server-admitted content kinds. */
-  kind: MaterialKind;
-  /** One of the three server-admitted sensitivity classes. */
-  sensitivity: MaterialSensitivity;
-}
-
-/** Renders the local creation form without starting any work command. */
 function NewMaterialForm({
-  onCancel,
-  onCreate,
-  isPending,
+  create: { changes, form },
   disconnected,
-  createError,
+  onCancel,
+  onSelect,
 }: {
-  onCancel: () => void;
-  onCreate: (input: NewMaterialInput) => void;
-  isPending: boolean;
+  create: ReturnType<typeof useCreateWorkspaceMaterial>;
   disconnected: boolean;
-  createError: boolean;
+  onCancel: () => void;
+  onSelect: (id: string) => void;
 }) {
-  const [title, setTitle] = useState('');
-  const [kind, setKind] = useState<MaterialKind>('markdown');
-  const [sensitivity, setSensitivity] = useState<MaterialSensitivity>('internal');
-
+  const { title, kind, sensitivity } = form.values;
+  const isPending = form.locked;
+  const submit = () => void form.send?.();
+  useChangeResult(changes, form.key, 'material.create', (_, material) => {
+    if (!material) return;
+    onCancel();
+    onSelect(material.materialId);
+  });
   return (
-    <Card>
+    <Card data-held={isPending}>
       <div className="flex items-start justify-between gap-3">
         <div>
           <Eyebrow>New Material</Eyebrow>
           <p className="mt-1 text-sm text-fg-muted">Create a workspace-owned text resource.</p>
         </div>
-        <ActionButton size="sm" isQuiet onPress={onCancel}>
+        <ActionButton
+          size="sm"
+          isQuiet
+          isDisabled={isPending}
+          onPress={() => {
+            form.discard();
+            onCancel();
+          }}
+        >
           Cancel
         </ActionButton>
       </div>
       <div className="mt-4 flex flex-col gap-4">
-        {createError ? (
-          <InlineAlert
-            message="Couldn't create this Material."
-            onRetry={
-              !disconnected && !isPending
-                ? () => onCreate({ title: title.trim(), kind, sensitivity })
-                : undefined
-            }
-          />
-        ) : null}
+        <ChangeStatus
+          changes={changes}
+          state={form.state}
+          refresh={form.refresh}
+          current={form.state?.looked ? currentList : undefined}
+          refused={
+            <InlineAlert
+              message={form.state?.reason ?? "Couldn't create this Material."}
+              onRetry={!disconnected && form.send && title.trim() ? submit : undefined}
+            />
+          }
+        />
         <label
           className="flex flex-col gap-1 ok-field-label text-fg-muted"
           htmlFor="material-title"
@@ -93,12 +93,13 @@ function NewMaterialForm({
           <input
             id="material-title"
             value={title}
-            onChange={(event) => setTitle(event.currentTarget.value)}
+            readOnly={isPending}
+            onChange={(event) => form.edit({ title: event.currentTarget.value })}
             className="h-control-md rounded-ok border border-border bg-card px-3 text-sm font-normal text-fg outline-none transition-colors placeholder:text-fg-muted hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
             required
           />
         </label>
-        <fieldset className="flex flex-col gap-2">
+        <fieldset disabled={isPending} className="flex flex-col gap-2">
           <legend className="ok-field-label text-fg-muted">Kind</legend>
           <label className="flex items-center gap-2 text-sm text-fg">
             <input
@@ -106,7 +107,7 @@ function NewMaterialForm({
               name="material-kind"
               value="markdown"
               checked={kind === 'markdown'}
-              onChange={() => setKind('markdown')}
+              onChange={() => form.edit({ kind: 'markdown' })}
             />
             Markdown
           </label>
@@ -116,12 +117,12 @@ function NewMaterialForm({
               name="material-kind"
               value="text"
               checked={kind === 'text'}
-              onChange={() => setKind('text')}
+              onChange={() => form.edit({ kind: 'text' })}
             />
             Plain text
           </label>
         </fieldset>
-        <fieldset className="flex flex-col gap-2">
+        <fieldset disabled={isPending} className="flex flex-col gap-2">
           <legend className="ok-field-label text-fg-muted">Sensitivity</legend>
           {(['public', 'internal', 'restricted'] as const).map((value) => (
             <label key={value} className="flex items-center gap-2 text-sm capitalize text-fg">
@@ -130,16 +131,13 @@ function NewMaterialForm({
                 name="material-sensitivity"
                 value={value}
                 checked={sensitivity === value}
-                onChange={() => setSensitivity(value)}
+                onChange={() => form.edit({ sensitivity: value })}
               />
               {value}
             </label>
           ))}
         </fieldset>
-        <Button
-          isDisabled={!title.trim() || isPending || disconnected}
-          onPress={() => onCreate({ title: title.trim(), kind, sensitivity })}
-        >
+        <Button isDisabled={!title.trim() || isPending || disconnected} onPress={submit}>
           Create Material
         </Button>
       </div>
@@ -492,7 +490,10 @@ export function MaterialScreen() {
         subtitle="Author and compare immutable workspace content."
         actions={
           workspaceId ? (
-            <Button onPress={() => setShowNew(true)} isDisabled={create.isPending || disconnected}>
+            <Button
+              onPress={() => setShowNew(true)}
+              isDisabled={create.form.locked || disconnected}
+            >
               New Material
             </Button>
           ) : undefined
@@ -510,7 +511,7 @@ export function MaterialScreen() {
           )
         }
         create={create}
-        showNew={showNew}
+        showNew={showNew || create.form.locked}
         disconnected={disconnected}
         materialsLoading={materials.isLoading}
         materialsError={materials.isError}
@@ -574,18 +575,10 @@ function MaterialSurfaceBody({
   const editorMaterialId = routeMaterialId ?? (materials ? selectedMaterialId : null);
   const newMaterialForm = showNew ? (
     <NewMaterialForm
-      isPending={create.isPending}
+      create={create}
       disconnected={disconnected}
-      createError={create.isError}
       onCancel={onCancel}
-      onCreate={(input) =>
-        create.mutate(input, {
-          onSuccess: ({ materialId }) => {
-            onCancel();
-            onSelect(materialId);
-          },
-        })
-      }
+      onSelect={onSelect}
     />
   ) : null;
 

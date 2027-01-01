@@ -55,7 +55,7 @@ import {
   waitingLabel,
   withoutDeniedReadData,
 } from './data';
-import { KnowledgeProposalReview } from './KnowledgeProposalRow';
+import { KnowledgeProposalReview, UnlistedDecisions } from './KnowledgeProposalRow';
 import { RequestDecision } from './RequestDecision';
 
 type ConversationItem = NonNullable<ReturnType<typeof useConversationNavigation>['data']>[number];
@@ -338,6 +338,9 @@ function OverviewBody({
         }
       />
 
+      {reads.map(({ workspace }) => (
+        <UnlistedDecisions key={workspace.id} decision={knowledge} workspaceId={workspace.id} />
+      ))}
       <section
         ref={waiting}
         tabIndex={-1}
@@ -371,17 +374,19 @@ function OverviewBody({
           <InlineAlert message="Couldn't load workspaces." onRetry={retryDiscovery} />
         ) : null}
         {showAttentionSkeleton ? <Skeleton lines={4} /> : null}
-        {attentionErrors.map((read) => (
-          <InlineAlert
-            key={read.workspace.id}
-            message={readErrorMessage(
-              "Couldn't load what needs you",
-              read.workspace.name,
-              severalWorkspaces
-            )}
-            onRetry={() => void read.attention.refetch()}
-          />
-        ))}
+        {attentionErrors
+          .filter((read) => !knowledge.hasReadRetry(read.workspace.id))
+          .map((read) => (
+            <InlineAlert
+              key={read.workspace.id}
+              message={readErrorMessage(
+                "Couldn't load what needs you",
+                read.workspace.name,
+                severalWorkspaces
+              )}
+              onRetry={() => void read.attention.refetch()}
+            />
+          ))}
         {!showAttentionSkeleton && caughtUp ? (
           <EmptyState
             icon="home"

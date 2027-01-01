@@ -12,6 +12,7 @@ export function ChangeStatus({
   allowRepeat = true,
   afterLeave,
   openingError,
+  readError,
   fallback = false,
 }: {
   changes: ReturnType<typeof sentChanges>;
@@ -22,14 +23,28 @@ export function ChangeStatus({
   allowRepeat?: boolean;
   afterLeave?: () => void;
   openingError?: string;
+  readError?: string;
   fallback?: boolean;
 }) {
+  const retry = state?.phase === 'confirmed' ? changes.forms.retryRead(state) : undefined;
   useLayoutEffect(() => {
-    if (!fallback && state?.home && held(state)) return changes.represent(state);
-  }, [changes, state, fallback]);
+    if (!fallback && state?.home && (held(state) || retry)) return changes.represent(state);
+  }, [changes, state, fallback, retry]);
   if (!state || state.phase === 'sending') return null;
   const { key, words, phase, reason } = state;
   if (phase === 'confirmed') {
+    if (retry)
+      return (
+        <InlineAlert
+          message={
+            readError ??
+            (changes.forms.readDenied(state)
+              ? "Saved. Couldn't read the latest state. Check your access."
+              : "Saved. Couldn't read the latest state.")
+          }
+          onRetry={() => void retry()}
+        />
+      );
     return state.opening === 'failed' ? (
       <InlineAlert
         message={openingError ?? 'Saved. Could not open it.'}

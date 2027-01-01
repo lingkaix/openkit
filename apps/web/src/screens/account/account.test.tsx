@@ -11,7 +11,15 @@ import {
   QueryClientProvider,
   useQueryClient,
 } from '@tanstack/react-query';
-import { act, render, renderHook, screen, waitFor, within } from '@testing-library/react';
+import {
+  act,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { type ReactNode, useState } from 'react';
 import { MemoryRouter } from 'react-router-dom';
@@ -1694,6 +1702,7 @@ describe('selected-Workspace member management', () => {
     await user.keyboard('{Enter}');
 
     expect(createWorkspaceInvitation).toHaveBeenCalledWith({
+      requestId: expect.any(String),
       workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
       ...{
         inviteeEmail: EMAIL,
@@ -1894,7 +1903,7 @@ describe('selected-Workspace member management', () => {
       await user.click(confirm);
 
       await waitFor(() => expect(operation).toHaveBeenCalledTimes(1));
-      expect(operation).toHaveBeenCalledWith(...expected);
+      expect(operation).toHaveBeenCalledWith({ ...expected[0], requestId: expect.any(String) });
       await waitFor(() =>
         expect(!confirm.isConnected || (confirm as HTMLButtonElement).disabled).toBe(true)
       );
@@ -1925,6 +1934,67 @@ describe('selected-Workspace member management', () => {
       expect(methods.listMyWorkspaceInvitations).toHaveBeenCalledTimes(myInvitationReads);
     }
   );
+
+  it('keeps the newer owner when a late transfer confirms after ownership returned', async () => {
+    const user = userEvent.setup();
+    const first = deferred<unknown>();
+    const transferWorkspaceOwnership = vi.fn(() => first.promise);
+    const { client, listAuthorizedWorkspaces } = makeSharingClient({
+      methods: { transferWorkspaceOwnership },
+    });
+    const current = OWNER_WORKSPACES.items[0]!;
+    useWorkspaceStore.setState({ currentWorkspaceId: current.workspace.id });
+    renderApp('/settings/account', client);
+    const members = await screen.findByRole('region', { name: 'Workspace members' });
+    const editor = await within(members).findByRole('row', {
+      name: new RegExp(EDITOR_MEMBER.userId),
+    });
+    await user.click(await revealRowAction(user, editor, /transfer ownership/i));
+    const confirm = within(screen.getByRole('dialog', { name: /confirm/i })).getByRole('button', {
+      name: /confirm/i,
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      fireEvent.click(confirm);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_001);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(transferWorkspaceOwnership).toHaveBeenCalledOnce();
+    expect(transferWorkspaceOwnership).toHaveBeenCalledWith({
+      workspaceId: current.workspace.id,
+      expectedRegistryRevision: 9,
+      targetUserId: EDITOR_MEMBER.userId,
+      requestId: expect.any(String),
+    });
+    const newer = { ...current, registryRevision: 11 };
+    listAuthorizedWorkspaces.mockResolvedValue({
+      items: [newer, ...OWNER_WORKSPACES.items.slice(1)],
+    });
+    const before = listAuthorizedWorkspaces.mock.calls.length;
+    await user.click(await screen.findByRole('button', { name: 'Look again' }));
+    await screen.findByText('The list is up to date now. Check whether your change is there.');
+    expect(listAuthorizedWorkspaces.mock.calls.length).toBeGreaterThan(before);
+    expect(screen.getByText(/Current owner:/i)).toHaveTextContent(current.ownerUserId);
+    await act(async () =>
+      first.resolve({
+        workspace: {
+          ...current,
+          registryRevision: 10,
+          isOwner: false,
+          ownerUserId: EDITOR_MEMBER.userId,
+        },
+      })
+    );
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Look again' })).toBeNull());
+    expect(screen.getByText(/Current owner:/i)).toHaveTextContent(current.ownerUserId);
+    const ownerRow = within(members).getByRole('row', { name: new RegExp(current.ownerUserId) });
+    expect(within(ownerRow).getByRole('status', { name: 'owner' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: /leave workspace/i })).toBeNull();
+    expect(transferWorkspaceOwnership).toHaveBeenCalledOnce();
+  });
 
   it('preserves member controls and current ownership identity after transfer and navigation', async () => {
     const guards = guardSensitiveSinks([EMAIL]);
@@ -1963,6 +2033,7 @@ describe('selected-Workspace member management', () => {
     await user.click(within(dialog).getByRole('button', { name: /confirm/i }));
 
     expect(transferWorkspaceOwnership).toHaveBeenCalledWith({
+      requestId: expect.any(String),
       workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
       ...{
         expectedRegistryRevision: 9,
@@ -2039,6 +2110,7 @@ describe('selected-Workspace member management', () => {
     );
 
     expect(createWorkspaceInvitation).toHaveBeenCalledWith({
+      requestId: expect.any(String),
       workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
       ...{
         inviteeEmail: EMAIL,
@@ -2078,6 +2150,7 @@ describe('selected-Workspace member management', () => {
     expect(await within(members).findByRole('alert')).toHaveTextContent(/access denied/i);
     expect(removeWorkspaceMember).toHaveBeenCalledTimes(1);
     expect(removeWorkspaceMember).toHaveBeenCalledWith({
+      requestId: expect.any(String),
       workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
       targetUserId: 'usr_00000000-0000-7b55-a9d9-1852a5d31d88',
       ...{
@@ -2258,7 +2331,7 @@ describe('selected-Workspace member management', () => {
         )
       );
       expect(operation).toHaveBeenCalledTimes(1);
-      expect(operation).toHaveBeenCalledWith(...expectedCall);
+      expect(operation).toHaveBeenCalledWith({ ...expectedCall[0], requestId: expect.any(String) });
       if (method === 'transferWorkspaceOwnership') {
         expect(methods.listWorkspaceMembers).toHaveBeenCalledTimes(memberReads + 1);
         expect(ownerRegion.getByText(/Current owner:/i)).toHaveTextContent(EDITOR_MEMBER.userId);
@@ -2271,6 +2344,7 @@ describe('selected-Workspace member management', () => {
         );
         await waitFor(() =>
           expect(methods.removeWorkspaceMember).toHaveBeenCalledExactlyOnceWith({
+            requestId: expect.any(String),
             workspaceId: VIEWER_MEMBER.workspaceId,
             targetUserId: VIEWER_MEMBER.userId,
             expectedRevision: 95,
@@ -2283,8 +2357,10 @@ describe('selected-Workspace member management', () => {
         await waitFor(() => expect(operation).toHaveBeenCalledTimes(2));
         expect(operation).toHaveBeenLastCalledWith({
           ...expectedCall[0],
+          requestId: expect.any(String),
           expectedRevision: nextRevision,
         });
+        expect(operation.mock.calls[1][0].requestId).not.toBe(operation.mock.calls[0][0].requestId);
       }
       expect(methods.listMyWorkspaceInvitations).toHaveBeenCalledTimes(myInvitationReads);
       expectNoRetainedInviteEmail(queryClient, guards);
@@ -2298,11 +2374,7 @@ describe('selected-Workspace member management', () => {
       409,
       /OpenKit refused the change. Check the current Workspace records/i,
     ],
-    [
-      'recovery_required',
-      500,
-      /We couldn't confirm the change. Check the current records before trying again/i,
-    ],
+    ['recovery_required', 500, "We don't know if the invitation was created."],
   ] as const)(
     'keeps typed invite failure %s visible without automatic replay or email retention',
     async (code, status, label) => {
@@ -2345,6 +2417,7 @@ describe('selected-Workspace member management', () => {
       ).not.toContain(EMAIL);
       expect(createWorkspaceInvitation).toHaveBeenCalledTimes(1);
       expect(createWorkspaceInvitation).toHaveBeenCalledWith({
+        requestId: expect.any(String),
         workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
         ...{
           inviteeEmail: EMAIL,
@@ -2689,7 +2762,13 @@ describe('account-level My invitations', () => {
       }
 
       expect(decision.mock.calls).toEqual([
-        [{ invitationId: 'inv_00000000-0000-7112-ab59-8b98f3c7a0f6', expectedRevision: 21 }],
+        [
+          {
+            requestId: expect.any(String),
+            invitationId: 'inv_00000000-0000-7112-ab59-8b98f3c7a0f6',
+            expectedRevision: 21,
+          },
+        ],
       ]);
       const invitationReads = listMyWorkspaceInvitations.mock.calls.length;
       operation.resolve({ invitation: settledInvitation });
@@ -2747,7 +2826,13 @@ describe('selected-membership self-leave', () => {
     await user.click(confirm);
 
     expect(leaveWorkspace.mock.calls).toEqual([
-      [{ workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0', ...{ expectedRevision: 17 } }],
+      [
+        {
+          requestId: expect.any(String),
+          workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
+          ...{ expectedRevision: 17 },
+        },
+      ],
     ]);
     expect(confirm).toBeDisabled();
     const authorizedReads = listAuthorizedWorkspaces.mock.calls.length;
@@ -2803,7 +2888,13 @@ describe('selected-membership self-leave', () => {
     );
     expect(document.body).not.toHaveTextContent('Membership changed.');
     expect(leaveWorkspace.mock.calls).toEqual([
-      [{ workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0', ...{ expectedRevision: 17 } }],
+      [
+        {
+          requestId: expect.any(String),
+          workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
+          ...{ expectedRevision: 17 },
+        },
+      ],
     ]);
     await waitFor(() =>
       expectAuthorizedWorkspaceIds(queryClient, ['ws_00000000-0000-7ec6-8e33-a3b1d758efc6'])
@@ -2826,11 +2917,7 @@ describe('selected-membership self-leave', () => {
       409,
       /OpenKit refused the change. Check the current Workspace records/i,
     ],
-    [
-      'recovery_required',
-      500,
-      /We couldn't confirm the change. Check the current records before trying again/i,
-    ],
+    ['recovery_required', 500, "We don't know if you left the Workspace."],
   ] as const)(
     'keeps self-leave failure %s truthful, resumes Workspace reads, and does not replay leave',
     async (code, status, outcome) => {
@@ -2861,7 +2948,13 @@ describe('selected-membership self-leave', () => {
       expect(await screen.findByRole('alert')).toHaveTextContent(outcome);
       if (code !== 'workspace_access_denied') expect(document.body).not.toHaveTextContent(reason);
       expect(leaveWorkspace.mock.calls).toEqual([
-        [{ workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0', ...{ expectedRevision: 17 } }],
+        [
+          {
+            requestId: expect.any(String),
+            workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
+            ...{ expectedRevision: 17 },
+          },
+        ],
       ]);
       await Promise.resolve();
       expect(leaveWorkspace).toHaveBeenCalledTimes(1);

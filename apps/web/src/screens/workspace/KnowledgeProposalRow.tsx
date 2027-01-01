@@ -1,20 +1,21 @@
-import { useInfiniteQuery, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useInfiniteQuery, useQuery } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
+import { ChangeStatus } from '../../app/ChangeStatus';
 import { useCoreClient } from '../../app/core-client';
+import { held } from '../../app/sent-change';
 import { ActionButton, Button, DiffView, InlineAlert, Skeleton } from '../../primitives';
 import {
   type AttentionRow,
   isSupportedKnowledgeProposalOwnerScope,
-  isWorkspaceKnowledgeProposalSource,
   type KnowledgeProposalDecision,
   type KnowledgeProposalDecisionInput,
   type KnowledgeProposalPreview,
   knowledgeProposalDecisionErrorMessage,
   knowledgeProposalOwnerLabel,
   knowledgeProposalOwnerScopeKey,
+  proposalHome,
   readKnowledgeProposal,
   type useSubmitKnowledgeProposalDecision,
-  workspaceKeys,
 } from './data';
 import { readKnowledgePageLifecycle } from './knowledge-okf';
 
@@ -62,7 +63,20 @@ function previewKey(source: Source) {
   ];
 }
 
-/** Share one decision observer across the rows in a view, including while its Workspace changes. */
+export function UnlistedDecisions({
+  decision,
+  workspaceId,
+}: {
+  decision: ReturnType<typeof useSubmitKnowledgeProposalDecision>;
+  workspaceId: string;
+}) {
+  return decision.changes
+    .unshown(proposalHome(workspaceId))
+    .map((state) => (
+      <ChangeStatus key={state.key} changes={decision.changes} state={state} fallback />
+    ));
+}
+
 export function KnowledgeProposalReview({
   row,
   blocked,
@@ -74,81 +88,81 @@ export function KnowledgeProposalReview({
   decision: ReturnType<typeof useSubmitKnowledgeProposalDecision>;
   onRecorded?: (input: KnowledgeProposalDecisionInput) => void;
 }) {
-  const cache = useQueryClient();
+  const [reason, setReason] = useState<{ key: string; message: string } | null>(null);
+  const active = useRef<AbortController | null>(null);
+  useEffect(() => () => active.current?.abort(), []);
   if (row.source.type !== 'knowledge') return null;
   const source = row.source;
   const key = JSON.stringify(previewKey(source));
-  const attempt =
-    decision.variables && JSON.stringify(previewKey(decision.variables.source)) === key
-      ? decision.variables
-      : null;
-  const failed = decision.isError && attempt;
-  const failureInfo = failed
-    ? knowledgeProposalDecisionErrorMessage(decision.error, failed.decision)
-    : null;
-  const uncertain = Boolean(failureInfo?.uncertain);
-  const disabled = blocked || decision.isPending;
-  const attention = workspaceKeys.attention(source.workspaceId);
-
-  async function refresh(accepted: boolean) {
-    if (accepted && isWorkspaceKnowledgeProposalSource(source, source.workspaceId)) {
-      void cache.invalidateQueries({ queryKey: workspaceKeys.knowledge(source.workspaceId) });
-      void cache.invalidateQueries({
-        queryKey: workspaceKeys.knowledgeIndexes(source.workspaceId),
-      });
-    }
-    await cache.refetchQueries({ queryKey: attention, exact: true, type: 'all' });
-    return cache.getQueryState(attention)?.status === 'success';
-  }
-
+  const form = decision.bind(source);
+  const choices = [form, decision.bind(source, 'rejected'), decision.bind(source, 'deferred')];
+  const state =
+    form.by ??
+    choices.find((entry) => held(entry.state))?.state ??
+    choices.find((entry) => entry.state?.phase === 'refused')?.state;
+  const disabled = blocked || !form.send;
   async function submit(input: KnowledgeProposalDecisionInput) {
-    if (disabled || uncertain) return;
-    try {
-      await decision.mutateAsync(input);
-    } catch {
-      // The observer below owns feedback only for this exact candidate.
-      return;
-    }
-    if (await refresh(input.decision === 'accepted')) onRecorded?.(input);
+    if (disabled) return;
+    setReason(null);
+    for (const choice of choices)
+      if (choice.state?.phase === 'refused') decision.changes.dismiss(choice.key);
+    const controller = new AbortController();
+    active.current = controller;
+    const result = await decision.bind(source, input.decision).send?.(undefined, {
+      signal: controller.signal,
+      refused(error) {
+        if (input.decision === 'accepted') {
+          const info = knowledgeProposalDecisionErrorMessage(error, input.decision);
+          if (!info.uncertain) setReason({ key, message: info.message });
+        }
+      },
+    });
+    if (!controller.signal.aborted && result?.phase === 'confirmed') onRecorded?.(input);
   }
-
   return (
     <div className="min-w-0">
       <KnowledgeProposalRow
-        key={uncertain ? `uncertain:${key}` : key}
+        key={held(state) ? `held:${key}` : key}
         row={row}
-        blocked={disabled || Boolean(uncertain)}
+        blocked={disabled}
         onDecide={submit}
       />
-      {attempt && decision.isPending ? (
+      {state?.phase === 'sending' ? (
         <p role="status" className="text-sm text-fg-muted">
           Recording proposal decision.
         </p>
       ) : null}
-      {failed && failureInfo ? (
-        <InlineAlert
-          message={failureInfo.message}
-          action={
-            <ActionButton
-              className={reviewAction}
-              isDisabled={disabled}
-              onPress={async () => {
-                if (uncertain || failed.decision === 'accepted') {
-                  if (await refresh(true)) decision.reset();
-                  return;
-                }
-                return submit(failed);
-              }}
-            >
-              {uncertain
-                ? 'Check status'
-                : failed.decision === 'accepted'
-                  ? 'Refresh'
-                  : 'Try again'}
-            </ActionButton>
-          }
-        />
-      ) : null}
+      <ChangeStatus
+        changes={decision.changes}
+        state={state}
+        refresh={form.refresh}
+        current={
+          <>
+            {state?.verb && <p>You sent: {state.verb}.</p>}
+            {state?.looked && <p>This proposal is still in the list.</p>}
+          </>
+        }
+        refused={
+          reason?.key === key ? (
+            <InlineAlert
+              message={reason.message}
+              action={
+                <ActionButton
+                  className={reviewAction}
+                  onPress={async () => {
+                    await form
+                      .refresh()
+                      .then(() => decision.changes.dismiss(state?.key ?? form.key))
+                      .catch(() => {});
+                  }}
+                >
+                  Refresh
+                </ActionButton>
+              }
+            />
+          ) : undefined
+        }
+      />
     </div>
   );
 }

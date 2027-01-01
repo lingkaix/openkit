@@ -99,6 +99,7 @@ const issueToken = defineForm<string, TokenDraft, null>()({
   ...access,
   id: 'token.create',
   operation: 'token.create',
+  creates: true,
   words: 'the token was created',
   identity: (user) => [user],
   things: (user, v) => [['issue-token', v.owner?.userId ?? user, v.scope]],

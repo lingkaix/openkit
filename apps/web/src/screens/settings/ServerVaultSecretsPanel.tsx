@@ -620,6 +620,7 @@ const grantThings = (t: Selection) => [[...root(t), t.referenceId, t.grantId]];
 const createSecret = defineVault({
   ...common,
   operation: 'vault.server-mcp-secret-create',
+  creates: true,
   words: 'the secret was saved',
   things: secretThings,
   input: () => ({}),

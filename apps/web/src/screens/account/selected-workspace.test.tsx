@@ -6,10 +6,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { chatKeys, useWorkspaceSummaries, workspaceBelongsToCaller } from '../chat/data';
 import { useWorkspaceStore, WORKSPACE_SELECTION_STORAGE_KEY } from '../workspace-store';
-import * as accountData from './data';
 import { type AccountWorkspaceSummary, useSelfLeave, useWorkspaceMemberManagement } from './data';
 import { MembersScreen } from './MembersScreen';
-import { accountAdmissionKey } from './session';
+import { accountAdmissionKey, useAccountAdmission } from './session';
 
 const PROJECT_WORKSPACE: WorkspaceRecord = {
   counts: { artifactCount: 0, knowledgeEntryCount: 0, threadCount: 0 },
@@ -147,6 +146,11 @@ function renderAccountSelection(options: {
   };
 }
 
+function AdmittedMembers() {
+  useAccountAdmission();
+  return <MembersScreen />;
+}
+
 beforeEach(() => {
   localStorage.clear();
   useWorkspaceStore.setState({ currentWorkspaceId: null, selectionUserKey: null });
@@ -154,45 +158,39 @@ beforeEach(() => {
 
 describe('account selected Workspace', () => {
   it('requires a membership revision for Leave and submits the exact admitted revision', async () => {
-    const selectedWorkspace = { ...summary(PROJECT_WORKSPACE, false), membershipRevision: null };
-    const mutate = vi.fn();
-    const selfLeave = {
-      // Keep hook eligibility true so this check decides the screen's revision guard.
-      canLeave: true,
-      leave: { error: null, isError: false, isPending: false, mutate },
-      selectedWorkspace,
-      selectedWorkspaceId: PROJECT_WORKSPACE.id,
-    } as unknown as ReturnType<typeof useSelfLeave>;
-    const owner = {
-      canManage: false,
-      effectiveWorkspace: selectedWorkspace,
-      selectedWorkspaceId: PROJECT_WORKSPACE.id,
-      transferOwnership: { data: undefined, error: null, isError: false },
-    } as ReturnType<typeof useWorkspaceMemberManagement>;
-    const leaveHook = vi.spyOn(accountData, 'useSelfLeave').mockReturnValue(selfLeave);
-    const ownerHook = vi.spyOn(accountData, 'useWorkspaceMemberManagement').mockReturnValue(owner);
-    try {
-      const view = render(<MembersScreen />);
-      expect(screen.getByText(PROJECT_WORKSPACE.name)).toBeInTheDocument();
-      expect(screen.queryByRole('button', { name: 'Leave Workspace' })).not.toBeInTheDocument();
-      expect(mutate).not.toHaveBeenCalled();
-
-      const admitted = { ...selectedWorkspace, membershipRevision: 37 };
-      leaveHook.mockReturnValue({ ...selfLeave, selectedWorkspace: admitted });
-      ownerHook.mockReturnValue({ ...owner, effectiveWorkspace: admitted });
-      view.rerender(<MembersScreen />);
-      const user = userEvent.setup();
-      await user.click(screen.getByRole('button', { name: 'Leave Workspace' }));
-      expect(mutate).not.toHaveBeenCalled();
-      await user.click(screen.getByRole('button', { name: 'Confirm leave' }));
-      expect(mutate).toHaveBeenCalledExactlyOnceWith({
-        expectedRevision: 37,
-        workspaceId: PROJECT_WORKSPACE.id,
-      });
-    } finally {
-      leaveHook.mockRestore();
-      ownerHook.mockRestore();
-    }
+    const project = summary(PROJECT_WORKSPACE, false);
+    const list = vi
+      .fn()
+      .mockResolvedValueOnce({ items: [{ ...project, membershipRevision: null }] })
+      .mockResolvedValue({ items: [{ ...project, membershipRevision: 37 }] });
+    const leave = vi.fn().mockResolvedValue({ member: REMOVED_MEMBER });
+    const client = {
+      operations: { 'workspace.list': list, 'workspace.leave': leave },
+    } as unknown as CoreClient;
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    useWorkspaceStore.setState({ currentWorkspaceId: PROJECT_WORKSPACE.id });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <CoreClientProvider client={client}>
+          <AdmittedMembers />
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+    expect(await screen.findByText(PROJECT_WORKSPACE.name)).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Leave Workspace' })).toBeNull();
+    expect(leave).not.toHaveBeenCalled();
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: accountAdmissionKey });
+    });
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Leave Workspace' }));
+    expect(leave).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Confirm leave' }));
+    expect(leave).toHaveBeenCalledExactlyOnceWith({
+      workspaceId: PROJECT_WORKSPACE.id,
+      expectedRevision: 37,
+      requestId: expect.any(String),
+    });
   });
 
   it('restores a validated explicit selection on Account after reload', async () => {
@@ -328,6 +326,7 @@ describe('account selected Workspace', () => {
     await userEvent.click(screen.getByRole('button', { name: 'leave' }));
     await waitFor(() => expect(listWorkspaces).toHaveBeenCalledTimes(2));
     expect(leaveWorkspace).toHaveBeenCalledExactlyOnceWith({
+      requestId: expect.any(String),
       expectedRevision: 17,
       workspaceId: PROJECT_WORKSPACE.id,
     });

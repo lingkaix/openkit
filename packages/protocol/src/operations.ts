@@ -1888,6 +1888,7 @@ export const OPERATION_METADATA = deepFreeze({
       field: 'workspaceId',
     },
     mutating: true,
+    exactRepeat: true,
     policyOperation: 'membership.manage',
     exposure: {
       kind: 'switchable',
@@ -2608,6 +2609,7 @@ export const OPERATION_METADATA = deepFreeze({
       field: 'workspaceId',
     },
     mutating: true,
+    exactRepeat: true,
     policyOperation: 'knowledge.write',
     exposure: {
       kind: 'switchable',
@@ -2622,6 +2624,7 @@ export const OPERATION_METADATA = deepFreeze({
       field: 'workspaceId',
     },
     mutating: true,
+    exactRepeat: true,
     policyOperation: 'knowledge.write',
     exposure: {
       kind: 'switchable',
@@ -2650,6 +2653,7 @@ export const OPERATION_METADATA = deepFreeze({
       field: 'workspaceId',
     },
     mutating: true,
+    exactRepeat: true,
     policyOperation: 'knowledge.write',
     exposure: {
       kind: 'switchable',

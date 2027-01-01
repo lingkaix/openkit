@@ -6,7 +6,7 @@ import { useConnection, useCoreClient } from '../../app/core-client';
 import { Button, Card, InlineAlert, TextField } from '../../primitives';
 import { notSentMessage } from './account-visit';
 import { accountGeneration } from './generation';
-import { credentialsKey } from './session';
+import { changeProfile, credentialsKey } from './session';
 
 type ChangePasswordOutcome =
   | { readonly kind: 'changed' }
@@ -154,7 +154,7 @@ export function useChangePasswordController(
       });
       let succeeded = false;
       try {
-        await client.auth.email.changePassword(input);
+        await changeProfile(client, { method: 'changePassword', input: input });
         succeeded = true;
         if (seqRef.current === seq) {
           pendingRef.current = false;

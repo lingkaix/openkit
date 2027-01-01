@@ -1,9 +1,11 @@
-import { ApiCallError, createRequestId } from '@openkit/core-client';
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { Checkbox, CheckboxGroup } from 'react-aria-components';
 import { useSearchParams } from 'react-router-dom';
+import { ChangeStatus } from '../../app/ChangeStatus';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import { BlockedBy } from '../../app/DraftConflictNotice';
+import { useSentChanges } from '../../app/sent-change';
 import {
   ActionButton,
   Button,
@@ -21,12 +23,7 @@ import {
   TextField,
 } from '../../primitives';
 import { useWorkspaces } from '../chat/data';
-import {
-  knowledgeActionErrorMessage,
-  type RestoreKnowledgeNotebookCommand,
-  useRestoreKnowledgeNotebook,
-  workspaceKeys,
-} from './data';
+import { knowledgeActionErrorMessage, restoreNotebook, workspaceKeys } from './data';
 import { NotebookPageEditor } from './NotebookPageEditor';
 
 /** Workspace-keyed local choices cannot carry another Workspace's selected history or command. */
@@ -56,9 +53,6 @@ function NotebookHistory({ workspaceId }: { workspaceId: string }) {
   const [fromRevision, setFromRevision] = useState<string | null>(null);
   const [forRestore, setForRestore] = useState(false);
   const [previewPageIds, setPreviewPageIds] = useState<string[] | null>(null);
-  const [selectedPaths, setSelectedPaths] = useState<string[] | null>(null);
-  const [summary, setSummary] = useState('Restore selected Notebook pages');
-  const [intent, setIntent] = useState<RestoreKnowledgeNotebookCommand | null>(null);
   const history = useQuery({
     queryKey: [...workspaceKeys.knowledge(workspaceId), 'history', cursor],
     queryFn: () =>
@@ -109,60 +103,47 @@ function NotebookHistory({ workspaceId }: { workspaceId: string }) {
     if (!preview) setEditingPath(null);
   }, [preview]);
   const changes = preview?.changes ?? [];
-  const chosen = changes.filter(
-    (change) => selectedPaths === null || selectedPaths.includes(change.path)
+  const owner = useSentChanges(client);
+  const cache = useQueryClient();
+  const form = owner.forms.bind(
+    restoreNotebook,
+    { workspaceId, fromRevision: fromRevision ?? '' },
+    preview
+      ? {
+          revision: preview.baseRevision,
+          values: {
+            paths: changes.map((c) => c.path),
+            summary: 'Restore selected Notebook pages',
+            confirmRemoval: false,
+          },
+        }
+      : undefined,
+    cache
   );
-  const restore = useRestoreKnowledgeNotebook();
-  const unknownResult =
-    restore.isError && !(restore.error instanceof ApiCallError && restore.error.status < 500);
-  const blocked =
-    connection.checking || connection.failed || restore.isPending || editingPath !== null;
+  const { paths, summary } = form.values;
+  const chosen = changes.filter((c) => paths?.includes(c.path));
+  const removal = chosen.some((c) => c.after === null);
+  const blocked = connection.checking || connection.failed || editingPath !== null;
   const ready =
+    !!form.send &&
     !blocked &&
-    !restore.isError &&
-    history.isSuccess &&
-    !history.isFetching &&
     forRestore &&
-    preview !== null &&
+    !!preview &&
     !preview.truncated &&
     chosen.length > 0 &&
-    summary.trim().length > 0 &&
+    chosen.length === paths.length &&
+    !!summary.trim() &&
     new TextEncoder().encode(summary).length <= 4096;
-  const intentMatches =
-    intent !== null &&
-    preview !== null &&
-    !preview.truncated &&
-    intent.input.baseRevision === preview.baseRevision &&
-    intent.input.fromRevision === preview.fromRevision &&
-    intent.input.pageIds.every((id) =>
-      preview.changes.some((change) => change.path === `${id}.md`)
-    );
+  const sent = form.state?.context as
+    | { fromRevision: string; paths: string[]; summary: string; confirmRemoval: boolean }
+    | undefined;
 
-  /** Creates a new command only after the user selects a complete immutable preview. */
-  function reviewRestore() {
-    if (!ready || !preview) return;
-    setIntent({
-      workspaceId,
-      input: {
-        requestId: createRequestId(),
-        baseRevision: preview.baseRevision,
-        fromRevision: preview.fromRevision,
-        pageIds: chosen.map((change) => change.path.slice(0, -3)),
-        summary,
-        ...(chosen.some((change) => change.after === null)
-          ? { confirmRemoval: true as const }
-          : {}),
-      },
-    });
-    restore.reset();
-  }
-
-  /** A read retry can clear a known refusal; an unknown command keeps its exact retry identity. */
   function refreshHistory() {
     setEditingPath(null);
-    if (!unknownResult) restore.reset();
-    void history.refetch();
-    if (baseRevision && fromRevision) void diff.refetch();
+    return Promise.all([
+      history.refetch({ throwOnError: true }),
+      baseRevision && fromRevision ? diff.refetch({ throwOnError: true }) : undefined,
+    ]);
   }
 
   return (
@@ -186,7 +167,7 @@ function NotebookHistory({ workspaceId }: { workspaceId: string }) {
                   history.error,
                   "Couldn't read Notebook history."
                 )}
-                onRetry={refreshHistory}
+                onRetry={() => void refreshHistory().catch(() => {})}
               />
             ) : history.isSuccess ? (
               <>
@@ -198,7 +179,7 @@ function NotebookHistory({ workspaceId }: { workspaceId: string }) {
                     setEditingPath(null);
                     setEditMessage(null);
                     setFromRevision(value);
-                    setSelectedPaths(null);
+
                     setForRestore(false);
                   }}
                   items={history.data.revisions
@@ -242,7 +223,6 @@ function NotebookHistory({ workspaceId }: { workspaceId: string }) {
                       onPress={() => {
                         setCursor(history.data.nextRevision);
                         setFromRevision(null);
-                        setSelectedPaths(null);
                       }}
                     >
                       Older revisions
@@ -256,7 +236,6 @@ function NotebookHistory({ workspaceId }: { workspaceId: string }) {
                       onPress={() => {
                         setCursor(null);
                         setFromRevision(null);
-                        setSelectedPaths(null);
                       }}
                     >
                       Newest revisions
@@ -265,8 +244,10 @@ function NotebookHistory({ workspaceId }: { workspaceId: string }) {
                   <ActionButton
                     size="sm"
                     isQuiet
-                    isDisabled={connection.checking || connection.failed || restore.isPending}
-                    onPress={refreshHistory}
+                    isDisabled={
+                      connection.checking || connection.failed || form.state?.phase === 'sending'
+                    }
+                    onPress={() => void refreshHistory().catch(() => {})}
                   >
                     Refresh history
                   </ActionButton>
@@ -281,7 +262,6 @@ function NotebookHistory({ workspaceId }: { workspaceId: string }) {
                 onPress={() => {
                   setForRestore(false);
                   setPreviewPageIds(null);
-                  setSelectedPaths(null);
                 }}
               >
                 View historical diff
@@ -320,8 +300,9 @@ function NotebookHistory({ workspaceId }: { workspaceId: string }) {
                       <Button
                         size="sm"
                         variant="secondary"
-                        isDisabled={blocked || chosen.length === 0}
+                        isDisabled={blocked || !form.editable || chosen.length === 0}
                         onPress={() => {
+                          form.edit({ paths: chosen.map((c) => c.path), confirmRemoval: false });
                           setPreviewPageIds(chosen.map((change) => change.path.slice(0, -3)));
                           setForRestore(true);
                         }}
@@ -331,9 +312,9 @@ function NotebookHistory({ workspaceId }: { workspaceId: string }) {
                     ) : null}
                     <CheckboxGroup
                       aria-label="Pages to restore"
-                      value={selectedPaths ?? changes.map((change) => change.path)}
-                      isDisabled={blocked}
-                      onChange={setSelectedPaths}
+                      value={paths}
+                      isDisabled={blocked || !form.editable}
+                      onChange={(paths) => form.edit({ paths, confirmRemoval: false })}
                       className="flex flex-col gap-2"
                     >
                       {changes.map((change) => (
@@ -389,7 +370,7 @@ function NotebookHistory({ workspaceId }: { workspaceId: string }) {
                               onClose={() => setEditingPath(null)}
                               onInspect={() => {
                                 setFromRevision(null);
-                                refreshHistory();
+                                void refreshHistory().catch(() => {});
                               }}
                               onDenied={() => {
                                 setEditingPath(null);
@@ -420,17 +401,25 @@ function NotebookHistory({ workspaceId }: { workspaceId: string }) {
                         <TextField
                           label="Restore summary"
                           value={summary}
-                          onChange={setSummary}
-                          isDisabled={blocked}
+                          onChange={(summary) => form.edit({ summary, confirmRemoval: false })}
+                          isDisabled={blocked || !form.editable}
                           maxLength={4096}
                         />
+                        <BlockedBy change={form.by} />
                         <Modal
+                          key={JSON.stringify([
+                            baseRevision,
+                            fromRevision,
+                            paths,
+                            summary,
+                            removal,
+                          ])}
                           trigger={
                             <Button
                               size="sm"
                               variant="secondary"
                               isDisabled={!ready}
-                              onPress={reviewRestore}
+                              onPress={() => form.edit({ confirmRemoval: removal })}
                             >
                               Review restore
                             </Button>
@@ -442,17 +431,18 @@ function NotebookHistory({ workspaceId }: { workspaceId: string }) {
                               the preview.
                             </p>
                             <ul className="list-inside list-disc">
-                              {intent?.input.pageIds.map((id) => (
-                                <li key={id}>
-                                  {id}.md
-                                  {preview.changes.find((change) => change.path === `${id}.md`)
-                                    ?.after === null
+                              {paths.map((path) => (
+                                <li key={path}>
+                                  {path}
+                                  {preview.changes.find((change) => change.path === path)?.after ===
+                                  null
                                     ? ' (remove)'
                                     : ''}
                                 </li>
                               ))}
                             </ul>
-                            {!intentMatches ? (
+                            <p>{summary}</p>
+                            {form.values.confirmRemoval !== removal ? (
                               <p>
                                 The Notebook changed. Close this dialog and read the preview again.
                               </p>
@@ -463,9 +453,10 @@ function NotebookHistory({ workspaceId }: { workspaceId: string }) {
                               </Button>
                               <Button
                                 slot="close"
-                                isDisabled={!ready || !intentMatches}
+                                isDisabled={!ready || form.values.confirmRemoval !== removal}
                                 onPress={() => {
-                                  if (intent && intentMatches && ready) restore.mutate(intent);
+                                  if (ready && form.values.confirmRemoval === removal)
+                                    void form.send?.();
                                 }}
                               >
                                 Confirm restore
@@ -480,36 +471,24 @@ function NotebookHistory({ workspaceId }: { workspaceId: string }) {
               </>
             ) : null}
             {editMessage ? <p role="status">{editMessage}</p> : null}
-            {restore.isPending ? <p role="status">Restoring selected pages…</p> : null}
-            {restore.isSuccess ? (
+            {form.state?.phase === 'sending' && <p role="status">Restoring selected pages…</p>}
+            {form.state?.phase === 'confirmed' && !form.dirty && (
               <p role="status">Selected pages were restored in a new revision.</p>
-            ) : null}
-            {restore.isError ? (
-              <>
-                <InlineAlert
-                  message={
-                    unknownResult
-                      ? 'Restore result is unknown. Retry the same request or inspect history.'
-                      : knowledgeActionErrorMessage(
-                          restore.error,
-                          'Restore was refused. Refresh history before another change.'
-                        )
-                  }
-                />
-                {unknownResult && restore.variables ? (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    isDisabled={blocked}
-                    onPress={() => {
-                      if (restore.variables) restore.mutate(restore.variables);
-                    }}
-                  >
-                    Retry restore
-                  </Button>
-                ) : null}
-              </>
-            ) : null}
+            )}
+            <ChangeStatus
+              changes={owner}
+              state={form.state}
+              refresh={refreshHistory}
+              allowRepeat={!blocked}
+              current={
+                sent && (
+                  <p>
+                    From {sent.fromRevision.slice(0, 12)} · {sent.paths.join(', ')} · {sent.summary}
+                    {sent.confirmRemoval ? ' (includes removal)' : ''}
+                  </p>
+                )
+              }
+            />
           </div>
         </Card>
       ) : null}

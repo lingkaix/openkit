@@ -1,7 +1,9 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { ChangeStatus } from '../../app/ChangeStatus';
 import { useConnection } from '../../app/core-client';
+import { currentList } from '../../app/sent-change';
 import {
   Button,
   Card,
@@ -33,8 +35,13 @@ function CallerInvitations() {
   const authorizedWorkspaces = admission.isSuccess ? admission.data.items : [];
   const { decision, invitations } = myInvitations;
   const busy =
-    connection.failed || decision.isPending || invitations.isFetching || admission.isFetching;
-  const accepted = decision.data?.invitation;
+    connection.failed ||
+    decision.status === 'pending' ||
+    invitations.isFetching ||
+    admission.isFetching;
+  const accepted = invitations.data?.items.find(
+    (item) => item.invitationId === decision.state?.reference
+  );
   const [checkedId, setCheckedId] = useState<string>();
 
   const joined =
@@ -65,11 +72,11 @@ function CallerInvitations() {
         {connection.failed ? (
           <p role="status">Showing saved invitations. Reconnect to make changes.</p>
         ) : null}
-        {decision.isPending ? <p role="status">Saving your decision…</p> : null}
-        {decision.isSuccess ? (
+        {decision.status === 'pending' ? <p role="status">Saving your decision…</p> : null}
+        {decision.status === 'success' ? (
           <div className="flex flex-wrap items-center gap-2">
             <p role="status">
-              {accepted?.effectiveStatus === 'accepted'
+              {decision.state?.operation === 'workspace.my-invitation-accept'
                 ? 'Invitation accepted.'
                 : 'Invitation declined.'}
             </p>
@@ -111,9 +118,20 @@ function CallerInvitations() {
             onRetry={() => void myInvitations.invitations.refetch()}
           />
         ) : null}
-        {myInvitations.decision.isError ? (
-          <InlineAlert message={myInvitations.decision.error.message} />
-        ) : null}
+        {decision.attempts.map((state) => (
+          <ChangeStatus
+            key={state.key}
+            state={state}
+            changes={decision.changes}
+            refresh={decision.refresh}
+            refused={
+              decision.failures[state.requestId] ? (
+                <InlineAlert message={decision.failures[state.requestId]!} />
+              ) : undefined
+            }
+            current={state.looked ? currentList : undefined}
+          />
+        ))}
         {myInvitations.invitations.isSuccess ? (
           myInvitations.invitations.data.items.length > 0 ? (
             <table
@@ -169,7 +187,7 @@ function CallerInvitations() {
                                       size="sm"
                                       variant={accepting ? 'secondary' : 'negative'}
                                       fillStyle="outline"
-                                      isDisabled={busy}
+                                      isDisabled={busy || decision.blocked(invitation.invitationId)}
                                     >
                                       {accepting ? 'Accept' : 'Decline'}
                                     </Button>
@@ -196,7 +214,9 @@ function CallerInvitations() {
                                       <Button
                                         variant={accepting ? 'accent' : 'negative'}
                                         slot="close"
-                                        isDisabled={busy}
+                                        isDisabled={
+                                          busy || decision.blocked(invitation.invitationId)
+                                        }
                                         onPress={() =>
                                           decision.mutate({
                                             invitationId: invitation.invitationId,

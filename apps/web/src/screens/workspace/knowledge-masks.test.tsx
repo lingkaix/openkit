@@ -2,12 +2,20 @@ import { operationHttpPath } from '@openkit/app-api-schemas';
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId, PROTOCOL_VERSION } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { renderForm } from '../../test/form-check';
 import { knowledgeNotebookPageFixture } from '../../test/knowledge-fixtures';
+import {
+  leaveChange,
+  lookAgain,
+  repeatChange,
+  repeatLabel,
+  unknownOutcome,
+} from '../../test/sent-change';
 import { useWorkspaceStore } from '../workspace-store';
 import { KnowledgeScreen } from './KnowledgeScreen';
 
@@ -46,6 +54,7 @@ afterEach(() => {
 
 function renderScreen(options: {
   readonly isAdmin: boolean;
+  readonly loseMask?: boolean;
   readonly masksErrorStatus?: number;
   readonly masksPageSize?: number;
   readonly initialMasks?: MaskState[];
@@ -173,6 +182,7 @@ function renderScreen(options: {
       }
       case operationHttpPath('knowledge.notebook.mask'):
         maskCalls.push({ ...body, requestId });
+        if (options.loseMask && maskCalls.length === 1) throw new TypeError('Response lost');
         if (!body.confirmationDigest) {
           return Response.json(
             {
@@ -221,9 +231,6 @@ function renderScreen(options: {
       case operationHttpPath('knowledge.notebook.unmask'):
         unmaskAttempts++;
         unmaskCalls.push({ ...body, requestId });
-        if (options.failFirstUnmask && unmaskAttempts === 1) {
-          throw new TypeError('Network answer lost.');
-        }
         {
           const liftedRecords: MaskState[] = [];
           masks = masks.map((entry) => {
@@ -238,6 +245,9 @@ function renderScreen(options: {
             liftedRecords.push(updated);
             return updated;
           });
+          if (options.failFirstUnmask && unmaskAttempts === 1) {
+            throw new TypeError('Network answer lost.');
+          }
           return Response.json({
             workspaceId: WORKSPACE_ID,
             lifted: liftedRecords,
@@ -375,7 +385,7 @@ function renderScreen(options: {
   });
   queryClients.push(queryClient);
   useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE_ID, selectionUserKey: null });
-  render(
+  const mounted = renderForm(
     <QueryClientProvider client={queryClient}>
       <CoreClientProvider client={client}>
         <MemoryRouter initialEntries={['/knowledge']}>
@@ -385,7 +395,7 @@ function renderScreen(options: {
     </QueryClientProvider>
   );
 
-  return { user, maskCalls, unmaskCalls, restoreCalls };
+  return { user, mounted, maskReads: () => masksRequests, maskCalls, unmaskCalls, restoreCalls };
 }
 
 describe('Knowledge masking and unmask-and-restore Web UI', () => {
@@ -397,6 +407,43 @@ describe('Knowledge masking and unmask-and-restore Web UI', () => {
     });
     expect(screen.queryByRole('region', { name: 'Masked pages' })).toBeNull();
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('keeps the mask reason through two page visits without bypassing review', async () => {
+    const { user, mounted, maskCalls } = renderScreen({ isAdmin: true, loseMask: true });
+    async function open() {
+      const entry = await screen.findByRole('button', { name: 'Mask Secret note' });
+      await waitFor(() => expect(entry).toBeEnabled());
+      await user.click(entry);
+      return screen.findByLabelText('Reason');
+    }
+    const reason = 'Remove the duplicated entry';
+    const review = () => screen.getByRole('button', { name: 'Review mask impact' });
+    await user.type(await open(), reason);
+    await user.click(review());
+    await screen.findByText("We don't know if the mask was applied to lessons/secret-note.");
+    for (const held of [true, false]) {
+      mounted.remountInSameSession();
+      const input = await open();
+      expect(input).toHaveValue(reason);
+      expect(maskCalls).toHaveLength(1);
+      if (held) {
+        expect(input).toBeDisabled();
+        await leaveChange(user);
+      } else {
+        expect(input).toBeEnabled();
+        await user.click(review());
+      }
+    }
+    await screen.findByRole('button', { name: 'Confirm mask' });
+    expect(maskCalls).toHaveLength(2);
+    expect(maskCalls[1]).toEqual({ ...maskCalls[0], requestId: expect.any(String) });
+    expect(maskCalls[1]?.requestId).not.toBe(maskCalls[0]?.requestId);
+    expect(maskCalls[1]).toMatchObject({
+      pageId: 'lessons/secret-note',
+      reason,
+      baseRevision: REV_1,
+    });
   });
 
   it('shows impact and quoted-text notice before confirming a mask, then displays metadata only', async () => {
@@ -499,11 +546,12 @@ describe('Knowledge masking and unmask-and-restore Web UI', () => {
     await user.click(within(panel).getByRole('button', { name: 'Unmask and restore' }));
 
     const alert = await within(panel).findByRole('alert');
-    expect(alert).toHaveTextContent(/Masks were lifted, but restoring the pages failed/i);
+    expect(alert).toHaveTextContent(unknownOutcome.pagesRestore);
     expect(unmaskCalls).toHaveLength(1);
     expect(restoreCalls).toHaveLength(1);
 
-    await user.click(within(panel).getByRole('button', { name: 'Retry restore' }));
+    await repeatChange(user, within(panel));
+    expect(restoreCalls[1]).toEqual(restoreCalls[0]);
 
     expect(await within(panel).findByText('Unmasked and restored 2 pages.')).toBeVisible();
     // Unmask was NOT called a second time; retry replayed the exact same restore requestId and baseRevision.
@@ -563,13 +611,17 @@ describe('Knowledge masking and unmask-and-restore Web UI', () => {
     await user.click(within(panel).getByRole('button', { name: 'Select all' }));
     await user.click(within(panel).getByRole('button', { name: 'Unmask and restore' }));
 
-    expect(await within(panel).findByText('Unmasked and restored 2 pages.')).toBeVisible();
+    expect(
+      await within(panel).findByText(
+        'lessons/alpha: This page is already there. Unmasked and restored 1 page.'
+      )
+    ).toBeVisible();
     expect(restoreCalls).toHaveLength(2);
     expect(restoreCalls[0]).toMatchObject({ pageIds: ['lessons/alpha'], baseRevision: REV_1 });
     expect(restoreCalls[1]).toMatchObject({ pageIds: ['lessons/beta'], baseRevision: REV_3 });
   });
 
-  it('replays the identical unmask requestId after a lost unmask response', async () => {
+  it('reads the lifted mask after a lost reply and holds Restore until Leave it', async () => {
     const initialMasks: MaskState[] = [
       {
         suppressionId: allocateEntityId('ksup'),
@@ -585,7 +637,7 @@ describe('Knowledge masking and unmask-and-restore Web UI', () => {
         liftedRequestId: null,
       },
     ];
-    const { user, unmaskCalls } = renderScreen({
+    const { user, unmaskCalls, maskReads } = renderScreen({
       isAdmin: true,
       initialMasks,
       failFirstUnmask: true,
@@ -597,13 +649,16 @@ describe('Knowledge masking and unmask-and-restore Web UI', () => {
 
     const alert = await within(panel).findByRole('alert');
     expect(unmaskCalls).toHaveLength(1);
-    await user.click(within(alert).getByRole('button', { name: 'Retry unmask' }));
-
-    expect(
-      await within(panel).findByText(/Unmasked 1 page\. Restore it below or from Notebook history/i)
-    ).toBeVisible();
-    expect(unmaskCalls).toHaveLength(2);
-    expect(unmaskCalls[1]!.requestId).toBe(unmaskCalls[0]!.requestId);
+    expect(alert).toHaveTextContent(unknownOutcome.masksLift);
+    expect(within(panel).queryByRole('button', { name: repeatLabel })).toBeNull();
+    const before = maskReads();
+    await lookAgain(user, within(panel));
+    await waitFor(() => expect(maskReads()).toBeGreaterThan(before));
+    const restore = { name: 'Restore lessons/delta' };
+    expect(await within(panel).findByRole('button', restore)).toBeDisabled();
+    await leaveChange(user, within(panel));
+    expect(within(panel).getByRole('button', restore)).toBeEnabled();
+    expect(unmaskCalls).toHaveLength(1);
   });
 
   it('explains unmask-without-restore before and after clicking, and keeps lifted absent pages restorable', async () => {

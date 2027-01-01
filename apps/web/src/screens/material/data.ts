@@ -1,6 +1,6 @@
 import type { CoreClient, GetArtifactResponse } from '@openkit/core-client';
-import { type QueryClient, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { type Baseline, defineForm, type ReadSource } from '../../app/change-form';
+import { type QueryClient, useQuery, useQueryClient } from '@tanstack/react-query';
+import { type Baseline, defineForm, type ReadSource, readProjection } from '../../app/change-form';
 import { createContentDigest, sha256DigestOfUtf8 } from '../../app/content-digest';
 import { useCoreClient } from '../../app/core-client';
 import { useSentChanges } from '../../app/sent-change';
@@ -188,118 +188,105 @@ export function useThreadMaterial(workspaceId: string | null, threadId: string |
   });
 }
 
-/** Binds the currently open Material and re-reads the authoritative Thread projection. */
-export function useBindThreadMaterial(
-  workspaceId: string | null,
-  threadId: string | null,
-  materialId: string | null
-) {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (input: { expectedBindingState: 'not_bound' }) =>
-      client.operations['material.bind']({
-        workspaceId: workspaceId as string,
-        threadId: threadId as string,
-        materialId: materialId as string,
-        ...input,
-      }),
-    onSuccess: () =>
-      queryClient.refetchQueries({
-        queryKey: materialKeys.thread(workspaceId ?? '', threadId ?? ''),
-        exact: true,
-      }),
-  });
-}
-
-/** Unbinds the current Thread Material and re-reads the authoritative projection. */
-export function useUnbindThreadMaterial(
-  workspaceId: string | null,
-  threadId: string | null,
-  materialId: string | null
-) {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (input: { expectedBindingState: 'bound' }) =>
-      client.operations['material.unbind']({
-        workspaceId: workspaceId as string,
-        threadId: threadId as string,
-        materialId: materialId as string,
-        ...input,
-      }),
-    onSuccess: () =>
-      queryClient.refetchQueries({
-        queryKey: materialKeys.thread(workspaceId ?? '', threadId ?? ''),
-        exact: true,
-      }),
-  });
-}
-
-/** Excludes the observed queued revision and re-reads the authoritative projection. */
-export function useExcludeThreadMaterial(
-  workspaceId: string | null,
-  threadId: string | null,
-  materialId: string | null
-) {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (input: {
-      expectedBindingState: 'bound';
-      expectedInclusionState: 'included';
-      expectedQueuedRevisionId: string;
-    }) =>
-      client.operations['material.exclude']({
-        workspaceId: workspaceId as string,
-        threadId: threadId as string,
-        materialId: materialId as string,
-        ...input,
-      }),
-    onSuccess: () =>
-      queryClient.refetchQueries({
-        queryKey: materialKeys.thread(workspaceId ?? '', threadId ?? ''),
-        exact: true,
-      }),
-  });
-}
-
-/** Restores the excluded Thread Material and re-reads the authoritative projection. */
-export function useRestoreThreadMaterial(
-  workspaceId: string | null,
-  threadId: string | null,
-  materialId: string | null
-) {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (input: { expectedBindingState: 'bound'; expectedInclusionState: 'excluded' }) =>
-      client.operations['material.restore']({
-        workspaceId: workspaceId as string,
-        threadId: threadId as string,
-        materialId: materialId as string,
-        ...input,
-      }),
-    onSuccess: () =>
-      queryClient.refetchQueries({
-        queryKey: materialKeys.thread(workspaceId ?? '', threadId ?? ''),
-        exact: true,
-      }),
-  });
-}
-
-/** Creates one Material and invalidates the server-owned Workspace list. */
+type NewMaterial = { title: string; kind: MaterialKind; sensitivity: MaterialSensitivity };
+const createMaterial = defineForm<{ workspaceId: string }, NewMaterial, null>()({
+  id: 'new-material',
+  operation: 'material.create',
+  creates: true,
+  words: 'the Material was created',
+  refusal: "Couldn't create this Material.",
+  identity: (t) => ['new-material', t.workspaceId],
+  things: (t) => [['new-material', t.workspaceId]],
+  labels: { title: 'Title', kind: 'Kind', sensitivity: 'Sensitivity' },
+  input: (t, v) => ({ ...t, ...v, title: v.title.trim() }),
+  refresh: (cache, t) =>
+    cache.invalidateQueries(
+      { queryKey: materialKeys.list(t.workspaceId), exact: true },
+      { throwOnError: true }
+    ),
+});
 export function useCreateWorkspaceMaterial(workspaceId: string | null) {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (input: { title: string; kind: MaterialKind; sensitivity: MaterialSensitivity }) =>
-      client.operations['material.create']({ workspaceId: workspaceId as string, ...input }),
-    onSuccess: () => {
-      if (workspaceId)
-        void queryClient.invalidateQueries({ queryKey: materialKeys.list(workspaceId) });
-    },
-  });
+  const changes = useSentChanges(useCoreClient());
+  const form = changes.forms.bind(
+    createMaterial,
+    { workspaceId: workspaceId ?? '' },
+    workspaceId
+      ? { revision: null, values: { title: '', kind: 'markdown', sensitivity: 'internal' } }
+      : undefined,
+    useQueryClient()
+  );
+  return { changes, form };
+}
+
+type BindingTarget = { workspaceId: string; threadId: string; materialId: string };
+const bindingPath = (t: BindingTarget) => ['thread-material', t.workspaceId, t.threadId];
+const binding = {
+  identity: bindingPath,
+  refresh: (cache: QueryClient, t: BindingTarget) =>
+    readProjection(cache, materialKeys.thread(t.workspaceId, t.threadId)),
+  things: (t: BindingTarget) => [bindingPath(t)],
+  labels: {},
+  refusal: "Couldn't update Thread Material.",
+};
+const bindMaterial = defineForm<BindingTarget, object, null>()({
+  ...binding,
+  id: 'bind-material',
+  operation: 'material.bind',
+  words: 'the Material was bound to the Thread',
+  input: (t) => ({ ...t, expectedBindingState: 'not_bound' }),
+});
+const unbindMaterial = defineForm<BindingTarget, object, null>()({
+  ...binding,
+  id: 'unbind-material',
+  operation: 'material.unbind',
+  words: 'the Material was unbound from the Thread',
+  input: (t) => ({ ...t, expectedBindingState: 'bound' }),
+});
+const excludeMaterial = defineForm<
+  BindingTarget & { expectedQueuedRevisionId: string },
+  object,
+  null
+>()({
+  ...binding,
+  id: 'exclude-material',
+  operation: 'material.exclude',
+  words: 'the Material was excluded',
+  input: (t) => ({ ...t, expectedBindingState: 'bound', expectedInclusionState: 'included' }),
+});
+const restoreMaterial = defineForm<BindingTarget, object, null>()({
+  ...binding,
+  id: 'restore-material',
+  operation: 'material.restore',
+  words: 'the Material was restored',
+  input: (t) => ({ ...t, expectedBindingState: 'bound', expectedInclusionState: 'excluded' }),
+});
+export function useMaterialBinding(
+  workspaceId: string | null,
+  threadId: string,
+  materialId: string | null,
+  queuedRevisionId?: string | null
+) {
+  const cache = useQueryClient();
+  const changes = useSentChanges(useCoreClient());
+  const target = { workspaceId: workspaceId ?? '', threadId, materialId: materialId ?? '' };
+  const current = workspaceId && materialId ? { revision: null, values: {} } : undefined;
+  const bind = changes.forms.bind(bindMaterial, target, current, cache);
+  const unbind = changes.forms.bind(unbindMaterial, target, current, cache);
+  const exclude = changes.forms.bind(
+    excludeMaterial,
+    { ...target, expectedQueuedRevisionId: queuedRevisionId ?? '' },
+    queuedRevisionId ? current : undefined,
+    cache
+  );
+  const restore = changes.forms.bind(restoreMaterial, target, current, cache);
+  const keys = new Set([bind.key, unbind.key, exclude.key, restore.key]);
+  const state =
+    [bind, unbind, exclude, restore].find((form) => form.behind)?.state ??
+    changes
+      .read()
+      .filter((s) => keys.has(s.key))
+      .at(-1);
+  return { changes, bind, unbind, exclude, restore, state };
 }
 
 type MaterialTarget = { workspaceId: string; materialId: string };

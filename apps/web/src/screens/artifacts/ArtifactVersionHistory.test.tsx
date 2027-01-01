@@ -1,9 +1,10 @@
 import { ApiCallError } from '@openkit/core-client';
 import { ArtifactSchema } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { checkForms, type FormCheck, renderForm, textField } from '../../test/form-check';
 import { coreFailure } from '../../test/operation-failure';
 import { lookAgain, repeatChange, repeatLabel, unknownOutcome } from '../../test/sent-change';
 import { ArtifactVersionHistory } from './ArtifactVersionHistory';
@@ -128,7 +129,7 @@ function mount(artifact = current) {
       />
     </QueryClientProvider>
   );
-  const view = render(content(artifact));
+  const view = renderForm(content(artifact));
   return {
     ...view,
     client,
@@ -485,4 +486,168 @@ it.each(['text', 'file'])(
     expect(write.mock.calls[1]).toEqual(chosen ? [original, file] : [original]);
     if (chosen) expect(write.mock.calls[1]![1]).toBe(file);
   }
+);
+
+checkForms(
+  [true, false].map(
+    (file): FormCheck => ({
+      id: file ? 'File version' : 'Text version',
+      operation: file ? 'artifact.version-file-commit' : 'artifact.version-commit',
+      oneField: true,
+      async open(user, oneField) {
+        const write = file ? commitFile : commit;
+        const other = 'th_00000000-0000-7000-8000-000000000005';
+        threads.mockResolvedValue({
+          items: [
+            {
+              id: secondVersion.threadId,
+              name: 'Report discussion',
+              visibility: 'workspace',
+              status: 'active',
+            },
+            { id: other, name: 'Editorial notes', visibility: 'workspace', status: 'active' },
+          ],
+        });
+        if (file) supplyFileReader();
+        const mounted = mount();
+        await user.click(await screen.findByRole('button', { name: 'Create next version' }));
+        const title = textField(user, 'Version title');
+        const summary = textField(user, 'Version summary');
+        const body = textField(user, 'Version content');
+        const picker = () => screen.getByRole('button', { name: /Publishing conversation/ });
+        const format = () => screen.getByRole('button', { name: /Version format/ });
+        let parent = 2;
+        let supplied: File | undefined;
+        return {
+          visit: {
+            mounted,
+            fields: () => [
+              title.field(),
+              summary.field(),
+              picker(),
+              ...(file ? [] : [body.field(), format()]),
+            ],
+            async reopen() {
+              if (!screen.queryByLabelText('Version title'))
+                await user.click(
+                  await screen.findByRole('button', { name: 'Create next version' })
+                );
+            },
+            check() {
+              if (file) expect(screen.getByText(/alpha\.txt/)).toBeVisible();
+            },
+          },
+          calls: write.mock.calls,
+          reject: (e) => write.mockRejectedValueOnce(e),
+          async after(lost) {
+            if (oneField) {
+              mounted.showHead(advanceHead());
+              await user.click(await screen.findByRole('button', { name: 'View version 3' }));
+              const refresh = await screen.findByRole('button', {
+                name: 'Refresh current version',
+              });
+              await waitFor(() => expect(refresh).toBeEnabled());
+              await user.click(refresh);
+              await waitFor(() => expect(headRead.mock.calls.length).toBeGreaterThan(1));
+              const choose = await screen.findByRole('button', { name: 'Use version 3 as parent' });
+              expect(screen.getByRole('button', { name: 'Save new version' })).toBeDisabled();
+              expect(write).toHaveBeenCalledTimes(1);
+              await user.click(choose);
+              parent = 3;
+              expect(title.read()).toBe('Initial version');
+            } else if (!lost) {
+              await user.click(
+                await screen.findByRole('button', { name: 'Refresh current version' })
+              );
+              await user.click(
+                await screen.findByRole('button', { name: 'Use version 2 as parent' })
+              );
+            }
+          },
+          async fill(pass) {
+            await title.fill(pass === 1 ? 'Initial version' : 'Later version');
+            if (oneField && pass === 2) {
+              expect(summary.read()).toBe('Initial summary');
+              if (!file) expect(body.read()).toBe('First report');
+            }
+            if (!oneField || pass === 1) {
+              await summary.fill(pass === 1 ? 'Initial summary' : 'Later summary');
+              await user.click(picker());
+              await user.click(
+                await screen.findByRole('option', {
+                  name: pass === 1 ? 'Report discussion' : 'Editorial notes',
+                })
+              );
+              if (file) {
+                supplied = new File(
+                  [pass === 1 ? 'alpha' : 'beta'],
+                  pass === 1 ? 'alpha.txt' : 'beta.txt',
+                  { type: 'text/plain' }
+                );
+                await user.upload(
+                  document.querySelector('input[type=file]') as HTMLInputElement,
+                  supplied
+                );
+              } else {
+                await user.click(format());
+                await user.click(
+                  await screen.findByRole('option', {
+                    name: pass === 1 ? 'Plain text' : 'Markdown',
+                  })
+                );
+                await body.fill(pass === 1 ? 'First report' : '# Later report');
+              }
+            }
+            expect(picker()).toHaveTextContent(
+              pass === 1 || oneField ? 'Report discussion' : 'Editorial notes'
+            );
+            if (file)
+              expect(
+                screen.getByText(pass === 1 || oneField ? /alpha\.txt/ : /beta\.txt/)
+              ).toBeVisible();
+            else
+              expect(format()).toHaveTextContent(
+                pass === 1 || oneField ? 'Plain text' : 'Markdown'
+              );
+          },
+          read() {
+            const common = {
+              workspaceId: current.workspaceId,
+              artifactId: current.id,
+              expectedArtifactVersion: parent,
+              title: title.read(),
+              summary: summary.read(),
+              threadId: picker().textContent?.includes('Editorial notes')
+                ? other
+                : secondVersion.threadId,
+            };
+            if (!file)
+              return {
+                ...common,
+                content: {
+                  format: format().textContent?.includes('Plain text') ? 'text' : 'markdown',
+                  body: body.read(),
+                },
+              };
+            const alpha = !!screen.queryByText(/alpha\.txt/);
+            return {
+              ...common,
+              byteLength: alpha ? 5 : 4,
+              mediaType: 'text/plain',
+              contentDigest: alpha
+                ? 'sha256:8ed3f6ad685b959ead7022518e1af76cd816f8e8ec7ccdda1ed4018e8f2223f8'
+                : 'sha256:f44e64e75f3948e9f73f8dfa94721c4ce8cbb4f265c4790c702b2d41cfbf2753',
+            };
+          },
+          request([command, upload]) {
+            if (file) expect(upload).toBe(supplied);
+            const { requestId, ...input } = command as { requestId: string };
+            return { requestId, input };
+          },
+          press: () => user.click(screen.getByRole('button', { name: 'Save new version' })),
+        };
+      },
+    })
+  ),
+  { revisit: true }
 );

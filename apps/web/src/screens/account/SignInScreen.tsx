@@ -1,9 +1,12 @@
 import { ApiCallError } from '@openkit/core-client';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { type FormEvent, type ReactNode, useEffect, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
+import { type FormEvent, type ReactNode, useEffect, useRef, useState } from 'react';
 import { Link, useInRouterContext } from 'react-router-dom';
+import { ChangeStatus } from '../../app/ChangeStatus';
 import { CopyText } from '../../app/CopyText';
+import { defineForm, readProjection } from '../../app/change-form';
 import { useBrowserOnline, useConnection, useCoreClient } from '../../app/core-client';
+import { useSentChanges } from '../../app/sent-change';
 import type { Surface } from '../../app/surfaces';
 import {
   ActionButton,
@@ -37,6 +40,7 @@ import {
   accountOriginFailure,
   BOOTSTRAP_ADMIN_TOKEN_DURATION_LABEL,
   BootstrapSessionPresentError,
+  changeProfile,
   consumeBootstrapOwner,
   credentialsKey,
   isServerBootstrapRequired,
@@ -581,7 +585,7 @@ function DisplayNameEditor({
     setPending(true);
     setFailure(null);
     try {
-      await client.auth.email.updateDisplayName({ name: next });
+      await changeProfile(client, { method: 'updateDisplayName', input: { name: next } });
       await onSaved();
     } catch (error) {
       setFailure(displayNameFailure(error));
@@ -803,6 +807,20 @@ function signInTime(at: string) {
   return new Date(at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'long' });
 }
 
+const endSession = defineForm<{ id: string; label: string }, Record<never, never>, null>()({
+  id: 'credential.revoke',
+  operation: 'credential.revoke',
+  labels: {},
+  identity: (t) => ['auth-session', t.id],
+  things: (t) => [['credential.revoke', 'auth-session', t.id]],
+  reference: (t) => t.id,
+  home: () => 'browser-sign-ins',
+  words: (t) => `the sign-in from ${t.label} ended`,
+  refusal: "Couldn't end that sign-in.",
+  input: ({ id }) => ({ kind: 'auth-session', id }),
+  refresh: (cache) => readProjection(cache, credentialsKey),
+});
+
 /** Only a different active session may be ended here. This browser uses Sign out. */
 function SignIns({
   credentials,
@@ -814,33 +832,52 @@ function SignIns({
   const client = useCoreClient();
   const cache = useQueryClient();
   const connection = useConnection();
+  const changes = useSentChanges(client);
+  const [receipt, setReceipt] = useState('');
+  const active = useRef<AbortController | null>(null);
+  useEffect(() => () => active.current?.abort(), []);
+  const notices = changes.read().filter((c) => c.home === 'browser-sign-ins');
   const sessions = credentials.items.filter((item) => item.kind === 'auth-session');
-  const end = useMutation({
-    retry: false,
-    mutationFn: (id: string) =>
-      client.operations['credential.revoke']({ kind: 'auth-session', id }),
-    onSettled: () => cache.invalidateQueries({ queryKey: credentialsKey, exact: true }),
-  });
   return (
     <Card className="flex flex-col gap-3">
       <h2 className="text-lg font-heading text-fg-strong">Browser sign-ins</h2>
-      {end.isPending ? <p role="status">Ending sign-in…</p> : null}
-      {end.isError ? (
-        <InlineAlert
-          message={
-            notSentMessage(end.error) ??
-            "We couldn't confirm the change. Check your sign-ins before trying again."
-          }
-        />
-      ) : null}
-      {end.isSuccess ? (
-        <p role="status">
-          {end.data.status === 'ending' ? 'Sign-in is ending.' : 'Sign-in ended.'}
-        </p>
-      ) : null}
+      {receipt ? <p role="status">{receipt}</p> : null}
+      {notices.map((state) => {
+        const session = sessions.find((item) => item.id === state.reference);
+        return state.phase === 'sending' ? (
+          <p key={state.key} role="status">
+            Ending sign-in…
+          </p>
+        ) : (
+          <ChangeStatus
+            key={state.key}
+            changes={changes}
+            state={state}
+            refresh={() =>
+              cache.invalidateQueries(
+                { queryKey: credentialsKey, exact: true },
+                { throwOnError: true }
+              )
+            }
+            current={
+              state.looked && !blocked
+                ? session?.status === 'active'
+                  ? 'This sign-in is active now.'
+                  : 'This sign-in is no longer active.'
+                : undefined
+            }
+          />
+        );
+      })}
       {sessions.length === 0 ? <p>No browser sign-ins to manage.</p> : null}
       {sessions.map((session) => {
         const label = signInTime(session.issuedAt);
+        const end = changes.forms.bind(
+          endSession,
+          { id: session.id, label },
+          { revision: null, values: {} },
+          cache
+        );
         const ambiguous = sessions.some(
           (other) =>
             other.id !== session.id &&
@@ -871,7 +908,12 @@ function SignIns({
                   trigger={
                     <Button
                       variant="secondary"
-                      isDisabled={blocked || connection.failed || end.isPending}
+                      isDisabled={
+                        blocked ||
+                        connection.failed ||
+                        !end.send ||
+                        notices.some((heldChange) => heldChange.phase === 'sending')
+                      }
                     >
                       End sign-in
                     </Button>
@@ -889,8 +931,24 @@ function SignIns({
                       <Button
                         variant="negative"
                         slot="close"
-                        isDisabled={blocked || connection.failed || end.isPending}
-                        onPress={() => end.mutate(session.id)}
+                        isDisabled={
+                          blocked ||
+                          connection.failed ||
+                          !end.send ||
+                          notices.some((heldChange) => heldChange.phase === 'sending')
+                        }
+                        onPress={() => {
+                          setReceipt('');
+                          const controller = new AbortController();
+                          active.current = controller;
+                          void end.send?.(undefined, {
+                            signal: controller.signal,
+                            confirmed: (out) =>
+                              setReceipt(
+                                out.status === 'ending' ? 'Sign-in is ending.' : 'Sign-in ended.'
+                              ),
+                          });
+                        }}
                       >
                         Confirm end sign-in
                       </Button>

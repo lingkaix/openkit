@@ -1,12 +1,13 @@
 import type { CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
 import { deferred } from '../../test/deferred';
+import { checkForms, renderForm, textField } from '../../test/form-check';
 import { boardDefaults } from '../../test/goal-fixtures';
 import { coreFailure } from '../../test/operation-failure';
 import {
@@ -383,7 +384,7 @@ function renderAt(path: string, client: CoreClient) {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return {
     queryClient,
-    ...render(
+    ...renderForm(
       <QueryClientProvider client={queryClient}>
         <CoreClientProvider client={client}>
           <MemoryRouter initialEntries={[path]}>
@@ -2544,3 +2545,36 @@ describe('Thread route activity beyond the first navigation page', () => {
     await waitFor(() => expect(client.operations['goal.read']).toHaveBeenCalled());
   });
 });
+
+checkForms(
+  [
+    {
+      id: 'create',
+      operation: 'goal.create',
+      async open(user) {
+        const goalCreate = vi.fn().mockResolvedValue(goalView('Launch'));
+        const mounted = renderAt(
+          '/needs-you',
+          makeClient({ goalCreate, goal: goalView('Launch') })
+        );
+        await openDesktopNewGoal(user);
+        const intent = textField(user, 'Goal intent');
+        return {
+          visit: {
+            mounted,
+            fields: () => [intent.field()],
+            async reopen() {
+              await openDesktopNewGoal(user);
+            },
+          },
+          calls: goalCreate.mock.calls,
+          reject: (e) => goalCreate.mockRejectedValueOnce(e),
+          fill: (pass) => intent.fill(pass === 1 ? 'Prepare guide' : 'Publish map'),
+          read: () => ({ workspaceId: WORKSPACE_ID, intent: intent.read() }),
+          press: () => user.click(screen.getByRole('button', { name: 'Create Goal' })),
+        };
+      },
+    },
+  ],
+  { revisit: true }
+);

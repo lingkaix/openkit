@@ -58,7 +58,7 @@ export function DraftConflictNotice({
             <Button size="sm" variant="secondary" onPress={() => void form.refresh()}>
               Refresh
             </Button>
-            <ActionButton isQuiet onPress={onCancel}>
+            <ActionButton size="sm" isQuiet onPress={onCancel}>
               Cancel
             </ActionButton>
           </div>
@@ -88,7 +88,7 @@ export function DraftConflictNotice({
             <Button size="sm" variant="secondary" onPress={form.continueFromCurrent}>
               Keep my draft on newer version
             </Button>
-            <ActionButton isQuiet onPress={onCancel}>
+            <ActionButton size="sm" isQuiet onPress={onCancel}>
               Cancel
             </ActionButton>
           </div>

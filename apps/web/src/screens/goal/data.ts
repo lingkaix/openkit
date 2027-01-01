@@ -219,6 +219,7 @@ const boardRead: ReadSource = (cache, key) => {
   ];
 };
 const board = {
+  answerIsRead: true as const,
   reads: boardRead,
   home: (t: Scope) => changeKey(...goalPath(t)),
   identity: goalPath,
@@ -811,13 +812,30 @@ export function useGoalChanges(workspaceId: string, threadId: string, goal: Goal
   const current: Baseline<{ editor?: PermissionEditor }, number> | undefined = goal
     ? { revision: goal.intentRevision, values: {} }
     : undefined;
-  const editor = goal
-    ? changes.forms.bind(permissionEdit, { ...scope(goal), goal }, current, cache)
-    : undefined;
   const withdraw = goal
     ? changes.forms.bind(
         permissionForm,
         { ...scope(goal), intent: goal.intent, delegation: null },
+        current,
+        cache
+      )
+    : undefined;
+  const previous = withdraw?.state;
+  const editor = goal
+    ? changes.forms.bind(
+        {
+          ...permissionEdit,
+          install(cache, target, view) {
+            install(cache, target, view);
+            if (
+              previous?.phase === 'refused' &&
+              previous.reference === 'goal.create' &&
+              changes.get(previous.key) === previous
+            )
+              changes.dismiss(previous.key);
+          },
+        },
+        { ...scope(goal), goal },
         current,
         cache
       )
@@ -858,6 +876,7 @@ const creationPath = (t: CreationTarget) => ['new-goal', t.workspaceId, t.origin
 const createForm = defineForm<CreationTarget, NewGoal, null>()({
   id: 'create',
   operation: 'goal.create',
+  creates: true,
   identity: creationPath,
   things: (t) => [creationPath(t)],
   words: 'the Goal was created',

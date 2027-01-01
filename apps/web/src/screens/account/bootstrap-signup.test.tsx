@@ -4,6 +4,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { unknownOutcome } from '../../test/sent-change';
 import { AccountBoundary } from './SignInScreen';
 
 const EMAIL = 'owner@example.test';
@@ -331,7 +332,7 @@ describe('server bootstrap sign-up', () => {
     expect(signIn).not.toHaveBeenCalled();
     await user.type(within(sheet).getByLabelText('Password'), PASSWORD);
     await user.click(within(sheet).getByRole('button', { name: 'Sign in' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent(/couldn.t sign in/i);
+    expect(await screen.findByRole('alert')).toHaveTextContent(unknownOutcome.accountResult);
     expect(signIn).toHaveBeenCalledTimes(1);
     expect(signIn).toHaveBeenCalledWith({ email: EMAIL, password: PASSWORD });
     expect(within(sheet).getByLabelText('Administrator token')).toHaveValue(ADMIN_TOKEN);

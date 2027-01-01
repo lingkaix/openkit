@@ -1,18 +1,20 @@
-import { ApiCallError, createRequestId } from '@openkit/core-client';
+import { ApiCallError } from '@openkit/core-client';
 import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { Checkbox, CheckboxGroup } from 'react-aria-components';
+import { ChangeStatus } from '../../app/ChangeStatus';
 import { CopyText } from '../../app/CopyText';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
-import { operationFailure } from '../../app/operation-failure';
+import { type ChangeSnapshot, held, useSentChanges } from '../../app/sent-change';
 import { Button, Dialog, DialogFooter, InlineAlert, Modal, TextField } from '../../primitives';
 import { workspaceAcceptsChanges } from '../chat/data';
 import { configKeyId, serverConfigKey } from '../settings/config-draft';
 import {
-  type AccountWorkspaceInvitation,
   type AccountWorkspaceSummary,
   invitationList,
   memberManagementKeys,
+  revokeInvitation,
   shareableWorkspace,
 } from './data';
 import { waitForSetupAnswer } from './session';
@@ -32,9 +34,42 @@ type Batch = {
 type Problem =
   | { kind: 'refused'; message: string }
   | { kind: 'setup-lost'; replacementFailure?: string }
-  | { kind: 'unknown'; requestId: string; checked: boolean; reason?: string }
-  | { kind: 'record'; invitation: AccountWorkspaceInvitation; requestId: string }
-  | { kind: 'withdraw-lost'; requestId: string; message?: string };
+  | { kind: 'link'; key: string; requestId: string };
+
+const registration = defineForm<string, { workspaces: string[] }, null>()({
+  id: 'invitation-setup',
+  operation: 'user.registration-invite',
+  answerIsRead: true,
+  identity: () => [],
+  things: () => [['invitation-setup']],
+  labels: { workspaces: 'Workspaces' },
+  words: 'the setup code was created',
+  refusal: 'Check the email address and whether this person already has an account.',
+  input: (expiresAt) => ({ expiresAt }),
+  refresh: async () => {},
+});
+const makeLink = defineForm<
+  { workspace: Workspace; expiresAt: string },
+  Record<never, never>,
+  null
+>()({
+  id: 'invitation-link-create',
+  operation: 'workspace.invitation-create',
+  answerIsRead: true,
+  identity: (t) => [t.workspace.id],
+  things: (t) => [['invitation-link', t.workspace.id]],
+  labels: {},
+  home: () => 'invitation-links',
+  reference: (t) => t.workspace.id,
+  verb: (t) => t.workspace.name,
+  context: (t) => t.expiresAt,
+  words: (t) => 'the link for ' + t.workspace.name + ' was created',
+  refusal: 'Check the Workspace and the invitation details.',
+  input: ({ workspace, expiresAt }) => ({ workspaceId: workspace.id, delivery: 'link', expiresAt }),
+  refresh: (cache, t) =>
+    cache.invalidateQueries({ queryKey: memberManagementKeys.invitations(t.workspace.id) }),
+});
+const ready = { revision: null, values: {} };
 
 function publicOrigin(value: unknown) {
   if (typeof value !== 'string') return;
@@ -198,11 +233,6 @@ function ReplacementWarning() {
   );
 }
 
-function refusal(error: unknown, fallback: string) {
-  const result = operationFailure(error);
-  return result.kind === 'refused' ? (result.reason ?? fallback) : undefined;
-}
-
 function InvitationForm(source: Source) {
   const client = useCoreClient();
   const cache = useQueryClient();
@@ -211,7 +241,23 @@ function InvitationForm(source: Source) {
   const checkAccess = member ? undefined : source.checkAccess;
   const { origin, notice, canEdit } = useInvitationAddress(member);
   const [email, setEmail] = useState('');
-  const [selected, setSelected] = useState<string[]>([]);
+  const changes = useSentChanges(client);
+  const registrationForm = (expiresAt: string) =>
+    changes.forms.bind(
+      registration,
+      expiresAt,
+      { revision: null, values: { workspaces: [] } },
+      cache
+    );
+  const draft = registrationForm('');
+  const selected = member ? [] : draft.values.workspaces;
+  const setSelected = (workspaces: string[]) => draft.edit({ workspaces });
+  const lifetime = useRef(new AbortController());
+  useLayoutEffect(() => {
+    const controller = new AbortController();
+    lifetime.current = controller;
+    return () => controller.abort();
+  }, []);
   const [batch, setBatch] = useState<Batch>();
   const [problem, setProblem] = useState<Problem>();
   const [expired, setExpired] = useState(false);
@@ -262,10 +308,6 @@ function InvitationForm(source: Source) {
       member &&
       source.disabled && <p role="status">Check your access to this Workspace in Members.</p>
     ));
-  function refresh(workspaceId: string) {
-    void cache.invalidateQueries({ queryKey: memberManagementKeys.invitations(workspaceId) });
-  }
-
   // A background tab can resume before its expiry timer runs.
   function checkExpired(current: Batch) {
     if (Date.now() < Date.parse(current.expiresAt)) return false;
@@ -273,118 +315,108 @@ function InvitationForm(source: Source) {
     return true;
   }
 
-  // Only an explicit Finish can repeat a request whose answer was lost.
-  async function create(next: Batch, repeat?: string) {
+  // The dialog holds only its live disclosure. Re-entry and repeat get the
+  // invitation identity and status, never the code or a reconstructed link.
+  async function create(next: Batch) {
     if (pending.current || blocked || checkExpired(next)) return;
+    const { signal } = lifetime.current;
     pending.current = true;
     setBusy(true);
     setBatch(next);
     setProblem(undefined);
     try {
       if (next.email && !next.code) {
-        try {
-          const { code } = await waitForSetupAnswer(
-            client.operations['user.registration-invite']({
-              email: next.email,
-              expiresAt: next.expiresAt,
-            })
-          );
-          next = { ...next, code };
-        } catch (error) {
-          const message = refusal(
-            error,
-            'Check the email address and whether this person already has an account.'
-          );
-          if (message === undefined) setProblem({ kind: 'setup-lost' });
-          else if (problem?.kind === 'setup-lost')
-            setProblem({ kind: 'setup-lost', replacementFailure: message });
-          else setProblem({ kind: 'refused', message });
+        const setup = registrationForm(next.expiresAt);
+        const answer = await setup.send?.(next.email, {
+          signal,
+          confirmed(result) {
+            next = { ...next, code: result.code };
+          },
+        });
+        if (signal.aborted) return;
+        if (!next.code) {
+          if (answer?.phase === 'refused') {
+            const message = answer.reason ?? registration.refusal!;
+            setProblem(
+              problem?.kind === 'setup-lost'
+                ? { kind: 'setup-lost', replacementFailure: message }
+                : { kind: 'refused', message }
+            );
+          } else setProblem({ kind: 'setup-lost' });
           return;
         }
       }
-      while (active.current && next.remaining.length && !checkExpired(next)) {
+      while (active.current && !signal.aborted && next.remaining.length && !checkExpired(next)) {
         const workspace = next.remaining[0]!;
-        const workspaceId = workspace.id;
-        const requestId = repeat ?? createRequestId();
-        try {
-          const { invitation, inviteLink } = await waitForSetupAnswer(
-            client.operations['workspace.invitation-create']({
-              workspaceId,
-              requestId,
-              delivery: 'link',
-              expiresAt: next.expiresAt,
-            })
-          );
-          if (!inviteLink || invitation.effectiveStatus !== 'pending') {
-            setProblem({ kind: 'record', invitation, requestId });
-            return;
-          }
-          next = {
-            ...next,
-            remaining: next.remaining.slice(1),
-            links: [...next.links, { workspace, path: inviteLink }],
-          };
-          repeat = undefined;
-        } catch (error) {
-          const message = refusal(error, 'Check the Workspace and the invitation details.');
-          if (repeat || message === undefined) {
-            setProblem({
-              kind: 'unknown',
-              requestId,
-              checked: !!repeat,
-              ...(message ? { reason: message } : {}),
-            });
-          } else setProblem({ kind: 'refused', message });
+        const form = changes.forms.bind(
+          makeLink,
+          { workspace, expiresAt: next.expiresAt },
+          ready,
+          cache
+        );
+        const answer =
+          (await form.send?.(undefined, {
+            signal,
+            confirmed({ invitation, inviteLink }) {
+              if (inviteLink && invitation.effectiveStatus === 'pending')
+                next = {
+                  ...next,
+                  remaining: next.remaining.slice(1),
+                  links: [...next.links, { workspace, path: inviteLink }],
+                };
+            },
+          })) ?? form.state;
+        if (signal.aborted) return;
+        if (next.remaining[0] === workspace) {
+          if (answer?.phase === 'refused')
+            setProblem({ kind: 'refused', message: answer.reason ?? makeLink.refusal! });
+          else if (answer) setProblem({ kind: 'link', key: form.key, requestId: answer.requestId });
           return;
-        } finally {
-          refresh(workspaceId);
         }
       }
     } finally {
       pending.current = false;
-      setBatch(next);
-      setBusy(false);
+      if (!signal.aborted) {
+        setBatch(next);
+        setBusy(false);
+      }
     }
   }
 
-  async function withdraw(record: Extract<Problem, { kind: 'record' }>) {
-    if (pending.current || blocked || record.invitation.effectiveStatus !== 'pending') return;
-    const { workspaceId, invitationId, revision } = record.invitation;
-    pending.current = true;
-    setBusy(true);
-    try {
-      const { invitation } = await waitForSetupAnswer(
-        client.operations['workspace.invitation-revoke']({
-          workspaceId,
-          invitationId,
-          expectedRevision: revision,
-        })
-      );
-      setProblem({ kind: 'record', invitation, requestId: record.requestId });
-    } catch (error) {
-      const message = refusal(error, 'Check the invitation in Members before withdrawing it.');
-      setProblem({
-        kind: 'withdraw-lost',
-        requestId: record.requestId,
-        ...(message ? { message } : {}),
-      });
-    } finally {
-      refresh(workspaceId);
-      pending.current = false;
-      setBusy(false);
-    }
-  }
-
+  // Keep a link recovered in this dialog visible once the repeat settles.
+  const [reopened] = useState(
+    () =>
+      new Set(
+        changes
+          .read()
+          .filter(held)
+          .map((s) => s.requestId)
+      )
+  );
+  const pendingLinks = changes
+    .read()
+    .filter(
+      (s) =>
+        s.home === 'invitation-links' &&
+        (held(s) || (s.link && reopened.has(s.requestId))) &&
+        (member
+          ? s.reference === source.workspace.id
+          : source.workspaces.some((w) => w.workspace.id === s.reference))
+    );
+  const unresolvedSetup = !member && held(draft.state);
+  const link = problem?.kind === 'link' ? changes.get(problem.key) : undefined;
   if (expired || (batch && Date.now() >= Date.parse(batch.expiresAt)))
-    return <p role="status">This invitation expired.</p>;
+    return (
+      <>
+        <p role="status">This invitation expired.</p>
+        {unresolvedSetup && <ChangeStatus changes={changes} state={draft.state} />}
+        {link && held(link) && <ChangeStatus changes={changes} state={link} allowRepeat={false} />}
+      </>
+    );
   if (busy)
     return (
       <>
-        <p role="status">
-          {problem?.kind === 'record' && problem.invitation.effectiveStatus === 'pending'
-            ? 'Withdrawing link…'
-            : 'Creating invitation…'}
-        </p>
+        <p role="status">Creating invitation…</p>
         {accessNotice(checkAccess)}
       </>
     );
@@ -402,11 +434,7 @@ function InvitationForm(source: Source) {
     const [current, ...later] = batch.remaining;
     const setup = batch.email && !batch.code;
     const status =
-      problem?.kind === 'refused'
-        ? 'Not created'
-        : problem?.kind === 'record'
-          ? 'Created'
-          : 'Couldn’t confirm';
+      problem?.kind === 'refused' ? 'Not created' : link?.link ? 'Created' : 'Couldn’t confirm';
     return (
       <>
         <ul className="flex flex-col gap-2 wrap-anywhere">
@@ -462,59 +490,41 @@ function InvitationForm(source: Source) {
                 message={`The replacement was not created. ${problem.replacementFailure} The earlier code may still work.`}
               />
             )}
-            <Button isDisabled={blocked} onPress={() => void create(batch)}>
-              Replace setup code
-            </Button>
-          </>
-        )}
-        {problem?.kind === 'unknown' && (
-          <>
-            {problem.checked && (
-              <InlineAlert
-                message={[
-                  'We couldn’t check the first request.',
-                  problem.reason,
-                  'Check the invitation in Members before replacing it.',
-                ]
-                  .filter(Boolean)
-                  .join(' ')}
-              />
-            )}
-            <p>This may create the link if it wasn’t saved.</p>
-            <Button isDisabled={blocked} onPress={() => void create(batch, problem.requestId)}>
-              Finish
-            </Button>
-          </>
-        )}
-        {problem?.kind === 'withdraw-lost' && (
-          <>
-            {problem.message ? (
-              <InlineAlert message={problem.message} />
+            {unresolvedSetup ? (
+              <ChangeStatus changes={changes} state={draft.state} />
             ) : (
-              <p>
-                We couldn’t confirm the withdrawal. Check in Members before replacing this link.
-              </p>
+              <Button isDisabled={blocked} onPress={() => void create(batch)}>
+                Replace setup code
+              </Button>
             )}
-            <Button isDisabled={blocked} onPress={() => void create(batch, problem.requestId)}>
-              Check link
-            </Button>
           </>
         )}
-        {problem?.kind === 'record' && (
-          <RecordedLink
-            record={problem}
-            blocked={blocked}
-            withdraw={() => void withdraw(problem)}
-            replace={() => void create(batch)}
-          />
-        )}
+        {problem?.kind === 'link' &&
+          current &&
+          (link?.requestId === problem.requestId ? (
+            <LinkOutcome
+              state={link}
+              blocked={blocked}
+              afterLeave={() => setProblem(undefined)}
+              replace={() => void create(batch)}
+            />
+          ) : (
+            <Button isDisabled={blocked} onPress={() => void create(batch)}>
+              Continue
+            </Button>
+          ))}
         {unavailable}
       </>
     );
   }
-  if (!origin && !canEdit) return unavailable;
+  if (!origin && !canEdit && !unresolvedSetup && !pendingLinks.length) return unavailable;
   const chosen = choices.filter((item) => selected.includes(item.id));
-  const cannotSubmit = blocked || chosen.length !== selected.length || (!member && !email.trim());
+  const cannotSubmit =
+    unresolvedSetup ||
+    pendingLinks.some((s) => held(s) && (member || selected.includes(s.reference ?? ''))) ||
+    blocked ||
+    chosen.length !== selected.length ||
+    (!member && !email.trim());
   return (
     <form
       className="flex flex-1 flex-col gap-3"
@@ -529,6 +539,10 @@ function InvitationForm(source: Source) {
         });
       }}
     >
+      {unresolvedSetup && <ChangeStatus changes={changes} state={draft.state} />}
+      {pendingLinks.map((s) => (
+        <LinkOutcome key={s.key} state={s} blocked={blocked} />
+      ))}
       {member ? (
         <p>
           This link gives one person full membership in {source.workspace.name}, including
@@ -575,6 +589,7 @@ function InvitationForm(source: Source) {
               <p>They choose which Workspaces to join.</p>
               <CheckboxGroup
                 aria-label="Workspaces (optional)"
+                isDisabled={unresolvedSetup}
                 value={selected}
                 onChange={setSelected}
                 className="flex flex-col gap-2"
@@ -613,40 +628,105 @@ function InvitationForm(source: Source) {
   );
 }
 
-function RecordedLink({
-  record,
+function LinkOutcome({
+  state,
   blocked,
-  withdraw,
+  afterLeave,
   replace,
 }: {
-  record: Extract<Problem, { kind: 'record' }>;
+  state: ChangeSnapshot;
   blocked: boolean;
-  withdraw: () => void;
-  replace: () => void;
+  afterLeave?: () => void;
+  replace?: () => void;
 }) {
-  const status = record.invitation.effectiveStatus;
-  if (status === 'accepted') return <p>Someone joined with this link.</p>;
-  if (status === 'pending')
+  const client = useCoreClient();
+  const changes = useSentChanges(client);
+  const cache = useQueryClient();
+  const id = state.reference!;
+  const list = invitationList(client, id);
+  const current = useQuery({ ...list, enabled: false });
+  const check = () => cache.fetchQuery({ ...list, staleTime: 0 });
+  const issued = state.link;
+  if (!issued)
     return (
-      <>
-        <p>The link exists but can’t be shown again.</p>
-        <Button variant="negative" isDisabled={blocked} onPress={withdraw}>
-          Withdraw link
-        </Button>
-      </>
+      <ChangeStatus
+        changes={changes}
+        state={state}
+        afterLeave={afterLeave}
+        refresh={check}
+        allowRepeat={
+          !blocked && typeof state.context === 'string' && Date.now() < Date.parse(state.context)
+        }
+        current={state.looked ? 'Check the invitations in Members.' : undefined}
+      />
     );
+  const invitation =
+    current.data?.items.find(
+      (item) => item.invitationId === issued.invitationId && item.revision >= issued.revision
+    ) ?? issued;
+  const withdraw = changes.forms.bind(
+    revokeInvitation,
+    {
+      workspaceId: id,
+      invitationId: invitation.invitationId,
+      expectedRevision: invitation.revision,
+    },
+    ready,
+    cache
+  );
+  const status = invitation.effectiveStatus;
   return (
     <>
-      <p>
-        {status === 'expired'
-          ? 'This link expired.'
-          : status === 'declined'
-            ? 'This link was declined.'
-            : 'This link was withdrawn.'}
-      </p>
-      <Button isDisabled={blocked} onPress={replace}>
-        Make a new link
-      </Button>
+      <ChangeStatus changes={changes} state={withdraw.state} refresh={check} />
+      {status === 'accepted' ? (
+        <p>Someone joined with this link.</p>
+      ) : status === 'pending' ? (
+        <>
+          <p>{state.verb}</p>
+          <p>The link exists but can’t be shown again.</p>
+          {withdraw.state?.phase === 'refused' ? (
+            <Button
+              isDisabled={blocked || current.isFetching}
+              onPress={async () => {
+                const result = await current.refetch();
+                if (
+                  result.isSuccess &&
+                  result.data.items.some((item) => item.invitationId === issued.invitationId) &&
+                  changes.get(withdraw.key) === withdraw.state
+                )
+                  changes.dismiss(withdraw.key);
+              }}
+            >
+              Check link
+            </Button>
+          ) : (
+            !held(withdraw.state) && (
+              <Button
+                variant="negative"
+                isDisabled={blocked || !withdraw.send || current.isFetching}
+                onPress={() => void withdraw.send?.()}
+              >
+                Withdraw link
+              </Button>
+            )
+          )}
+        </>
+      ) : (
+        <>
+          <p>
+            {status === 'expired'
+              ? 'This link expired.'
+              : status === 'declined'
+                ? 'This link was declined.'
+                : 'This link was withdrawn.'}
+          </p>
+          {replace && (
+            <Button isDisabled={blocked || held(withdraw.state)} onPress={replace}>
+              Make a new link
+            </Button>
+          )}
+        </>
+      )}
     </>
   );
 }

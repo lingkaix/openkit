@@ -499,6 +499,19 @@ function checkWebChanges(sources, findings) {
     )
       continue;
     function report(node, name) {
+      if (
+        rel === 'apps/web/src/screens/account/session.ts' &&
+        [
+          'bootstrap.consume',
+          'auth.signIn',
+          'auth.signUp',
+          'auth.signOut',
+          'auth.completeRegistration',
+          'auth.changePassword',
+          'auth.updateDisplayName',
+        ].includes(name)
+      )
+        return;
       bump(
         findings.D1,
         `${rel} :: ${name} :: web-change`,

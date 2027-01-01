@@ -588,18 +588,7 @@ export function ArtifactsScreen() {
 
       {acceptsChanges && comparisonOpen ? (
         <Card>
-          <ArtifactCandidateSets
-            workspaceId={workspaceId}
-            draftCandidates={comparisonCandidates}
-            disabled={writeBlocked}
-            onRemoveCandidate={(candidate) =>
-              comparisonForm.edit({
-                candidates: comparisonCandidates.filter(
-                  (entry) => !sameCandidate(entry, candidate)
-                ),
-              })
-            }
-          />
+          <ArtifactCandidateSets workspaceId={workspaceId} disabled={writeBlocked} />
         </Card>
       ) : null}
 

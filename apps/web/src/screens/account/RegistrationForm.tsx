@@ -22,6 +22,7 @@ import { notSentMessage } from './account-visit';
 import {
   accountAdmissionKey,
   accountOriginFailure,
+  changeProfile,
   isUnauthenticated,
   type useAccountAdmission,
   useAccountIdentity,
@@ -313,7 +314,10 @@ function InvitationVisit({
       close(pending);
     }, 30_000);
     try {
-      await client.auth.email.completeRegistration({ ...validation.data });
+      await changeProfile(client, {
+        method: 'completeRegistration',
+        input: { ...validation.data },
+      });
       clearTimeout(timer);
       setPassword('');
       void created(account.email, validation.data.password, previous);

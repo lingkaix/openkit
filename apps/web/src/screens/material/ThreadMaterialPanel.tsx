@@ -1,13 +1,7 @@
-import { ApiCallError } from '@openkit/core-client';
+import { ChangeStatus } from '../../app/ChangeStatus';
 import { useConnection } from '../../app/core-client';
 import { Button, Card, Eyebrow, InlineAlert, Skeleton } from '../../primitives';
-import {
-  useBindThreadMaterial,
-  useExcludeThreadMaterial,
-  useRestoreThreadMaterial,
-  useThreadMaterial,
-  useUnbindThreadMaterial,
-} from './data';
+import { useMaterialBinding, useThreadMaterial } from './data';
 
 /** Projects the authoritative Thread Material binding, queue, and inclusion facts. */
 export function ThreadMaterialPanel({
@@ -22,45 +16,50 @@ export function ThreadMaterialPanel({
   const { failed, checking } = useConnection();
   const disconnected = failed || checking;
   const projection = useThreadMaterial(workspaceId, threadId);
-  const bind = useBindThreadMaterial(workspaceId, threadId, materialId);
-  const unbind = useUnbindThreadMaterial(
-    workspaceId,
-    threadId,
-    projection.data?.material?.resource.materialId ?? materialId
-  );
-  const exclude = useExcludeThreadMaterial(
-    workspaceId,
-    threadId,
-    projection.data?.material?.resource.materialId ?? materialId
-  );
-  const restore = useRestoreThreadMaterial(
-    workspaceId,
-    threadId,
-    projection.data?.material?.resource.materialId ?? materialId
-  );
   const material = projection.data?.material;
-  const mutationError = bind.error ?? unbind.error ?? exclude.error ?? restore.error;
-  const conflict =
-    mutationError instanceof ApiCallError &&
-    mutationError.status === 409 &&
-    mutationError.code === 'conflict';
-  const busy = bind.isPending || unbind.isPending || exclude.isPending || restore.isPending;
-  const retryRead = () => {
-    bind.reset();
-    unbind.reset();
-    exclude.reset();
-    restore.reset();
-    void projection.refetch();
-  };
   const revisionId = material?.currentRevision?.revisionId;
   const queuedRevisionId = material?.latestQueuedRevisionId;
   const canExclude = material?.inclusionState === 'included' && Boolean(queuedRevisionId);
 
+  const { changes, bind, unbind, exclude, restore, state } = useMaterialBinding(
+    workspaceId,
+    threadId,
+    material?.resource.materialId ?? materialId,
+    queuedRevisionId
+  );
+  const retrying = state && changes.forms.retryRead(state);
+  const conflict = state?.code === 'conflict' && state.status === 409;
+  const notice = (
+    <ChangeStatus
+      changes={changes}
+      state={state}
+      refresh={() => projection.refetch({ throwOnError: true })}
+      current={
+        state?.looked && projection.isSuccess
+          ? material
+            ? `The Thread uses ${material.resource.title}. Inclusion: ${material.inclusionState}.`
+            : 'No Material is bound now.'
+          : undefined
+      }
+      refused={
+        conflict ? (
+          <InlineAlert
+            message="This Thread Material changed since it was opened."
+            onRetry={() => {
+              if (changes.get(state.key) === state) changes.dismiss(state.key);
+              void projection.refetch();
+            }}
+          />
+        ) : undefined
+      }
+    />
+  );
   if (projection.isLoading && !projection.data) {
     return (
       <Card>
         <div className="flex flex-col gap-3">
           <Eyebrow>Thread Material</Eyebrow>
+          {notice}
           <Skeleton lines={6} />
         </div>
       </Card>
@@ -70,6 +69,7 @@ export function ThreadMaterialPanel({
   if (!projection.data) {
     return (
       <section aria-label="Thread Material">
+        {notice}
         <InlineAlert
           message="Couldn't load Thread Material."
           onRetry={() => void projection.refetch()}
@@ -92,23 +92,14 @@ export function ThreadMaterialPanel({
             <span className="font-mono text-xs text-fg-muted">{threadId}</span>
           </div>
 
-          {projection.isError ? (
+          {projection.isError && !retrying ? (
             <InlineAlert
               message="The latest Thread Material projection could not be refreshed."
               onRetry={() => void projection.refetch()}
             />
           ) : null}
-          {mutationError ? (
-            <InlineAlert
-              message={
-                conflict
-                  ? 'This Thread Material changed since it was opened.'
-                  : "Couldn't update Thread Material."
-              }
-              onRetry={conflict ? retryRead : undefined}
-            />
-          ) : null}
 
+          {notice}
           <dl className="grid gap-2 text-sm sm:grid-cols-2">
             <div>
               <dt className="text-xs font-bold uppercase tracking-wide text-fg-muted">Binding</dt>
@@ -153,31 +144,17 @@ export function ThreadMaterialPanel({
               </dd>
             </div>
           </dl>
-
           <div className="flex flex-wrap gap-2">
             {!material ? (
-              <Button
-                isDisabled={disconnected || busy || !materialId}
-                onPress={() => {
-                  if (materialId) {
-                    void bind
-                      .mutateAsync({ expectedBindingState: 'not_bound' })
-                      .catch(() => undefined);
-                  }
-                }}
-              >
+              <Button isDisabled={disconnected || !bind.send} onPress={() => void bind.send?.()}>
                 Bind Material
               </Button>
             ) : (
               <>
                 <Button
                   variant="secondary"
-                  isDisabled={disconnected || busy}
-                  onPress={() =>
-                    void unbind
-                      .mutateAsync({ expectedBindingState: 'bound' })
-                      .catch(() => undefined)
-                  }
+                  isDisabled={disconnected || !unbind.send}
+                  onPress={() => void unbind.send?.()}
                 >
                   Unbind
                 </Button>
@@ -185,33 +162,16 @@ export function ThreadMaterialPanel({
                   <Button
                     variant="negative"
                     fillStyle="outline"
-                    isDisabled={disconnected || busy || !canExclude}
-                    onPress={() => {
-                      if (queuedRevisionId) {
-                        void exclude
-                          .mutateAsync({
-                            expectedBindingState: 'bound',
-                            expectedInclusionState: 'included',
-                            expectedQueuedRevisionId: queuedRevisionId,
-                          })
-                          .catch(() => undefined);
-                      }
-                    }}
+                    isDisabled={disconnected || !canExclude || !exclude.send}
+                    onPress={() => void exclude.send?.()}
                   >
                     Exclude
                   </Button>
                 ) : (
                   <Button
                     variant="secondary"
-                    isDisabled={disconnected || busy}
-                    onPress={() =>
-                      void restore
-                        .mutateAsync({
-                          expectedBindingState: 'bound',
-                          expectedInclusionState: 'excluded',
-                        })
-                        .catch(() => undefined)
-                    }
+                    isDisabled={disconnected || !restore.send}
+                    onPress={() => void restore.send?.()}
                   >
                     Restore
                   </Button>

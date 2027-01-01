@@ -1,14 +1,18 @@
 import type { OperationOutput } from '@openkit/app-api-schemas';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useId, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
+import { ChangeStatus } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { operationFailure } from '../../app/operation-failure';
+import { useSentChanges } from '../../app/sent-change';
 import { Button, Card, InlineAlert, Skeleton } from '../../primitives';
 import { callerQuickChatWorkspace, chatKeys, workspaceBelongsToCaller } from '../chat/data';
 import { useWorkspaceStore } from '../workspace-store';
 import { AccountScope } from './AccountScope';
 import { notSentMessage } from './account-visit';
+import { declineInvitation, invitationDecisionPath, refreshMyInvitations } from './data';
 import { AccountBoundary, AccountFrame } from './SignInScreen';
 import {
   accountAdmissionKey,
@@ -82,68 +86,134 @@ function InvitationVisit({ code }: { code: string | undefined }) {
 }
 
 type Offer = OperationOutput<'workspace.invitation-preview'>;
-type Decision =
-  | { action: 'accept'; workspaceName: Offer['workspaceName'] }
-  | { action: 'decline'; addressed: Offer['addressedInvitation'] };
+type Decision = {
+  action: 'accept' | 'decline';
+  userId: string;
+  offer: Offer;
+};
+const join = defineForm<
+  { visit: string; workspaceId: string; addressed: Offer['addressedInvitation'] },
+  Record<never, never>,
+  null
+>()({
+  id: 'invitation-link',
+  operation: 'workspace.invitation-redeem',
+  answerIsRead: true,
+  labels: {},
+  identity: (t) => [t.visit],
+  home: () => 'my-invitations',
+  reference: (t) => t.addressed?.invitationId,
+  things: (t) =>
+    t.addressed
+      ? [
+          invitationDecisionPath({
+            invitationId: t.addressed.invitationId,
+            expectedRevision: t.addressed.revision,
+          }),
+        ]
+      : [['join-workspace', t.workspaceId]],
+  words: 'you joined the Workspace',
+  refusal: unavailable.message,
+  input: () => ({}),
+  validate: ({ invitation }) => {
+    if (invitation.effectiveStatus !== 'accepted') throw unavailable;
+  },
+  async refresh(cache) {
+    await Promise.all([
+      refreshMyInvitations(cache),
+      cache.invalidateQueries({ queryKey: chatKeys.workspaces }),
+    ]);
+  },
+});
+
+function useInvitationDecision(code: string | undefined) {
+  const changes = useSentChanges(useCoreClient());
+  const cache = useQueryClient();
+  const visit = useId();
+  const [last, setLast] = useState<{
+    action: Decision['action'];
+    key?: string;
+    userId: string;
+    result?: { workspaceId?: string; message: string };
+  }>();
+  const active = useRef<AbortController | null>(null);
+  const reset = useCallback(() => {
+    active.current?.abort();
+    setLast(undefined);
+  }, []);
+  useEffect(() => () => active.current?.abort(), []);
+  const state = last?.key ? changes.get(last.key) : undefined;
+  function offerForm({ workspaceId, addressedInvitation: addressed }: Offer) {
+    return changes.forms.bind(
+      join,
+      { visit, workspaceId, addressed },
+      { revision: null, values: {} },
+      cache
+    );
+  }
+  async function decide({ action, offer, userId }: Decision) {
+    const { addressedInvitation: addressed, workspaceName } = offer;
+    if (!code || last || !offerForm(offer).send) return;
+    if (action === 'decline' && !addressed) {
+      setLast({
+        action,
+        userId,
+        result: { message: 'You didn’t join. You left the link available to others.' },
+      });
+      return;
+    }
+    const controller = new AbortController();
+    active.current = controller;
+    const pending = { action, userId };
+    if (action === 'decline' && addressed) {
+      const form = changes.forms.bind(
+        declineInvitation,
+        { invitationId: addressed.invitationId, expectedRevision: addressed.revision },
+        { revision: null, values: {} },
+        cache
+      );
+      if (!form.send) return;
+      setLast({ ...pending, key: form.key });
+      await form.send(undefined, {
+        signal: controller.signal,
+        confirmed: () => setLast({ ...pending, result: { message: 'Invitation declined.' } }),
+      });
+      if (!changes.ended) void cache.invalidateQueries({ queryKey: myInvitationsKey });
+      return;
+    }
+    const form = offerForm(offer);
+    setLast({ ...pending, key: form.key });
+    const answer = await form.send?.(code, {
+      signal: controller.signal,
+      confirmed: ({ invitation }) =>
+        setLast({
+          ...pending,
+          result: {
+            message: `You joined ${workspaceName ?? 'the Workspace'}.`,
+            workspaceId: invitation.workspaceId,
+          },
+        }),
+    });
+    if (!changes.ended && answer && answer.phase !== 'confirmed') {
+      void cache.invalidateQueries({ queryKey: myInvitationsKey });
+      void cache.invalidateQueries({ queryKey: chatKeys.workspaces });
+      void cache.invalidateQueries({
+        queryKey: accountAdmissionKey,
+        refetchType: answer.status === 401 ? 'active' : 'none',
+      });
+    }
+  }
+  return { last, reset, state, changes, decide, offerForm, data: last?.result };
+}
 
 /** Keep transport diagnostics out of both the screen and the cache. */
-function invitationFailure(error: unknown, stage: 'preview' | 'decision') {
+function invitationFailure(error: unknown) {
   if (error === unavailable) return unavailable;
   const local = notSentMessage(error);
   if (local) return new Error(local);
   if (isUnauthenticated(error)) return new Error('Sign in again to check this invitation.');
   if (operationFailure(error).kind === 'refused') return unavailable;
-  if (stage === 'preview') return retryPreview;
-  return new Error(
-    'We couldn’t confirm your decision. Check your Workspaces and invitations before trying again.'
-  );
-}
-
-/** The code stays in this visit's closure, outside mutation variables and query keys. */
-function useInvitationDecision(code: string | undefined) {
-  const client = useCoreClient();
-  const queries = useQueryClient();
-  return useMutation({
-    gcTime: 0,
-    retry: false,
-    networkMode: 'always',
-    mutationFn: async (choice: Decision & { userId: string }) => {
-      if (!code) throw unavailable;
-      try {
-        if (choice.action === 'decline') {
-          if (!choice.addressed)
-            return { message: 'You didn’t join. You left the link available to others.' };
-          const { invitation } = await client.operations['workspace.my-invitation-decline']({
-            invitationId: choice.addressed.invitationId,
-            expectedRevision: choice.addressed.revision,
-          });
-          if (invitation.effectiveStatus !== 'declined') throw unavailable;
-          return { message: 'Invitation declined.' };
-        }
-        const { invitation } = await client.operations['workspace.invitation-redeem']({ code });
-        if (invitation.effectiveStatus !== 'accepted') throw unavailable;
-        return {
-          message: `You joined ${choice.workspaceName ?? 'the Workspace'}.`,
-          workspaceId: invitation.workspaceId,
-        };
-      } catch (error) {
-        if (isUnauthenticated(error))
-          void queries.invalidateQueries({ queryKey: accountAdmissionKey });
-        throw invitationFailure(error, 'decision');
-      }
-    },
-    onSettled: (result, _error, choice) => {
-      if (choice.action === 'decline' && !choice.addressed) return;
-      void queries.invalidateQueries({ queryKey: myInvitationsKey });
-      if (choice.action === 'accept') {
-        void queries.invalidateQueries({ queryKey: chatKeys.workspaces });
-        void queries.invalidateQueries({
-          queryKey: accountAdmissionKey,
-          refetchType: result ? 'active' : 'none',
-        });
-      }
-    },
-  });
+  return retryPreview;
 }
 
 function Invitation({
@@ -161,15 +231,15 @@ function Invitation({
   const navigate = useNavigate();
   const visit = useId();
   const caller = identity.isSuccess && !identity.isFetching ? identity.data : undefined;
-  const { reset, variables } = decision;
+  const { reset, last: variables } = decision;
   const changedCaller = !!caller && !!variables && variables.userId !== caller.userId;
   useEffect(() => {
     if (changedCaller) reset();
   }, [changedCaller, reset]);
-  const result = caller && !changedCaller ? decision.data : undefined;
+  const result = caller && !changedCaller && !admission.isFetching ? decision.data : undefined;
   const preview = useQuery({
     queryKey: ['account', 'invitation-preview', visit, caller?.userId],
-    enabled: !!caller && !connection.failed && decision.isIdle && !account.isPending,
+    enabled: !!caller && !connection.failed && !decision.last && !account.isPending,
     retry: false,
     gcTime: 0,
     refetchOnWindowFocus: false,
@@ -178,18 +248,21 @@ function Invitation({
         return await client.operations['workspace.invitation-preview']({ code }, { signal });
       } catch (error) {
         if (!signal.aborted && isUnauthenticated(error)) void admission.refetch();
-        throw invitationFailure(error, 'preview');
+        throw invitationFailure(error);
       }
     },
   });
   const offer = preview.data;
-  const busy = decision.isPending || account.isPending || connection.failed || admission.isFetching;
+  const pending = decision.state?.phase === 'sending';
+  const other = offer ? decision.offerForm(offer).by : undefined;
+  const busy = pending || !!other || account.isPending || connection.failed || admission.isFetching;
   const joined =
     result?.workspaceId &&
     admission.data?.items.find(
       (item) => item.workspace.id === result?.workspaceId && workspaceBelongsToCaller(item)
     );
-  const error = changedCaller ? null : (decision.error ?? preview.error);
+  const error = changedCaller ? null : preview.error;
+  const attempt = changedCaller ? undefined : decision.state;
 
   return (
     <>
@@ -210,6 +283,20 @@ function Invitation({
             </p>
           ) : null}
         </div>
+      ) : attempt && !pending ? (
+        <ChangeStatus
+          changes={decision.changes}
+          state={attempt}
+          refused={
+            <InlineAlert
+              message={
+                attempt.notSent ? (attempt.reason ?? unavailable.message) : unavailable.message
+              }
+            />
+          }
+          afterLeave={() => navigate('/', { replace: true })}
+          current="Check your Workspaces and invitations before trying again."
+        />
       ) : error ? (
         <InlineAlert
           message={error.message}
@@ -239,6 +326,7 @@ function Invitation({
               {offer.inviterName ? `Invited by ${offer.inviterName}` : 'Inviter name unavailable'}
             </p>
           </div>
+          {other ? <ChangeStatus changes={decision.changes} state={other} /> : null}
           {offer.membershipStatus === 'active' ? (
             <p role="status">You’re already a member of this Workspace.</p>
           ) : (
@@ -253,10 +341,10 @@ function Invitation({
                 <Button
                   isDisabled={busy}
                   onPress={() =>
-                    decision.mutate({
+                    decision.decide({
                       action: 'accept',
+                      offer,
                       userId: caller.userId,
-                      workspaceName: offer.workspaceName,
                     })
                   }
                 >
@@ -266,26 +354,24 @@ function Invitation({
                   variant="secondary"
                   isDisabled={busy}
                   onPress={() =>
-                    decision.mutate({
+                    decision.decide({
                       action: 'decline',
                       userId: caller.userId,
-                      addressed: offer.addressedInvitation,
+                      offer,
                     })
                   }
                 >
                   Decline
                 </Button>
               </div>
-              {decision.isPending && (
-                <p role="status">
-                  {decision.variables.action === 'accept' ? 'Joining…' : 'Declining…'}
-                </p>
+              {pending && (
+                <p role="status">{variables?.action === 'accept' ? 'Joining…' : 'Declining…'}</p>
               )}
             </>
           )}
         </>
       )}
-      {result || error || offer?.membershipStatus === 'active' ? (
+      {result || error || (attempt && !pending) || offer?.membershipStatus === 'active' ? (
         <Button
           variant="secondary"
           isDisabled={busy}
@@ -312,7 +398,7 @@ function Invitation({
             <Button
               size="sm"
               variant="secondary"
-              isDisabled={decision.isPending || account.isPending}
+              isDisabled={pending || account.isPending}
               onPress={() =>
                 account.mutate({ operation: 'signOut', email: '', password: '', name: '' })
               }

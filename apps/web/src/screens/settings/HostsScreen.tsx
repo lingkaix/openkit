@@ -75,6 +75,7 @@ const enrollHost = defineForm<null, TokenChoice & { hostId: string }, null>()({
   home: () => 'host-enrolment',
   id: 'nanohost.enroll',
   operation: 'nanohost.enroll',
+  creates: true,
   editableTarget: true,
   labels: { ...tokenLabels, hostId: 'Name of the Host' },
   reference: (_, v) => v.hostId.trim(),

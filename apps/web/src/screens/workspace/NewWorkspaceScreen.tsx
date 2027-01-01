@@ -1,38 +1,24 @@
-import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
+import { ChangeStatus } from '../../app/ChangeStatus';
 import { useConnection } from '../../app/core-client';
-import {
-  Button,
-  Card,
-  EmptyState,
-  InlineAlert,
-  Page,
-  PageHeader,
-  TextField,
-} from '../../primitives';
+import { useChangeResult } from '../../app/sent-change';
+import { Button, Card, EmptyState, Page, PageHeader, TextField } from '../../primitives';
 import { useWorkspaceStore } from '../workspace-store';
 import { useCreateWorkspace } from './data';
 
 /** Creates through `workspace.create`, selects the new Workspace and opens its overview. */
 export function NewWorkspaceScreen() {
   const navigate = useNavigate();
-  const create = useCreateWorkspace();
+  const { changes, form } = useCreateWorkspace();
   const setCurrentWorkspaceId = useWorkspaceStore((s) => s.setCurrentWorkspaceId);
   const { failed: disconnected } = useConnection();
-  const [name, setName] = useState('');
-
-  function submit() {
-    const trimmed = name.trim();
-    if (!trimmed) return;
-    create.mutate(trimmed, {
-      onSuccess: (workspace) => {
-        setCurrentWorkspaceId(workspace.id);
-        navigate('/needs-you', { state: { createdWorkspaceId: workspace.id } });
-      },
-    });
-  }
-
-  if (disconnected) {
+  const { name } = form.values;
+  useChangeResult(changes, form.key, 'workspace.create', (_, workspace) => {
+    if (!workspace) return;
+    setCurrentWorkspaceId(workspace.id);
+    navigate('/needs-you', { state: { createdWorkspaceId: workspace.id } });
+  });
+  if (disconnected && !form.locked) {
     return (
       <Page>
         <PageHeader title="New workspace" />
@@ -59,18 +45,21 @@ export function NewWorkspaceScreen() {
         title="New workspace"
         subtitle="A workspace holds the threads, files, and knowledge for one area of work."
       />
-      <Card className="flex max-w-md flex-col gap-3">
+      <Card data-held={form.locked} className="flex max-w-md flex-col gap-3">
         <TextField
           label="Name"
           value={name}
-          onChange={setName}
+          isReadOnly={form.locked}
+          onChange={(name) => form.edit({ name })}
           placeholder="e.g. Market research"
         />
-        {create.isError ? (
-          <InlineAlert message="Couldn't create that workspace." onRetry={submit} />
-        ) : null}
+        <ChangeStatus changes={changes} state={form.state} />
         <div className="flex gap-2">
-          <Button size="sm" isDisabled={create.isPending || !name.trim()} onPress={submit}>
+          <Button
+            size="sm"
+            isDisabled={!form.send || !name.trim()}
+            onPress={() => void form.send?.()}
+          >
             Create workspace
           </Button>
           <Link

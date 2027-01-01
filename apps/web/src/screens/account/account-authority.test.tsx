@@ -298,10 +298,13 @@ describe('Account authority after admission', () => {
       within(screen.getByRole('dialog')).getByRole('button', { name: 'Confirm end sign-in' })
     );
     expect(await screen.findByText('Sign-in ended.')).toBeVisible();
-    expect(operations['credential.revoke']).toHaveBeenCalledExactlyOnceWith({
-      kind: 'auth-session',
-      id: other.id,
-    });
+    expect(operations['credential.revoke']).toHaveBeenCalledExactlyOnceWith(
+      {
+        kind: 'auth-session',
+        id: other.id,
+      },
+      { requestId: expect.any(String) }
+    );
     expect(screen.queryByRole('button', { name: 'End sign-in' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Sign out' })).toBeEnabled();
   });

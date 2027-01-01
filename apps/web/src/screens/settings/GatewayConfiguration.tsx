@@ -866,6 +866,7 @@ export function GuidedSubscriptionSetup({
   };
   const createSlot = defineForm<SetupRequest['slotBase'], typeof initial, null>()({
     id: 'guided.slot',
+    creates: true,
     dependsOn: { slot: ['provider', 'existing'] } as const,
     editableTarget: true,
     operation: 'provider-subscription.account-create',

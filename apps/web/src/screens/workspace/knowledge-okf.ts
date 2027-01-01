@@ -66,16 +66,20 @@ export function isKnowledgePageState(value: unknown): value is KnowledgePageStat
 
 /** Reads the governed OKF 0.3 lifecycle status from complete candidate bytes for Proposal review. */
 export function readKnowledgePageLifecycle(content: string): KnowledgePageState | null {
+  return readPageHeader(content)?.state ?? null;
+}
+
+/** An editable map can omit status. Incomplete YAML must remain correctable as text. */
+export function readPageHeader(content: string) {
   const framing = splitOkfDocument(content);
-  if (framing.frontmatter === null || framing.unclosed) return null;
+  if (framing.frontmatter === null || framing.unclosed) return;
   try {
     const document = parseDocument(framing.frontmatter, { uniqueKeys: true, schema: 'core' });
-    if (document.errors.length > 0 || !isMap(document.contents)) return null;
+    if (document.errors.length > 0 || !isMap(document.contents)) return;
     const state: unknown = document.toJS({ maxAliasCount: 50 }).status;
-    return isKnowledgePageState(state) ? state : null;
+    return { state: isKnowledgePageState(state) ? state : null };
   } catch {
-    // The exact diff stays readable even when the YAML cannot be converted for the label.
-    return null;
+    return;
   }
 }
 

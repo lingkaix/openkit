@@ -1,4 +1,6 @@
 import { useState } from 'react';
+import { ChangeStatus } from '../../app/ChangeStatus';
+import { currentList, held } from '../../app/sent-change';
 import {
   Button,
   Card,
@@ -41,12 +43,10 @@ function CollectionLoading({ label }: { label: string }) {
 
 /** Confirmation surface for leaving one selected active non-owner membership. */
 function LeaveConfirmation({
-  errorMessage,
   pending,
   workspaceName,
   onConfirm,
 }: {
-  errorMessage?: string;
   pending: boolean;
   workspaceName: string;
   onConfirm: () => void;
@@ -61,12 +61,11 @@ function LeaveConfirmation({
     >
       <Dialog title="Confirm leave Workspace">
         <p>Leave {workspaceName}? You will lose access to this Workspace.</p>
-        {errorMessage ? <InlineAlert message={errorMessage} /> : null}
         <DialogFooter>
           <Button slot="close" variant="secondary">
             Cancel
           </Button>
-          <Button variant="negative" isDisabled={pending} onPress={onConfirm}>
+          <Button slot="close" variant="negative" isDisabled={pending} onPress={onConfirm}>
             Confirm leave
           </Button>
         </DialogFooter>
@@ -139,9 +138,36 @@ function WorkspaceMembers({
   const selectedWorkspace = selfLeave.selectedWorkspace;
   const membershipRevision = selectedWorkspace?.membershipRevision ?? null;
 
-  const leaveError =
-    selfLeave.leave.variables?.workspaceId === workspaceId ? selfLeave.leave.error : null;
-  const transferSuccess = management.transferOwnership.data?.workspace;
+  const { leave } = selfLeave;
+  const notices = (members: boolean) =>
+    management.attempts
+      .filter(
+        (state) =>
+          (state.operation === 'workspace.member-remove' ||
+            state.operation === 'workspace.ownership-transfer') === members
+      )
+      .map((state) => (
+        <ChangeStatus
+          key={state.key}
+          changes={management.changes}
+          state={state}
+          refresh={() => management.refresh(state)}
+          current={state.looked ? currentList : undefined}
+          refused={
+            management.failures[state.requestId] ? (
+              <InlineAlert message={management.failures[state.requestId]!} />
+            ) : undefined
+          }
+        />
+      ));
+  const transferSuccess = management.attempts.findLast(
+    (s) =>
+      s.operation === 'workspace.ownership-transfer' &&
+      s.phase === 'confirmed' &&
+      s.reference === workspace?.ownerUserId
+  )
+    ? workspace
+    : null;
   const activeMemberName = (userId: string) =>
     management.members.data?.items.find(
       (member) => member.userId === userId && member.status === 'active'
@@ -175,8 +201,7 @@ function WorkspaceMembers({
               selfLeave.selectedWorkspaceId ? (
                 <LeaveConfirmation
                   key={membershipRevision}
-                  errorMessage={leaveError?.message}
-                  pending={paused || selfLeave.leave.isPending}
+                  pending={paused || held(leave.state)}
                   workspaceName={selectedWorkspace.workspace.name}
                   onConfirm={() =>
                     selfLeave.leave.mutate({
@@ -192,7 +217,20 @@ function WorkspaceMembers({
           )}
         </Card>
       </section>
-      {selfLeave.leave.error ? <InlineAlert message={selfLeave.leave.error.message} /> : null}
+      {leave.attempts.map((state) => (
+        <ChangeStatus
+          key={state.key}
+          changes={leave.changes}
+          state={state}
+          refused={
+            state.code === 'owner_transfer_required' ? (
+              <InlineAlert message="Transfer ownership before leaving this Workspace." />
+            ) : undefined
+          }
+          refresh={leave.refresh}
+          current={state.looked ? currentList : undefined}
+        />
+      ))}
       {management.actionRefusal && !workspace ? (
         <InlineAlert message={management.actionRefusal.message} />
       ) : null}
@@ -208,9 +246,6 @@ function WorkspaceMembers({
           . All active members have full Workspace eligibility.
         </p>
       ) : null}
-      {management.transferOwnership.isError ? (
-        <InlineAlert message={management.transferOwnership.error.message} />
-      ) : null}
 
       {management.canManage && workspaceId && workspace ? (
         <>
@@ -223,6 +258,7 @@ function WorkspaceMembers({
                   {personWithId(activeMemberName(workspace.ownerUserId), workspace.ownerUserId)}
                 </p>
               </div>
+              {notices(true)}
               {management.members.isPending ? (
                 <CollectionLoading label="Workspace members" />
               ) : null}
@@ -231,9 +267,6 @@ function WorkspaceMembers({
                   message="Couldn't load Workspace members."
                   onRetry={() => void management.members.refetch()}
                 />
-              ) : null}
-              {management.removeMember.isError ? (
-                <InlineAlert message={management.removeMember.error.message} />
               ) : null}
               {management.members.isSuccess ? (
                 management.members.data.items.length > 0 ? (
@@ -244,6 +277,11 @@ function WorkspaceMembers({
                     <tbody>
                       {management.members.data.items.map((member: AccountWorkspaceMember) => {
                         const isOwner = member.isOwner;
+                        const remove = management.remove(member.userId, member.revision);
+                        const transfer = management.transfer(
+                          member.userId,
+                          workspace.registryRevision
+                        );
                         const activeNonOwner = member.status === 'active' && !isOwner;
                         const memberName =
                           member.status === 'active' ? member.displayName?.trim() || null : null;
@@ -286,26 +324,14 @@ function WorkspaceMembers({
                                   <ConfirmAction
                                     label="Remove member"
                                     message={`Remove ${memberIdentity} from this Workspace?`}
-                                    pending={paused || management.removeMember.isPending}
-                                    onConfirm={() =>
-                                      management.removeMember.mutate({
-                                        expectedRevision: member.revision,
-                                        userId: member.userId,
-                                        workspaceId,
-                                      })
-                                    }
+                                    pending={paused || !remove}
+                                    onConfirm={() => remove?.()}
                                   />
                                   <ConfirmAction
                                     label="Transfer ownership"
                                     message={`Transfer Workspace ownership to ${memberIdentity}?`}
-                                    pending={paused || management.transferOwnership.isPending}
-                                    onConfirm={() =>
-                                      management.transferOwnership.mutate({
-                                        expectedRegistryRevision: workspace.registryRevision,
-                                        targetUserId: member.userId,
-                                        workspaceId,
-                                      })
-                                    }
+                                    pending={paused || !transfer}
+                                    onConfirm={() => transfer?.()}
                                   />
                                 </div>
                               </td>
@@ -358,17 +384,17 @@ function WorkspaceMembers({
                   type="email"
                   value={inviteeEmail}
                   onChange={(value) => {
-                    if (!management.createInvitation.isIdle) management.createInvitation.reset();
+                    management.changes.dismiss(management.createInvitation.key);
                     setInviteeEmail(value);
                   }}
-                  isDisabled={management.createInvitation.isPending}
+                  isDisabled={management.createInvitation.locked}
                   isRequired
                 />
                 <Button
                   type="submit"
                   isDisabled={
                     paused ||
-                    management.createInvitation.isPending ||
+                    management.createInvitation.locked ||
                     !inviteeEmail ||
                     !management.invitations.isSuccess ||
                     management.invitations.isFetching
@@ -377,23 +403,14 @@ function WorkspaceMembers({
                   Create invitation
                 </Button>
               </form>
-              {management.createInvitation.isPending ? (
+              {notices(false)}
+              {management.createInvitation.state?.phase === 'sending' ? (
                 <p role="status" aria-live="polite" className="mt-3 text-sm text-fg-muted">
                   Creating invitation…
                 </p>
               ) : null}
-              {management.createInvitation.isSuccess ? (
+              {management.createInvitation.state?.phase === 'confirmed' ? (
                 <p role="status">Invitation created.</p>
-              ) : null}
-              {management.createInvitation.isError ? (
-                <div className="mt-3">
-                  <InlineAlert message={management.createInvitation.error.message} />
-                </div>
-              ) : null}
-              {management.revokeInvitation.isError ? (
-                <div className="mt-3">
-                  <InlineAlert message={management.revokeInvitation.error.message} />
-                </div>
               ) : null}
               {management.invitations.isPending ? (
                 <CollectionLoading label="Workspace invitations" />
@@ -413,6 +430,10 @@ function WorkspaceMembers({
                     <tbody>
                       {management.invitations.data.items.map(
                         (invitation: AccountWorkspaceInvitation) => {
+                          const withdraw = management.withdraw(
+                            invitation.invitationId,
+                            invitation.revision
+                          );
                           const inviteeName = invitation.inviteeName?.trim() || null;
                           const inviterName = invitation.inviterName?.trim() || null;
                           const revokeLabel =
@@ -466,14 +487,8 @@ function WorkspaceMembers({
                                   <ConfirmAction
                                     label="Revoke invitation"
                                     message={`Revoke the invitation for ${revokeLabel}?`}
-                                    pending={paused || management.revokeInvitation.isPending}
-                                    onConfirm={() =>
-                                      management.revokeInvitation.mutate({
-                                        expectedRevision: invitation.revision,
-                                        invitationId: invitation.invitationId,
-                                        workspaceId,
-                                      })
-                                    }
+                                    pending={paused || !withdraw}
+                                    onConfirm={() => withdraw?.()}
                                   />
                                 </td>
                               ) : null}

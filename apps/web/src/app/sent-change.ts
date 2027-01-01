@@ -32,6 +32,10 @@ export type Input<K extends Operation> = K extends Operation
       | 'redeemRequestId'
       | 'initialProviderApiKey'
       | 'apiKey'
+      | (K extends 'workspace.invitation-create' ? 'inviteeEmail' : never)
+      | (K extends 'workspace.invitation-redeem' ? 'code' | 'link' : never)
+      | (K extends 'user.registration-invite' ? 'email' : never)
+      | (K extends 'mcp.oauth-approve' ? 'consentToken' : never)
       | (K extends 'channel.confirm' ? 'answer' : never)
       | (K extends MaterialOperation ? 'material' | 'fields' : never)
     > &
@@ -68,6 +72,10 @@ export interface ChangeSnapshot {
   readonly revisions?: readonly { key: Output<'config.apply'>['key']; revisionId: string | null }[];
   readonly selection?: { targetRef: string; logicalModelId?: string };
   readonly destination?: Destination;
+  readonly link?: Pick<
+    Output<'workspace.invitation-create'>['invitation'],
+    'invitationId' | 'revision' | 'effectiveStatus' | 'workspaceId'
+  >;
   readonly judgement?: Output<'material.range-correct'>['judgement'];
 }
 
@@ -118,7 +126,15 @@ export type Press<K extends Operation> = {
 
 export type Secret<K extends Operation> = K extends 'vault.user-secret-rotate'
   ? SecretFields
-  : K extends 'channel.confirm' | 'config.apply' | 'vault.provider-api-key-set' | MaterialOperation
+  : K extends
+        | 'workspace.invitation-create'
+        | 'workspace.invitation-redeem'
+        | 'user.registration-invite'
+        | 'mcp.oauth-approve'
+        | 'channel.confirm'
+        | 'config.apply'
+        | 'vault.provider-api-key-set'
+        | MaterialOperation
     ? string
     : never;
 interface Entry {
@@ -258,9 +274,13 @@ class SentChanges {
     };
   };
   private publish() {
-    this.snapshots = Object.freeze(
-      Array.from(this.entries.values(), (entry) => Object.freeze(entry.state))
-    );
+    const snapshots = [];
+    for (const state of this.forms.awaitingReads()) {
+      if (this.entries.get(state.key)?.state.requestId !== state.requestId)
+        snapshots.push(Object.freeze(state));
+    }
+    for (const entry of this.entries.values()) snapshots.push(Object.freeze(entry.state));
+    this.snapshots = Object.freeze(snapshots);
     const warning = this.snapshots.some(held);
     if (warning !== this.warning) {
       this.warning = warning;
@@ -307,6 +327,9 @@ class SentChanges {
     const receive = this.results.get(changeKey(key, operation));
     // Only these operations may deliver a repeat result to the currently mounted view.
     if (
+      operation === 'workspace.create' ||
+      operation === 'knowledge.notebook.restore' ||
+      operation === 'material.create' ||
       operation === 'administration.configuration-apply' ||
       operation === 'nanohost.fence' ||
       operation === 'provider-subscription.account-use-reset' ||
@@ -333,11 +356,27 @@ class SentChanges {
   }
   unshown(home: string) {
     return this.snapshots.filter(
-      (state) => state.home === home && held(state) && !this.visible.has(state.requestId)
+      (state) =>
+        state.home === home &&
+        (held(state) || !!this.forms.retryRead(state)) &&
+        !this.visible.has(state.requestId)
     );
   }
   commitCount(key: string) {
     return this.commits.get(key) ?? 0;
+  }
+
+  newNotebookPath() {
+    return `notes/${createRequestId()}.md`;
+  }
+
+  // These questions can record usage, but cannot change a notebook.
+  retrieveKnowledge(input: Parameters<Calls['knowledge.retrieval']>[0]) {
+    return this.client.operations['knowledge.retrieval'](input);
+  }
+
+  prepareKnowledge(input: Parameters<Calls['knowledge.context.prepare']>[0]) {
+    return this.client.operations['knowledge.context.prepare'](input);
   }
 
   // A read-only Action reports its identity to Usage before the result is available.
@@ -424,7 +463,7 @@ class SentChanges {
       press.input,
       press.prepare,
       press.fixedId,
-      sensitive ? undefined : press.validate
+      sensitive && operation !== 'workspace.invitation-redeem' ? undefined : press.validate
     );
     if (entry.state.repeatable) entry.run = run;
     return this.attempt(
@@ -528,6 +567,18 @@ class SentChanges {
       ) => Promise<unknown>;
       if (operation === 'provider-subscription.account-use-reset')
         return invoke({ ...input, redeemRequestId: requestId }, { requestId });
+      if (operation === 'workspace.invitation-create' && secret !== undefined)
+        return invoke({ ...input, inviteeEmail: secret, requestId });
+      if (operation === 'workspace.invitation-redeem')
+        return bodyId
+          ? invoke({ ...input, code: secret, requestId })
+          : invoke({ ...input, code: secret }, { requestId });
+      if (operation === 'user.registration-invite')
+        return bodyId
+          ? invoke({ ...input, email: secret, requestId })
+          : invoke({ ...input, email: secret }, { requestId });
+      if (operation === 'mcp.oauth-approve')
+        return invoke({ ...input, consentToken: secret }, { requestId });
       if (operation === 'channel.confirm' && secret !== undefined)
         return invoke({ ...input, answer: secret }, { requestId });
       if (operation === 'vault.provider-api-key-set')
@@ -658,6 +709,19 @@ class SentChanges {
         ...entry.state,
         reference: String((value as Output<'artifact.version-commit'>).artifact.version),
       };
+    if (
+      phase === 'confirmed' &&
+      entry.state.operation === 'workspace.invitation-create' &&
+      entry.state.home === 'invitation-links'
+    ) {
+      const { invitationId, revision, effectiveStatus, workspaceId } = (
+        value as Output<'workspace.invitation-create'>
+      ).invitation;
+      entry.state = {
+        ...entry.state,
+        link: Object.freeze({ invitationId, revision, effectiveStatus, workspaceId }),
+      };
+    }
     if (phase === 'confirmed' && entry.state.operation === 'evaluation.candidate-set-create')
       entry.state = {
         ...entry.state,

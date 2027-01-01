@@ -4,6 +4,8 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { coreFailure } from '../../test/operation-failure';
+import { lookAgain, unknownOutcome } from '../../test/sent-change';
 import {
   type AttentionRow,
   knowledgeProposalDecisionErrorMessage,
@@ -258,7 +260,7 @@ it('shows version 2 base-change diff (A -> B) alongside the proposed edit (B -> 
   );
 });
 
-it('treats 409 recovery_required on acceptance as uncertain and offers Check status', async () => {
+it('treats 409 recovery_required on acceptance as uncertain and offers Look again', async () => {
   const user = userEvent.setup();
   expect(
     knowledgeProposalDecisionErrorMessage(
@@ -319,9 +321,7 @@ it('treats 409 recovery_required on acceptance as uncertain and offers Check sta
             }
       ),
       'knowledge.proposal.decide': vi.fn(async () => {
-        throw new ApiCallError(409, 'Outcome could not be confirmed.', {
-          code: 'recovery_required',
-        });
+        throw await coreFailure(409, 'recovery_required', 'Outcome could not be confirmed.');
       }),
     },
   } as unknown as CoreClient;
@@ -340,8 +340,10 @@ it('treats 409 recovery_required on acceptance as uncertain and offers Check sta
   await user.click(await screen.findByRole('button', { name: 'Mark notes.md inspected' }));
   await user.click(screen.getByRole('button', { name: 'Accept' }));
   const alert = await screen.findByRole('alert');
-  expect(alert).toHaveTextContent(/couldn't confirm the change/i);
-  expect(screen.getByRole('button', { name: 'Check status' })).toBeVisible();
+  expect(alert).toHaveTextContent(unknownOutcome.proposal);
+  expect(screen.getByText('You sent: accepted.')).toBeVisible();
+  await lookAgain(user);
+  expect(client.operations['knowledge.proposal.decide']).toHaveBeenCalledTimes(1);
 });
 
 function ProposalReviewHarness({ row }: { readonly row: AttentionRow }) {
@@ -424,10 +426,7 @@ it('shows exact conflict refusal copy without claiming uncertainty when Core ref
             }
       ),
       'knowledge.proposal.decide': vi.fn(async () => {
-        throw new ApiCallError(409, 'Conflict', {
-          code: 'conflict',
-          details: { reason: 'changed_page_conflict' },
-        });
+        throw await coreFailure(409, 'conflict', 'Conflict', { reason: 'changed_page_conflict' });
       }),
     },
   } as unknown as CoreClient;

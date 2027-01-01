@@ -5,6 +5,7 @@ import { advanceAccountGeneration } from '../screens/account/generation';
 import { rangeCorrection } from '../screens/artifacts/judgement-data';
 import { type GoalView, goalForms } from '../screens/goal/data';
 import { materialKeys, materialSave } from '../screens/material/data';
+import { pageHome, removePage, workspaceKeys } from '../screens/workspace/data';
 import { deferred } from '../test/deferred';
 import { boardDefaults, selectedCard } from '../test/goal-fixtures';
 import { coreFailure } from '../test/operation-failure';
@@ -114,6 +115,7 @@ function browser() {
     };
   const operations = Object.fromEntries(
     [
+      'knowledge.notebook.delete',
       'material.revision-save',
       'material.range-correct',
       'goal.pause',
@@ -548,6 +550,68 @@ it('keeps a second attempt held when the first one answers after Leave it', asyn
   expect(visit.calls).toHaveLength(2);
 });
 
+function publishedRemoval(requestId: string) {
+  return {
+    outcome: 'published',
+    ownerScope: { kind: 'workspace', workspaceId: 'ws' },
+    baseRevision: 'r1',
+    notebookRevision: 'r2',
+    changedPageIds: ['notes/one'],
+    receiptRef: {
+      operation: 'knowledge.notebook.delete',
+      requestId,
+      ownerScope: { kind: 'workspace', workspaceId: 'ws' },
+    },
+  };
+}
+
+it.each(['already pending', 'failed'] as const)(
+  'requires a new successful read after confirmed removal (read %s)',
+  async (read) => {
+    const visit = browser();
+    const target = { workspaceId: 'ws', path: 'notes/one.md', digest: 'first' };
+    const form = () =>
+      visit.changes.forms.bind(removePage, target, { revision: 'r1', values: {} }, visit.cache);
+    const pending = deferred<{ notebookRevision: string }>();
+    const fresh = deferred<{ notebookRevision: string }>();
+    const query = vi.fn().mockReturnValueOnce(pending.promise).mockReturnValue(fresh.promise);
+    // With no cached data a refetch can join a read that started before the write.
+    const reader = new QueryObserver(visit.cache, {
+      queryKey: workspaceKeys.knowledge('ws'),
+      queryFn: query,
+      ...(read === 'failed' ? { initialData: { notebookRevision: 'r1' } } : {}),
+      staleTime: Infinity,
+    });
+    const stop = reader.subscribe(() => {});
+    try {
+      const write = await visit.press(form().send, 'knowledge.notebook.delete', {
+        path: target.path,
+        expectedContentDigest: 'first',
+        confirmRemoval: true,
+      });
+      expect(query).toHaveBeenCalledTimes(read === 'failed' ? 0 : 1);
+      write.answer.resolve(publishedRemoval(write.id));
+      await write.done;
+      expect.soft(form().send).toBeUndefined();
+      expect(query).toHaveBeenCalled();
+      if (read === 'failed') pending.reject(new TypeError('Read failed'));
+      else pending.resolve({ notebookRevision: 'r1' });
+      await vi.advanceTimersByTimeAsync(0);
+      if (read === 'failed') expect(reader.getCurrentResult().isError).toBe(true);
+      expect.soft(form().send).toBeUndefined();
+      const retry = form().refresh();
+      fresh.resolve({ notebookRevision: 'r2' });
+      await retry;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reader.getCurrentResult().data).toEqual({ notebookRevision: 'r2' });
+      expect(form().send).toBeDefined();
+      expect(visit.calls).toHaveLength(1);
+    } finally {
+      stop();
+    }
+  }
+);
+
 it('offers a read without sending again when the read after Save failed', async () => {
   const visit = browser();
   let failed = true;
@@ -582,6 +646,68 @@ it('offers a read without sending again when the read after Save failed', async 
     stop();
   }
 });
+
+it.each(['nothing else sent', 'a second change under way'])(
+  'offers the read of a late confirmed change after its form is gone (%s)',
+  async (scenario) => {
+    const visit = browser();
+    const { changes, cache } = visit;
+    const home = pageHome('ws');
+    const target = { workspaceId: 'ws', path: 'notes/one.md', digest: 'first' };
+    const remove = () => {
+      const form = changes.forms.bind(removePage, target, { revision: 'r1', values: {} }, cache);
+      return visit.press(form.send, 'knowledge.notebook.delete', {
+        path: target.path,
+        expectedContentDigest: 'first',
+        confirmRemoval: true,
+      });
+    };
+    const query = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Read failed'))
+      .mockResolvedValue({ notebookRevision: 'r2' });
+    const reader = new QueryObserver(cache, {
+      queryKey: workspaceKeys.knowledge('ws'),
+      queryFn: query,
+      initialData: { notebookRevision: 'r1' },
+      staleTime: Infinity,
+    });
+    const stop = reader.subscribe(() => {});
+    try {
+      const first = await remove();
+      const byId = (id: string) => changes.read().find((state) => state.requestId === id);
+      const atHome = () => changes.unshown(home).find((state) => state.requestId === first.id);
+      await vi.advanceTimersByTimeAsync(30_000);
+      await first.done;
+      const unknown = byId(first.id);
+      expect(unknown?.phase).toBe('unknown');
+      expect(changes.leave(unknown!)).toBe(true);
+      expect(byId(first.id)).toBeUndefined();
+      const second = scenario === 'a second change under way' ? await remove() : undefined;
+      expect(query).not.toHaveBeenCalled();
+      first.answer.resolve(publishedRemoval(first.id));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reader.getCurrentResult().isError).toBe(true);
+      const confirmed = { phase: 'confirmed', requestId: first.id };
+      expect.soft(byId(first.id)).toMatchObject(confirmed);
+      const notice = atHome();
+      expect(notice).toMatchObject(confirmed);
+      if (second) expect(byId(second.id)?.phase).toBe('sending');
+      const retry = changes.forms.retryRead(notice!);
+      expect(retry).toBeDefined();
+      const failed = query.mock.calls.length;
+      await retry!();
+      expect(query.mock.calls.length).toBeGreaterThan(failed);
+      expect(reader.getCurrentResult().data).toEqual({ notebookRevision: 'r2' });
+      expect(byId(first.id)).toBeUndefined();
+      expect(atHome()).toBeUndefined();
+      if (second) expect(byId(second.id)?.phase).toBe('sending');
+      expect(visit.calls).toHaveLength(second ? 2 : 1);
+    } finally {
+      stop();
+    }
+  }
+);
 
 type Action =
   | 'type'
