@@ -18,20 +18,18 @@ import {
   EvaluationExtensionsSchema,
   EvaluationNoteSchema,
   type JudgementRecord,
-  JudgementRecordReaderSchema,
   JudgementRecordSchema,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { verifyArtifactFileDigest } from '../files/file-records.js';
 import {
   appendMaterialJudgement,
-  readMaterialJudgement,
-} from '../files/material-range-corrections.js';
-import {
   assertWorkspaceMaterialRange,
+  listMaterialJudgementsInTx,
   mapMaterialErrorToStorageRefusal,
+  readMaterialJudgement,
   readWorkspaceMaterialSensitivity,
-} from '../files/workspace-materials.js';
+} from '../files/materials.js';
 import {
   addReviewJudgement,
   createArtifactReview,
@@ -322,32 +320,9 @@ function findPriorWorkspaceJudgement(
     }
   }
 
-  const materialRows = tx.all<{ readonly judgements: string }>(
-    `SELECT judgements
-     FROM workspace_material_revisions
-     WHERE workspace_id = ?
-     ORDER BY material_id, revision_id`,
-    workspaceId
-  );
-  for (const row of materialRows) {
-    let raw: unknown;
-    try {
-      raw = JSON.parse(row.judgements);
-    } catch (cause) {
-      throw new StorageOperationRefusalError(
-        'recovery_required',
-        { owner: 'History', check: 'material-judgements-json', stage: 'load' },
-        { cause }
-      );
-    }
-    const parsed = JudgementRecordReaderSchema.array().safeParse(raw);
-    if (!parsed.success) {
-      refuseEvaluation('recovery_required', 'material-judgements-shape', 'load');
-    }
-    for (const entry of parsed.data) {
-      if (entry.requestId === requestId && isAssessmentKind(entry.kind)) {
-        matches.push(entry);
-      }
+  for (const entry of listMaterialJudgementsInTx(tx, workspaceId)) {
+    if (entry.requestId === requestId && isAssessmentKind(entry.kind)) {
+      matches.push(entry);
     }
   }
 

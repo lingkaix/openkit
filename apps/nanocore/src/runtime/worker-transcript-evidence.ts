@@ -4,8 +4,8 @@ import { LaunchIdSchema, ThreadIdSchema, TurnIdSchema, WorkspaceIdSchema } from 
 import { sha256Hex } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import {
-  type EvidenceBundleRow,
-  evidenceBundleFromRow,
+  bundleCreatedAt,
+  readWorkspaceEvidenceBundleInTx,
   recordEvidenceBundleInTx,
 } from '../files/evidence-bundle-records.js';
 import { type HistoryWriter, refuseHistoryConflict } from '../history/history-events.js';
@@ -330,11 +330,7 @@ export function verifyTranscriptRecord(
     disagrees('package');
 
   const bundleId = record.id.replace(/^rte_/, 'evb_');
-  const row = tx.get<EvidenceBundleRow>(
-    'SELECT * FROM evidence_bundles WHERE evidence_bundle_id = ?',
-    bundleId
-  );
-  const bundle = row ? evidenceBundleFromRow(row) : null;
+  const bundle = readWorkspaceEvidenceBundleInTx(tx, bundleId);
   if (!isDeepStrictEqual(record.evidenceBundleIds, bundle ? [bundleId] : [])) disagrees('bundle');
   if (
     bundle &&
@@ -372,11 +368,7 @@ function describeFiles(
   bundleId: string,
   files: readonly TranscriptFile[]
 ): (Omit<TranscriptFile, 'state'> & { readonly state: TranscriptFile['state'] | 'kept' })[] {
-  const row = tx.get<EvidenceBundleRow>(
-    'SELECT * FROM evidence_bundles WHERE evidence_bundle_id = ?',
-    bundleId
-  );
-  const bundle = row ? evidenceBundleFromRow(row) : null;
+  const bundle = readWorkspaceEvidenceBundleInTx(tx, bundleId);
   if (bundle && bundle.turnId !== turnId) refuseHistoryConflict('transcript-bundle');
   const digests = new Map(
     bundle?.rawEvidenceRefs.map(({ ref }, index) => [ref, bundle.contentDigests[index]])
@@ -533,15 +525,6 @@ function runtimeListed(tx: StorageReadTx, id: string): boolean {
       'SELECT runtime_evidence_id AS id FROM runtime_evidence WHERE runtime_evidence_id = ?',
       id
     ) !== undefined
-  );
-}
-
-function bundleCreatedAt(tx: StorageReadTx, id: string): string | null {
-  return (
-    tx.get<{ readonly created_at: string }>(
-      'SELECT created_at FROM evidence_bundles WHERE evidence_bundle_id = ?',
-      id
-    )?.created_at ?? null
   );
 }
 

@@ -1,0 +1,7 @@
+[
+  {
+    "scope": "apps/nanocore/src/evaluation/evaluation-storage.ts",
+    "literal": "FROM workspace_material_revisions",
+    "allowedModules": []
+  }
+]

@@ -3,8 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   assertEvidenceBundleDirectoryId,
-  type EvidenceBundleRow,
-  evidenceBundleFromRow,
+  evidenceBundlesInCopy,
 } from '../files/evidence-bundle-records.js';
 import { artifactFilePayloadPath, verifyArtifactFileDigest } from '../files/file-records.js';
 import { StoredGoalCardTaskV1Schema, StoredGoalCardV1Schema } from '../goals/goal-retained-v1.js';
@@ -463,8 +462,7 @@ const evidence: WorkspaceRecords = {
   paths: [`${EVIDENCE}/evb_*`],
   verify: (copy) => {
     const known = new Set<string>();
-    for (const row of copy.rows<EvidenceBundleRow>('evidence_bundles')) {
-      const bundle = evidenceBundleFromRow(row);
+    for (const bundle of evidenceBundlesInCopy(copy)) {
       assertEvidenceBundleDirectoryId(bundle.id);
       if (bundle.workspaceId !== copy.workspaceId) throw historyIntegrityError('evidence-owner');
       known.add(bundle.id);

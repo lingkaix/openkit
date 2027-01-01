@@ -28,7 +28,7 @@ import {
   mapMaterialErrorToStorageRefusal,
   queueProposalBase,
   saveWorkspaceMaterialRevision,
-} from '../files/workspace-materials.js';
+} from '../files/materials.js';
 import type {
   StorageReadContext,
   StorageReadTx,

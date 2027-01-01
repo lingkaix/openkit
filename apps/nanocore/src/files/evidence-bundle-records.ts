@@ -5,12 +5,13 @@ import {
   type ServerEvidenceBundleRecord,
   ServerEvidenceBundleRecordSchema,
 } from '@openkit/protocol/retained';
-import type { StorageWriteTx } from '../storage/core-write-operation-table.js';
+import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 import type { CoreDb, WorkspaceDb } from '../storage/db.js';
+import type { WorkspaceCopy } from '../storage/workspace-copy.js';
 import { assertSafeWorkspacePathSegment } from '../storage/workspace-path-segment.js';
 
 /** Exact existing SQL projection shared by retained EvidenceBundle readers. */
-export interface EvidenceBundleRow {
+interface EvidenceBundleRow {
   readonly schema_version: number;
   readonly evidence_bundle_id: string;
   readonly workspace_id: string | null;
@@ -54,36 +55,60 @@ export function assertEvidenceBundleDirectoryId(id: string): void {
   }
 }
 
-/** Reads exactly one retained bundle row on the supplied owner connection. */
-export function readEvidenceBundleRow(
+const bundleColumns = `schema_version, evidence_bundle_id, workspace_id, thread_id, goal_id, turn_id,
+  launch_id, backend_type, source_kind, summary, raw_evidence_refs_json, redacted_evidence_refs_json,
+  content_digests_json, retention_class, sensitivity_class, import_status, required_features_json, created_at`;
+const bundleById = `SELECT ${bundleColumns} FROM evidence_bundles WHERE evidence_bundle_id = ?`;
+
+function readEvidenceBundleRow(
   db: Pick<CoreDb, 'sqlite'>,
   id: string
 ): EvidenceBundleRow | undefined {
-  return db.sqlite
-    .prepare(
-      `SELECT
-        schema_version,
-        evidence_bundle_id,
-        workspace_id,
-        thread_id,
-        goal_id,
-        turn_id,
-        launch_id,
-        backend_type,
-        source_kind,
-        summary,
-        raw_evidence_refs_json,
-        redacted_evidence_refs_json,
-        content_digests_json,
-        retention_class,
-        sensitivity_class,
-        import_status,
-        required_features_json,
-        created_at
-      FROM evidence_bundles
-      WHERE evidence_bundle_id = ?`
+  return db.sqlite.prepare(bundleById).get(id) as EvidenceBundleRow | undefined;
+}
+
+/** Retention and closure both need every status, including expired bundles under legal hold. */
+export function listWorkspaceEvidenceBundles(tx: StorageReadTx, workspaceId: string) {
+  return tx
+    .all<EvidenceBundleRow>(
+      `SELECT ${bundleColumns} FROM evidence_bundles WHERE workspace_id = ? ORDER BY created_at, evidence_bundle_id`,
+      workspaceId
     )
-    .get(id) as EvidenceBundleRow | undefined;
+    .map((row) => evidenceBundleFromRow(row));
+}
+
+/** Keep observation bodies outside the index and check the audience before decoding each record. */
+export function listVisibleEvidenceBundles(
+  tx: StorageReadTx,
+  mayRead: (threadId: string | null) => boolean
+) {
+  return tx
+    .all<EvidenceBundleRow>(
+      `SELECT ${bundleColumns} FROM evidence_bundles WHERE source_kind <> 'work-observation-body'
+      ORDER BY created_at, evidence_bundle_id`
+    )
+    .filter((row) => mayRead(row.thread_id))
+    .map((row) => evidenceBundleFromRow(row));
+}
+
+/** The copy verifier checks even a record that names the wrong Workspace. */
+export function* evidenceBundlesInCopy(copy: WorkspaceCopy) {
+  for (const row of copy.rows<EvidenceBundleRow>('evidence_bundles'))
+    yield evidenceBundleFromRow(row);
+}
+
+export function readWorkspaceEvidenceBundleInTx(tx: StorageReadTx, id: string) {
+  const row = tx.get<EvidenceBundleRow>(bundleById, id);
+  return row ? evidenceBundleFromRow(row) : null;
+}
+
+export function bundleCreatedAt(tx: StorageReadTx, id: string): string | null {
+  return (
+    tx.get<{ readonly created_at: string }>(
+      'SELECT created_at FROM evidence_bundles WHERE evidence_bundle_id = ?',
+      id
+    )?.created_at ?? null
+  );
 }
 
 /** Stores one Workspace evidence bundle in the transaction of the record that it proves. */
@@ -104,7 +129,7 @@ export function recordEvidenceBundleInTx(
 type EvidenceBundleDb = WorkspaceDb | CoreDb;
 
 /** Stores one exact known EvidenceBundle without changing original replay or scope semantics. */
-export function insertEvidenceBundle<T extends EvidenceBundleRecord | ServerEvidenceBundleRecord>(
+function insertEvidenceBundle<T extends EvidenceBundleRecord | ServerEvidenceBundleRecord>(
   db: EvidenceBundleDb,
   record: T
 ): T {
@@ -165,12 +190,12 @@ export function insertEvidenceBundle<T extends EvidenceBundleRecord | ServerEvid
 }
 
 /** Decodes the original retained EvidenceBundle format for its existing scope. */
-export function evidenceBundleFromRow(row: EvidenceBundleRow): EvidenceBundleRecord;
-export function evidenceBundleFromRow(
+function evidenceBundleFromRow(row: EvidenceBundleRow): EvidenceBundleRecord;
+function evidenceBundleFromRow(
   row: EvidenceBundleRow,
   server: boolean
 ): EvidenceBundleRecord | ServerEvidenceBundleRecord;
-export function evidenceBundleFromRow(
+function evidenceBundleFromRow(
   row: EvidenceBundleRow,
   server = false
 ): EvidenceBundleRecord | ServerEvidenceBundleRecord {

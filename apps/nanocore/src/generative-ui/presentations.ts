@@ -104,8 +104,7 @@ export function itemText(
   return text;
 }
 
-type Reference = Extract<Item, { type: 'generative-ui-reference' }>;
-function matches(reference: Item | null, p: GenerativePresentation) {
+export function matches(reference: Item | null, p: GenerativePresentation) {
   return (
     reference?.type === 'generative-ui-reference' &&
     reference.status === 'completed' &&
@@ -171,21 +170,6 @@ export function readPresentation(
   if (!reference) body.publication = 'unpublished';
   else if (!matches(reference, body)) body.publication = 'inconsistent';
   return body;
-}
-
-/** History has already admitted the Workspace reader. The exact reference must be visible in this snapshot. */
-export function mayReadPresentation(
-  reader: HistoryReader,
-  caller: StorageCaller,
-  reference: Reference
-): boolean {
-  try {
-    const body = readPresentation(reader, caller, reference.presentationId);
-    return body.publication === 'published' && matches(reference, body);
-  } catch (error) {
-    if (error instanceof StorageOperationRefusalError && error.code === 'not_found') return false;
-    throw error;
-  }
 }
 
 const key = z.strictObject({

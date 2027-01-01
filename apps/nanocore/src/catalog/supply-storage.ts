@@ -60,7 +60,7 @@ import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { assertS2ConfigWriteAdmitted } from '../config/boot-config.js';
 import { checkConfigReadSet, hasAnyConfigHeadInTx } from '../config/config-spine-sql.js';
-import { type EvidenceBundleRow, evidenceBundleFromRow } from '../files/evidence-bundle-records.js';
+import { listWorkspaceEvidenceBundles } from '../files/evidence-bundle-records.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
 import {
   authorizeSupplyPublicationInTx,
@@ -1695,33 +1695,7 @@ function retainedWorkspaceSkillReferencesInTx(
         }
       }
     }
-    const bundleRows = tx.all<EvidenceBundleRow>(
-      `SELECT
-        schema_version,
-        evidence_bundle_id,
-        workspace_id,
-        thread_id,
-        goal_id,
-        turn_id,
-        launch_id,
-        backend_type,
-        source_kind,
-        summary,
-        raw_evidence_refs_json,
-        redacted_evidence_refs_json,
-        content_digests_json,
-        retention_class,
-        sensitivity_class,
-        import_status,
-        required_features_json,
-        created_at
-      FROM evidence_bundles
-      WHERE workspace_id = ?
-      ORDER BY created_at ASC, evidence_bundle_id ASC`,
-      input.workspaceId
-    );
-    for (const row of bundleRows) {
-      const record = evidenceBundleFromRow(row);
+    for (const record of listWorkspaceEvidenceBundles(tx, input.workspaceId)) {
       if (
         (record.importStatus !== 'expired' || record.retentionClass === 'legal-hold') &&
         record.contentDigests.includes(input.digest)

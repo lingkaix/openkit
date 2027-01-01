@@ -1,5 +1,5 @@
 import type { Item } from '@openkit/protocol';
-import { mayReadPresentation } from '../generative-ui/presentations.js';
+import { mayReadPresentation } from '../generative-ui/presentation-audience.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { mayReadArtifact } from './artifact-storage-operations.js';
 import type { HistoryReader } from './history-events.js';

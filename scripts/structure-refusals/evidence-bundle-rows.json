@@ -1,0 +1,12 @@
+[
+  {
+    "scope": "apps/nanocore/src/",
+    "symbol": "EvidenceBundleRow",
+    "allowedModules": ["apps/nanocore/src/files/evidence-bundle-records.ts"]
+  },
+  {
+    "scope": "apps/nanocore/src/",
+    "symbol": "evidenceBundleFromRow",
+    "allowedModules": ["apps/nanocore/src/files/evidence-bundle-records.ts"]
+  }
+]

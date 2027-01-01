@@ -19,7 +19,7 @@ import {
   executeControlMaterialCommand,
   type QueuedThreadMaterial,
   readQueuedThreadMaterial,
-} from '../files/workspace-materials.js';
+} from '../files/materials.js';
 import { type GoalTaskContextView, readProjectedGoalTaskContext } from '../goals/index.js';
 import {
   closedThreadsOf,

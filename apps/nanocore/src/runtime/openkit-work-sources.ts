@@ -13,7 +13,7 @@ import type { MediaByteSource, MediaStageReservation } from '../context/media-pr
 import { type PdfTextLayerDerivative, processPdfTextLayer } from '../context/pdf-text-layer.js';
 import { processVisionView } from '../context/vision-view.js';
 import { openArtifactContent, readArtifact } from '../files/artifacts.js';
-import { getWorkspaceMaterialRevisionAsync } from '../files/workspace-materials.js';
+import { getWorkspaceMaterialRevisionAsync } from '../files/materials.js';
 import { openTurnFile } from '../history/turn-files.js';
 import { getTurnMetadata, workspaceHistory } from '../history/work-history.js';
 import { receiveNotebookInfluence } from '../knowledge/knowledge-retrieval.js';

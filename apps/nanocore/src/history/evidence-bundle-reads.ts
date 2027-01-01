@@ -1,5 +1,5 @@
 import type { EvidenceBundleRecord } from '@openkit/protocol/retained';
-import { type EvidenceBundleRow, evidenceBundleFromRow } from '../files/evidence-bundle-records.js';
+import { listVisibleEvidenceBundles } from '../files/evidence-bundle-records.js';
 import {
   type RuntimeEvidence,
   type RuntimeEvidenceRow,
@@ -48,17 +48,10 @@ export const evidenceBundleReadOperations = defineOwnerStorageOperations('Histor
     validateOutput: (value: unknown) => value as EvidenceBundleRecord[],
     handler: (ctx, { owner, caller }: HistoryRequest) => {
       const mayRead = readableThreads(ctx.tx, owner, caller);
-      return ctx.tx
-        .all<EvidenceBundleRow>(
-          `SELECT * FROM evidence_bundles WHERE source_kind <> 'work-observation-body'
-           ORDER BY created_at, evidence_bundle_id`
-        )
-        .filter((row) => mayRead(row.thread_id))
-        .map((row) => evidenceBundleFromRow(row))
-        .map((bundle) =>
-          // Where restricted records are kept is not for readers of the product.
-          bundle.retentionClass === 'restricted-raw' ? { ...bundle, rawEvidenceRefs: [] } : bundle
-        );
+      return listVisibleEvidenceBundles(ctx.tx, mayRead).map((bundle) =>
+        // Where restricted records are kept is not for readers of the product.
+        bundle.retentionClass === 'restricted-raw' ? { ...bundle, rawEvidenceRefs: [] } : bundle
+      );
     },
   },
   runtime: {

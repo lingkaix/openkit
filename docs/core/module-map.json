@@ -98,6 +98,42 @@
       "entries": []
     },
     {
+      "path": "apps/nanocore/src/generative-kernel",
+      "owner": "light-apps",
+      "entries": [
+        {
+          "path": "apps/nanocore/src/generative-kernel/action-calls.ts",
+          "reason": "Composition builds Action calls. History and Execution present the Action that needs approval."
+        },
+        {
+          "path": "apps/nanocore/src/generative-kernel/app-publication.ts",
+          "reason": "The Storage Worker opens an existing Light App or publishes its first transaction."
+        },
+        {
+          "path": "apps/nanocore/src/generative-kernel/errors.ts",
+          "reason": "Files and History preserve the error from a Kernel command."
+        }
+      ]
+    },
+    {
+      "path": "apps/nanocore/src/generative-ui",
+      "owner": "light-apps",
+      "entries": [
+        {
+          "path": "apps/nanocore/src/generative-ui/commands.ts",
+          "reason": "Execution presents published content to a Worker as a resource."
+        },
+        {
+          "path": "apps/nanocore/src/generative-ui/internal-tools.ts",
+          "reason": "The Assistant offers the admitted Light App tools."
+        },
+        {
+          "path": "apps/nanocore/src/generative-ui/presentation-audience.ts",
+          "reason": "History checks whether the caller may see the exact presentation reference."
+        }
+      ]
+    },
+    {
       "path": "apps/nanocore/src/goals",
       "owner": "goals",
       "entries": [

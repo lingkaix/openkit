@@ -10,7 +10,7 @@ import {
   WorkspaceCopyFileError,
   type WorkspaceRecords,
 } from '../storage/workspace-copy.js';
-import { type EvidenceBundleRow, evidenceBundleFromRow } from './evidence-bundle-records.js';
+import { readWorkspaceEvidenceBundleInTx } from './evidence-bundle-records.js';
 import { readStoredApplyPlanV1 } from './workspace-apply-plan-records.js';
 import {
   mapWorkspaceApplyResultRow,
@@ -116,12 +116,9 @@ const changes: WorkspaceRecords = {
     for (const row of copy.rows<StoredPayload>('workspace_reconciliation_records')) {
       const record = readPayload(row, StoredWorkspaceReconciliationRecordV1Schema);
       const bundles = record.evidenceBundleIds.map((id) => {
-        const bundle = copy.tx.get<EvidenceBundleRow>(
-          'SELECT * FROM evidence_bundles WHERE evidence_bundle_id = ?',
-          id
-        );
+        const bundle = readWorkspaceEvidenceBundleInTx(copy.tx, id);
         if (!bundle) throw new Error('A file change names evidence that does not exist.');
-        return evidenceBundleFromRow(bundle);
+        return bundle;
       });
       const claim = readCaptureClaim(record);
       if (!claim) continue;

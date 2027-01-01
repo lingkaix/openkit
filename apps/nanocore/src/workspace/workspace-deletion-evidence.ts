@@ -20,7 +20,7 @@ import {
 } from '@openkit/storage';
 import { z } from 'zod';
 import { auditEventFromRow } from '../audit-events.js';
-import { type EvidenceBundleRow, evidenceBundleFromRow } from '../files/evidence-bundle-records.js';
+import { listWorkspaceEvidenceBundles } from '../files/evidence-bundle-records.js';
 import { readPermissionDecisionRowV1 } from '../policy/retained-records-v1.js';
 import {
   exportRecurringPortableHistory,
@@ -134,34 +134,10 @@ function assertSafeWorkspacePathSegment(value: string, label: string): void {
 }
 
 function readClosureWorkspaceRecords(workspaceSqlite: WorkspaceDb['sqlite'], workspaceId: string) {
-  const storedEvidence = (
-    workspaceSqlite
-      .prepare(
-        `SELECT
-          schema_version,
-          evidence_bundle_id,
-          workspace_id,
-          thread_id,
-          goal_id,
-          turn_id,
-          launch_id,
-          backend_type,
-          source_kind,
-          summary,
-          raw_evidence_refs_json,
-          redacted_evidence_refs_json,
-          content_digests_json,
-          retention_class,
-          sensitivity_class,
-          import_status,
-          required_features_json,
-          created_at
-        FROM evidence_bundles
-        WHERE workspace_id = ?
-        ORDER BY created_at, evidence_bundle_id`
-      )
-      .all(workspaceId) as EvidenceBundleRow[]
-  ).map((row) => evidenceBundleFromRow(row));
+  const storedEvidence = listWorkspaceEvidenceBundles(
+    createStagingReadTx(workspaceSqlite),
+    workspaceId
+  );
   const usageRows = workspaceSqlite
     .prepare('SELECT category, unit, quantity FROM usage_records WHERE workspace_id = ?')
     .all(workspaceId) as Array<{

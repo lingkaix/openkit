@@ -4,7 +4,7 @@ import type { MessagePort } from 'node:worker_threads';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { BootConfigError } from '../config/mode.js';
-import { withAppPublication } from '../generative-kernel/app-database.js';
+import { withAppPublication } from '../generative-kernel/app-publication.js';
 import type { ColdDatabase } from './cold-databases.js';
 import {
   ControlStoreBusyError,
