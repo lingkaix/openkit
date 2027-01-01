@@ -30,6 +30,7 @@ test('package.json check:repo delegates to scripts/check-repo.mjs with a valid d
     'check-replaced-error-cause',
     'check-package-boundaries',
     'check-structure',
+    'check-web-e2e-texts',
     'check-storage-path',
     'check-workspace-config-files',
     'check-migration-journals',
