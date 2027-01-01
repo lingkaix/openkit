@@ -43,7 +43,7 @@ import { createStorageFixture, type StorageFixture } from './test-support/storag
 
 const NOW_ISO = '2026-12-27T12:00:00.000Z';
 const NOW = new Date(NOW_ISO);
-const FUTURE = '2027-01-01T00:00:00.000Z';
+const FUTURE = '2099-01-01T00:00:00.000Z';
 const PAST = '2026-12-01T00:00:00.000Z';
 
 let fixture: StorageFixture | null = null;
