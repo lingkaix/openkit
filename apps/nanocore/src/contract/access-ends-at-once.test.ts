@@ -71,6 +71,8 @@ async function expectAccess(core: Core, caller: Caller, reads = content): Promis
     const reply = await core.call(operation, input, caller);
     expect([reply.status, reply.raw.includes(marker)], name).toEqual([200, true]);
   }
+  const workspace = await core.call('workspace.read', { workspaceId: team.workspaceId }, caller);
+  expect([workspace.status, workspace.raw.includes('"Shared"')]).toEqual([200, true]);
   ok(await core.call('thread.create', { workspaceId: team.workspaceId, name: 'New work' }, caller));
 }
 
@@ -90,6 +92,10 @@ async function expectNoAccess(
       }))
     )),
     {
+      name: 'the Workspace',
+      reply: await core.call('workspace.read', { workspaceId }, caller),
+    },
+    {
       name: 'a new Thread',
       reply: await core.call('thread.create', { workspaceId, name: 'Refused work' }, caller),
     },
@@ -105,6 +111,7 @@ async function expectNoAccess(
   for (const { name, reply } of replies) {
     expect(refusals, `${name}: ${reply.raw}`).toContain(reply.status);
     for (const { marker } of reads) expect(reply.raw, name).not.toContain(marker);
+    expect(reply.raw, name).not.toContain('"Shared"');
   }
   const listed = await core.call('workspace.list', {}, caller);
   expect(listed.raw).not.toContain(workspaceId);

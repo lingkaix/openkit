@@ -336,7 +336,9 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
     data: { note: 'Concurrent owner note' },
   });
   await page.getByRole('button', { name: 'Save local note', exact: true }).click();
-  await expect(page.getByText('The change was refused.', { exact: true })).toBeVisible();
+  await expect(
+    page.getByText('This record changed. Check the latest version.', { exact: true })
+  ).toBeVisible();
   await expect(note).toHaveValue('Keep this unsaved draft');
   expect(
     (
