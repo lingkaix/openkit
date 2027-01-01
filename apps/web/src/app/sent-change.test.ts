@@ -1,8 +1,10 @@
 import type { CoreClient } from '@openkit/core-client';
+import { QueryClient } from '@tanstack/react-query';
 import { afterEach, expect, it, vi } from 'vitest';
 import { advanceAccountGeneration } from '../screens/account/generation';
 import { deferred } from '../test/deferred';
 import { coreFailure } from '../test/operation-failure';
+import { defineForm } from './change-form';
 import { readSentChanges, sentChanges, threadActionKey } from './sent-change';
 
 afterEach(() => {
@@ -21,6 +23,7 @@ function page(command = vi.fn().mockRejectedValue(new TypeError())) {
   const client = {
     operations: {
       'thread.archive': command,
+      'vault.secret-revoke': command,
       'task.steer': command,
       'thread.update': command,
       'thread.create': command,
@@ -31,6 +34,7 @@ function page(command = vi.fn().mockRejectedValue(new TypeError())) {
       'vault.secret-create': command,
       'vault.server-mcp-secret-rotate': command,
       'provider-subscription.account-use-reset': command,
+      'administration.configuration-apply': command,
     },
   } as unknown as CoreClient;
   return { client, command, changes: sentChanges(client) };
@@ -432,6 +436,158 @@ it('shows the Usage identity before a read-only Action runs without reserving a 
   expect(changes.read()).toEqual([]);
 });
 
+function observeDisclosure(changes: ReturnType<typeof sentChanges>, value: string) {
+  let disclosed = false;
+  const stop = changes.subscribe(() => {
+    if (JSON.stringify(changes.read()).includes(value)) disclosed = true;
+  });
+  return (...visible: unknown[]) => {
+    stop();
+    expect(disclosed).toBe(false);
+    expect(JSON.stringify(visible).includes(value)).toBe(false);
+  };
+}
+
+it.each(['open', 'closed', 'closed and refused', 'late after leaving'])(
+  'gives a one-time answer only to the open place that asked for it (%s)',
+  async (place) => {
+    vi.useFakeTimers();
+    const answer = deferred<unknown>();
+    const create = vi.fn().mockReturnValue(answer.promise);
+    const client = { operations: { 'token.create': create } } as unknown as CoreClient;
+    const changes = sentChanges(client);
+    const cache = new QueryClient();
+    const definition = defineForm<string, { expiresAt: string }, null>()({
+      id: 'issue',
+      operation: 'token.create',
+      words: 'the token was created',
+      labels: { expiresAt: 'Expires' },
+      identity: (workspace) => [workspace],
+      things: (workspace) => [[workspace]],
+      input: (workspace, values) => ({
+        scope: 'workspace-readonly',
+        workspaceIds: [workspace],
+        forMcpClient: false,
+        expiresAt: values.expiresAt,
+      }),
+      refresh: async () => {},
+    });
+    const expiresAt = '2040-01-01T00:00:00.000Z';
+    const form = () =>
+      changes.forms.bind(definition, 'work', { revision: null, values: { expiresAt } }, cache);
+    const issued = crypto.randomUUID();
+    const check = observeDisclosure(changes, issued);
+    const controller = new AbortController();
+    const confirmed = vi.fn();
+    const refused = vi.fn();
+    const sending = form().send!(undefined, { signal: controller.signal, confirmed, refused });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(create).toHaveBeenCalledOnce();
+    const active = form();
+    expect(active.state?.phase).toBe('sending');
+    if (place === 'closed' || place === 'closed and refused') controller.abort();
+    if (place === 'late after leaving') {
+      await vi.advanceTimersByTimeAsync(30_000);
+      const lost = await sending;
+      expect(lost?.phase).toBe('unknown');
+      expect(changes.leave(lost!)).toBe(true);
+    }
+    if (place === 'closed and refused') {
+      answer.reject(await coreFailure(403, 'forbidden', 'Access denied.'));
+    } else {
+      answer.resolve({
+        token: issued,
+        record: {
+          tokenId: 'selected',
+          scope: 'workspace-readonly',
+          workspaceIds: ['work'],
+          status: 'active',
+          ownerUserId: 'owner',
+          issuedAt: '2026-10-01T00:00:00.000Z',
+          expiresAt,
+          lastUsedAt: null,
+          rotatedGraceExpiresAt: null,
+        },
+      });
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    const result = await sending;
+    const settled = form();
+    if (place !== 'late after leaving') {
+      const expected = place === 'closed and refused' ? 'refused' : 'confirmed';
+      expect(result?.phase).toBe(expected);
+      expect(settled.state?.phase).toBe(expected);
+    }
+    if (place === 'open') {
+      expect(confirmed).toHaveBeenCalledOnce();
+      expect(confirmed.mock.calls[0]![0].token === issued).toBe(true);
+      expect(confirmed.mock.calls[0]![1]).toBe(active.state?.requestId);
+    } else expect(confirmed).not.toHaveBeenCalled();
+    expect(refused).not.toHaveBeenCalled();
+    check(active.values, settled.values, result, readSentChanges(client));
+  }
+);
+
+it.each(['confirmed', 'refused', 'lost'])(
+  'sends a typed channel code only in the live call (%s)',
+  async (outcome) => {
+    vi.useFakeTimers();
+    const answer = deferred<unknown>();
+    const confirm = vi.fn().mockReturnValue(answer.promise);
+    const client = { operations: { 'channel.confirm': confirm } } as unknown as CoreClient;
+    const changes = sentChanges(client);
+    const cache = new QueryClient();
+    const definition = defineForm<string, Record<string, never>, null>()({
+      id: 'confirm',
+      operation: 'channel.confirm',
+      words: 'the channel was confirmed',
+      labels: {},
+      identity: (id) => [id],
+      things: (id) => [[id]],
+      input: (id) => ({ id }),
+      refresh: async () => {},
+    });
+    const form = () =>
+      changes.forms.bind(definition, 'channel', { revision: null, values: {} }, cache);
+    const code = crypto.randomUUID();
+    const check = observeDisclosure(changes, code);
+    const sending = form().send!(code);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(confirm).toHaveBeenCalledOnce();
+    const [input, options] = confirm.mock.calls[0]!;
+    expect(input.id).toBe('channel');
+    expect(input.answer === code).toBe(true);
+    const active = form();
+    expect(active.state?.phase).toBe('sending');
+    expect(options.requestId).toBe(active.state?.requestId);
+    if (outcome === 'lost') answer.reject(new TypeError(code));
+    else if (outcome === 'refused')
+      answer.reject(
+        await coreFailure(
+          400,
+          'invalid_request',
+          'This confirmation is not right, or its time is over.'
+        )
+      );
+    else
+      answer.resolve({
+        id: 'channel',
+        connection: 'connection',
+        inside: { kind: 'inbox', workspaces: null },
+        outside: { place: 'room', sender: 'person' },
+        state: 'open',
+        since: '2026-10-01T00:00:00.000Z',
+        expiresAt: null,
+        problem: null,
+      });
+    const result = await sending;
+    const settled = form();
+    expect(result?.phase).toBe(outcome === 'lost' ? 'unknown' : outcome);
+    expect(settled.state?.phase).toBe(result?.phase);
+    check(active.values, settled.values, result, settled.state?.reason, readSentChanges(client));
+  }
+);
+
 it('sends Vault material only in the live call for Workspace and server changes', async () => {
   const { changes, command } = page();
   const value = 'private-input';
@@ -460,4 +616,251 @@ it('sends Vault material only in the live call for Workspace and server changes'
   await changes.repeat('create');
   await changes.repeat('rotate');
   expect(command).toHaveBeenCalledTimes(2);
+});
+
+it('sends personal Vault replacement fields only in the live call', async () => {
+  const rotate = vi.fn().mockRejectedValue(new TypeError());
+  const client = { operations: { 'vault.user-secret-rotate': rotate } } as unknown as CoreClient;
+  const changes = sentChanges(client);
+  const fields = [{ id: 'document', type: 'file' as const, base64: 'dGVzdA==' }];
+  const replacing = changes.send(
+    {
+      key: 'item',
+      words: 'replaced',
+      operation: 'vault.user-secret-rotate',
+      input: { referenceId: 'item' },
+    },
+    fields
+  );
+  expect(JSON.stringify(changes.read())).not.toContain('dGVzdA==');
+  const state = await replacing;
+  expect(rotate.mock.calls[0]?.[0]).toMatchObject({
+    referenceId: 'item',
+    fields: [{ id: 'document', type: 'file', base64: 'dGVzdA==' }],
+  });
+  expect(JSON.stringify(changes.read())).not.toContain('dGVzdA==');
+  expect(state?.phase).toBe('unknown');
+  await changes.repeat('item');
+  expect(rotate).toHaveBeenCalledOnce();
+});
+
+it('reports a refusal to the live caller only when that first change was refused', async () => {
+  const error = await coreFailure(409, 'revision_conflict', 'Private conflict detail');
+  const refused = vi.fn();
+  const { changes, command } = page();
+  await changes.send({
+    ...archive,
+    refused,
+    prepare: async () => {
+      throw error;
+    },
+  });
+  expect(command).not.toHaveBeenCalled();
+  command
+    .mockRejectedValueOnce(error)
+    .mockRejectedValueOnce(new TypeError())
+    .mockRejectedValueOnce(error);
+  await changes.send({ ...archive, refused });
+  expect(refused.mock.calls).toEqual([[error], [error]]);
+  await changes.send({ ...archive, refused });
+  await changes.repeat('draft');
+  expect(refused).toHaveBeenCalledTimes(2);
+  expect(changes.get('draft')?.phase).toBe('unknown');
+  expect(JSON.stringify(changes.read())).not.toContain('Private conflict detail');
+});
+
+/** A provider creation whose answer was lost. Every call gives an input of its own. */
+const provider = () => ({
+  key: { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'local' } as const,
+  text: '{}',
+  remove: false,
+  reason: 'Add provider',
+  expectedReadSet: { expectedRevision: null, targetGeneration: 'base', dependencies: [] },
+});
+const createProvider = (changes: ReturnType<typeof page>['changes']) =>
+  changes.send(
+    { operation: 'config.apply', key: 'provider', words: 'saved', input: provider() },
+    'first-input'
+  );
+
+it('repeats a provider creation only with a newly supplied key and the original reviewed change', async () => {
+  const { changes, command } = page(
+    vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError())
+      .mockResolvedValueOnce({ key: provider().key, revisionId: 'revision' })
+  );
+  const saved = await createProvider(changes);
+  expect(saved).toMatchObject({ phase: 'unknown', requiresKey: true, repeatable: true });
+  await changes.repeat('provider');
+  expect(command).toHaveBeenCalledOnce();
+  expect(JSON.stringify(changes.read())).not.toContain('first-input');
+  await changes.repeat('provider', 'first-input');
+  const sent = {
+    ...provider(),
+    requestId: saved?.requestId,
+    initialProviderApiKey: 'first-input',
+  };
+  expect(command.mock.calls).toEqual([[sent], [sent]]);
+  expect(changes.get('provider')?.phase).toBe('confirmed');
+  expect(changes.commitCount('provider')).toBe(1);
+});
+
+it('takes no further key for a provider creation after the server said that the key is another one', async () => {
+  const conflict = await coreFailure(409, 'idempotency_key_conflict', 'Different input');
+  const { changes, command } = page(
+    vi.fn().mockRejectedValueOnce(new TypeError()).mockRejectedValueOnce(conflict)
+  );
+  await createProvider(changes);
+  await changes.repeat('provider', 'different-input');
+  const open = { phase: 'unknown', code: 'idempotency_key_conflict', repeatable: false };
+  expect(changes.get('provider')).toMatchObject(open);
+  // Reading the present state does not tell which key the first request carried.
+  await changes.look('provider', async () => undefined);
+  expect(changes.get('provider')).toMatchObject(open);
+  await changes.repeat('provider', 'first-input');
+  expect(command.mock.calls.map(([input]) => input.initialProviderApiKey)).toEqual([
+    'first-input',
+    'different-input',
+  ]);
+  expect(changes.get('provider')).toMatchObject(open);
+  expect(JSON.stringify(changes.read())).not.toMatch(/first-input|different-input/);
+});
+
+it('keeps a Sandbox deletion with an unknown result open without repeating it', async () => {
+  const storageRef = 'wst_00000000-0000-7000-8000-000000000001';
+  const purge = vi.fn(async ({ requestId }) => ({
+    environment: null,
+    storageRef,
+    requestId,
+    outcome: 'unknown',
+  }));
+  const owner = sentChanges({
+    operations: { 'worker-environment.purge': purge },
+  } as unknown as CoreClient);
+  const state = await owner.send({
+    operation: 'worker-environment.purge',
+    key: 'sandbox',
+    words: 'deleted',
+    input: {
+      workspaceId: 'work',
+      storageRef,
+      expectedRevision: 1,
+      confirmation: `purge-worker-environment:${storageRef}:1`,
+    },
+  });
+  expect(state).toMatchObject({ phase: 'unknown', repeatable: false });
+  await owner.repeat('sandbox');
+  expect(purge).toHaveBeenCalledOnce();
+});
+it('uses one prepared file and request for an explicitly repeated Artifact import', async () => {
+  const upload = vi
+    .fn()
+    .mockRejectedValueOnce(new TypeError())
+    .mockResolvedValue({ artifactId: 'item', artifactVersion: 1 });
+  const owner = sentChanges({
+    operations: {},
+    artifactFiles: { import: upload },
+  } as unknown as CoreClient);
+  const file = new File(['doc'], 'file.txt');
+  const prepare = vi.fn(async () => ({
+    workspaceId: 'ws',
+    title: 'file',
+    mediaType: 'text/plain' as const,
+    body: file,
+    contentDigest: 'a'.repeat(64),
+    byteLength: 3,
+  }));
+  const state = await owner.send({
+    key: 'file',
+    operation: 'artifact.import',
+    words: 'imported',
+    prepare,
+  });
+  expect(upload).toHaveBeenCalledOnce();
+  expect(state?.phase).toBe('unknown');
+  await owner.repeat('file');
+  expect(prepare).toHaveBeenCalledOnce();
+  expect(upload).toHaveBeenCalledTimes(2);
+  for (const [metadata, body] of upload.mock.calls) {
+    expect(metadata).toEqual({
+      workspaceId: 'ws',
+      title: 'file',
+      mediaType: 'text/plain',
+      contentDigest: 'a'.repeat(64),
+      byteLength: 3,
+      requestId: state?.requestId,
+    });
+    expect(body).toBe(file);
+  }
+  expect(owner.get('file')?.phase).toBe('confirmed');
+});
+
+it.each([true, false])(
+  'uses only the exact configuration candidate receipt after a lost answer (persisted %s)',
+  async (persisted) => {
+    const { changes, command } = page();
+    const key = 'configuration';
+    const contentDigest = 'sha256:' + 'a'.repeat(64);
+    const artifactId = 'ar_00000000-0000-7253-b8ba-33c62b659edd';
+    await changes.send({
+      key,
+      operation: 'administration.configuration-apply',
+      words: 'the configuration was applied',
+      fixedId: async () => 'reviewed',
+      input: {
+        candidate: { artifactId, artifactVersion: 1, contentDigest },
+        confirmation: { action: 'administration.configuration.apply', contentDigest },
+      },
+    });
+    expect(changes.get(key)?.phase).toBe('unknown');
+    const receipt = {
+      candidate: { artifactId, artifactVersion: 1, contentDigest },
+      persisted,
+      revision: persisted ? 'revision' : null,
+      reload: persisted ? 'applied' : 'not-attempted',
+      restartRequired: false,
+    } as const;
+    changes.configurationReceipt(key, {
+      ...receipt,
+      candidate: { ...receipt.candidate, contentDigest: 'sha256:' + 'b'.repeat(64) },
+    });
+    expect(changes.get(key)?.phase).toBe('unknown');
+    await changes.look(key, () => changes.configurationReceipt(key, receipt));
+    expect(changes.get(key)?.phase).toBe(persisted ? 'confirmed' : 'refused');
+    expect(command).toHaveBeenCalledOnce();
+  }
+);
+
+it('gives withdrawal details only to the current view when the same request returns', async () => {
+  const { changes, command } = page();
+  const operation = 'vault.secret-revoke';
+  const key = 'withdraw';
+  const input = {
+    workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+    referenceId: 'vault_00000000-0000-7665-b682-3d8ade3ac72a',
+  };
+  const left = vi.fn();
+  const close = changes.onResult(key, operation, left);
+  await changes.send({ key, operation, words: 'the credential was withdrawn', input });
+  close();
+  const current = vi.fn();
+  changes.onResult(key, operation, current);
+  command.mockResolvedValueOnce({
+    referenceId: input.referenceId,
+    secretKind: 'github-token',
+    currentVersion: 1,
+    status: 'revoked',
+    storedValueErased: true,
+    providerRevocationUrl: null,
+    keptByTurns: { turns: [], hiddenCount: 0, complete: true },
+  });
+  await changes.repeat(key);
+  expect(command).toHaveBeenCalledTimes(2);
+  expect(left).not.toHaveBeenCalled();
+  expect(current).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ phase: 'confirmed' }),
+    expect.objectContaining({ keptByTurns: { turns: [], hiddenCount: 0, complete: true } })
+  );
+  expect(JSON.stringify(changes.read())).not.toContain('keptByTurns');
 });

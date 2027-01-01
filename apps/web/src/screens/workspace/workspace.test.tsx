@@ -2663,20 +2663,17 @@ describe('Needs you (board 07)', () => {
     const accept = await screen.findByRole('button', { name: 'Accept' });
     await waitFor(() => expect(accept).toBeEnabled());
     await user.click(accept);
-    await user.click(
-      within(await screen.findByRole('alert')).getByRole('button', { name: 'Try again' })
-    );
-    expect(submitArtifactReviewDecision).toHaveBeenCalledTimes(1);
-    await waitFor(() => expect(accept).toBeEnabled());
-    await user.click(accept);
+    expect(await screen.findByText(unknownOutcome.review)).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+    expect(submitArtifactReviewDecision).toHaveBeenCalledOnce();
+    const first = structuredClone(submitArtifactReviewDecision.mock.calls[0]);
+    await repeatChange(user);
     await waitFor(() => expect(submitArtifactReviewDecision).toHaveBeenCalledTimes(2));
     expect(submitArtifactReviewDecision.mock.calls[0][0]).toMatchObject({
       decision: 'accepted',
       requestId: expect.any(String),
     });
-    expect(submitArtifactReviewDecision.mock.calls[1]).toEqual(
-      submitArtifactReviewDecision.mock.calls[0]
-    );
+    expect(submitArtifactReviewDecision.mock.calls[1]).toEqual(first);
   });
 
   it('opens an Artifact Review for inspection and does not decide it inline', async () => {

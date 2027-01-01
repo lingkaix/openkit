@@ -10,6 +10,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { leaveChange, lookAgain, repeatLabel, unknownOutcome } from '../../test/sent-change';
 import { useWorkspaceStore } from '../workspace-store';
 import { AutomationsScreen } from './AutomationsScreen';
 
@@ -630,7 +631,7 @@ it.each(['turn_missing', 'turn_contradictory'] as const)(
     expect(screen.queryByRole('link', { name: /View Turn/ })).not.toBeInTheDocument();
     await user.dblClick(screen.getByRole('button', { name: 'Cancel queued start' }));
     expect(cancel).toHaveBeenCalledTimes(1);
-    expect(cancel).toHaveBeenCalledWith({ workspaceId: 'ws1', queueEntryId: 'queue1' });
+    expect(cancel.mock.calls[0]![0]).toEqual({ workspaceId: 'ws1', queueEntryId: 'queue1' });
     expect(screen.getByRole('button', { name: 'Cancelling queued start…' })).toBeDisabled();
     await act(async () => finish({ cancelled: true }));
     expect(await screen.findByText('Scheduler: cancelled')).toBeInTheDocument();
@@ -641,12 +642,12 @@ it.each(['turn_missing', 'turn_contradictory'] as const)(
   }
 );
 
-it('does not replay a queue cancellation after an unknown outcome', async () => {
+it('keeps an unanswered cancellation of queued work until the person leaves it', async () => {
   const user = userEvent.setup();
   const cancel = vi
     .fn<CoreClient['operations']['scheduler.cancel']>()
     .mockRejectedValue(new TypeError('private cancellation detail'));
-  fixture({
+  const { operations } = fixture({
     'automation.history': vi
       .fn<CoreClient['operations']['automation.history']>()
       .mockResolvedValue({
@@ -662,17 +663,23 @@ it('does not replay a queue cancellation after an unknown outcome', async () => 
   });
   await user.click(await screen.findByRole('button', { name: 'History Poll status' }));
   await user.click(await screen.findByRole('button', { name: 'Cancel queued start' }));
-  expect(await screen.findByText(/Outcome unknown/)).toBeInTheDocument();
+  expect(await screen.findByText(unknownOutcome.scheduled)).toBeInTheDocument();
   expect(screen.getByRole('button', { name: 'Cancel queued start' })).toBeDisabled();
   expect(cancel).toHaveBeenCalledTimes(1);
   expect(screen.queryByText('private cancellation detail')).not.toBeInTheDocument();
-  await user.click(
-    screen.getByRole('button', { name: 'Refresh history before another cancellation' })
-  );
-  await waitFor(() =>
-    expect(screen.getByRole('button', { name: 'Cancel queued start' })).not.toBeDisabled()
-  );
-  expect(cancel).toHaveBeenCalledTimes(1);
+  const history = vi.mocked(operations['automation.history']);
+  const reads = history.mock.calls.length;
+  await lookAgain(user);
+  await screen.findByText('The scheduled work is queued now.');
+  expect(history.mock.calls.length).toBeGreaterThan(reads);
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(screen.getByRole('button', { name: 'Cancel queued start' })).toBeDisabled();
+  expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+  await leaveChange(user);
+  const next = screen.getByRole('button', { name: 'Cancel queued start' });
+  expect(next).toBeEnabled();
+  await user.click(next);
+  await waitFor(() => expect(cancel).toHaveBeenCalledTimes(2));
 });
 
 it('creates only the admitted monthly UTC rule and rejects day 29 before submission', async () => {

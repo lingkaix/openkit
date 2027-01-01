@@ -1,8 +1,11 @@
-import { ApiCallError, type CoreClient, createRequestId } from '@openkit/core-client';
+import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { ArtifactMediaTypeSchema, MAX_ARTIFACT_FILE_BYTES } from '@openkit/protocol';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useRef } from 'react';
+import type { QueryClient } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
+import { defineForm } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
+import type { ChangeSnapshot } from '../../app/sent-change';
+import { changeKey } from '../../app/sent-change';
 import { useCurrentWorkspaceId, useThreads, useWorkspaces } from '../chat/data';
 import { goalKeys, useArtifact } from '../goal/data';
 import { sha256ArtifactFile } from './file-digest';
@@ -18,13 +21,12 @@ export type ArtifactImportMediaType = Parameters<
   CoreClient['artifactFiles']['import']
 >[0]['mediaType'];
 
-/** Frozen import command bound to one Workspace and request identity. */
-export interface ArtifactImportInput {
-  workspaceId: string;
-  title: string;
-  mediaType: ArtifactImportMediaType;
-  content: string | Blob;
-  requestId: string;
+export async function prepareArtifactFile(body: Blob) {
+  if (body.size > MAX_ARTIFACT_FILE_BYTES)
+    throw new ApiCallError(413, 'The file admission byte limit was exceeded.', {
+      code: 'file_too_large',
+    });
+  return { body, byteLength: body.size, contentDigest: await sha256ArtifactFile(body) };
 }
 
 /** Frozen introduce command bound to one Workspace, Artifact version, and request identity. */
@@ -43,83 +45,7 @@ export interface ArtifactIntroduceSettlement {
   input: ArtifactIntroduceInput;
 }
 
-/** Frozen user command retained across an unknown version publication result. */
-export type ArtifactVersionCommitInput =
-  | { kind: 'inline'; input: Parameters<CoreClient['operations']['artifact.version-commit']>[0] }
-  | {
-      kind: 'file';
-      input: Omit<
-        Parameters<CoreClient['artifactFiles']['commitVersion']>[0],
-        'byteLength' | 'contentDigest'
-      >;
-      file: Blob;
-    };
-
-/** Publishes one next version and refreshes only its owning Artifact projections. */
-export function useCommitArtifactVersion() {
-  const client = useCoreClient();
-  const cache = useQueryClient();
-  const preparations = useRef(new WeakMap<ArtifactVersionCommitInput, Promise<string>>());
-  return useMutation({
-    mutationFn: async (command: ArtifactVersionCommitInput) => {
-      const input = command.input;
-      let result: Awaited<ReturnType<CoreClient['operations']['artifact.version-commit']>>;
-      if (command.kind === 'inline') {
-        result = await client.operations['artifact.version-commit'](command.input);
-      } else {
-        if (command.file.size > MAX_ARTIFACT_FILE_BYTES) {
-          throw new ApiCallError(413, 'The file admission byte limit was exceeded.', {
-            code: 'file_too_large',
-          });
-        }
-        let preparation = preparations.current.get(command);
-        if (!preparation) {
-          preparation = sha256ArtifactFile(command.file);
-          preparations.current.set(command, preparation);
-        }
-        let contentDigest: string;
-        try {
-          contentDigest = await preparation;
-        } catch (error) {
-          preparations.current.delete(command);
-          throw error;
-        }
-        result = await client.artifactFiles.commitVersion(
-          { ...command.input, byteLength: command.file.size, contentDigest },
-          command.file
-        );
-      }
-      if (
-        result.artifact.workspaceId !== input.workspaceId ||
-        result.artifact.id !== input.artifactId ||
-        result.artifact.version !== input.expectedArtifactVersion + 1 ||
-        result.version.workspaceId !== input.workspaceId ||
-        result.version.artifactId !== input.artifactId ||
-        result.version.artifactVersion !== input.expectedArtifactVersion + 1 ||
-        result.version.parentVersion !== input.expectedArtifactVersion ||
-        result.version.requestId !== input.requestId ||
-        result.version.threadId !== input.threadId ||
-        result.version.contentDigest !== result.artifact.contentDigest
-      )
-        throw new ApiCallError(409, 'Artifact version publication settlement is contradictory.', {
-          code: 'recovery_required',
-        });
-      return result;
-    },
-    onSuccess: (_result, command) => {
-      const { workspaceId, artifactId } = command.input;
-      void cache.invalidateQueries({ queryKey: artifactKeys.list(workspaceId) });
-      void cache.invalidateQueries({ queryKey: artifactKeys.versions(workspaceId, artifactId) });
-      void cache.invalidateQueries({ queryKey: goalKeys.artifact(workspaceId, artifactId) });
-    },
-    retry: false,
-  });
-}
-
-/** Maps version publication failures to public outcomes without exposing private server text. */
-export function artifactVersionCommitErrorMessage(error: unknown): string {
-  if (!(error instanceof ApiCallError))
-    return 'The result is unknown. Retry the same version request to check it.';
+export function artifactVersionCommitErrorMessage(error: ChangeSnapshot): string {
   switch (error.code) {
     case 'workspace_access_denied':
       return 'Access denied. Refresh the current version before trying again.';
@@ -138,25 +64,7 @@ export function artifactVersionCommitErrorMessage(error: unknown): string {
     case 'source_digest_mismatch':
       return 'The version was not saved. Check the draft and current version before trying again.';
     default:
-      return 'The result is unknown. Retry the same version request to check it.';
-  }
-}
-
-/** Only unknown results and the no-effect busy refusal can replay a frozen version request. */
-export function isRetryableArtifactVersionCommit(error: unknown): boolean {
-  if (!(error instanceof ApiCallError)) return true;
-  switch (error.code) {
-    case 'workspace_access_denied':
-    case 'stale':
-    case 'conflict':
-    case 'idempotency_key_conflict':
-    case 'recovery_required':
-    case 'invalid_request':
-    case 'source_digest_mismatch':
-    case 'file_too_large':
-      return false;
-    default:
-      return true;
+      return error.reason ?? "Couldn't save that version.";
   }
 }
 
@@ -170,7 +78,7 @@ export const artifactKeys = {
 };
 
 /** Re-export selected-Workspace discovery, Thread list, and the existing exact Artifact read. */
-export { createRequestId, useArtifact, useCurrentWorkspaceId, useThreads, useWorkspaces };
+export { useArtifact, useCurrentWorkspaceId, useThreads, useWorkspaces };
 
 /**
  * Returns the typed API code when the failure is an `ApiCallError`.
@@ -203,69 +111,6 @@ export function isWorkspaceAccessDenied(error: unknown): boolean {
 }
 
 /**
- * Returns whether introduction must refresh authoritative reads instead of replaying.
- *
- * @param error Unknown introduce failure.
- * @returns True for typed `stale`, `conflict`, or `idempotency_key_conflict`.
- */
-export function isIntroduceRefreshError(error: unknown): boolean {
-  const code = apiCode(error);
-  return code === 'stale' || code === 'conflict' || code === 'idempotency_key_conflict';
-}
-
-/**
- * Returns whether import must refresh authority instead of replaying the same request.
- *
- * @param error Unknown import failure.
- * @returns True for typed `idempotency_key_conflict`.
- */
-export function isImportRefreshError(error: unknown): boolean {
-  return apiCode(error) === 'idempotency_key_conflict';
-}
-
-/**
- * Returns whether import may continue from corrected input under a new request identity.
- *
- * @param error Unknown import failure.
- * @returns True for typed `invalid_request` or `source_digest_mismatch`.
- */
-export function isCorrectableImportError(error: unknown): boolean {
-  const code = apiCode(error);
-  return code === 'invalid_request' || code === 'source_digest_mismatch';
-}
-
-/**
- * Returns whether the import banner may offer Try again.
- *
- * @param error Unknown import failure.
- * @returns True for uncertain transport, access-denied refresh, or idempotency refresh.
- */
-export function isRetryableImportError(error: unknown): boolean {
-  if (!(error instanceof ApiCallError)) return true;
-  return error.code === 'workspace_access_denied' || error.code === 'idempotency_key_conflict';
-}
-
-/**
- * Returns whether the introduce banner may offer Try again.
- *
- * @param error Unknown introduce failure.
- * @returns True for uncertain transport, `thread_busy` replay, or authority refresh.
- */
-export function isRetryableIntroduceError(error: unknown): boolean {
-  if (!(error instanceof ApiCallError)) return true;
-  switch (error.code) {
-    case 'workspace_access_denied':
-    case 'thread_busy':
-    case 'stale':
-    case 'conflict':
-    case 'idempotency_key_conflict':
-      return true;
-    default:
-      return false;
-  }
-}
-
-/**
  * Maps an Artifact list failure to public copy with no private server text.
  *
  * @param error Unknown list failure.
@@ -281,10 +126,7 @@ export function artifactListErrorMessage(error: unknown): string {
  * @param error Unknown import failure.
  * @returns Typed public copy for denied, invalid, digest, recovery, and conflict failures.
  */
-export function artifactImportErrorMessage(error: unknown): string {
-  if (!(error instanceof ApiCallError)) {
-    return "Couldn't import that artifact.";
-  }
+export function artifactImportErrorMessage(error: ChangeSnapshot): string {
   switch (error.code) {
     case 'workspace_access_denied':
       return 'Access denied.';
@@ -307,10 +149,7 @@ export function artifactImportErrorMessage(error: unknown): string {
  * @param error Unknown introduce failure.
  * @returns Typed public copy for denied, busy, stale, invalid, recovery, and conflict failures.
  */
-export function artifactIntroduceErrorMessage(error: unknown): string {
-  if (!(error instanceof ApiCallError)) {
-    return "Couldn't add that file to the conversation.";
-  }
+export function artifactIntroduceErrorMessage(error: ChangeSnapshot): string {
   switch (error.code) {
     case 'workspace_access_denied':
       return 'Access denied.';
@@ -459,92 +298,6 @@ export function useArtifactVersion(
   });
 }
 
-/**
- * Imports one immutable Workspace Artifact bound to the command's Workspace.
- *
- * @returns Mutation over the exact original `client.artifactFiles.import` binding.
- */
-export function useImportWorkspaceArtifact() {
-  const client = useCoreClient();
-  // Mutation variables retain one command and File through unknown settlement. Weak keys release
-  // the prepared bytes and digest when the caller releases that draft; no server draft exists.
-  const preparations = useRef(
-    new WeakMap<ArtifactImportInput, Promise<{ body: Blob; contentDigest: string }>>()
-  );
-  return useMutation({
-    mutationFn: async (input: ArtifactImportInput) => {
-      let preparation = preparations.current.get(input);
-      if (!preparation) {
-        const file = typeof input.content === 'string' ? new Blob([input.content]) : input.content;
-        if (file.size > MAX_ARTIFACT_FILE_BYTES) {
-          throw new ApiCallError(413, 'The file admission byte limit was exceeded.', {
-            code: 'file_too_large',
-          });
-        }
-        preparation = sha256ArtifactFile(file).then((contentDigest) => ({
-          body: file,
-          contentDigest,
-        }));
-        preparations.current.set(input, preparation);
-      }
-      let prepared: Awaited<typeof preparation>;
-      try {
-        prepared = await preparation;
-      } catch (error) {
-        preparations.current.delete(input);
-        throw error;
-      }
-      return client.artifactFiles.import(
-        {
-          workspaceId: input.workspaceId,
-          title: input.title,
-          mediaType: input.mediaType,
-          byteLength: prepared.body.size,
-          contentDigest: prepared.contentDigest,
-          requestId: input.requestId,
-        },
-        prepared.body
-      );
-    },
-    retry: false,
-  });
-}
-
-/**
- * Introduces one exact Artifact version, then reads the authoritative completed Turn.
- *
- * @returns Mutation over `client.operations['artifact.introduce']` plus `client.operations['turn.read']`.
- */
-export function useIntroduceWorkspaceArtifact() {
-  const client = useCoreClient();
-  return useMutation({
-    mutationFn: async (input: ArtifactIntroduceInput): Promise<ArtifactIntroduceSettlement> => {
-      const result = await client.operations['artifact.introduce']({
-        workspaceId: input.workspaceId,
-        threadId: input.threadId,
-        artifactId: input.artifactId,
-        ...{
-          expectedArtifactVersion: input.expectedArtifactVersion,
-          requestId: input.requestId,
-        },
-      });
-      const turn = await client.operations['turn.read']({
-        workspaceId: input.workspaceId,
-        threadId: input.threadId,
-        turnId: result.turnId,
-      });
-      const settlement = { result, turn, input };
-      if (!isAuthoritativeIntroduceItem(settlement, input.requestId)) {
-        throw new ApiCallError(409, 'Introduction settlement was contradictory.', {
-          code: 'recovery_required',
-        });
-      }
-      return settlement;
-    },
-    retry: false,
-  });
-}
-
 /** Exact original selected for explicit ZIP folder processing. */
 export interface ArtifactFolderInput {
   readonly workspaceId: string;
@@ -579,26 +332,8 @@ export function useArtifactFolder(input: ArtifactFolderInput, offset: number) {
   });
 }
 
-/** Explicit extraction is retryable from the exact retained original; it creates no new import. */
-export function useExtractArtifactFolder() {
-  const client = useCoreClient();
-  return useMutation({
-    mutationFn: async (input: ArtifactFolderInput) => {
-      const result = await client.operations['artifact.folder-extract']({
-        workspaceId: input.workspaceId,
-        artifactId: input.artifactId,
-        artifactVersion: input.artifactVersion,
-        offset: 0,
-      });
-      assertFolderSource(input, result);
-      return result;
-    },
-    retry: false,
-  });
-}
-
 /** Prevents a current or unrelated source response from replacing the selected exact original. */
-function assertFolderSource(
+export function assertFolderSource(
   input: ArtifactFolderInput,
   result: { artifactId: string; artifactVersion: number; originalDigest: string }
 ): void {
@@ -611,3 +346,162 @@ function assertFolderSource(
       code: 'recovery_required',
     });
 }
+
+const importPath = (t: { workspaceId: string }) => ['import', t.workspaceId];
+export const importArtifact = defineForm<
+  { workspaceId: string },
+  { title: string; mediaType: string; content: string; file: File | null },
+  null
+>()({
+  id: 'import',
+  identity: importPath,
+  things: (t) => [importPath(t)],
+  operation: 'artifact.import',
+  words: 'the Artifact was imported',
+  labels: { title: 'Title', mediaType: 'Media type', content: 'Content', file: 'File' },
+  async input(t, { title, mediaType, content, file }) {
+    if (!isArtifactImportMediaType(mediaType)) throw new Error('Choose a media type.');
+    return { ...t, title, mediaType, ...(await prepareArtifactFile(file ?? new Blob([content]))) };
+  },
+  refresh: (cache, t) => cache.invalidateQueries({ queryKey: artifactKeys.list(t.workspaceId) }),
+});
+type Introduction = { workspaceId: string; artifactId: string; version: number };
+const introductionPath = (t: Introduction) => ['introduce', t.workspaceId, t.artifactId];
+export const introduceArtifact = defineForm<Introduction, { threadId: string }, null>()({
+  id: 'introduce',
+  operation: 'artifact.introduce',
+  identity: introductionPath,
+  things: (t) => [introductionPath(t)],
+  words: 'the Artifact was added to the conversation',
+  labels: { threadId: 'Conversation' },
+  input: ({ workspaceId, artifactId, version }, { threadId }) => ({
+    workspaceId,
+    artifactId,
+    expectedArtifactVersion: version,
+    threadId,
+  }),
+  reference: (t, v) => changeKey(v.threadId, String(t.version)),
+  followUp:
+    (result, { workspaceId, artifactId, version }, { threadId }, requestId, _cache, forms) =>
+    async () => {
+      const input = {
+        workspaceId,
+        artifactId,
+        expectedArtifactVersion: version,
+        threadId,
+        requestId,
+      };
+      const turn = await forms.readTurn({ workspaceId, threadId, turnId: result.turnId });
+      if (!isAuthoritativeIntroduceItem({ result, turn, input }, requestId))
+        throw new Error('Missing introduction receipt');
+    },
+  refresh: async () => {},
+});
+const folderPath = (t: ArtifactFolderInput) => [
+  'folder',
+  t.workspaceId,
+  t.artifactId,
+  String(t.artifactVersion),
+];
+export const extractFolder = defineForm<ArtifactFolderInput, {}, null>()({
+  id: 'extract',
+  operation: 'artifact.folder-extract',
+  identity: folderPath,
+  things: (t) => [folderPath(t)],
+  words: 'the ZIP was extracted',
+  labels: {},
+  input: ({ workspaceId, artifactId, artifactVersion }) => ({
+    workspaceId,
+    artifactId,
+    artifactVersion,
+    offset: 0,
+  }),
+  validate: (result, _id, t) => assertFolderSource(t, result),
+  refresh: async () => {},
+});
+
+type VersionTarget = { workspaceId: string; artifactId: string };
+type VersionFields = {
+  title: string;
+  summary: string;
+  body: string;
+  format: 'markdown' | 'json' | 'text';
+  file: File | null;
+  threadId: string;
+};
+const versionPath = (t: VersionTarget) => ['version', t.workspaceId, t.artifactId];
+const versionInput = (t: VersionTarget, v: VersionFields, expectedArtifactVersion: number) => ({
+  ...t,
+  threadId: v.threadId,
+  title: v.title,
+  summary: v.summary || null,
+  expectedArtifactVersion,
+});
+const versionForm = {
+  id: 'version',
+  overwrites: true,
+  identity: versionPath,
+  things: (t: VersionTarget) => [versionPath(t)],
+  words: 'the new version was saved',
+  labels: {
+    title: 'Version title',
+    summary: 'Version summary',
+    body: 'Content',
+    format: 'Version format',
+    file: 'File',
+    threadId: 'Conversation',
+  },
+  validate(
+    result: Awaited<ReturnType<CoreClient['operations']['artifact.version-commit']>>,
+    requestId: string,
+    t: VersionTarget,
+    v: VersionFields,
+    base: { revision: number }
+  ) {
+    const input = versionInput(t, v, base.revision);
+    if (
+      result.artifact.workspaceId !== input.workspaceId ||
+      result.artifact.id !== input.artifactId ||
+      result.artifact.version !== input.expectedArtifactVersion + 1 ||
+      result.version.workspaceId !== input.workspaceId ||
+      result.version.artifactId !== input.artifactId ||
+      result.version.artifactVersion !== input.expectedArtifactVersion + 1 ||
+      result.version.parentVersion !== input.expectedArtifactVersion ||
+      result.version.requestId !== requestId ||
+      result.version.threadId !== input.threadId ||
+      result.version.contentDigest !== result.artifact.contentDigest
+    )
+      throw new ApiCallError(409, 'Artifact version publication settlement is contradictory.', {
+        code: 'recovery_required',
+      });
+  },
+  refresh: (cache: QueryClient, { workspaceId, artifactId }: VersionTarget) =>
+    Promise.all(
+      [
+        artifactKeys.list(workspaceId),
+        artifactKeys.versions(workspaceId, artifactId),
+        goalKeys.artifact(workspaceId, artifactId),
+      ].map((queryKey) => cache.invalidateQueries({ queryKey }))
+    ),
+};
+const version = defineForm<VersionTarget, VersionFields, number>();
+export const publishText = version({
+  ...versionForm,
+  operation: 'artifact.version-commit',
+  input: (t, v, b) => ({
+    ...versionInput(t, v, b.revision),
+    content: { format: v.format, body: v.body },
+  }),
+});
+export const publishFile = version({
+  ...versionForm,
+  operation: 'artifact.version-file-commit',
+  input: async (t, v, b) => {
+    if (!v.file) throw new Error('Select a file.');
+    return {
+      ...versionInput(t, v, b.revision),
+      mediaType: isArtifactImportMediaType(v.file.type) ? v.file.type : 'application/octet-stream',
+      ...(await prepareArtifactFile(v.file)),
+    };
+  },
+});

@@ -831,3 +831,75 @@ test('keeps the accepted result in view when the narrative loads after the decis
   await expect(reply).toBeVisible({ timeout: 15000 });
   await expect(acceptedHeading).toBeInViewport();
 });
+
+test('a cancelled Goal stays cancelled when the person asks for the same result again', async ({
+  page,
+}) => {
+  stack = await startIsolatedWebStack({ mode: 'server', useSimulator: true, withWorkers: true });
+  if (!stack.demo) throw new Error('Expected Demo Workspace.');
+  const { workspaceId } = stack.demo;
+  const operation = ownerOperations(stack);
+  await signInStandInOwner(stack, page);
+  const { goal } = GoalViewSchema.parse(
+    await operation('goal.create', { workspaceId, intent: 'Prepare the release guide' })
+  );
+  if (!goal) throw new Error('Expected a Goal.');
+  const address = { workspaceId, threadId: goal.threadId };
+  const read = async () => GoalViewSchema.parse(await operation('goal.read', address)).goal;
+  await expect
+    .poll(
+      async () => {
+        const current = await read();
+        if (!current || current.consideredRevision < current.changeRevision) return false;
+        const targets = (await operation('conversation.targets', address)) as {
+          targets: { kind: string; availability: string }[];
+        };
+        return targets.targets.some(
+          (t) => t.kind === 'goal-coordinator' && t.availability === 'available'
+        );
+      },
+      { timeout: 30_000 }
+    )
+    .toBe(true);
+  const attempts: { id: string | undefined; body: string | null }[] = [];
+  await page.route('**/api/app/operations/goal.cancel', async (route) => {
+    const request = route.request();
+    attempts.push({ id: request.headers()['x-openkit-request-id'], body: request.postData() });
+    if (attempts.length !== 1) return route.continue();
+    const response = await route.fetch();
+    expect(response.ok()).toBe(true);
+    expect(await response.json()).toHaveProperty('affected');
+    await route.abort();
+  });
+  await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${goal.threadId}`);
+  await page
+    .getByRole('textbox', { name: 'Goal cancellation reason' })
+    .fill('The guide has already shipped.');
+  await page.getByRole('button', { name: 'Cancel Goal' }).click();
+  await page
+    .getByRole('dialog', { name: 'Cancel Goal' })
+    .getByRole('button', { name: 'Confirm cancel' })
+    .click();
+  const unknown = page.getByText("We don't know if the Goal was cancelled.");
+  await expect(unknown).toBeVisible();
+  await page.getByRole('button', { name: 'Look again' }).click();
+  await expect(
+    page.getByText('The Goal is cancelled now. You can leave it.', { exact: true })
+  ).toBeVisible();
+  await expect(unknown).toBeVisible();
+  expect(attempts).toHaveLength(1);
+  expect(attempts[0]?.id).toBeTruthy();
+  const replay = page.waitForResponse('**/api/app/operations/goal.cancel');
+  await page.getByRole('button', { name: 'Send the same again' }).click();
+  const result = await replay;
+  expect(result.ok()).toBe(true);
+  expect(await result.json()).not.toHaveProperty('affected');
+  await expect(unknown).toBeHidden();
+  await expect(page.getByText('Cancelled', { exact: true })).toBeVisible();
+  expect(attempts).toHaveLength(2);
+  expect(attempts[1]).toEqual(attempts[0]);
+  expect((await read())?.disposition).toMatchObject({
+    kind: 'cancelled',
+    reason: 'The guide has already shipped.',
+  });
+});

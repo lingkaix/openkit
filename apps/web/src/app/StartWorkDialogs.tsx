@@ -1,6 +1,6 @@
 import type { ConversationTargetCatalog } from '@openkit/app-api-schemas';
 import { REASONING_EFFORT_LEVELS, type ReasoningEffort } from '@openkit/protocol';
-import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
 import {
   ActionButton,
   Button,
@@ -24,7 +24,6 @@ import {
 import { SendFailure } from '../screens/chat/timeline/SendState';
 import { useCreateGoal, useGoalWorkspaceAgents } from '../screens/goal/data';
 import { GoalCreatePermissionPicker } from '../screens/goal/GoalPermissionPanel';
-import type { GoalDelegationProposal } from '../screens/goal/goal-authority';
 import { ChangeStatus } from './ChangeStatus';
 import { held } from './sent-change';
 
@@ -436,52 +435,23 @@ export function NewGoalDialog({
   const open = opener ? opener.open : ownOpen;
   const setOpen = opener ? opener.onOpenChange : setOwnOpen;
   const create = useCreateGoal(workspaceId, { open, close: () => setOpen(false) });
-  const [intent, setIntent] = useState(create.draft?.intent ?? '');
-  const [permission, setPermission] = useState<{
-    readonly enabled: boolean;
-    readonly delegation: GoalDelegationProposal | undefined;
-    readonly valid: boolean;
-  }>({ enabled: false, delegation: undefined, valid: true });
-  const [pickerKey, setPickerKey] = useState(0);
+  const {
+    draft: { intent },
+    setIntent,
+  } = create;
   const pending = create.isPending;
   const [boundWorkspace, setBoundWorkspace] = useState(workspaceId);
   if (boundWorkspace !== workspaceId) {
     setBoundWorkspace(workspaceId);
-    setIntent(create.draft?.intent ?? '');
-    setPermission({ enabled: false, delegation: undefined, valid: true });
-    setPickerKey((key) => key + 1);
-
     setOwnOpen(false);
   }
 
   const workspaceAgents = useGoalWorkspaceAgents(workspaceId, open);
-  const handlePermissionChange = useCallback(
-    (next: {
-      readonly enabled: boolean;
-      readonly delegation: GoalDelegationProposal | undefined;
-      readonly valid: boolean;
-    }) => {
-      setPermission(next);
-    },
-    []
-  );
-
   useEffect(() => {
     setUnsentDraft(intent.trim().length > 0);
     return () => setUnsentDraft(false);
   }, [intent]);
 
-  // On the phone the trigger can outlive the dialog. Consume its intent even if the dialog closed.
-  useEffect(() => {
-    if (create.state?.phase !== 'confirmed' || !create.state.destination) return;
-    setIntent('');
-    setPermission({ enabled: false, delegation: undefined, valid: true });
-    setPickerKey((key) => key + 1);
-  }, [create.state]);
-  function createGoal() {
-    if (pending || !intent.trim() || !permission.valid) return;
-    create.mutate({ intent, delegation: permission.enabled ? permission.delegation : undefined });
-  }
   return (
     <StartDialog
       triggerLabel={opener ? undefined : 'New Goal'}
@@ -491,25 +461,20 @@ export function NewGoalDialog({
     >
       <TextAreaField label="Goal intent" isDisabled={pending} value={intent} onChange={setIntent} />
       <GoalCreatePermissionPicker
-        key={pickerKey}
-        initial={create.draft?.delegation}
-        workspaceId={workspaceId}
+        value={create.draft.permission}
         agents={workspaceAgents.agents}
         agentsLoading={workspaceAgents.isLoading}
         agentsError={workspaceAgents.isError}
         onRetryAgents={workspaceAgents.refetch}
         disabled={pending}
-        onChange={handlePermissionChange}
+        onChange={create.setPermission}
       />
       <ChangeStatus changes={create.changes} state={create.state} />
       {create.state?.phase === 'confirmed' && !create.state.opening && !create.state.destination ? (
         <InlineAlert message="Couldn't create that Goal. Try again." />
       ) : null}
       <DialogFooter>
-        <Button
-          onPress={() => void createGoal()}
-          isDisabled={pending || !intent.trim() || !permission.valid}
-        >
+        <Button onPress={create.mutate} isDisabled={pending || !create.canCreate}>
           Create Goal
         </Button>
       </DialogFooter>

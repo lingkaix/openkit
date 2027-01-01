@@ -1,20 +1,21 @@
 import type { WorkspaceFreezeRefusal, WorkspaceQuickAction } from '@openkit/app-api-schemas';
-import { ApiCallError } from '@openkit/core-client';
-import { useMutation } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
 import { Link } from 'react-router-dom';
+import { ChangeStatus } from '../../app/ChangeStatus';
 import { useCoreClient } from '../../app/core-client';
+import { held, threadHome, useSentChanges } from '../../app/sent-change';
 import { Button, Card, Eyebrow, InlineAlert } from '../../primitives';
+import { decisionKey, useInterruptTurn } from '../chat/data';
+import { useGoalBlocker } from '../goal/data';
+import { cancelScheduledWork } from '../operations/data';
+import { recoveryDecision } from '../workspace-sync/data';
 import {
   workspaceBlockerKindLabel,
   workspaceBlockerReasonLabel,
   workspaceBlockerReferenceLabel,
   workspaceFreezeOperationLabel,
 } from './labels';
-import {
-  inspectQuickActionHref,
-  isInspectQuickAction,
-  workspaceQuickActionLabel,
-} from './quick-actions';
+import { inspectQuickActionHref, workspaceQuickActionLabel } from './quick-actions';
 
 /** Renders one structured workspace lifecycle refusal with quick actions and retry guidance. */
 export function WorkspaceFreezeRefusalPanel({
@@ -89,59 +90,124 @@ export function WorkspaceFreezeRefusalPanel({
   );
 }
 
-/** Invokes or routes one schema-offered quick action. */
 function QuickActionButton({ action }: { action: WorkspaceQuickAction }) {
-  const client = useCoreClient();
-  const inspectHref = inspectQuickActionHref(action);
-  const mutation = useMutation({
-    mutationFn: async () => {
-      const operation = client.operations[action.operationId] as (
-        input: typeof action.input
-      ) => Promise<unknown>;
-      await operation(action.input);
-    },
-    retry: false,
-  });
+  if (action.operationId !== 'goal.cancel' && action.operationId !== 'goal.card.cancel')
+    return <OtherAction action={action} />;
+  return <CancelGoal action={action} />;
+}
+function CancelGoal({
+  action,
+}: {
+  action: Extract<WorkspaceQuickAction, { operationId: 'goal.cancel' | 'goal.card.cancel' }>;
+}) {
+  const changes = useSentChanges(useCoreClient());
+  const { state, run, blocked } = useGoalBlocker()(action);
+  return (
+    <div className="flex flex-col gap-1">
+      <Button size="sm" variant="secondary" isDisabled={blocked} onPress={run}>
+        {workspaceQuickActionLabel(action)}
+      </Button>
+      <ChangeStatus
+        changes={changes}
+        state={state}
+        current={
+          state?.operation === 'goal.cancel'
+            ? state.reference
+            : state?.operation === 'goal.card.cancel'
+              ? state.verb
+              : null
+        }
+        allowRepeat={state?.operation === action.operationId}
+      />
+    </div>
+  );
+}
+function OtherAction({
+  action,
+}: {
+  action: Exclude<WorkspaceQuickAction, { operationId: 'goal.cancel' | 'goal.card.cancel' }>;
+}) {
+  const cache = useQueryClient();
+  const changes = useSentChanges(useCoreClient());
+  const stop = useInterruptTurn();
   const label = workspaceQuickActionLabel(action);
-
-  if (inspectHref) {
+  const href = inspectQuickActionHref(action);
+  if (href)
     return (
       <Link
-        to={inspectHref}
+        to={href}
         className="inline-flex h-7 items-center rounded-full border border-border bg-card px-3 text-xs font-bold text-fg outline-none hover:border-border-hover hover:bg-sunken focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
       >
         {label}
       </Link>
     );
-  }
-
+  const submit = () => {
+    switch (action.operationId) {
+      case 'turn.interrupt': {
+        const { workspaceId, threadId, turnId } = action.input;
+        return {
+          state: stop.state(workspaceId, threadId, turnId),
+          run: () => stop.mutate({ workspaceId, threadId, turnId }),
+        };
+      }
+      case 'scheduler.cancel': {
+        const form = changes.forms.bind(
+          cancelScheduledWork,
+          action.input,
+          { revision: null, values: {} },
+          cache
+        );
+        return { state: form.state, run: () => void form.send?.() };
+      }
+      case 'pending-request.withdraw': {
+        const { workspaceId, threadId, pendingRequestId } = action.input;
+        const key = decisionKey(workspaceId, threadId, pendingRequestId);
+        return {
+          state: changes.get(key),
+          run: () =>
+            void changes.send({
+              key,
+              home: threadHome(workspaceId, threadId),
+              operation: 'pending-request.withdraw',
+              words: 'the request was withdrawn',
+              input: { workspaceId, threadId, pendingRequestId },
+            }),
+        };
+      }
+      case 'sync.recovery-decide': {
+        const form = changes.forms.bind(
+          recoveryDecision,
+          action.input,
+          { revision: null, values: {} },
+          cache
+        );
+        return { state: form.state, run: () => void form.send?.() };
+      }
+    }
+  };
+  const command = submit();
+  if (!command) return null;
+  const { state, run } = command;
   return (
     <div className="flex flex-col gap-1">
-      <Button
-        size="sm"
-        variant="secondary"
-        isDisabled={mutation.isPending}
-        onPress={() => mutation.mutate()}
-      >
+      <Button size="sm" variant="secondary" isDisabled={held(state)} onPress={run}>
         {label}
       </Button>
-      {mutation.isError ? (
-        <InlineAlert message={quickActionErrorMessage(mutation.error, action.operationId)} />
-      ) : null}
+      <ChangeStatus
+        changes={changes}
+        state={state}
+        allowRepeat={state?.operation === action.operationId}
+        refused={
+          <InlineAlert
+            message={
+              state?.reason ??
+              (state?.code === 'workspace_access_denied'
+                ? 'Access denied.'
+                : "Couldn't complete that action.")
+            }
+          />
+        }
+      />
     </div>
   );
-}
-
-/** Maps a quick-action failure to public copy without private server text. */
-function quickActionErrorMessage(
-  error: unknown,
-  operationId: WorkspaceQuickAction['operationId']
-): string {
-  if (error instanceof ApiCallError && error.code === 'workspace_access_denied') {
-    return 'Access denied.';
-  }
-  if (isInspectQuickAction(operationId)) {
-    return "Couldn't complete that inspection.";
-  }
-  return "Couldn't complete that action.";
 }

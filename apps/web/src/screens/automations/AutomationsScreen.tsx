@@ -1,6 +1,9 @@
+import { useQueryClient } from '@tanstack/react-query';
 import { type Ref, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useConnection } from '../../app/core-client';
+import { ChangeStatus } from '../../app/ChangeStatus';
+import { useConnection, useCoreClient } from '../../app/core-client';
+import { held, missingItem, useSentChanges } from '../../app/sent-change';
 import {
   ActionButton,
   Button,
@@ -26,6 +29,7 @@ import {
   useWorkspaceAcceptsChanges,
   useWorkspaces,
 } from '../chat/data';
+import { cancelScheduledWork, scheduledState } from '../operations/data';
 import {
   type Automation,
   automationError,
@@ -757,7 +761,20 @@ function OccurrenceHistoryRow({
   record: Extract<HistoryItem, { kind: 'occurrence' }>['record'];
   onRefresh: () => Promise<boolean>;
 }) {
-  const cancellation = useAutomationCommand(record.workspaceId);
+  const changes = useSentChanges(useCoreClient());
+  const cache = useQueryClient();
+  const press = record.queueEntryId
+    ? changes.forms.bind(
+        cancelScheduledWork,
+        { workspaceId: record.workspaceId, queueEntryId: record.queueEntryId },
+        { revision: null, values: {} },
+        cache
+      )
+    : null;
+  const state = press?.state;
+  const refresh = async () => {
+    if (!(await onRefresh())) throw new Error();
+  };
   const connection = useConnection();
   return (
     <div className="flex flex-col gap-1 border-t border-border pt-3 text-xs text-fg-muted">
@@ -798,37 +815,26 @@ function OccurrenceHistoryRow({
               size="sm"
               variant="negative"
               fillStyle="outline"
-              isDisabled={
-                connection.failed ||
-                connection.checking ||
-                cancellation.isPending ||
-                cancellation.isError
-              }
-              onPress={() =>
-                cancellation.submit({
-                  kind: 'cancel',
-                  input: { workspaceId: record.workspaceId, queueEntryId: record.queueEntryId! },
-                })
-              }
+              isDisabled={connection.failed || connection.checking || held(state)}
+              onPress={() => {
+                void press?.send?.();
+              }}
             >
-              {cancellation.isPending ? 'Cancelling queued start…' : 'Cancel queued start'}
+              {state?.phase === 'sending' ? 'Cancelling queued start…' : 'Cancel queued start'}
             </Button>
           ) : null}
         </>
       ) : null}
-      {cancellation.isError ? (
-        <>
-          <InlineAlert message={automationError(cancellation.error, true)} />
-          <Button
-            variant="secondary"
-            onPress={async () => {
-              if (await onRefresh()) cancellation.reset();
-            }}
-          >
-            Refresh history before another cancellation
-          </Button>
-        </>
-      ) : cancellation.isSuccess ? (
+      <ChangeStatus
+        changes={changes}
+        state={state}
+        refresh={refresh}
+        current={
+          state?.looked &&
+          (record.schedulerStatus ? scheduledState(record.schedulerStatus) : missingItem)
+        }
+      />
+      {state?.phase === 'confirmed' ? (
         <p role="status">Cancellation processed. Inspect the current scheduler status above.</p>
       ) : null}
       {record.turnId && record.publicationIssue === null ? (

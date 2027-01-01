@@ -1,14 +1,12 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
 import { Button, InlineAlert, RadioGroup, TextField } from '../../primitives';
+import { type PermissionChoice, permissionProposal, type useGoalChanges } from './data';
 import {
   activeCoordinatorPermission,
-  buildDelegationProposal,
   COORDINATOR_PERMISSION_ACTIONS,
   cardTitle,
   formatGoalTimestamp,
   type GoalAgentChoice,
   type GoalCard,
-  type GoalDelegationProposal,
   type GoalPermissionAction,
   type GoalRecord,
   parseOptionalFutureTimestamp,
@@ -219,13 +217,17 @@ function PermissionGrantControls({
   );
 }
 
+const emptyChoice: PermissionChoice = { selectedAgents: [], selectedActions: [], notAfterRaw: '' };
+function toggle<T>(items: readonly T[], item: T) {
+  return items.includes(item) ? items.filter((value) => value !== item) : [...items, item];
+}
+
 /**
  * Explicit opt-in Coordinator permission picker for Goal creation (NewGoalDialog and empty GoalScreen).
  * Nothing is preselected by default; without permission the person is told no work starts yet.
  */
 export function GoalCreatePermissionPicker({
-  initial,
-  workspaceId,
+  value,
   agents,
   agentsLoading,
   agentsError,
@@ -233,64 +235,16 @@ export function GoalCreatePermissionPicker({
   disabled,
   onChange,
 }: {
-  readonly workspaceId: string;
   readonly agents: readonly GoalAgentChoice[];
   readonly agentsLoading: boolean;
   readonly agentsError: boolean;
   readonly onRetryAgents?: () => void;
   readonly disabled: boolean;
-  readonly initial?: GoalDelegationProposal;
-  readonly onChange: (state: {
-    readonly enabled: boolean;
-    readonly delegation: GoalDelegationProposal | undefined;
-    readonly valid: boolean;
-  }) => void;
+  readonly value?: PermissionChoice;
+  readonly onChange: (choice: PermissionChoice | undefined) => void;
 }) {
-  const [enabled, setEnabled] = useState(!!initial);
-  const [selectedAgents, setSelectedAgents] = useState<string[]>(
-    () => initial?.scope.subjects.flatMap((s) => (s.kind === 'agent' ? [s.id] : [])) ?? []
-  );
-  const [selectedActions, setSelectedActions] = useState<GoalPermissionAction[]>(() =>
-    COORDINATOR_PERMISSION_ACTIONS.filter(({ action }) =>
-      initial?.scope.actions.includes(action)
-    ).map(({ action }) => action)
-  );
-  const [notAfterRaw, setNotAfterRaw] = useState(initial?.notAfter ?? '');
-
+  const { selectedAgents, selectedActions, notAfterRaw } = value ?? emptyChoice;
   const timeCheck = parseOptionalFutureTimestamp(notAfterRaw);
-  const notAfterValue = timeCheck.ok ? timeCheck.value : undefined;
-  const delegation = useMemo(
-    () =>
-      enabled && timeCheck.ok
-        ? (buildDelegationProposal({
-            workspaceId,
-            rootCardId: null,
-            agentIds: selectedAgents,
-            actions: selectedActions,
-            notAfter: notAfterValue,
-          }) ?? undefined)
-        : undefined,
-    [enabled, notAfterValue, selectedActions, selectedAgents, timeCheck.ok, workspaceId]
-  );
-  const valid = !enabled || delegation !== undefined;
-  const lastReported = useRef<string | null>(null);
-
-  useEffect(() => {
-    const key = JSON.stringify({ enabled, delegation: delegation ?? null, valid });
-    if (lastReported.current === key) return;
-    lastReported.current = key;
-    onChange({ enabled, delegation, valid });
-  }, [delegation, enabled, onChange, valid]);
-
-  const toggleAgent = (id: string) =>
-    setSelectedAgents((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
-    );
-  const toggleAction = (action: GoalPermissionAction) =>
-    setSelectedActions((prev) =>
-      prev.includes(action) ? prev.filter((item) => item !== action) : [...prev, action]
-    );
-
   return (
     <section
       aria-label="Coordinator permission"
@@ -299,22 +253,14 @@ export function GoalCreatePermissionPicker({
       <label className="flex items-start gap-2 text-sm font-bold text-fg-strong">
         <input
           type="checkbox"
-          checked={enabled}
+          checked={!!value}
           disabled={disabled}
-          onChange={(event) => {
-            const next = event.target.checked;
-            setEnabled(next);
-            if (!next) {
-              setSelectedAgents([]);
-              setSelectedActions([]);
-              setNotAfterRaw('');
-            }
-          }}
+          onChange={(event) => onChange(event.target.checked ? emptyChoice : undefined)}
         />
         <span>Give the Coordinator permission to start Workers now</span>
       </label>
 
-      {!enabled ? (
+      {!value ? (
         <p className="text-xs text-fg-muted">
           Without permission, no Worker work starts yet. You can grant permission on the Goal page
           at any time.
@@ -331,11 +277,15 @@ export function GoalCreatePermissionPicker({
             agentsError={agentsError}
             onRetryAgents={onRetryAgents}
             selectedAgents={selectedAgents}
-            onToggleAgent={toggleAgent}
+            onToggleAgent={(id) =>
+              onChange({ ...value, selectedAgents: toggle(selectedAgents, id) })
+            }
             selectedActions={selectedActions}
-            onToggleAction={toggleAction}
+            onToggleAction={(action) =>
+              onChange({ ...value, selectedActions: toggle(selectedActions, action) })
+            }
             notAfterRaw={notAfterRaw}
-            onNotAfterChange={setNotAfterRaw}
+            onNotAfterChange={(notAfterRaw) => onChange({ ...value, notAfterRaw })}
             notAfterError={timeCheck.ok ? null : timeCheck.message}
             disabled={disabled}
           />
@@ -376,6 +326,7 @@ export function GoalPermissionSection({
   onRetryAgents,
   canManage,
   disabled,
+  form,
   onSubmitDelegation,
   onRefresh,
   feedback,
@@ -391,14 +342,8 @@ export function GoalPermissionSection({
   readonly onRetryAgents?: () => void;
   readonly canManage: boolean;
   readonly disabled: boolean;
-  readonly onSubmitDelegation: (
-    input: {
-      readonly expectedRevision: number;
-      readonly delegation: GoalDelegationProposal | null;
-      readonly mode: 'grant' | 'change' | 'withdraw';
-    },
-    callbacks?: { readonly onSuccess?: () => void }
-  ) => void;
+  readonly form: NonNullable<ReturnType<typeof useGoalChanges>['editor']>;
+  readonly onSubmitDelegation: (mode: 'grant' | 'change' | 'withdraw') => void;
   readonly onRefresh: () => void;
   readonly feedback: string | null;
   readonly initialNotice?: string | null;
@@ -406,18 +351,14 @@ export function GoalPermissionSection({
   readonly onClearFeedback: () => void;
 }) {
   const active = activeCoordinatorPermission(goal);
-  const [editing, setEditing] = useState<'grant' | 'change' | null>(null);
-  const [openedRevision, setOpenedRevision] = useState<number>(goal.intentRevision);
-  const [scopeKind, setScopeKind] = useState<'' | 'whole' | 'card'>('');
-  const [selectedCardId, setSelectedCardId] = useState<string>('');
-  const [selectedAgents, setSelectedAgents] = useState<string[]>([]);
-  const [selectedActions, setSelectedActions] = useState<GoalPermissionAction[]>([]);
-  const [notAfterRaw, setNotAfterRaw] = useState<string>('');
-
+  const { editor } = form.values;
+  const { selectedAgents, selectedActions, notAfterRaw } = editor ?? emptyChoice;
+  const scopeKind = editor?.scopeKind ?? '';
+  const selectedCardId = editor?.selectedCardId ?? '';
   const eligibleCards = cards.filter(
     (card) => card.archived === null && card.disposition !== 'cut' && card.replacedBy.length === 0
   );
-  const stale = editing !== null && goal.intentRevision !== openedRevision;
+  const stale = form.phase === 'check';
   const knownActionSet = new Set<string>(
     COORDINATOR_PERMISSION_ACTIONS.map((option) => option.action)
   );
@@ -436,72 +377,38 @@ export function GoalPermissionSection({
     }
   }
 
+  function changeFields() {
+    const rootCardId = active?.delegation.source.rootCardId;
+    return {
+      mode: 'change' as const,
+      scopeKind: rootCardId == null ? ('whole' as const) : ('card' as const),
+      selectedCardId: rootCardId ?? '',
+      selectedAgents: activeAgentIds,
+      selectedActions: activeActions.filter((action): action is GoalPermissionAction =>
+        knownActionSet.has(action)
+      ),
+      notAfterRaw: active?.notAfter ?? '',
+    };
+  }
   function openGrant() {
     onClearFeedback();
-    setOpenedRevision(goal.intentRevision);
-    setScopeKind('');
-    setSelectedCardId('');
-    setSelectedAgents([]);
-    setSelectedActions([]);
-    setNotAfterRaw('');
-    setEditing('grant');
+    form.edit({ editor: { ...emptyChoice, mode: 'grant', scopeKind: '', selectedCardId: '' } });
   }
-
   function openChange() {
     if (!active) return;
     onClearFeedback();
-    setOpenedRevision(goal.intentRevision);
-    const rootCardId = active.delegation.source.rootCardId;
-    setScopeKind(rootCardId === null ? 'whole' : 'card');
-    setSelectedCardId(rootCardId ?? '');
-    setSelectedAgents(activeAgentIds);
-    setSelectedActions(
-      activeActions.filter((action): action is GoalPermissionAction => knownActionSet.has(action))
-    );
-    setNotAfterRaw(active.notAfter ?? '');
-    setEditing('change');
+    form.edit({ editor: changeFields() });
   }
-
   function reviewCurrentState() {
     onClearFeedback();
     onRefresh();
-    if (editing === 'change' && active) {
-      openChange();
-    } else {
-      setOpenedRevision(goal.intentRevision);
-    }
+    if (!form.differs) return;
+    if (editor?.mode === 'change' && active) form.takeCurrent({ editor: changeFields() });
+    else form.continueFromCurrent();
   }
-
   const timeCheck = parseOptionalFutureTimestamp(notAfterRaw);
-  const chosenRootCardId =
-    scopeKind === 'whole'
-      ? null
-      : scopeKind === 'card' && selectedCardId
-        ? selectedCardId
-        : undefined;
-  const draftProposal =
-    editing !== null && chosenRootCardId !== undefined && timeCheck.ok
-      ? buildDelegationProposal({
-          workspaceId: goal.workspaceId,
-          goalId: goal.goalId,
-          rootCardId: chosenRootCardId,
-          agentIds: selectedAgents,
-          actions: selectedActions,
-          preservedResources:
-            editing === 'change' && active ? active.delegation.scope.resources : undefined,
-          notAfter: timeCheck.value,
-        })
-      : null;
-
-  const toggleAgent = (id: string) =>
-    setSelectedAgents((prev) =>
-      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
-    );
-  const toggleAction = (action: GoalPermissionAction) =>
-    setSelectedActions((prev) =>
-      prev.includes(action) ? prev.filter((item) => item !== action) : [...prev, action]
-    );
-
+  const chosenRootCardId = scopeKind === 'whole' ? null : selectedCardId || undefined;
+  const draftProposal = editor && permissionProposal(goal, editor);
   return (
     <section
       aria-label="Coordinator permission"
@@ -509,7 +416,7 @@ export function GoalPermissionSection({
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2>Coordinator permission</h2>
-        {canManage && editing === null ? (
+        {canManage && !editor ? (
           <div className="flex flex-wrap gap-2">
             {active && !active.expired ? (
               <>
@@ -522,11 +429,7 @@ export function GoalPermissionSection({
                   isDisabled={disabled}
                   onPress={() => {
                     onClearFeedback();
-                    onSubmitDelegation({
-                      expectedRevision: goal.intentRevision,
-                      delegation: null,
-                      mode: 'withdraw',
-                    });
+                    onSubmitDelegation('withdraw');
                   }}
                 >
                   Take back permission
@@ -543,11 +446,7 @@ export function GoalPermissionSection({
                     isDisabled={disabled}
                     onPress={() => {
                       onClearFeedback();
-                      onSubmitDelegation({
-                        expectedRevision: goal.intentRevision,
-                        delegation: null,
-                        mode: 'withdraw',
-                      });
+                      onSubmitDelegation('withdraw');
                     }}
                   >
                     Take back permission
@@ -609,10 +508,12 @@ export function GoalPermissionSection({
         </p>
       ) : null}
 
-      {canManage && editing !== null ? (
+      {canManage && editor ? (
         <div className="space-y-4 border-t border-separator pt-3">
           <h3>
-            {editing === 'grant' ? 'Grant Coordinator permission' : 'Change Coordinator permission'}
+            {editor.mode === 'grant'
+              ? 'Grant Coordinator permission'
+              : 'Change Coordinator permission'}
           </h3>
           {stale ? (
             <InlineAlert
@@ -630,8 +531,13 @@ export function GoalPermissionSection({
             label="Where the Coordinator may act"
             value={scopeKind}
             onChange={(value) => {
-              setScopeKind(value as 'whole' | 'card');
-              if (value === 'whole') setSelectedCardId('');
+              form.edit({
+                editor: {
+                  ...editor,
+                  scopeKind: value as 'whole' | 'card',
+                  selectedCardId: value === 'whole' ? '' : selectedCardId,
+                },
+              });
             }}
             isDisabled={disabled || stale}
             items={[
@@ -655,7 +561,9 @@ export function GoalPermissionSection({
                   className="block w-full rounded-ok border border-border bg-field px-2 py-1.5"
                   value={selectedCardId}
                   disabled={disabled || stale}
-                  onChange={(event) => setSelectedCardId(event.target.value)}
+                  onChange={(event) =>
+                    form.edit({ editor: { ...editor, selectedCardId: event.target.value } })
+                  }
                 >
                   <option value="">Choose a card…</option>
                   {eligibleCards.map((card) => (
@@ -674,11 +582,15 @@ export function GoalPermissionSection({
             agentsError={agentsError}
             onRetryAgents={onRetryAgents}
             selectedAgents={selectedAgents}
-            onToggleAgent={toggleAgent}
+            onToggleAgent={(id) =>
+              form.edit({ editor: { ...editor, selectedAgents: toggle(selectedAgents, id) } })
+            }
             selectedActions={selectedActions}
-            onToggleAction={toggleAction}
+            onToggleAction={(action) =>
+              form.edit({ editor: { ...editor, selectedActions: toggle(selectedActions, action) } })
+            }
             notAfterRaw={notAfterRaw}
-            onNotAfterChange={setNotAfterRaw}
+            onNotAfterChange={(notAfterRaw) => form.edit({ editor: { ...editor, notAfterRaw } })}
             notAfterError={timeCheck.ok ? null : timeCheck.message}
             disabled={disabled || stale}
           />
@@ -701,22 +613,12 @@ export function GoalPermissionSection({
           <div className="flex flex-wrap gap-2">
             <Button
               variant="primary"
-              isDisabled={disabled || stale || draftProposal === null}
-              onPress={() => {
-                if (!draftProposal) return;
-                onSubmitDelegation(
-                  {
-                    expectedRevision: openedRevision,
-                    delegation: draftProposal,
-                    mode: editing,
-                  },
-                  { onSuccess: () => setEditing(null) }
-                );
-              }}
+              isDisabled={disabled || !form.send || !draftProposal}
+              onPress={() => onSubmitDelegation(editor.mode)}
             >
               Save permission
             </Button>
-            <Button variant="secondary" isDisabled={disabled} onPress={() => setEditing(null)}>
+            <Button variant="secondary" isDisabled={disabled} onPress={form.discard}>
               Cancel
             </Button>
           </div>

@@ -1,16 +1,14 @@
-import { type CoreClient, createRequestId } from '@openkit/core-client';
-import { useEffect, useState } from 'react';
-import { Button, TextAreaField } from '../../primitives';
+import type { CoreClient } from '@openkit/core-client';
+import { useState } from 'react';
+import { ChangeStatus } from '../../app/ChangeStatus';
+import { BlockedBy } from '../../app/DraftConflictNotice';
+import { Button, InlineAlert, TextAreaField } from '../../primitives';
 import {
   AssessmentForm,
   JudgementCommandStatus,
   JudgementHistory,
 } from '../artifacts/ArtifactJudgements';
-import {
-  judgementRefused,
-  useAddJudgement,
-  useCorrectMaterialRange,
-} from '../artifacts/judgement-data';
+import { judgementFailure, useCorrection, useJudgement } from '../artifacts/judgement-data';
 import { MaterialRangeFeedback } from './MaterialRangeFeedback';
 
 /** Assessments and explicit corrections for one inspected immutable Material revision. */
@@ -21,9 +19,9 @@ export function MaterialJudgements(props: {
   unavailable?: boolean;
   /** Applying advances the editor baseline; annotations and rejection have no content effect. */
   applyDisabled?: boolean;
-  /** Projects the existing Apply mutation state so the main editor cannot race its revision effect. */
-  onApplyBusyChange?: (busy: boolean) => void;
-  onRefresh?: () => Promise<boolean>;
+  heldRevision?: string;
+  correctionStatus?: string | null;
+  onRefresh?: (correction?: boolean) => Promise<boolean>;
   onInspect?: () => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -40,7 +38,7 @@ export function MaterialJudgements(props: {
       >
         Assess selected revision
       </Button>
-      {open ? (
+      {open || props.heldRevision ? (
         <MaterialAssessment
           key={`${props.workspaceId}:${props.revision.materialId}:${props.revision.revisionId}:${props.revision.contentDigest}`}
           {...props}
@@ -52,22 +50,23 @@ export function MaterialJudgements(props: {
 
 /** The existing range picker owns UTF-16 selection; correction never rewrites its original target. */
 function MaterialAssessment(props: Parameters<typeof MaterialJudgements>[0]) {
-  const [range, setRange] = useState<Parameters<typeof MaterialRangeFeedback>[0]['value']>(null);
-  const [replacementText, setReplacement] = useState('');
-  const [note, setNote] = useState('');
-  const assessment = useAddJudgement();
-  const correction = useCorrectMaterialRange();
-  const applyBusy =
-    correction.variables?.decision === 'apply' &&
-    (correction.isPending || (correction.isError && !judgementRefused(correction.error)));
-  useEffect(() => {
-    props.onApplyBusyChange?.(applyBusy);
-  }, [applyBusy, props.onApplyBusyChange]);
-  const locked =
-    assessment.isPending || assessment.isError || correction.isPending || correction.isError;
-  const disabled = props.disabled || props.unavailable || locked;
-  const target = range ? { ...range, kind: 'material-range' as const } : null;
   const revision = props.revision;
+  const {
+    changes,
+    apply: form,
+    reject,
+  } = useCorrection(props.workspaceId, revision.materialId, revision.revisionId);
+  const { note, replacementText, range } = form.values;
+  const target = range ? { ...range, kind: 'material-range' as const } : null;
+  const assessment = useJudgement(props.workspaceId, target, {
+    materialId: revision.materialId,
+    revisionId: revision.revisionId,
+  });
+  const correctionBusy = form.phase === 'sent' || form.behind;
+  const refused = form.state?.phase === 'refused';
+  const disabled =
+    props.disabled || props.unavailable || assessment.locked || correctionBusy || refused;
+
   const items = revision.judgements.filter(
     (entry) =>
       entry.workspaceId === props.workspaceId &&
@@ -76,28 +75,16 @@ function MaterialAssessment(props: Parameters<typeof MaterialJudgements>[0]) {
       entry.target.revisionId === revision.revisionId &&
       entry.target.contentDigest === revision.contentDigest
   );
-  for (const record of [assessment.data, correction.data])
+  for (const record of [assessment.state?.judgement, form.state?.judgement])
     if (record && !items.some((entry) => entry.requestId === record.requestId)) items.push(record);
-  function correct(decision: 'apply' | 'reject') {
-    if (!target || disabled || (decision === 'apply' && props.applyDisabled)) return;
-    correction.mutate({
-      workspaceId: props.workspaceId,
-      requestId: createRequestId(),
-      target,
-      replacementText,
-      decision,
-      note: note.trim() || null,
-      extensions: {},
-    });
-  }
   async function refreshRefused() {
     if (await props.onRefresh?.()) {
-      if (assessment.isError && judgementRefused(assessment.error)) assessment.reset();
-      if (correction.isError && judgementRefused(correction.error)) correction.reset();
+      if (assessment.refused) assessment.reset();
+      if (refused) changes.dismiss(form.key);
     }
   }
   return (
-    <>
+    <div data-held={correctionBusy} className="contents">
       {props.unavailable ? (
         <p className="text-sm text-fg-muted">
           The selected revision is unavailable. Refresh before continuing.
@@ -106,56 +93,75 @@ function MaterialAssessment(props: Parameters<typeof MaterialJudgements>[0]) {
         <MaterialRangeFeedback
           revision={revision}
           value={range}
-          onChange={setRange}
-          isDisabled={disabled}
+          onChange={(range) => form.edit({ range })}
+          isDisabled={disabled || !!form.by}
         />
       )}
+      <BlockedBy change={form.by} />
       <AssessmentForm
         target={target}
         disabled={disabled}
-        onRecord={(judgement) =>
-          assessment.mutate({
-            workspaceId: props.workspaceId,
-            requestId: createRequestId(),
-            judgement,
-          })
-        }
+        form={assessment.assessment}
+        onRecord={assessment.assess}
       />
       <TextAreaField
         label="Replacement text"
         rows={4}
         value={replacementText}
-        onChange={setReplacement}
-        isDisabled={disabled}
+        onChange={(replacementText) => form.edit({ replacementText })}
+        isReadOnly={correctionBusy}
+        isDisabled={!correctionBusy && (disabled || form.locked)}
       />
       <TextAreaField
         label="Correction note"
         value={note}
-        onChange={setNote}
-        isDisabled={disabled}
+        onChange={(note) => form.edit({ note })}
+        isReadOnly={correctionBusy}
+        isDisabled={!correctionBusy && (disabled || form.locked)}
       />
       <div className="flex flex-wrap gap-2">
         <Button
           size="sm"
           variant="secondary"
-          isDisabled={disabled || !target || props.applyDisabled}
-          onPress={() => correct('apply')}
+          isDisabled={disabled || !target || !form.send || props.applyDisabled}
+          onPress={() => void form.send?.()}
         >
           Apply range correction
         </Button>
         <Button
           size="sm"
           variant="secondary"
-          isDisabled={disabled || !target}
-          onPress={() => correct('reject')}
+          isDisabled={disabled || !target || !reject.send}
+          onPress={() => void reject.send?.()}
         >
           Reject range correction
         </Button>
       </div>
-      {applyBusy ? (
+      <ChangeStatus
+        changes={changes}
+        state={form.state}
+        allowRepeat={!props.disabled && !props.unavailable && !!range}
+        refresh={
+          props.onRefresh
+            ? async () => {
+                if (!(await props.onRefresh?.(true))) throw new Error();
+              }
+            : undefined
+        }
+        current={
+          <>
+            <p>You sent: {form.state?.verb}.</p>
+            <p>Revision {revision.revisionId}</p>
+            {form.state?.looked ? props.correctionStatus : null}
+          </>
+        }
+        refused={
+          refused && form.state ? <InlineAlert message={judgementFailure(form.state.code)} /> : null
+        }
+      />
+      {correctionBusy ? (
         <p className="text-xs text-notice-fg">
-          The main editor and revision selection are locked while Apply is pending or its result is
-          unknown. Retry the same request after an unknown result.
+          The main editor and the revision choice are locked until this correction is settled.
         </p>
       ) : null}
       {props.applyDisabled ? (
@@ -168,19 +174,11 @@ function MaterialAssessment(props: Parameters<typeof MaterialJudgements>[0]) {
         correction without changing content. Empty replacement text deletes the range.
       </p>
       <JudgementCommandStatus
-        pending={assessment.isPending || correction.isPending}
-        failed={assessment.isError || correction.isError}
-        error={assessment.isError ? assessment.error : correction.error}
+        command={assessment}
         disabled={props.disabled || props.unavailable === true}
-        onRetry={() => {
-          if (assessment.isError && assessment.variables) assessment.mutate(assessment.variables);
-          else if (correction.isError && correction.variables)
-            correction.mutate(correction.variables);
-        }}
+        refresh={props.onRefresh}
       />
-      {props.onRefresh &&
-      ((assessment.isError && judgementRefused(assessment.error)) ||
-        (correction.isError && judgementRefused(correction.error))) ? (
+      {props.onRefresh && (assessment.refused || refused) ? (
         <Button
           size="sm"
           variant="secondary"
@@ -191,6 +189,6 @@ function MaterialAssessment(props: Parameters<typeof MaterialJudgements>[0]) {
         </Button>
       ) : null}
       {!props.unavailable ? <JudgementHistory items={items} /> : null}
-    </>
+    </div>
   );
 }

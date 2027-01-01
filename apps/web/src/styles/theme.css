@@ -508,3 +508,8 @@
     @apply outline-2 outline-offset-2 outline-accent;
   }
 }
+
+/* A held value still needs to be read before a person can choose to repeat it. */
+[data-held="true"] :is(input, textarea, select, .ok-field-control):is(:disabled, [data-disabled]) {
+  color: var(--text-color-default);
+}

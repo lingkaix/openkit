@@ -1,8 +1,17 @@
 import type { EvaluationCandidate } from '@openkit/protocol/retained';
+import { useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { FileTrigger } from 'react-aria-components';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { useConnection } from '../../app/core-client';
+import { ChangeStatus } from '../../app/ChangeStatus';
+import { useConnection, useCoreClient } from '../../app/core-client';
+import {
+  changeKey,
+  currentList,
+  held,
+  useChangeResult,
+  useSentChanges,
+} from '../../app/sent-change';
 import {
   ActionButton,
   ArtifactRow,
@@ -24,30 +33,22 @@ import { artifactInventoryPath } from '../operations/data';
 import { ArtifactCandidateSets } from './ArtifactCandidateSets';
 import { ArtifactVersionHistory } from './ArtifactVersionHistory';
 import {
-  type ArtifactImportInput,
-  type ArtifactIntroduceInput,
+  type ArtifactImportMediaType,
   type ArtifactListItem,
   artifactImportErrorMessage,
   artifactIntroduceErrorMessage,
   artifactListErrorMessage,
-  createRequestId,
+  importArtifact,
+  introduceArtifact,
   isArtifactImportMediaType,
-  isAuthoritativeIntroduceItem,
-  isCorrectableImportError,
-  isImportRefreshError,
-  isIntroduceRefreshError,
-  isRetryableImportError,
-  isRetryableIntroduceError,
   isWorkspaceAccessDenied,
   useArtifact,
   useArtifacts,
   useCurrentWorkspaceId,
-  useImportWorkspaceArtifact,
-  useIntroduceWorkspaceArtifact,
   useThreads,
   useWorkspaces,
 } from './data';
-import { sameCandidate } from './evaluation-data';
+import { comparisonCreation, sameCandidate } from './evaluation-data';
 
 /** User-facing output kinds, independent of review lifecycle and content format. */
 const ARTIFACT_KIND_LABEL: Record<ArtifactListItem['kind'], string> = {
@@ -67,7 +68,7 @@ const ARTIFACT_STATUS: Record<ArtifactListItem['status'], { label: string; tone:
  * Pasted import has no media-type field. The admitted import still requires one.
  * `{` or `[` is JSON, `#` is Markdown, and every other paste is plain text.
  */
-function inferImportMediaType(content: string): ArtifactImportInput['mediaType'] {
+function inferImportMediaType(content: string): ArtifactImportMediaType {
   const trimmed = content.trim();
   if (trimmed.startsWith('{') || trimmed.startsWith('[')) return 'application/json';
   if (trimmed.startsWith('#')) return 'text/markdown';
@@ -134,8 +135,6 @@ export function ArtifactsScreen() {
     : null;
   const workspaceId = useCurrentWorkspaceId(requestedWorkspaceId);
   const acceptsChanges = useWorkspaceAcceptsChanges(workspaceId);
-  const workspaceIdRef = useRef(workspaceId);
-  workspaceIdRef.current = workspaceId;
   const requestedWorkspaceUnknown = Boolean(
     requestedWorkspaceId &&
       workspaces.isSuccess &&
@@ -143,8 +142,17 @@ export function ArtifactsScreen() {
   );
   const artifacts = useArtifacts(workspaceId);
   const threads = useThreads(workspaceId);
-  const importArtifact = useImportWorkspaceArtifact();
-  const introduceArtifact = useIntroduceWorkspaceArtifact();
+  const client = useCoreClient();
+  const changes = useSentChanges(client);
+  const cache = useQueryClient();
+  const importForm = changes.forms.bind(
+    importArtifact,
+    { workspaceId: workspaceId ?? '' },
+    { revision: null, values: { title: '', mediaType: '', content: '', file: null } },
+    cache
+  );
+  const importKey = importForm.key;
+  const imported = importForm.state;
   const { connected } = useConnection();
   const disconnected = !connected;
   const phone = usePhoneLayout();
@@ -153,51 +161,24 @@ export function ArtifactsScreen() {
   const artifactButtonRefs = useRef(new Map<string, HTMLButtonElement>());
   const restoreArtifactId = useRef<string | null>(null);
   const [importing, setImporting] = useState(false);
-  const [title, setTitle] = useState('');
-  const [mediaType, setMediaType] = useState('');
-  const [content, setContent] = useState('');
+  const { title, mediaType, content, file } = importForm.values;
   const [filter, setFilter] = useState('');
-  const [file, setFile] = useState<File | null>(null);
-  const [threadId, setThreadId] = useState('');
   const [comparisonOpen, setComparisonOpen] = useState(false);
-  const [comparisonDraft, setComparisonDraft] = useState<{
-    workspaceId: string;
-    candidates: EvaluationCandidate[];
-  } | null>(null);
-  const [comparisonLock, setComparisonLock] = useState<{
-    workspaceId: string;
-    locked: boolean;
-  } | null>(null);
-  const comparisonLocked = comparisonLock?.workspaceId === workspaceId && comparisonLock.locked;
-  const comparisonCandidates =
-    comparisonDraft?.workspaceId === workspaceId ? comparisonDraft.candidates : [];
-  const comparisonLockChanged = useCallback(
-    (locked: boolean) => {
-      if (workspaceId && workspaceIdRef.current === workspaceId)
-        setComparisonLock({ workspaceId, locked });
-    },
-    [workspaceId]
+  const comparisonForm = changes.forms.bind(
+    comparisonCreation,
+    { workspaceId: workspaceId ?? '' },
+    { revision: null, values: { candidates: [] } },
+    cache
   );
-  const clearComparisonDraft = useCallback(() => {
-    if (workspaceId && workspaceIdRef.current === workspaceId)
-      setComparisonDraft({ workspaceId, candidates: [] });
-  }, [workspaceId]);
-  const addComparisonCandidate = useCallback(
-    (candidate: EvaluationCandidate) => {
-      if (!workspaceId || comparisonLocked) return;
-      setComparisonDraft((previous) => {
-        const candidates = previous?.workspaceId === workspaceId ? previous.candidates : [];
-        return {
-          workspaceId,
-          candidates: candidates.some((entry) => sameCandidate(entry, candidate))
-            ? candidates
-            : [...candidates, candidate],
-        };
-      });
-      setComparisonOpen(true);
-    },
-    [workspaceId, comparisonLocked]
-  );
+  const comparisonCandidates = comparisonForm.values.candidates;
+  const comparisonLocked =
+    comparisonForm.locked || changes.get(comparisonForm.key)?.phase === 'refused';
+  function addComparisonCandidate(candidate: EvaluationCandidate) {
+    if (!workspaceId || comparisonLocked) return;
+    if (!comparisonCandidates.some((entry) => sameCandidate(entry, candidate)))
+      comparisonForm.edit({ candidates: [...comparisonCandidates, candidate] });
+    setComparisonOpen(true);
+  }
   const [inspectedVersion, setInspectedVersion] = useState<{
     workspaceId: string;
     artifactId: string;
@@ -223,6 +204,22 @@ export function ArtifactsScreen() {
     visibleItems.some((item) => item.id === requestedArtifactId)
       ? requestedArtifactId
       : null;
+  const destination = changes.forms.bind(
+    introduceArtifact,
+    {
+      workspaceId: workspaceId ?? '',
+      artifactId: selectedId ?? '',
+      version: visibleItems.find((item) => item.id === selectedId)?.version ?? 0,
+    },
+    { revision: null, values: { threadId: '' } },
+    cache
+  );
+  const introduceKey = destination.key;
+  const introduction = destination.state;
+  const { threadId } = destination.values;
+  useChangeResult(changes, importKey, 'artifact.import', () => {
+    resetImportForm();
+  });
   const selected = useArtifact(workspaceId, selectedId ?? '');
   const unavailableArtifact = Boolean(catalogAuthorized && requestedArtifactId && !selectedId);
 
@@ -231,15 +228,8 @@ export function ArtifactsScreen() {
   useEffect(() => {
     setComparisonOpen(false);
     setImporting(false);
-    setTitle('');
-    setMediaType('');
-    setContent('');
-    setFile(null);
     setFilter('');
-    setThreadId('');
     setListDeniedUntilSettled(false);
-    importArtifact.reset();
-    introduceArtifact.reset();
   }, [workspaceId]);
 
   // Access-denied list refetch keeps TanStack cache; fail closed until a later list success.
@@ -250,24 +240,13 @@ export function ArtifactsScreen() {
       return;
     }
     setListDeniedUntilSettled(true);
+    importForm.discard();
     setImporting(false);
-    setTitle('');
-    setMediaType('');
-    setContent('');
-    setFile(null);
-    setThreadId('');
-    importArtifact.reset();
-    introduceArtifact.reset();
+
     if (requestedArtifactId || requestedWorkspaceId) {
       navigate('/artifacts', { replace: true });
     }
   }, [listDenied, artifacts.isSuccess]);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: drop introduction draft when the listed selection identity changes
-  useEffect(() => {
-    introduceArtifact.reset();
-    setThreadId('');
-  }, [selectedId]);
 
   useEffect(() => {
     if (importing || !restoreImportFocus.current) return;
@@ -286,80 +265,23 @@ export function ArtifactsScreen() {
   function resetImportForm() {
     restoreImportFocus.current = true;
     setImporting(false);
-    setTitle('');
-    setMediaType('');
-    setContent('');
-    setFile(null);
-    importArtifact.reset();
-  }
-
-  function submitImport(input: ArtifactImportInput) {
-    const sourceWorkspaceId = input.workspaceId;
-    importArtifact.mutate(input, {
-      onSuccess: () => {
-        if (workspaceIdRef.current !== sourceWorkspaceId) return;
-        resetImportForm();
-        void artifacts.refetch();
-      },
-    });
-  }
-
-  function submitIntroduce(input: ArtifactIntroduceInput) {
-    introduceArtifact.mutate(input);
   }
 
   function tryImport() {
     if (!workspaceId || !isArtifactImportMediaType(mediaType) || !title || (!file && !content))
       return;
-    submitImport({
-      workspaceId,
-      title,
-      mediaType,
-      content: file ?? content,
-      requestId: createRequestId(),
-    });
+    void importForm.send?.();
   }
-
   function tryIntroduce(listed: ArtifactListItem) {
-    if (!workspaceId || !selectedId || !threadId) return;
-    if (!isImportedDetailEligible(listed, selected.data, selected.isError)) return;
-    submitIntroduce({
-      workspaceId,
-      threadId,
-      artifactId: selectedId,
-      expectedArtifactVersion: listed.version,
-      requestId: createRequestId(),
-    });
+    if (
+      !workspaceId ||
+      !selectedId ||
+      !threadId ||
+      !isImportedDetailEligible(listed, selected.data, selected.isError)
+    )
+      return;
+    void destination.send?.();
   }
-
-  function retryImport() {
-    if (disconnected) return;
-    if (isWorkspaceAccessDenied(importArtifact.error)) {
-      void workspaces.refetch().finally(() => importArtifact.reset());
-      return;
-    }
-    if (isImportRefreshError(importArtifact.error)) {
-      void artifacts.refetch().finally(() => importArtifact.reset());
-      return;
-    }
-    if (importArtifact.variables) submitImport(importArtifact.variables);
-  }
-
-  function retryIntroduce() {
-    if (disconnected) return;
-    if (isWorkspaceAccessDenied(introduceArtifact.error)) {
-      void workspaces.refetch().finally(() => introduceArtifact.reset());
-      return;
-    }
-    if (isIntroduceRefreshError(introduceArtifact.error)) {
-      void Promise.all([artifacts.refetch(), selected.refetch()]).finally(() =>
-        introduceArtifact.reset()
-      );
-      return;
-    }
-    if (introduceArtifact.variables) submitIntroduce(introduceArtifact.variables);
-  }
-
   /**
    * Retries the Artifact list. Typed access denial re-establishes Workspace
    * discovery first; generic failures refetch the list only.
@@ -376,10 +298,6 @@ export function ArtifactsScreen() {
 
   function openArtifact(id: string) {
     if (!workspaceId) return;
-    if (id !== selectedId) {
-      introduceArtifact.reset();
-      setThreadId('');
-    }
     navigate(artifactInventoryPath(workspaceId, id));
   }
 
@@ -458,30 +376,18 @@ export function ArtifactsScreen() {
       })
     : items;
   const previewOpen = Boolean(selectedId || unavailableArtifact);
-  const showList = !phone || !previewOpen;
+  const showList = !phone || !previewOpen || held(imported);
   const listedItem = selectedId ? (items.find((item) => item.id === selectedId) ?? null) : null;
-  const importBound = importArtifact.variables?.workspaceId === workspaceId;
-  const introduceBound =
-    introduceArtifact.variables?.workspaceId === workspaceId &&
-    introduceArtifact.variables?.artifactId === selectedId &&
-    introduceArtifact.variables?.expectedArtifactVersion === inspectedVersion?.version;
-  const introduced =
-    introduceBound &&
-    introduceArtifact.isSuccess &&
-    introduceArtifact.data &&
-    introduceArtifact.variables &&
-    isAuthoritativeIntroduceItem(introduceArtifact.data, introduceArtifact.variables.requestId);
-  const introducedThreadName = introduced
-    ? (threads.data?.find((thread) => thread.id === introduceArtifact.variables?.threadId)?.name ??
-      null)
-    : null;
-  const writeBlocked =
-    !acceptsChanges ||
-    disconnected ||
-    artifacts.isError ||
-    artifacts.isFetching ||
-    importArtifact.isPending ||
-    introduceArtifact.isPending;
+  const introducedThreadName =
+    introduction?.phase === 'confirmed' &&
+    !introduction.opening &&
+    inspectedVersion &&
+    threads.isSuccess
+      ? threads.data.find(
+          (t) => changeKey(t.id, String(inspectedVersion.version)) === introduction.reference
+        )?.name
+      : null;
+  const writeBlocked = !acceptsChanges || disconnected || artifacts.isError || artifacts.isFetching;
   const canImport = isArtifactImportMediaType(mediaType) && Boolean(title && (file || content));
   const detail =
     listedItem && !selected.isError && selected.data?.version === listedItem.version
@@ -505,19 +411,24 @@ export function ArtifactsScreen() {
       listedItem &&
       threadId &&
       threads.isSuccess &&
-      threads.data.length &&
+      threads.data.some((t) => t.id === threadId) &&
       isImportedDetailEligible(listedItem, selected.data, selected.isError)
   );
   const importActionBlocked =
-    writeBlocked || (importBound && isWorkspaceAccessDenied(importArtifact.error));
+    writeBlocked || held(imported) || imported?.code === 'workspace_access_denied';
   const introduceActionBlocked =
-    writeBlocked || (introduceBound && Boolean(introduceArtifact.isError));
+    writeBlocked ||
+    held(introduction) ||
+    !!introduction?.opening ||
+    (introduction?.phase === 'refused' &&
+      introduction.code !== 'thread_busy' &&
+      !introduction.notSent);
   const importSubmitBlocked =
     importActionBlocked ||
     !canImport ||
-    (importBound && importArtifact.isError && !isCorrectableImportError(importArtifact.error));
-  const listStale = artifacts.isError;
-
+    (imported?.phase === 'refused' &&
+      !imported.notSent &&
+      !['invalid_request', 'source_digest_mismatch'].includes(imported.code ?? ''));
   return (
     <Page>
       <PageHeader
@@ -531,7 +442,7 @@ export function ArtifactsScreen() {
                 <Button size="sm" variant="secondary" onPress={() => setComparisonOpen(true)}>
                   Compare candidates
                 </Button>
-                {importing ? null : (
+                {importing || held(imported) ? null : (
                   <Button
                     ref={importButtonRef}
                     size="sm"
@@ -555,84 +466,124 @@ export function ArtifactsScreen() {
         .
       </p>
 
-      {listStale ? (
+      {artifacts.isError ? (
         <InlineAlert
           message={artifactListErrorMessage(artifacts.error)}
           onRetry={retryArtifactList}
         />
       ) : null}
 
-      {acceptsChanges && importing ? (
-        <Card className="flex flex-col gap-3">
-          <FileTrigger
-            onSelect={(files) => {
-              const selectedFile = files?.item(0);
-              if (!selectedFile) return;
-              setFile(selectedFile);
-              setTitle(selectedFile.name);
-              setMediaType(
-                isArtifactImportMediaType(selectedFile.type)
-                  ? selectedFile.type
-                  : 'application/octet-stream'
-              );
-            }}
-          >
-            <Button variant="secondary" isDisabled={importActionBlocked}>
-              Choose file
-            </Button>
-          </FileTrigger>
-          {file ? (
-            <p className="text-sm text-fg-muted">
-              {file.name} · {file.size.toLocaleString()} bytes
-            </p>
-          ) : null}
-          <TextField
-            label="Title"
-            value={title}
-            onChange={setTitle}
-            isDisabled={importActionBlocked}
-          />
-          {file || content.trim() ? <p className="text-sm text-fg-muted">{mediaType}</p> : null}
-          {!file ? (
-            <TextAreaField
-              label="Content"
-              rows={5}
-              value={content}
-              onChange={(value) => {
-                setContent(value);
-                setMediaType(value.trim() ? inferImportMediaType(value) : '');
-              }}
-              isDisabled={importActionBlocked}
-            />
-          ) : (
-            <ActionButton
-              isQuiet
-              isDisabled={importActionBlocked}
-              onPress={() => {
-                setFile(null);
-                setMediaType(content.trim() ? inferImportMediaType(content) : '');
+      {acceptsChanges && (importing || held(imported)) ? (
+        <div data-held={held(imported)} className="contents">
+          <Card className="flex flex-col gap-3">
+            <FileTrigger
+              onSelect={(files) => {
+                const selectedFile = files?.item(0);
+                if (!selectedFile) return;
+                importForm.edit({
+                  ...importForm.values,
+                  file: selectedFile,
+                  title: selectedFile.name,
+                  mediaType: isArtifactImportMediaType(selectedFile.type)
+                    ? selectedFile.type
+                    : 'application/octet-stream',
+                });
               }}
             >
-              Remove selected file
-            </ActionButton>
-          )}
-          {importBound && importArtifact.isError ? (
+              <Button variant="secondary" isDisabled={importActionBlocked}>
+                Choose file
+              </Button>
+            </FileTrigger>
+            {file ? (
+              <p className="text-sm text-fg-muted">
+                {file.name} · {file.size.toLocaleString()} bytes
+              </p>
+            ) : null}
+            <TextField
+              label="Title"
+              value={title}
+              onChange={(title) => importForm.edit({ ...importForm.values, title })}
+              isDisabled={importActionBlocked}
+            />
+            {file || content.trim() ? <p className="text-sm text-fg-muted">{mediaType}</p> : null}
+            {!file ? (
+              <TextAreaField
+                label="Content"
+                rows={5}
+                value={content}
+                onChange={(value) => {
+                  importForm.edit({
+                    ...importForm.values,
+                    content: value,
+                    mediaType: value.trim() ? inferImportMediaType(value) : '',
+                  });
+                }}
+                isDisabled={importActionBlocked}
+              />
+            ) : (
+              <ActionButton
+                isQuiet
+                isDisabled={importActionBlocked}
+                onPress={() => {
+                  importForm.edit({
+                    ...importForm.values,
+                    file: null,
+                    mediaType: content.trim() ? inferImportMediaType(content) : '',
+                  });
+                }}
+              >
+                Remove selected file
+              </ActionButton>
+            )}
             <fieldset disabled={disconnected} className="contents">
-              <InlineAlert
-                message={artifactImportErrorMessage(importArtifact.error)}
-                onRetry={isRetryableImportError(importArtifact.error) ? retryImport : undefined}
+              <ChangeStatus
+                state={imported}
+                changes={changes}
+                refresh={() => artifacts.refetch()}
+                current={
+                  imported?.looked &&
+                  catalogAuthorized &&
+                  (items.length ? currentList : 'There are no Artifacts in the list now.')
+                }
+                refused={
+                  imported && (
+                    <InlineAlert
+                      message={artifactImportErrorMessage(imported)}
+                      onRetry={
+                        imported.code === 'workspace_access_denied' ||
+                        imported.code === 'idempotency_key_conflict'
+                          ? () =>
+                              void (
+                                imported.code === 'workspace_access_denied' ? workspaces : artifacts
+                              )
+                                .refetch()
+                                .finally(() => changes.dismiss(importKey))
+                          : undefined
+                      }
+                    />
+                  )
+                }
               />
             </fieldset>
-          ) : null}
-          <div className="flex gap-2">
-            <Button size="sm" isDisabled={importSubmitBlocked} onPress={tryImport}>
-              Import
-            </Button>
-            <Button size="sm" variant="secondary" onPress={resetImportForm}>
-              Cancel
-            </Button>
-          </div>
-        </Card>
+            <div className="flex gap-2">
+              <Button size="sm" isDisabled={importSubmitBlocked} onPress={tryImport}>
+                Import
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                isDisabled={held(imported)}
+                onPress={() => {
+                  importForm.discard();
+                  changes.dismiss(importKey);
+                  resetImportForm();
+                }}
+              >
+                Cancel
+              </Button>
+            </div>
+          </Card>
+        </div>
       ) : null}
 
       {acceptsChanges && comparisonOpen ? (
@@ -641,17 +592,13 @@ export function ArtifactsScreen() {
             workspaceId={workspaceId}
             draftCandidates={comparisonCandidates}
             disabled={writeBlocked}
-            onDraftLockedChange={comparisonLockChanged}
-            onClearDraft={clearComparisonDraft}
-            onRemoveCandidate={(candidate) => {
-              if (!comparisonLocked)
-                setComparisonDraft({
-                  workspaceId,
-                  candidates: comparisonCandidates.filter(
-                    (entry) => !sameCandidate(entry, candidate)
-                  ),
-                });
-            }}
+            onRemoveCandidate={(candidate) =>
+              comparisonForm.edit({
+                candidates: comparisonCandidates.filter(
+                  (entry) => !sameCandidate(entry, candidate)
+                ),
+              })
+            }
           />
         </Card>
       ) : null}
@@ -750,7 +697,7 @@ export function ArtifactsScreen() {
                 </p>
               ) : null}
               {acceptsChanges ? (
-                <>
+                <div data-held={held(introduction)} className="contents">
                   {detail ? (
                     <p className="text-sm text-fg-muted">
                       {detail.origin.kind === 'turn-output'
@@ -777,21 +724,46 @@ export function ArtifactsScreen() {
                       }))}
                       selectedKey={threadId || null}
                       isDisabled={introduceActionBlocked}
-                      onSelectionChange={(key) => setThreadId(key == null ? '' : String(key))}
+                      onSelectionChange={(key) =>
+                        destination.edit({ threadId: key == null ? '' : String(key) })
+                      }
                     />
                   )}
-                  {introduceBound && introduceArtifact.isError ? (
-                    <fieldset disabled={disconnected} className="contents">
-                      <InlineAlert
-                        message={artifactIntroduceErrorMessage(introduceArtifact.error)}
-                        onRetry={
-                          isRetryableIntroduceError(introduceArtifact.error)
-                            ? retryIntroduce
-                            : undefined
-                        }
-                      />
-                    </fieldset>
-                  ) : null}
+                  <fieldset disabled={disconnected} className="contents">
+                    <ChangeStatus
+                      state={introduction}
+                      allowRepeat={
+                        canIntroduce &&
+                        !writeBlocked &&
+                        introduction?.reference === changeKey(threadId, String(listedItem?.version))
+                      }
+                      changes={changes}
+                      openingError="Couldn't confirm the addition to the conversation."
+                      refused={
+                        introduction && (
+                          <InlineAlert
+                            message={artifactIntroduceErrorMessage(introduction)}
+                            onRetry={
+                              introduction.code === 'workspace_access_denied'
+                                ? () =>
+                                    void workspaces
+                                      .refetch()
+                                      .finally(() => changes.dismiss(introduceKey))
+                                : ['stale', 'conflict', 'idempotency_key_conflict'].includes(
+                                      introduction.code ?? ''
+                                    )
+                                  ? () =>
+                                      void Promise.all([
+                                        artifacts.refetch(),
+                                        selected.refetch(),
+                                      ]).finally(() => changes.dismiss(introduceKey))
+                                  : undefined
+                            }
+                          />
+                        )
+                      }
+                    />
+                  </fieldset>
                   {introducedThreadName ? (
                     <p className="text-sm text-fg">Added to {introducedThreadName}.</p>
                   ) : null}
@@ -804,7 +776,7 @@ export function ArtifactsScreen() {
                   >
                     Add to conversation
                   </Button>
-                </>
+                </div>
               ) : null}
             </Card>
           </div>

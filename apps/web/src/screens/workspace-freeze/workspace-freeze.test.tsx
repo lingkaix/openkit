@@ -4,9 +4,13 @@ import { allocateEntityId } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { boardDefaults } from '../../test/goal-fixtures';
+import { lookLabel, unknownOutcome } from '../../test/sent-change';
+import { GoalScreen } from '../goal/GoalScreen';
+import { RecoveryScreen } from '../operations/RecoveryScreen';
 import { workspaceBlockerReferenceLabel } from './labels';
 import { parseWorkspaceFreezeRefusal } from './parse';
 import {
@@ -60,7 +64,7 @@ const frozenRefusal: WorkspaceFreezeRefusal = {
 };
 
 function renderPanel(refusal: WorkspaceFreezeRefusal, client: CoreClient, onRetry = vi.fn()) {
-  render(
+  return render(
     <QueryClientProvider
       client={new QueryClient({ defaultOptions: { mutations: { retry: false } } })}
     >
@@ -158,7 +162,12 @@ describe('WorkspaceFreezeRefusalPanel', () => {
     try {
       await userEvent.click(actionFor(original));
       await waitFor(() => {
-        expect(interrupt).toHaveBeenCalledWith({ workspaceId, threadId, turnId, requestId });
+        expect(interrupt).toHaveBeenCalledWith({
+          workspaceId,
+          threadId,
+          turnId,
+          requestId: expect.any(String),
+        });
         expect(actionFor(original)).toBeDisabled();
         expect(actionFor(other)).toBeEnabled();
       });
@@ -169,7 +178,7 @@ describe('WorkspaceFreezeRefusalPanel', () => {
       });
       expect(interrupt).toHaveBeenCalledTimes(1);
     } finally {
-      resolveInterrupt({});
+      resolveInterrupt({ owner: { kind: 'workspace', workspaceId }, threadId, id: turnId });
       await waitFor(() => {
         expect(actionFor(original)).toBeEnabled();
         expect(actionFor(other)).toBeEnabled();
@@ -178,6 +187,188 @@ describe('WorkspaceFreezeRefusalPanel', () => {
       queryClient.clear();
     }
   });
+
+  it.each(['goal.cancel', 'scheduler.cancel'] as const)(
+    'holds an unanswered %s on its own page after leaving the blockers',
+    async (operation) => {
+      const goalId = 'goal_trail';
+      const queueEntryId = 'q_queued';
+      const goal = operation === 'goal.cancel';
+      const blocker: WorkspaceFreezeRefusal['blockers'][number] = goal
+        ? {
+            kind: 'goal-task',
+            reason: 'active-work',
+            reference: { goalId },
+            actions: [
+              {
+                operationId: 'goal.cancel',
+                input: {
+                  workspaceId,
+                  threadId,
+                  goalId,
+                  expectedRevision: 1,
+                  reason: 'Stop mapping',
+                  requestId,
+                },
+              },
+            ],
+          }
+        : {
+            kind: 'scheduler-admission',
+            reason: 'active-work',
+            reference: { queueEntryId },
+            actions: [{ operationId: 'scheduler.cancel', input: { workspaceId, queueEntryId } }],
+          };
+      const cancel = vi.fn().mockRejectedValue(new TypeError('private cancellation detail'));
+      const userId = allocateEntityId('usr');
+      const at = '2026-12-01T12:00:00.000Z';
+      const client = {
+        core: { meta: async () => ({}) },
+        operations: {
+          [operation]: cancel,
+          'workspace.list': async () => ({
+            items: [
+              {
+                membershipStatus: 'active',
+                accessCause: 'membership',
+                workspace: { id: workspaceId, name: 'Trails' },
+                isOwner: true,
+                membershipRevision: 1,
+                ownerUserId: userId,
+                registryRevision: 1,
+              },
+            ],
+          }),
+          'recovery.worker-list': async () => ({ items: [] }),
+          'scheduler.list': async () => ({
+            items: [
+              {
+                queueEntryId,
+                workspaceId,
+                threadId,
+                turnId,
+                status: 'queued',
+                requestId,
+                requestedAgentId: 'agent_scout',
+                profileRef: 'scout/default',
+                modelId: null,
+                enqueuedAt: at,
+                denialReason: null,
+                queuePosition: 1,
+              },
+            ],
+          }),
+          'goal.read': async () => ({
+            goal: {
+              ...boardDefaults,
+              workspaceId,
+              threadId,
+              goalId,
+              responsibleUserId: userId,
+              responsibleActorContext: { kind: 'local', userId },
+              intent: 'Map the trail',
+              intentRevision: 0,
+              intentHistory: [
+                {
+                  revision: 0,
+                  intent: 'Map the trail',
+                  actorId: userId,
+                  at,
+                  commandRequestId: requestId,
+                  delegation: null,
+                },
+              ],
+              disposition: null,
+              changeRevision: 1,
+              consideredRevision: 1,
+              createdAt: at,
+              updatedAt: at,
+            },
+            cards: [],
+            requests: [],
+            tasks: [],
+            board: { cardStates: {}, issues: [] },
+          }),
+          'caller.read': async () => ({ userId, credential: { kind: 'local', scope: null } }),
+          'workspace.resources': async () => ({ agents: [] }),
+          'credential.list': async () => ({ canManageServerCredentials: false, tokens: [] }),
+          'thread.items': async () => ({ items: [], nextCursor: null }),
+          'thread.timeline': async () => ({
+            workspaceId,
+            threadId,
+            view: 'runs',
+            runs: [],
+            items: [],
+            beforeCursor: null,
+            afterCursor: null,
+            itemWindow: null,
+            anchor: null,
+            catchUpAnchor: null,
+            digest: { lines: [], coverage: 'complete' },
+            restrictedReferences: false,
+          }),
+          'attention.list': async () => ({ items: [] }),
+          'thread.read-state': async () => ({
+            scope: 'window',
+            readItemIds: [],
+            unreadItemIds: [],
+          }),
+        },
+      } as unknown as CoreClient;
+      const openOwnPage = () =>
+        render(
+          <QueryClientProvider
+            client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+          >
+            <CoreClientProvider client={client}>
+              <MemoryRouter
+                initialEntries={[goal ? `/w/${workspaceId}/t/${threadId}` : '/recovery']}
+              >
+                <Routes>
+                  <Route path="/w/:workspaceId/t/:threadId" element={<GoalScreen />} />
+                  <Route path="/recovery" element={<RecoveryScreen />} />
+                </Routes>
+              </MemoryRouter>
+            </CoreClientProvider>
+          </QueryClientProvider>
+        );
+      const draft = 'Weather changed';
+      if (goal) {
+        const page = openOwnPage();
+        await userEvent.type(await screen.findByLabelText('Goal cancellation reason'), draft);
+        expect(screen.getByLabelText('Goal cancellation reason')).toHaveValue(draft);
+        page.unmount();
+      }
+      const panel = renderPanel(
+        { ...blockedRefusal, blockers: [blocker, blockedRefusal.blockers[0]!] },
+        client
+      );
+      const name = goal ? 'Cancel goal' : 'Cancel scheduler admission';
+      await userEvent.click(screen.getByRole('button', { name }));
+      const sentence = goal ? unknownOutcome.cancelGoal : unknownOutcome.scheduled;
+      await screen.findByText(sentence);
+      expect(screen.queryByText(/private cancellation detail/)).toBeNull();
+      expect(screen.queryByRole('button', { name: lookLabel })).toBeNull();
+      expect(screen.getByRole('button', { name: 'Interrupt turn' })).toBeEnabled();
+      expect(cancel).toHaveBeenCalledOnce();
+      panel.unmount();
+
+      openOwnPage();
+      await screen.findByText(sentence);
+      if (goal) {
+        expect(cancel.mock.calls[0]?.[0]).toMatchObject({ reason: 'Stop mapping', goalId });
+        expect(await screen.findByText('Stop mapping')).toBeVisible();
+        const field = screen.getByLabelText('Goal cancellation reason');
+        expect(field).toHaveValue(draft);
+        expect(field).toBeDisabled();
+        expect(screen.getByRole('button', { name: 'Cancel Goal' })).toBeDisabled();
+      } else {
+        const scheduler = await screen.findByRole('region', { name: 'Scheduler admissions' });
+        expect(await within(scheduler).findByRole('button', { name: 'Cancel' })).toBeDisabled();
+      }
+      expect(cancel).toHaveBeenCalledOnce();
+    }
+  );
 
   it('maps inspect quick actions to existing views and mutating actions to operations', async () => {
     const interrupt = vi.fn().mockResolvedValue({});
@@ -270,7 +461,7 @@ describe('WorkspaceFreezeRefusalPanel', () => {
         workspaceId,
         threadId,
         pendingRequestId: 'prq_owner',
-        requestId,
+        requestId: expect.any(String),
       })
     );
   });

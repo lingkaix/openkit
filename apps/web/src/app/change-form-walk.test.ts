@@ -1,0 +1,1133 @@
+import type { CoreClient } from '@openkit/core-client';
+import { QueryClient, QueryObserver } from '@tanstack/react-query';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { advanceAccountGeneration } from '../screens/account/generation';
+import { rangeCorrection } from '../screens/artifacts/judgement-data';
+import { type GoalView, goalForms } from '../screens/goal/data';
+import { materialKeys, materialSave } from '../screens/material/data';
+import { deferred } from '../test/deferred';
+import { boardDefaults, selectedCard } from '../test/goal-fixtures';
+import { coreFailure } from '../test/operation-failure';
+import { sentChanges } from './sent-change';
+
+beforeEach(() => {
+  vi.useFakeTimers();
+});
+afterEach(() => {
+  advanceAccountGeneration();
+  vi.useRealTimers();
+});
+
+const material = { workspaceId: 'ws', threadId: 'thread', materialId: 'notes' };
+const goal = { workspaceId: 'ws', threadId: 'thread', goalId: 'goal' };
+const card = { ...goal, cardId: 'map' };
+const settings = (limit: number) => ({
+  maxConcurrentTasks: limit,
+  maxReturnsBeforeStop: 3,
+  reviewCadenceSeconds: null,
+  approvalPolicy: { boardChanges: 'structural-only' as const },
+});
+
+// Model Core's reply separately from the revision the page last displayed.
+function goalAnswer(
+  goalRevision: number,
+  action: 'pause' | 'continue' | 'edit' | 'archive',
+  value: string,
+  previousLine = '',
+  cardRevision = 1
+): GoalView {
+  const user = 'usr_00000000-0000-7000-8000-000000000001';
+  const line = action === 'edit' ? value.trim() || null : null;
+  const cardChanged = action === 'archive' || (action === 'edit' && (line ?? '') !== previousLine);
+  return {
+    goal: {
+      ...goal,
+      ...boardDefaults,
+      responsibleUserId: user,
+      responsibleActorContext: { kind: 'local', userId: user },
+      intent: 'Publish a map',
+      intentRevision: 0,
+      intentHistory: [
+        {
+          revision: 0,
+          intent: 'Publish a map',
+          actorId: user,
+          at,
+          commandRequestId: '00000000-0000-7000-8000-000000000001',
+          delegation: null,
+        },
+      ],
+      disposition: null,
+      changeRevision: goalRevision + 1,
+      consideredRevision: goalRevision,
+      createdAt: at,
+      updatedAt: at,
+      settings: settings(goalRevision === 1 ? 2 : 5),
+      paused: action === 'pause' ? { reason: value, at, actorId: user } : null,
+    },
+    cards: [
+      {
+        ...selectedCard,
+        goalId: goal.goalId,
+        cardId: card.cardId,
+        description: 'Map',
+        boardOrder: 0,
+        revision: cardChanged ? cardRevision + 1 : cardRevision,
+        archived:
+          action === 'archive' ? { reason: 'Archived from Goal board.', actorId: user, at } : null,
+        line,
+        createdAt: at,
+        updatedAt: at,
+      },
+    ],
+    tasks: [],
+    requests: [],
+    board: {
+      cardStates: {
+        map: { status: 'ready', blockedReasons: [], returnCount: 0, upstreamChanged: false },
+      },
+      issues: [],
+    },
+  };
+}
+// Observe the wire, including operations whose id travels separately from their input.
+function browser() {
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const calls: {
+    operation: string;
+    body: Record<string, unknown>;
+    id: string;
+    answer: ReturnType<typeof deferred<unknown>>;
+  }[] = [];
+  let arrival = deferred<void>();
+  const receive =
+    (operation: string) => (input: Record<string, unknown>, options?: { requestId: string }) => {
+      const answer = deferred<unknown>();
+      calls.push({
+        operation,
+        body: structuredClone(input),
+        id: (input.requestId ?? options?.requestId) as string,
+        answer,
+      });
+      arrival.resolve();
+      return answer.promise;
+    };
+  const operations = Object.fromEntries(
+    [
+      'material.revision-save',
+      'material.range-correct',
+      'goal.pause',
+      'goal.settings.update',
+      'goal.card.cancel',
+      'goal.card.edit',
+      'goal.cancel',
+      'goal.change.propose',
+    ].map((op) => [op, receive(op)])
+  );
+  const changes = sentChanges({ operations } as unknown as CoreClient);
+  async function press(
+    send: (() => Promise<unknown>) | undefined,
+    operation: string,
+    expected: object
+  ) {
+    expect(send).toBeDefined();
+    arrival = deferred<void>();
+    const count = calls.length;
+    const done = send!();
+    await Promise.race([arrival.promise, done]);
+    expect(calls).toHaveLength(count + 1);
+    const call = calls[count]!;
+    expect(call.operation).toBe(operation);
+    expect(call.body).toMatchObject(expected);
+    expect(call.id).toEqual(expect.any(String));
+    expect(calls.slice(0, count).map((c) => c.id)).not.toContain(call.id);
+    return { ...call, done };
+  }
+  async function stalePress(send: (() => Promise<unknown>) | undefined) {
+    expect(send).toBeDefined();
+    arrival = deferred<void>();
+    await Promise.race([send!(), arrival.promise]);
+  }
+  return { cache, changes, calls, press, stalePress };
+}
+
+function editor(
+  visit: ReturnType<typeof browser>,
+  revision: string | null,
+  content: string,
+  target = material
+) {
+  return visit.changes.forms.bind(
+    materialSave,
+    target,
+    { revision, values: { content } },
+    visit.cache
+  );
+}
+function correction(visit: ReturnType<typeof browser>) {
+  const target = { ...material, revisionId: 'r1', decision: 'apply' as const };
+  return visit.changes.forms.bind(
+    rangeCorrection,
+    target,
+    {
+      revision: 'r1',
+      values: {
+        range: {
+          materialId: 'notes',
+          revisionId: 'r1',
+          start: 0,
+          end: 1,
+          originalText: 'A',
+          contentDigest: 'sha256:' + 'a'.repeat(64),
+        },
+        replacementText: 'B',
+        note: '',
+      },
+    },
+    visit.cache
+  );
+}
+const saveB = { workspaceId: 'ws', materialId: 'notes', content: 'B', expectedRevisionId: 'r1' };
+const savedB = { materialId: 'notes', revisionId: 'r2' };
+
+const at = '2026-10-01T00:00:00.000Z';
+function head(currentRevisionId: string) {
+  return {
+    material: {
+      workspaceId: 'ws',
+      materialId: 'notes',
+      title: 'Notes',
+      kind: 'markdown',
+      currentRevisionId,
+      sensitivity: 'internal',
+      createdAt: at,
+      updatedAt: at,
+    },
+  };
+}
+function revisionSummary(revisionId: string) {
+  return {
+    workspaceId: 'ws',
+    materialId: 'notes',
+    revisionId,
+    parentRevisionId: revisionId === 'r1' ? null : 'r' + (Number(revisionId.slice(1)) - 1),
+    mediaType: 'text/markdown',
+    contentDigest: 'sha256:' + 'a'.repeat(64),
+    authorId: 'usr_00000000-0000-7000-8000-000000000001',
+    createdAt: at,
+  };
+}
+function readHead(visit: ReturnType<typeof browser>, revisionId: string, content?: string) {
+  visit.cache.setQueryData(materialKeys.material('ws', 'notes'), head(revisionId));
+  if (content !== undefined)
+    visit.cache.setQueryData(materialKeys.revision('ws', 'notes', revisionId), {
+      revision: { ...revisionSummary(revisionId), content, judgements: [] },
+    });
+}
+
+it.each(
+  (['material', 'list', 'thread'] as const).flatMap((source) =>
+    ['before', 'after'].map((when) => ({ source, when }))
+  )
+)('frees a correction on a new $source read $when confirmation', async ({ source, when }) => {
+  const visit = browser();
+  const read = (revisionId: string) => {
+    const resource = head(revisionId).material;
+    if (source === 'material') readHead(visit, revisionId);
+    else if (source === 'list') visit.cache.setQueryData(materialKeys.list('ws'), [resource]);
+    else
+      visit.cache.setQueryData(materialKeys.thread('ws', 'thread'), {
+        material: {
+          workspaceId: 'ws',
+          threadId: 'thread',
+          resource,
+          currentRevision: revisionSummary(revisionId),
+          inclusionState: 'included',
+          latestQueuedRevisionId: null,
+          lastWorkerSeenRevisionId: null,
+          currentTurnRevisionId: null,
+        },
+      });
+  };
+  read('r1');
+  editor(visit, 'r1', 'A').edit({ content: 'B' });
+  const first = await visit.press(editor(visit, 'r1', 'A').send, 'material.revision-save', saveB);
+  if (when === 'before') read('r2');
+  expect(correction(visit).send).toBeUndefined();
+  first.answer.resolve(savedB);
+  await first.done;
+  if (when === 'after') {
+    read('r1');
+    expect(correction(visit).send).toBeUndefined();
+    read('r2');
+  }
+  expect(correction(visit).send).toBeDefined();
+  expect(visit.calls).toHaveLength(1);
+});
+it('keeps a correction held when an old list still names an earlier revision', async () => {
+  const visit = browser();
+  visit.cache.setQueryData(materialKeys.list('ws'), [head('r1').material]);
+  readHead(visit, 'r2', 'B');
+  const current = () => editor(visit, 'r2', 'B');
+  current().edit({ content: 'C' });
+  const save = await visit.press(current().send, 'material.revision-save', {
+    ...saveB,
+    expectedRevisionId: 'r2',
+    content: 'C',
+  });
+  save.answer.resolve({ materialId: 'notes', revisionId: 'r3' });
+  expect(await save.done).toMatchObject({ phase: 'confirmed' });
+  expect(correction(visit).send).toBeUndefined();
+  visit.cache.setQueryData(materialKeys.revision('ws', 'notes', 'r1'), {
+    revision: { ...revisionSummary('r1'), content: 'A', judgements: [] },
+  });
+  expect(correction(visit).send).toBeUndefined();
+  expect(current().phase).not.toBe('check');
+  expect(current().send).toBeUndefined();
+  readHead(visit, 'r3', 'C');
+  expect(correction(visit).send).toBeDefined();
+  const fresh = editor(visit, 'r3', 'C');
+  expect(fresh.values.content).toBe('C');
+  expect(fresh.send).toBeDefined();
+  expect(visit.calls).toHaveLength(1);
+});
+
+it('frees a correction at the new head and keeps the later text while the revision loads', async () => {
+  const visit = browser();
+  const current = () => editor(visit, 'r1', 'A');
+  current().edit({ content: 'B' });
+  const first = await visit.press(current().send, 'material.revision-save', saveB);
+  current().edit({ content: 'C' });
+  first.answer.resolve(savedB);
+  await first.done;
+  readHead(visit, 'r1', 'A');
+  expect(correction(visit).send).toBeUndefined();
+  readHead(visit, 'r2');
+  expect(correction(visit).send).toBeDefined();
+  const waiting = visit.changes.forms.bind(materialSave, material, undefined, visit.cache);
+  expect(waiting.values.content).toBe('C');
+  expect(waiting.phase).not.toBe('check');
+  expect(visit.calls).toHaveLength(1);
+  readHead(visit, 'r2', 'B');
+  const fresh = editor(visit, 'r2', 'B');
+  expect(fresh.values.content).toBe('C');
+  expect(fresh.base?.revision).toBe('r2');
+  expect(fresh.send).toBeDefined();
+  expect(visit.calls).toHaveLength(1);
+});
+async function leaveAfterDeadline(visit: ReturnType<typeof browser>, done: Promise<unknown>) {
+  await vi.advanceTimersByTimeAsync(30_000);
+  await done;
+  const state = editor(visit, 'r1', 'A').state;
+  expect(state?.phase).toBe('unknown');
+  expect(visit.changes.leave(state!)).toBe(true);
+}
+
+it.each(['no edit', 'edit before answer', 'edit after answer'])(
+  'keeps a late save until its revision is read (typed after leaving: %s)',
+  async (timing) => {
+    const typed = timing !== 'no edit';
+    const visit = browser();
+    const current = () => editor(visit, 'r1', 'A');
+    current().edit({ content: 'B' });
+    const first = await visit.press(current().send, 'material.revision-save', saveB);
+    await leaveAfterDeadline(visit, first.done);
+    if (timing === 'edit before answer') current().edit({ content: 'C' });
+    first.answer.resolve(savedB);
+    await vi.advanceTimersByTimeAsync(0);
+    if (timing === 'edit after answer') current().edit({ content: 'C' });
+    readHead(visit, 'r1', 'A');
+    const waiting = current();
+    expect(waiting.values.content).toBe(typed ? 'C' : 'B');
+    expect(waiting.send).toBeUndefined();
+    expect(waiting.editable).toBe(true);
+    expect(correction(visit).send).toBeUndefined();
+    editor(visit, 'r2', 'B');
+    expect(correction(visit).send).toBeUndefined();
+    readHead(visit, 'r2', 'B');
+    expect(correction(visit).send).toBeDefined();
+    const fresh = editor(visit, 'r2', 'B');
+    expect(fresh.values.content).toBe(typed ? 'C' : 'B');
+    expect(fresh.phase === 'check').toBe(typed);
+    expect(!!fresh.send).toBe(!typed);
+    expect(visit.calls).toHaveLength(1);
+  }
+);
+
+it('keeps the editor held across a return and an old read after a correction', async () => {
+  const visit = browser();
+  const current = () => editor(visit, 'r1', 'A');
+  const apply = correction(visit);
+  const first = await visit.press(apply.send, 'material.range-correct', {
+    decision: 'apply',
+    replacementText: 'B',
+    target: { originalText: 'A' },
+  });
+  expect(editor(visit, 'other', 'Other', { ...material, materialId: 'other' }).send).toBeDefined();
+  first.answer.resolve({
+    judgement: {
+      kind: 'correct',
+      workspaceId: 'ws',
+      requestId: first.id,
+      note: null,
+      target: first.body.target,
+      choice: { outcome: 'apply', replacementText: 'B', resultingRevision: savedB },
+    },
+  });
+  expect(await first.done).toMatchObject({ phase: 'confirmed' });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(current().editable).toBe(false);
+  expect(current().send).toBeUndefined();
+  readHead(visit, 'r1', 'A');
+  expect(correction(visit).send).toBeUndefined();
+  readHead(visit, 'r2', 'B');
+  expect(correction(visit).send).toBeDefined();
+  const fresh = editor(visit, 'r2', 'B');
+  expect(fresh.editable).toBe(true);
+  expect(fresh.values.content).toBe('B');
+  expect(visit.calls).toHaveLength(1);
+});
+
+it('does not settle an unanswered correction with a refused exact repeat', async () => {
+  const visit = browser();
+  const form = correction(visit);
+  const first = await visit.press(form.send, 'material.range-correct', { decision: 'apply' });
+  first.answer.reject(new TypeError('No answer'));
+  await first.done;
+  expect(correction(visit).state?.phase).toBe('unknown');
+  const repeating = visit.changes.repeat(form.key);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(visit.calls).toHaveLength(2);
+  const second = visit.calls[1]!;
+  expect(second.body).toEqual(first.body);
+  expect(second.id).toBe(first.id);
+  second.answer.reject(await coreFailure(403, 'forbidden', 'Access denied.'));
+  await repeating;
+  expect(correction(visit).state?.phase).toBe('unknown');
+  expect(editor(visit, 'r1', 'A').editable).toBe(false);
+});
+
+function options(visit: ReturnType<typeof browser>, revision: number, limit: number) {
+  const {
+    cache,
+    changes: { forms },
+  } = visit;
+  return forms.bind(
+    goalForms.settings,
+    goal,
+    {
+      revision,
+      values: {
+        maxConcurrent: String(limit),
+        maxReturns: '3',
+        reviewCadence: '',
+        boardChangesMode: 'structural-only',
+      },
+    },
+    cache
+  );
+}
+function sibling(visit: ReturnType<typeof browser>) {
+  const {
+    cache,
+    changes: { forms },
+  } = visit;
+  return forms.bind(
+    goalForms.cancelCard,
+    { ...card, cardId: 'second' },
+    { revision: 1, values: { reason: '' } },
+    cache
+  );
+}
+function cancelGoal(visit: ReturnType<typeof browser>, revision: number) {
+  return visit.changes.forms.bind(
+    goalForms.cancelGoal,
+    goal,
+    { revision, values: { reason: '' } },
+    visit.cache
+  );
+}
+function board(visit: ReturnType<typeof browser>, revision: number, limit: number) {
+  const forms = visit.changes.forms;
+  const cache = visit.cache;
+  return {
+    pause: forms.bind(goalForms.pause, goal, { revision, values: { reason: '' } }, cache),
+    resume: forms.bind(
+      goalForms.continueCard,
+      card,
+      { revision, values: { settings: settings(limit) } },
+      cache
+    ),
+    options: options(visit, revision, limit),
+    other: sibling(visit),
+  };
+}
+
+it.each([
+  { limit: 2, draft: false },
+  { limit: 5, draft: false },
+  { limit: 5, draft: true },
+])(
+  'continues with the settings now shown (limit $limit, open settings edit $draft)',
+  async ({ limit, draft }) => {
+    const visit = browser();
+    if (draft) board(visit, 1, 2).options.edit({ maxConcurrent: '3' });
+    const first = await visit.press(board(visit, 1, 2).resume.send, 'goal.settings.update', {
+      ...goal,
+      expectedRevision: 1,
+      continueCardId: 'map',
+      settings: settings(2),
+    });
+    first.answer.reject(new TypeError('No answer'));
+    await first.done;
+    const held = board(visit, 2, limit);
+    expect(held.resume.state?.phase).toBe('unknown');
+    expect(held.options.send).toBeUndefined();
+    expect(held.other.send).toBeDefined();
+    expect(visit.changes.leave(held.resume.state!)).toBe(true);
+    const fresh = board(visit, 2, limit);
+    expect(fresh.resume.send).toBeDefined();
+    await visit.press(fresh.resume.send, 'goal.settings.update', {
+      ...goal,
+      expectedRevision: 2,
+      continueCardId: 'map',
+      settings: settings(limit),
+    });
+    if (draft) expect(board(visit, 2, limit).options.values.maxConcurrent).toBe('3');
+  }
+);
+
+it('sends a pause reason for the revision shown at the press without a choice', async () => {
+  const visit = browser();
+  board(visit, 1, 2).pause.edit({ reason: 'Rain' });
+  const { pause } = board(visit, 2, 5);
+  expect(pause.values.reason).toBe('Rain');
+  expect(pause.send).toBeDefined();
+  await visit.press(pause.send, 'goal.pause', { ...goal, expectedRevision: 2, reason: 'Rain' });
+});
+
+it('still asks after an empty edit beside the first saved revision', () => {
+  const visit = browser();
+  editor(visit, null, '').edit({ content: 'draft' });
+  for (const content of ['', 'more']) {
+    const current = editor(visit, 'r1', 'A');
+    expect(current.phase).toBe('check');
+    current.edit({ content });
+    const edited = editor(visit, 'r1', 'A');
+    expect(edited.phase).toBe('check');
+    expect(edited.values.content).toBe(content);
+    expect(edited.send).toBeUndefined();
+  }
+});
+
+it('takes an edit from the earlier binding into the live draft', () => {
+  const visit = browser();
+  const first = editor(visit, 'r1', 'A');
+  first.edit({ content: 'B' });
+  first.edit({ content: 'C' });
+  expect(editor(visit, 'r1', 'A').values.content).toBe('C');
+});
+
+it('keeps a second attempt held when the first one answers after Leave it', async () => {
+  const visit = browser();
+  const current = () => editor(visit, 'r1', 'A');
+  current().edit({ content: 'B' });
+  const first = await visit.press(current().send, 'material.revision-save', saveB);
+  await leaveAfterDeadline(visit, first.done);
+  current().edit({ content: 'C' });
+  const second = await visit.press(current().send, 'material.revision-save', {
+    ...saveB,
+    content: 'C',
+  });
+  first.answer.resolve(savedB);
+  await vi.advanceTimersByTimeAsync(0);
+  const fresh = editor(visit, 'r2', 'B');
+  expect(fresh.state).toMatchObject({ phase: 'sending', requestId: second.id });
+  expect(fresh.values.content).toBe('C');
+  expect(fresh.send).toBeUndefined();
+  expect(visit.calls).toHaveLength(2);
+});
+
+it('offers a read without sending again when the read after Save failed', async () => {
+  const visit = browser();
+  let failed = true;
+  const queryFn = vi.fn(async () => {
+    if (failed) throw new TypeError('Unable to read');
+    return head('r2');
+  });
+  const reader = new QueryObserver(visit.cache, {
+    queryKey: materialKeys.material('ws', 'notes'),
+    queryFn,
+    initialData: head('r1'),
+    staleTime: Infinity,
+  });
+  const stop = reader.subscribe(() => {});
+  try {
+    editor(visit, 'r1', 'A').edit({ content: 'B' });
+    const write = await visit.press(editor(visit, 'r1', 'A').send, 'material.revision-save', saveB);
+    write.answer.resolve(savedB);
+    await write.done;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reader.getCurrentResult().isError).toBe(true);
+    const held = editor(visit, 'r1', 'A');
+    expect(held.values.content).toBe('B');
+    expect(held.send).toBeUndefined();
+    failed = false;
+    await held.refresh();
+    expect(reader.getCurrentResult().data).toEqual(head('r2'));
+    readHead(visit, 'r2', 'B');
+    expect(editor(visit, 'r2', 'B').send).toBeDefined();
+    expect(visit.calls).toHaveLength(1);
+  } finally {
+    stop();
+  }
+});
+
+type Action =
+  | 'type'
+  | 'earlier edit'
+  | 'old text'
+  | 'reset'
+  | 'press'
+  | 'earlier press'
+  | 'other press'
+  | 'lost'
+  | 'deadline'
+  | 'late'
+  | 'leave'
+  | 'confirmed'
+  | 'refused'
+  | 'return'
+  | 'read'
+  | 'new head'
+  | 'keep'
+  | 'gone'
+  | 'take';
+type Subject = 'save' | 'pause' | 'continue' | 'card' | 'unchanged card';
+
+// Merge two ordered sequences without changing the order within either one.
+function* interleave(left: Action[], right: Action[]): Generator<Action[]> {
+  if (!left.length || !right.length) {
+    yield [...left, ...right];
+    return;
+  }
+  for (const rest of interleave(left.slice(1), right)) yield [left[0]!, ...rest];
+  for (const rest of interleave(left, right.slice(1))) yield [right[0]!, ...rest];
+}
+
+function orders(subject: Subject) {
+  const unique = new Map<string, Action[]>();
+  const start: Action[] = subject === 'continue' ? [] : ['type'];
+  const programs: Action[][] = [
+    [...start, 'press', 'refused'],
+    [...start, 'press', 'confirmed', 'read'],
+    [...start, 'press', 'lost', 'leave'],
+    [...start, 'press', 'deadline', 'leave', 'late', 'read'],
+    [...start, 'press', 'deadline', 'leave', ...start, 'press', 'late', 'read'],
+  ];
+  const interruptions: Action[][] = [
+    ['return', 'read'],
+    ['new head', 'keep'],
+    ['new head', 'take'],
+    ['other press', 'earlier press'],
+    ...(subject === 'continue'
+      ? []
+      : ([
+          ['type', 'earlier edit'],
+          ['old text', 'reset'],
+          ['type', 'earlier press'],
+        ] as Action[][])),
+  ];
+  if (subject === 'card' || subject === 'unchanged card') interruptions.push(['type', 'return']);
+  // Close the panel at every cut after the press, separately from the other interruptions.
+  for (const program of programs) {
+    for (let i = program.indexOf('press') + 1; i <= program.length; i++) {
+      const order: Action[] = [...program.slice(0, i), 'gone', ...program.slice(i)];
+      unique.set(order.join(' → '), order);
+    }
+  }
+  for (const program of programs)
+    for (const events of interruptions)
+      for (const order of interleave(program, events)) {
+        unique.set(order.join(' → '), order);
+      }
+  return unique;
+}
+
+// The server and the person supply these facts. Never use a binding to predict
+// the next value. An action unavailable to the person has no effect.
+async function play(subject: Subject, order: Action[], refusal: Error) {
+  const visit = browser();
+  const text = subject === 'save';
+  const fullAnswer = !text;
+  const reason = subject === 'pause';
+  const editingCard = subject === 'card' || subject === 'unchanged card';
+  const valueForm = text || editingCard;
+  let gone = false;
+  let shown = 1;
+  let goalRevision = 1;
+  function serverAnswer(content: string) {
+    if (subject === 'save') {
+      const revision = shown + 1;
+      return { revision, reply: { ...savedB, revisionId: 'r' + revision } };
+    }
+    const reply = goalAnswer(
+      goalRevision,
+      editingCard ? 'edit' : subject,
+      content,
+      saved,
+      editingCard ? shown : 1
+    );
+    goalRevision = reply.goal!.changeRevision;
+    return { revision: editingCard ? reply.cards[0]!.revision : reply.goal!.changeRevision, reply };
+  }
+  let saved = editingCard ? '' : 'A';
+  let typed: string | undefined;
+  let started = 1;
+  let pending: Awaited<ReturnType<typeof visit.press>> | undefined;
+  let outcome: 'sending' | 'lost' | 'confirmed' | undefined;
+  let sent = '';
+  let changesAtPress = 0;
+  let changesToDraft = 0;
+  let afterLeaving = false;
+  let delayed: { write: NonNullable<typeof pending>; content: string; edits: number } | undefined;
+  let receipt: { content: string; revision: number; edits: number; late: boolean } | undefined;
+  let edits = 0;
+  let writes = 0;
+  const bind = () => {
+    if (text) return editor(visit, 'r' + shown, saved);
+    if (editingCard) return cardPage(visit, shown, saved).edit;
+    const forms = board(visit, shown, shown === 1 ? 2 : 5);
+    return reason ? forms.pause : forms.resume;
+  };
+  const peer = () => {
+    const revision = gone && receipt ? receipt.revision : shown;
+    if (text) return correction(visit);
+    if (editingCard)
+      return gone ? cancelGoal(visit, goalRevision) : cardPage(visit, revision, saved).cancel;
+    return options(visit, revision, revision === 1 ? 2 : 5);
+  };
+  const remote = () =>
+    text ? editor(visit, 'other', 'Z', { ...material, materialId: 'other' }) : sibling(visit);
+  const before = bind();
+  const beforePeer = peer();
+  const choice = () => valueForm && typed !== undefined && started !== shown && !outcome;
+  const editable = () => !outcome || (text && outcome !== 'lost');
+  for (const action of order) {
+    if (action === 'gone') gone = true;
+    const form = gone ? before : bind();
+    switch (action) {
+      case 'type':
+      case 'earlier edit':
+      case 'old text': {
+        if (gone) break;
+        const value =
+          action === 'old text'
+            ? valueForm
+              ? saved
+              : ''
+            : subject === 'unchanged card' && !writes
+              ? ' '
+              : 'Draft ' + ++edits;
+        const writer = action === 'earlier edit' ? before : form;
+        if (text) writer.edit({ content: value });
+        else if (editingCard) writer.edit({ line: value });
+        else writer.edit({ reason: value });
+        if (editable()) {
+          if (valueForm && value === saved && !outcome && !choice()) {
+            typed = undefined;
+            afterLeaving = false;
+            break;
+          }
+          if (typed === undefined) started = shown;
+          typed = value;
+          changesToDraft++;
+          if ((delayed && !outcome) || receipt?.late) afterLeaving = true;
+        }
+        break;
+      }
+      case 'reset':
+        if (!outcome) {
+          form.discard();
+          afterLeaving = false;
+          typed = undefined;
+          changesToDraft++;
+        }
+        break;
+      case 'press': {
+        if (gone || choice() || (subject !== 'continue' && (!typed || (text && typed === saved))))
+          break;
+        sent = typed ?? '';
+        changesAtPress = changesToDraft;
+        const expected = text
+          ? { ...saveB, expectedRevisionId: 'r' + shown, content: sent }
+          : editingCard
+            ? { ...card, line: sent.trim() || null, expectedRevision: shown }
+            : {
+                ...goal,
+                expectedRevision: shown,
+                ...(reason
+                  ? { reason: sent }
+                  : { continueCardId: 'map', settings: settings(shown === 1 ? 2 : 5) }),
+              };
+        pending = await visit.press(
+          form.send,
+          text
+            ? 'material.revision-save'
+            : editingCard
+              ? 'goal.card.edit'
+              : reason
+                ? 'goal.pause'
+                : 'goal.settings.update',
+          expected
+        );
+        writes++;
+        outcome = 'sending';
+        break;
+      }
+      case 'earlier press':
+        if (outcome || typed !== undefined) await visit.stalePress(before.send);
+        break;
+      case 'other press':
+        if (outcome) await visit.stalePress(beforePeer.send);
+        break;
+      case 'deadline':
+        if (pending) {
+          await vi.advanceTimersByTimeAsync(30_000);
+          await pending.done;
+          delayed = { write: pending, content: sent, edits: changesAtPress };
+          pending = undefined;
+          outcome = 'lost';
+        }
+        break;
+      case 'late':
+        if (delayed) {
+          const { write, content, edits } = delayed;
+          const { reply, revision } = serverAnswer(content);
+          write.answer.resolve(structuredClone(reply));
+          await vi.advanceTimersByTimeAsync(0);
+          receipt = { content, revision, edits, late: true };
+          delayed = undefined;
+          if (!pending) {
+            outcome = 'confirmed';
+          }
+        }
+        break;
+      case 'lost':
+      case 'refused':
+      case 'confirmed': {
+        if (!pending) break;
+        if (action === 'confirmed') {
+          const { reply, revision } = serverAnswer(sent);
+          receipt = { content: sent, revision, edits: changesAtPress, late: false };
+          pending.answer.resolve(structuredClone(reply));
+        } else pending.answer.reject(action === 'lost' ? new TypeError('No reply') : refusal);
+        await pending.done;
+
+        outcome = action === 'refused' ? undefined : action;
+        pending = undefined;
+
+        break;
+      }
+      case 'leave':
+        if (outcome === 'lost') {
+          expect(visit.changes.leave((gone ? peer().by : form.state)!)).toBe(true);
+          outcome = undefined;
+        }
+        break;
+      case 'read':
+        if (receipt) {
+          shown = receipt.revision;
+          saved = editingCard ? receipt.content.trim() : receipt.content;
+          if (!pending) {
+            if (changesToDraft === receipt.edits) typed = undefined;
+            if (!receipt.late || !afterLeaving) started = shown;
+            outcome = undefined;
+          }
+          receipt = undefined;
+        }
+        break;
+      case 'new head':
+        // A different server edit cannot share the just accepted revision.
+        if (!delayed && (!outcome || outcome === 'lost')) {
+          shown++;
+          if (fullAnswer) goalRevision++;
+          saved = 'Other';
+        }
+        break;
+      case 'take':
+      case 'keep':
+        if (choice()) {
+          if (action === 'take') {
+            form.discard();
+            typed = undefined;
+          } else form.continueFromCurrent();
+          started = shown;
+        }
+        break;
+      case 'return':
+        // The other page belongs to the same visit. Drop this render's binding.
+        expect(remote().editable).toBe(true);
+        break;
+    }
+
+    if (fullAnswer && outcome === 'confirmed' && receipt) {
+      if (changesToDraft === receipt.edits) typed = undefined;
+      if (receipt.revision === shown) {
+        // The card stayed at N, but even a no-op advances the Goal.
+        expect(cancelGoal(visit, goalRevision - 1).send).toBeUndefined();
+        expect(cancelGoal(visit, goalRevision).send).toBeDefined();
+        outcome = undefined;
+        receipt = undefined;
+      }
+    }
+    if (text && (action === 'read' || action === 'new head')) readHead(visit, 'r' + shown, saved);
+    expect(visit.calls).toHaveLength(writes);
+    expect(remote().send).toBeDefined();
+    if (gone) {
+      const remaining = peer();
+      const held =
+        outcome === 'sending' || outcome === 'lost' || (!fullAnswer && outcome === 'confirmed');
+      expect(!!remaining.send, 'remaining form can send').toBe(!held);
+      expect(remaining.editable).toBe(!held);
+      if (outcome === 'sending' || outcome === 'lost')
+        expect(remaining.by?.requestId).toBe(visit.calls.at(-1)!.id);
+      continue;
+    }
+    const current = bind();
+    expect(current.editable).toBe(editable());
+    if (editingCard) {
+      expect(current.values).toMatchObject({ line: typed ?? saved });
+      expect(current.phase === 'check').toBe(choice());
+      expect(!!peer().send).toBe(!outcome);
+    }
+    if (text) expect(current.values).toEqual({ content: typed ?? saved });
+    if (reason) expect(current.values).toEqual({ reason: typed ?? '' });
+    if (outcome) {
+      expect(current.send).toBeUndefined();
+      expect(peer().send, 'a second form can send during ' + outcome).toBeUndefined();
+      expect(peer().editable).toBe(false);
+      if (outcome === 'confirmed') expect(current.refresh).toBeTypeOf('function');
+      else expect(current.state?.phase).toBe(outcome === 'lost' ? 'unknown' : 'sending');
+    } else {
+      expect(current.phase === 'check').toBe(choice());
+      expect(!!current.send).toBe(!choice());
+      if (editingCard && !choice()) expect(current.base?.revision).toBe(shown);
+      if (text && !choice()) expect(current.base?.revision).toBe('r' + shown);
+    }
+  }
+}
+
+it.each(
+  (['save', 'pause', 'continue', 'card', 'unchanged card'] as const).map((subject) => {
+    const paths = orders(subject);
+    return { subject, paths, count: paths.size };
+  })
+)(
+  'checks $count complete interleavings of $subject',
+  async ({ subject, paths }) => {
+    const refusal = await coreFailure(403, 'forbidden', 'Access denied.');
+    const failures = new Map<string, string>();
+    for (const [path, order] of paths) {
+      try {
+        await play(subject, order, refusal);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        if (!failures.has(detail)) failures.set(detail, path);
+      } finally {
+        advanceAccountGeneration();
+      }
+    }
+    if (failures.size)
+      throw new Error(
+        Array.from(failures, ([error, path]) => subject + ' → ' + path + ' — ' + error).join('\n')
+      );
+  },
+  20_000
+);
+
+it.each([false, true])(
+  'releases a late save when a newer revision of another person was read before the answer (edited: %s)',
+  async (edited) => {
+    const visit = browser();
+    readHead(visit, 'r1', 'A');
+    const original = () => editor(visit, 'r1', 'A');
+    original().edit({ content: 'B' });
+    const first = await visit.press(original().send, 'material.revision-save', saveB);
+    await leaveAfterDeadline(visit, first.done);
+    if (edited) original().edit({ content: 'C' });
+    readHead(visit, 'r3', 'Other');
+    const current = () => editor(visit, 'r3', 'Other');
+    expect(current().phase).toBe('check');
+    expect(current().send).toBeUndefined();
+    first.answer.resolve(savedB);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(correction(visit).send).toBeDefined();
+    const fresh = current();
+    expect(fresh.editable).toBe(true);
+    expect(fresh.values.content).toBe(edited ? 'C' : 'Other');
+    if (edited) {
+      expect(fresh.phase).toBe('check');
+      expect(fresh.send).toBeUndefined();
+    } else {
+      expect(fresh.base?.revision).toBe('r3');
+      expect(fresh.send).toBeDefined();
+    }
+    expect(visit.calls).toHaveLength(1);
+  }
+);
+
+function cardPage(
+  visit: ReturnType<typeof browser>,
+  revision: number,
+  line: string,
+  target = card
+) {
+  const values = {
+    line,
+    description: 'Map',
+    boardOrder: '0',
+    labelsText: '',
+    disposition: 'selected' as const,
+    dispositionReason: '',
+  };
+  const { forms } = visit.changes;
+  return {
+    edit: forms.bind(goalForms.editCard, target, { revision, values }, visit.cache),
+    cancel: forms.bind(
+      goalForms.cancelCard,
+      target,
+      { revision, values: { reason: '' } },
+      visit.cache
+    ),
+  };
+}
+
+it.each(
+  (['edit', 'archive'] as const).flatMap((action) =>
+    [true, false].map((late) => ({ action, late }))
+  )
+)(
+  'frees the Goal when a saved card leaves the page ($action, late: $late)',
+  async ({ action, late }) => {
+    const visit = browser();
+    const editing = action === 'edit';
+    if (editing) cardPage(visit, 1, '').edit.edit({ line: 'Maps' });
+    const form = editing
+      ? cardPage(visit, 1, '').edit
+      : visit.changes.forms.bind(goalForms.archive, card, { revision: 1, values: {} }, visit.cache);
+    const first = await visit.press(
+      form.send,
+      editing ? 'goal.card.edit' : 'goal.change.propose',
+      editing
+        ? { ...card, line: 'Maps', expectedRevision: 1 }
+        : {
+            ...goal,
+            applyDirectly: true,
+            operations: [{ op: 'card.archive', cardId: 'map', expectedRevision: 1 }],
+          }
+    );
+    if (late) {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await first.done;
+      const remaining = cancelGoal(visit, 1);
+      expect(remaining.by?.requestId).toBe(first.id);
+      expect(visit.changes.leave(remaining.by!)).toBe(true);
+    }
+    const answer = goalAnswer(1, action, 'Maps');
+    const revision = answer.goal!.changeRevision;
+    first.answer.resolve(answer);
+    await first.done;
+    await vi.advanceTimersByTimeAsync(0);
+    const cancel = () => cancelGoal(visit, revision);
+    expect(cancel().send).toBeDefined();
+    cancel().edit({ reason: 'Finished' });
+    await visit.press(cancel().send, 'goal.cancel', {
+      ...goal,
+      reason: 'Finished',
+      expectedRevision: revision,
+    });
+    expect(visit.calls).toHaveLength(2);
+  }
+);
+
+it.each([false, true])(
+  'keeps the choice on another card when a saved card disappears (late: %s)',
+  async (late) => {
+    const visit = browser();
+    const other = { ...card, cardId: 'second' };
+    const choice = () => cardPage(visit, 2, 'Other', other).edit;
+    cardPage(visit, 1, '', other).edit.edit({ line: 'Mine' });
+    function checkDraft() {
+      const form = choice();
+      expect(form.phase).toBe('check');
+      expect(form.base?.revision).toBe(1);
+      expect(form.values.line).toBe('Mine');
+      expect(form.send).toBeUndefined();
+    }
+    checkDraft();
+    cardPage(visit, 1, '').edit.edit({ line: 'Maps' });
+    const first = await visit.press(cardPage(visit, 1, '').edit.send, 'goal.card.edit', {
+      ...card,
+      line: 'Maps',
+      expectedRevision: 1,
+    });
+    if (late) {
+      await vi.advanceTimersByTimeAsync(30_000);
+      await first.done;
+      expect(visit.changes.leave(cancelGoal(visit, 2).by!)).toBe(true);
+    }
+    const answer = goalAnswer(2, 'edit', 'Maps');
+    answer.cards = [
+      answer.cards[0]!,
+      { ...answer.cards[0]!, cardId: 'second', revision: 2, line: 'Other', boardOrder: 1 },
+    ];
+    answer.board!.cardStates.second = { ...answer.board!.cardStates.map! };
+    first.answer.resolve(answer);
+    await first.done;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cancelGoal(visit, 3).send).toBeDefined();
+    checkDraft();
+    expect(visit.calls).toHaveLength(1);
+  }
+);
+
+it.each(['answer', 'read'])('does not send from an older view after a newer %s', async (source) => {
+  const visit = browser();
+  const page = (revision: number) => ({
+    ...cardPage(visit, revision, revision === 1 ? '' : 'Maps'),
+    pause: visit.changes.forms.bind(
+      goalForms.pause,
+      goal,
+      { revision, values: { reason: '' } },
+      visit.cache
+    ),
+  });
+  if (source === 'answer') {
+    page(1).edit.edit({ line: 'Maps' });
+    const first = await visit.press(page(1).edit.send, 'goal.card.edit', {
+      ...card,
+      line: 'Maps',
+      expectedRevision: 1,
+    });
+    first.answer.resolve(goalAnswer(1, 'edit', 'Maps'));
+    await first.done;
+  } else page(2);
+  const older = page(1);
+  for (const form of Object.values(older)) {
+    expect(form.send).toBeUndefined();
+    expect(form.editable).toBe(false);
+  }
+  older.edit.edit({ line: 'Obsolete' });
+  older.cancel.edit({ reason: 'Obsolete' });
+  older.pause.edit({ reason: 'Obsolete' });
+  const fresh = page(2);
+  for (const form of Object.values(fresh)) {
+    expect(form.send).toBeDefined();
+    expect(form.base?.revision).toBe(2);
+  }
+  expect(fresh.edit.values.line).toBe('Maps');
+  expect(fresh.cancel.values.reason).toBe('');
+  expect(fresh.pause.values.reason).toBe('');
+  expect(visit.calls).toHaveLength(source === 'answer' ? 1 : 0);
+});

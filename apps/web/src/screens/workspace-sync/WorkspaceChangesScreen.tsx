@@ -1,9 +1,10 @@
 import { workspaceSyncReviewPatchBytes } from '@openkit/protocol/retained';
+import { useQueryClient } from '@tanstack/react-query';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
 import { useConnection, useCoreClient } from '../../app/core-client';
-import { held } from '../../app/sent-change';
+import { changeKey, held, missingItem } from '../../app/sent-change';
 import {
   Badge,
   Button,
@@ -26,16 +27,15 @@ import { filesChangedLabel } from '../chat/timeline/present';
 import { useArtifact } from '../goal/data';
 import {
   isWorkspaceSyncEligible,
+  recoveryDecision,
   recoveryDecisionText,
   useCurrentWorkspaceId,
   useReviewDecision,
-  useSubmitWorkspaceRecoveryDecision,
   useWorkspaceSyncProjection,
   useWorkspaces,
   type WorkspaceRecoveryDecision,
   type WorkspaceSyncProjection,
   type WorkspaceSyncReviewDecision,
-  workspaceSyncCommandError,
   workspaceSyncStatusLabel,
 } from './data';
 import {
@@ -79,7 +79,6 @@ export function WorkspaceChangesScreen() {
   const syncEligible = Boolean(workspace) && isWorkspaceSyncEligible(workspace);
   const projection = useWorkspaceSyncProjection(syncEligible && workspace ? workspace.id : null);
 
-  const submitRecovery = useSubmitWorkspaceRecoveryDecision();
   const { failed: disconnected } = useConnection();
 
   if (workspaces.isLoading || (syncEligible && projection.isLoading)) {
@@ -115,35 +114,7 @@ export function WorkspaceChangesScreen() {
   }
 
   const workspaceId = workspace.id;
-  const recoveryBound = submitRecovery.variables?.workspaceId === workspaceId;
-  const recoveryPending = Boolean(submitRecovery.isPending && recoveryBound);
-  const settling = projection.isFetching;
-  const reviewBusy = settling || disconnected;
-  const recoveryBusy = recoveryPending || settling || disconnected;
-  const recoveryError =
-    submitRecovery.error && recoveryBound
-      ? workspaceSyncCommandError(submitRecovery.error, "Couldn't submit that recovery decision.")
-      : null;
-
-  /** Submits one recovery decision for this Workspace, then refetches authoritative rows. */
-  async function decideRecovery(
-    reconciliationRecordId: string,
-    decision: WorkspaceRecoveryDecision
-  ) {
-    try {
-      await submitRecovery.mutateAsync({ workspaceId, reconciliationRecordId, decision });
-      await projection.refetch();
-    } catch {
-      // TanStack Query retains the typed error for an explicit read-only retry.
-    }
-  }
-
-  /** Refetches authoritative rows without replaying a failed recovery command. */
-  async function retryRecovery() {
-    await projection.refetch();
-    if (submitRecovery.variables?.workspaceId === workspaceId) submitRecovery.reset();
-  }
-
+  const reviewBusy = projection.isFetching || disconnected;
   return (
     <Page>
       <WorkspaceChangesHeader stale={disconnected || projection.isFetching} />
@@ -160,12 +131,8 @@ export function WorkspaceChangesScreen() {
           data={projection.data}
           recoveryId={recoveryId}
           workspaceId={workspaceId}
-          recoveryError={recoveryError}
           reviewBusy={reviewBusy}
-          recoveryBusy={recoveryBusy}
-          onRecovery={(recordId, decision) => void decideRecovery(recordId, decision)}
           onRetryReview={() => projection.refetch()}
-          onRetryRecovery={() => void retryRecovery()}
         />
       ) : null}
     </Page>
@@ -181,26 +148,21 @@ function WorkspaceSyncSections({
   data,
   recoveryId,
   workspaceId,
-  recoveryError,
   reviewBusy,
-  recoveryBusy,
 
-  onRecovery,
   onRetryReview,
-  onRetryRecovery,
 }: {
   data: WorkspaceSyncProjection;
   recoveryId: string | null;
   workspaceId: string;
-  recoveryError: string | null;
   reviewBusy: boolean;
-  recoveryBusy: boolean;
-  onRecovery: (reconciliationRecordId: string, decision: WorkspaceRecoveryDecision) => void;
   onRetryReview: () => void;
-  onRetryRecovery: () => void;
 }) {
   const client = useCoreClient();
   const review = useReviewDecision(workspaceId);
+  const changes = review.changes;
+  const recoveryHome = changeKey('sync.recovery', workspaceId);
+  const cache = useQueryClient();
   const recoveryFocus = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!recoveryId || !data.recovery.some((record) => record.id === recoveryId)) return;
@@ -473,7 +435,37 @@ function WorkspaceSyncSections({
 
       <section className="flex flex-col gap-3" aria-label="Recovery">
         <Eyebrow>Recovery</Eyebrow>
-        {recoveryError ? <InlineAlert message={recoveryError} onRetry={onRetryRecovery} /> : null}
+        {changes
+          .read()
+          .filter(
+            (state) => state.home === recoveryHome && (held(state) || state.phase === 'refused')
+          )
+          .map((state) => {
+            const record = data.recovery.find((r) => r.id === state.reference);
+            return (
+              <ChangeStatus
+                changes={changes}
+                key={state.key}
+                state={state}
+                refresh={onRetryReview}
+                refused={
+                  <InlineAlert
+                    message={state.reason ?? "Couldn't submit that recovery decision."}
+                    onRetry={async () => {
+                      await onRetryReview();
+                      changes.dismiss(state.key);
+                    }}
+                  />
+                }
+                current={
+                  state.looked &&
+                  (record
+                    ? 'Recovery status: ' + workspaceSyncStatusLabel(record.stateAfter) + '.'
+                    : missingItem)
+                }
+              />
+            );
+          })}
         {data.recovery.length === 0 ? (
           <EmptyState
             icon="alert"
@@ -525,6 +517,17 @@ function WorkspaceSyncSections({
                     {record.stateAfter === 'requires-human' ? (
                       <div className="flex w-full min-w-0 flex-wrap items-center gap-2">
                         {RECOVERY_ACTIONS.map((action) => {
+                          const press = changes.forms.bind(
+                            recoveryDecision,
+                            {
+                              workspaceId,
+                              reconciliationRecordId: record.id,
+                              decision: action.decision,
+                            },
+                            { revision: null, values: {} },
+                            cache
+                          );
+                          const disabled = reviewBusy || !press.send;
                           const preview = recoveryDecisionEffects(action.outcome, record);
                           if (action.decision !== 'abandon') {
                             return (
@@ -539,8 +542,8 @@ function WorkspaceSyncSections({
                                   }
                                   aria-label={`${action.label} ${record.id}`}
                                   aria-description={preview}
-                                  isDisabled={recoveryBusy}
-                                  onPress={() => onRecovery(record.id, action.decision)}
+                                  isDisabled={disabled}
+                                  onPress={() => void press.send?.()}
                                 >
                                   {action.label}
                                 </Button>
@@ -557,7 +560,7 @@ function WorkspaceSyncSections({
                                   variant="secondary"
                                   aria-label={`${action.label} ${record.id}`}
                                   aria-description={preview}
-                                  isDisabled={recoveryBusy}
+                                  isDisabled={disabled}
                                 >
                                   {action.label}
                                   <span className="sr-only">{preview}</span>
@@ -576,8 +579,8 @@ function WorkspaceSyncSections({
                                   <Button
                                     slot="close"
                                     variant="negative"
-                                    isDisabled={recoveryBusy}
-                                    onPress={() => onRecovery(record.id, action.decision)}
+                                    isDisabled={disabled}
+                                    onPress={() => void press.send?.()}
                                   >
                                     Abandon
                                   </Button>

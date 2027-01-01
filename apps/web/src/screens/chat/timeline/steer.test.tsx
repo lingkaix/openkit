@@ -42,7 +42,15 @@ describe('steer outcomes', () => {
     expect(screen.getByRole('status').textContent).toBe(steerCopy.accepted);
     rerender(<SteerOutcome receipt={receipt('not-delivered')} />);
     expect(screen.getByRole('status').textContent).toBe(steerCopy.notDelivered);
-    expect(screen.getByText(steerCopy.notDeliveredDetail)).toBeTruthy();
+    expect(screen.getByText('The worker did not receive this note.')).toBeVisible();
+    expect(screen.queryByText(steerCopy.notDeliveredDetail)).toBeNull();
+    expect(screen.queryByRole('button', { name: steerCopy.retry })).toBeNull();
+    rerender(<SteerOutcome receipt={{ ...receipt('not-delivered'), reason: 'private_code' }} />);
+    expect(screen.getByText('The worker did not receive this note.')).toBeVisible();
+    expect(screen.queryByText(/private_code/)).toBeNull();
+    rerender(<SteerOutcome receipt={{ ...receipt('not-delivered'), reason: 'steer_busy' }} />);
+    expect(screen.getByText(steerCopy.busy)).toBeVisible();
+    expect(screen.queryByRole('button', { name: steerCopy.retry })).toBeNull();
     rerender(<SteerOutcome receipt={receipt('unknown')} />);
     expect(screen.getByRole('status').textContent).toBe(steerCopy.unknown);
     expect(screen.getByText(steerCopy.unknownDetail)).toBeTruthy();
@@ -67,9 +75,19 @@ describe('steer outcomes', () => {
     const { rerender } = render(
       <SteerOutcome onRetry={retry} receipt={receipt('not-delivered')} />
     );
+    expect(screen.getByText(steerCopy.notDeliveredDetail)).toBeVisible();
+    rerender(
+      <SteerOutcome
+        onRetry={retry}
+        receipt={{ ...receipt('not-delivered'), reason: 'steer_busy' }}
+      />
+    );
+    expect(screen.getByText(steerCopy.busy)).toBeVisible();
     await userEvent.click(screen.getByRole('button', { name: steerCopy.retry }));
     expect(retry).toHaveBeenCalledExactlyOnceWith({ turnId: TURN, text: NOTE });
     rerender(<SteerOutcome onRetry={retry} receipt={receipt('not-delivered', null)} />);
+    expect(screen.getByText('The worker did not receive this note.')).toBeVisible();
+    expect(screen.queryByText(steerCopy.notDeliveredDetail)).toBeNull();
     expect(screen.queryByRole('button', { name: steerCopy.retry })).toBeNull();
   });
 

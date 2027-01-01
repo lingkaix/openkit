@@ -4,7 +4,7 @@ import {
   IntroduceWorkspaceArtifactRequestSchema,
   IntroduceWorkspaceArtifactResponseSchema,
 } from '@openkit/app-api-schemas';
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import type { ApiCallError, CoreClient } from '@openkit/core-client';
 import {
   ArtifactSchema,
   ItemSchema,
@@ -23,6 +23,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
 import { deferred } from '../../test/deferred';
+import { coreFailure } from '../../test/operation-failure';
+import { lookAgain, repeatChange, repeatLabel, unknownOutcome } from '../../test/sent-change';
 import { useWorkspaceStore } from '../workspace-store';
 import { isAuthoritativeIntroduceItem } from './data';
 
@@ -462,8 +464,8 @@ function renderApp(path: string, client: CoreClient) {
       </CoreClientProvider>
     </QueryClientProvider>
   );
-  render(wrapper(<AppRoutes />));
-  return { client, queryClient };
+  const { unmount } = render(wrapper(<AppRoutes />));
+  return { client, queryClient, unmount };
 }
 
 /** Selects one listed option from an accessible combobox or listbox trigger. */
@@ -571,17 +573,22 @@ async function startImportedIntroduction(user: ReturnType<typeof userEvent.setup
 
 /** Fail-closed recovery UI after a contradictory introduction Turn, with no later mutation. */
 async function assertFailClosedIntroductionRecovery(
-  introduceWorkspaceArtifact: ReturnType<typeof vi.fn>
+  introduceWorkspaceArtifact: ReturnType<typeof vi.fn>,
+  getTurn: ReturnType<typeof vi.fn>
 ) {
   expect(screen.queryByText(new RegExp(`added to ${THREAD_NAME}`, 'i'))).not.toBeInTheDocument();
   const alert = await screen.findByRole('alert');
-  expect(alert).toHaveTextContent(/recovery required/i);
+  expect(alert).toHaveTextContent("Couldn't confirm the addition to the conversation.");
   expect(alert).not.toHaveTextContent('recovery_required');
   expect(alert).not.toHaveTextContent(/private failure/i);
   expect(screen.queryByText(DISTRACTOR_TITLE)).not.toBeInTheDocument();
   expect(screen.queryByText(DISTRACTOR_SUMMARY)).not.toBeInTheDocument();
   expect(screen.getByRole('button', { name: /add to conversation/i })).toBeDisabled();
-  expect(within(alert).queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+  const firstRead = structuredClone(getTurn.mock.calls[0]);
+  await userEvent.click(within(alert).getByRole('button', { name: 'Try again' }));
+  await waitFor(() => expect(getTurn).toHaveBeenCalledTimes(2));
+  expect(getTurn.mock.calls[1]).toEqual(firstRead);
   expect(introduceWorkspaceArtifact).toHaveBeenCalledTimes(1);
   assertNoLeakedInternals();
 }
@@ -609,7 +616,7 @@ function assertNoLeakedInternals() {
 }
 
 function privateError(status: number, code: string, privateText: string) {
-  return new ApiCallError(status, privateText, { code });
+  return coreFailure(status, code, privateText);
 }
 
 /** Starts one import or introduce command that fails with a typed public error. */
@@ -812,15 +819,17 @@ describe('Artifacts', () => {
   it.each([
     {
       name: 'denied',
-      error: privateError(403, 'workspace_access_denied', 'list-denied-private failure'),
       message: /access denied/i,
     },
     {
       name: 'failed',
-      error: new Error('list-private failure'),
       message: /couldn't load artifacts/i,
     },
-  ])('recovers a $name Artifact list without leaking private text', async ({ error, message }) => {
+  ])('recovers a $name Artifact list without leaking private text', async ({ name, message }) => {
+    const error =
+      name === 'denied'
+        ? await privateError(403, 'workspace_access_denied', 'list-denied-private failure')
+        : new Error('list-private failure');
     const user = userEvent.setup();
     const listArtifacts = vi
       .fn()
@@ -911,6 +920,93 @@ describe('Artifacts', () => {
     expect(screen.queryByText(IMPORT_CONTENT)).not.toBeInTheDocument();
   });
 
+  it('shows what an unanswered import would send again, also after coming back', async () => {
+    const user = userEvent.setup();
+    const send = vi.fn().mockRejectedValue(new TypeError('Lost reply'));
+    const client = makeClient({ operations: { 'artifact.import': send } });
+    const view = renderApp('/artifacts', client);
+    const file = new File([new Uint8Array([7, 8, 9])], 'field-notes.bin', {
+      type: 'application/octet-stream',
+    });
+    await user.click(await screen.findByRole('button', { name: /^Import$/ }));
+    await user.upload(document.querySelector('input[type=file]') as HTMLInputElement, file);
+    const title = screen.getByLabelText('Title');
+    await user.clear(title);
+    await user.type(title, 'Notes from the survey');
+    await user.click(screen.getByRole('button', { name: 'Import' }));
+    await screen.findByText(unknownOutcome.artifactImport);
+    const original = structuredClone(send.mock.calls[0]![0]);
+    expect(original).toMatchObject({
+      title: 'Notes from the survey',
+      workspaceId: WORKSPACE.id,
+      requestId: expect.any(String),
+    });
+    expect(send.mock.calls[0]![1]).toBe(file);
+    view.unmount();
+    renderApp('/artifacts', client);
+    expect(await screen.findByText(unknownOutcome.artifactImport)).toBeVisible();
+    expect(screen.getByLabelText('Title')).toHaveValue('Notes from the survey');
+    expect(screen.getByLabelText('Title')).toBeDisabled();
+    expect(screen.getByText(/field-notes\.bin/)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Choose file' })).toBeDisabled();
+    expect(send).toHaveBeenCalledOnce();
+    await repeatChange(user);
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(send.mock.calls[1]).toEqual([original, file]);
+    expect(send.mock.calls[1]![1]).toBe(file);
+  });
+
+  it('shows what an unanswered introduction would send again, also after coming back', async () => {
+    const user = userEvent.setup();
+    const send = vi.fn().mockRejectedValue(new TypeError('Lost reply'));
+    const entries = [IMPORTED_ARTIFACT, SECONDARY_IMPORTED_ARTIFACT];
+    const client = makeClient({
+      operations: {
+        'artifact.introduce': send,
+        'artifact.list': vi
+          .fn()
+          .mockResolvedValue(ListArtifactsResponseSchema.parse({ items: entries })),
+        'artifact.read': vi
+          .fn()
+          .mockImplementation(async ({ artifactId }) =>
+            entries.find((item) => item.id === artifactId)
+          ),
+      },
+    });
+    renderApp('/artifacts', client);
+    await chooseIntroduceThread(user);
+    const add = () => screen.getByRole('button', { name: 'Add to conversation' });
+    const notice = "We don't know if the Artifact was added to the conversation.";
+    await user.click(add());
+    await screen.findByText(notice);
+    const original = structuredClone(send.mock.calls[0]);
+    expect(original).toEqual([
+      {
+        workspaceId: WORKSPACE.id,
+        artifactId: IMPORTED_ARTIFACT.id,
+        expectedArtifactVersion: IMPORTED_ARTIFACT.version,
+        threadId: THREAD.id,
+        requestId: expect.any(String),
+      },
+    ]);
+    await openArtifact(user, SECONDARY_IMPORTED_ARTIFACT.title);
+    await screen.findByRole('heading', { name: SECONDARY_IMPORTED_ARTIFACT.title });
+    await selectListedOption(user, 'Conversation', THREAD_NAME);
+    await waitFor(() => expect(add()).toBeEnabled());
+    await openArtifact(user, IMPORTED_ARTIFACT.title);
+    expect(await screen.findByText(notice)).toBeVisible();
+    expect(await screen.findByRole('heading', { name: IMPORTED_ARTIFACT.title })).toBeVisible();
+    expect(
+      screen.getByText(`Version ${IMPORTED_ARTIFACT.version}`, { selector: 'p' })
+    ).toBeVisible();
+    const conversation = screen.getByRole('button', { name: `${THREAD_NAME} Conversation` });
+    expect(conversation).toHaveTextContent(THREAD_NAME);
+    expect(conversation).toBeDisabled();
+    expect(add()).toBeDisabled();
+    expect(send).toHaveBeenCalledOnce();
+    await repeatChange(user);
+    await waitFor(() => expect(send.mock.calls).toEqual([original, original]));
+  });
   it('reconciles an unknown file import without reading the retained File again', async () => {
     const user = userEvent.setup();
     const file = new File([new Uint8Array([0, 255, 128])], 'retained.bin', {
@@ -918,9 +1014,10 @@ describe('Artifacts', () => {
     });
     const fileImport = vi
       .fn()
-      .mockRejectedValueOnce(new Error('Acknowledgement unavailable'))
+      .mockRejectedValueOnce(new TypeError('Acknowledgement unavailable'))
       .mockResolvedValue(IMPORT_MUTATION);
-    renderApp('/artifacts', makeClient({ operations: { 'artifact.import': fileImport } }));
+    const client = makeClient({ operations: { 'artifact.import': fileImport } });
+    renderApp('/artifacts', client);
     await user.click(await screen.findByRole('button', { name: /^import$/i }));
     await user.upload(
       document.querySelector('input[type="file"]') as HTMLInputElement,
@@ -931,9 +1028,18 @@ describe('Artifacts', () => {
     const unreadable = vi.spyOn(file, 'slice').mockImplementation(() => {
       throw new Error('Original handle unreadable');
     });
-    await user.click(await screen.findByRole('button', { name: 'Try again' }));
+    await screen.findByText(unknownOutcome.artifactImport);
+    const first = structuredClone(fileImport.mock.calls[0]![0]);
+    expect(fileImport.mock.calls[0]![1]).toBe(file);
+    await lookAgain(user);
+    await screen.findByText('The list is up to date now. Check whether your change is there.');
+    vi.mocked(client.operations['artifact.list']).mockResolvedValue({ items: [] });
+    await lookAgain(user);
+    expect(await screen.findByText('There are no Artifacts in the list now.')).toBeVisible();
+    expect(fileImport).toHaveBeenCalledOnce();
+    await repeatChange(user);
     await waitFor(() => expect(fileImport).toHaveBeenCalledTimes(2));
-    expect(fileImport.mock.calls[1]![0]).toEqual(fileImport.mock.calls[0]![0]);
+    expect(fileImport.mock.calls[1]![0]).toEqual(first);
     expect(fileImport.mock.calls[1]![1]).toBe(file);
     expect(unreadable).not.toHaveBeenCalled();
   });
@@ -1096,7 +1202,9 @@ describe('Artifacts', () => {
       turnRead.resolve(turn);
     });
     expect(getTurn).toHaveBeenCalledTimes(1);
-    await assertFailClosedIntroductionRecovery(introduceWorkspaceArtifact);
+    getTurn.mockResolvedValueOnce(introduceTurn(matchedIntroduceItem(command.requestId)));
+    await assertFailClosedIntroductionRecovery(introduceWorkspaceArtifact, getTurn);
+    expect(await screen.findByText(new RegExp(`added to ${THREAD_NAME}`, 'i'))).toBeVisible();
   });
 
   it('disables introduction when the selected Workspace has no Threads', async () => {
@@ -1162,20 +1270,13 @@ describe('Artifacts', () => {
     expect(listThreads).toHaveBeenCalledWith({ workspaceId: WORKSPACE.id });
   });
 
-  it.each([
-    {
-      command: 'import' as const,
-      error: new Error('import-transport-private failure'),
-      message: /couldn't import/i,
-    },
-    {
-      command: 'introduce' as const,
-      error: privateError(409, 'thread_busy', 'introduce-busy-private failure'),
-      message: /couldn't add|busy/i,
-    },
-  ])(
-    'replays the exact $command after uncertain transport or thread_busy and blocks retry while disconnected',
-    async ({ command, error, message }) => {
+  it.each(['import', 'introduce'] as const)(
+    'keeps the %s draft through disconnection and uses the request id of its outcome',
+    async (command) => {
+      const error =
+        command === 'import'
+          ? new TypeError('import-transport-private failure')
+          : await coreFailure(409, 'thread_busy', 'introduce-busy-private failure');
       const user = userEvent.setup();
       const importWorkspaceArtifact = vi.fn().mockRejectedValue(error);
       const introduceWorkspaceArtifact = vi.fn().mockRejectedValue(error);
@@ -1211,42 +1312,39 @@ describe('Artifacts', () => {
         expect(screen.getByRole('textbox', { name: 'Title' })).toHaveValue(IMPORT_TITLE);
         expect(screen.getByRole('textbox', { name: 'Content' })).toHaveValue(IMPORT_CONTENT);
       }
-      const alert = await waitFor(() => {
-        const match = screen
-          .getAllByRole('alert')
-          .find((node) => message.test(node.textContent ?? ''));
-        expect(match).toBeTruthy();
-        return match as HTMLElement;
-      });
-      expect(alert).toHaveTextContent(message);
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent(
+        command === 'import' ? unknownOutcome.artifactImport : /couldn't add|busy/i
+      );
       expect(alert).not.toHaveTextContent(/private failure/i);
-      expect(within(alert).getByRole('button', { name: 'Try again' })).toBeEnabled();
-
-      await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+      const press = () =>
+        screen.getByRole('button', {
+          name: command === 'import' ? repeatLabel : /add to conversation/i,
+        });
+      expect(press()).toBeEnabled();
+      if (command === 'introduce')
+        expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+      await user.click(press());
       await waitFor(() => expect(mutation).toHaveBeenCalledTimes(2));
       const retried =
         command === 'import'
           ? acceptedImport(importWorkspaceArtifact, 1)
           : acceptedIntroduce(introduceWorkspaceArtifact, 1);
-      expect(retried).toEqual(first);
-
+      if (command === 'import') expect(retried).toEqual(first);
+      else {
+        expect(retried.requestId).not.toBe(first.requestId);
+        expect(retried).toEqual({ ...first, requestId: expect.any(String) });
+      }
       await disconnectWrites(queryClient, meta);
-      await waitFor(() => {
-        const current = screen
-          .getAllByRole('alert')
-          .find((node) => message.test(node.textContent ?? ''));
-        expect(current).toBeTruthy();
-        expect(
-          within(current as HTMLElement).getByRole('button', { name: 'Try again' })
-        ).toBeDisabled();
-      });
+      await waitFor(() => expect(press()).toBeDisabled());
+      await user.click(press());
       expect(mutation).toHaveBeenCalledTimes(2);
     }
   );
 
   it('disables a stale introduction target after refresh until another eligible Artifact is selected', async () => {
     const user = userEvent.setup();
-    const error = privateError(409, 'stale', 'introduce-stale-private failure');
+    const error = await privateError(409, 'stale', 'introduce-stale-private failure');
     const listArtifacts = vi
       .fn()
       .mockResolvedValueOnce(ListArtifactsResponseSchema.parse({ items: [IMPORTED_ARTIFACT] }))
@@ -1318,7 +1416,7 @@ describe('Artifacts', () => {
 
   it('refreshes a version-conflicted Artifact then sends a distinct new introduce request', async () => {
     const user = userEvent.setup();
-    const error = privateError(409, 'conflict', 'introduce-conflict-private failure');
+    const error = await privateError(409, 'conflict', 'introduce-conflict-private failure');
     const listArtifacts = vi
       .fn()
       .mockResolvedValueOnce(ListArtifactsResponseSchema.parse({ items: [IMPORTED_ARTIFACT] }))
@@ -1383,7 +1481,7 @@ describe('Artifacts', () => {
     'restores authority before a denied %s can run again',
     async (command) => {
       const user = userEvent.setup();
-      const error = privateError(
+      const error = await privateError(
         403,
         'workspace_access_denied',
         `${command}-denied-private failure`
@@ -1516,7 +1614,7 @@ describe('Artifacts', () => {
     const user = userEvent.setup();
     const introduceWorkspaceArtifact = vi
       .fn()
-      .mockRejectedValue(privateError(409, 'conflict', 'artifact-a-private failure'));
+      .mockRejectedValue(await privateError(409, 'conflict', 'artifact-a-private failure'));
     renderApp(
       '/artifacts',
       makeClient({ app: {}, operations: { 'artifact.introduce': introduceWorkspaceArtifact } })
@@ -1730,7 +1828,9 @@ describe('Artifacts', () => {
       turnRead.resolve(turn(command.requestId));
     });
     expect(getTurn).toHaveBeenCalledTimes(1);
-    await assertFailClosedIntroductionRecovery(introduceWorkspaceArtifact);
+    await assertFailClosedIntroductionRecovery(introduceWorkspaceArtifact, getTurn);
+    await screen.findByText("Couldn't confirm the addition to the conversation.");
+    expect(screen.queryByText(/added to /i)).toBeNull();
   });
 
   it.each([
@@ -1751,7 +1851,7 @@ describe('Artifacts', () => {
       const { first, 'artifact.import': importWorkspaceArtifact } = await startTypedCommandFailure(
         user,
         'import',
-        privateError(status, code, `${code}-private failure`),
+        await privateError(status, code, `${code}-private failure`),
         true
       );
       if (!('contentDigest' in first)) throw new Error('expected an Artifact import command');
@@ -1809,7 +1909,7 @@ describe('Artifacts', () => {
       const { mutation } = await startTypedCommandFailure(
         user,
         command,
-        privateError(status, code, `${code}-private failure`),
+        await privateError(status, code, `${code}-private failure`),
         false
       );
 
@@ -1845,7 +1945,11 @@ describe('Artifacts', () => {
       } = await startTypedCommandFailure(
         user,
         command,
-        privateError(409, 'idempotency_key_conflict', 'idempotency_key_conflict-private failure'),
+        await privateError(
+          409,
+          'idempotency_key_conflict',
+          'idempotency_key_conflict-private failure'
+        ),
         true
       );
 
@@ -1980,7 +2084,7 @@ describe('Artifacts', () => {
       .fn()
       .mockResolvedValueOnce(ListArtifactsResponseSchema.parse({ items: [ARTIFACT] }))
       .mockRejectedValueOnce(
-        privateError(403, 'workspace_access_denied', 'list-refetch-denied-private failure')
+        await privateError(403, 'workspace_access_denied', 'list-refetch-denied-private failure')
       )
       .mockReturnValueOnce(recoveredArtifacts.promise);
     const getArtifact = vi.fn().mockResolvedValue(ARTIFACT);

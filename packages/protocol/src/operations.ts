@@ -289,6 +289,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'config.apply': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'config-scope',
@@ -313,6 +314,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'config.bundle-apply': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'server',
@@ -1094,6 +1096,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'vault.secret-revoke': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -1108,6 +1111,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'vault.secret-emergency-revoke': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -1185,6 +1189,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'vault.grant-revoke': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -1721,6 +1726,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'workspace.unarchive': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -2075,6 +2081,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'workspace.delete': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -2984,6 +2991,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'artifact.version-commit': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -2998,6 +3006,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'artifact.version-file-commit': {
+    exactRepeat: true,
     binding: 'streaming',
     scope: {
       kind: 'body-workspace',
@@ -3040,6 +3049,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'artifact.import': {
+    exactRepeat: true,
     binding: 'streaming',
     scope: {
       kind: 'body-workspace',
@@ -3124,6 +3134,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'artifact.introduce': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -3152,6 +3163,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'artifact.review.select': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -3166,6 +3178,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'artifact.review.decide': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -3251,6 +3264,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'goal.card.create': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -3321,6 +3335,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'goal.conversation.link': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -3335,6 +3350,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'goal.cancel': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -4190,6 +4206,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'administration.connector-stage': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'server',
@@ -4230,6 +4247,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'administration.connector-select': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'server',
@@ -4243,6 +4261,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'administration.connector-disable': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'server',
@@ -5083,6 +5102,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'evaluation.candidate-set-create': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -5125,6 +5145,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'evaluation.candidate-set-select': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -5139,6 +5160,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'evaluation.judgement-add': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -5153,6 +5175,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'material.range-correct': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -5474,6 +5497,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'nanohost.fence': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'server',

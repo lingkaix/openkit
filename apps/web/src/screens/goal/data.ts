@@ -1,11 +1,10 @@
-import type { GOAL_OPERATION_DEFINITIONS, OperationInput } from '@openkit/app-api-schemas';
+import type { OperationInput, WorkspaceQuickAction } from '@openkit/app-api-schemas';
 import type { CoreClient, GetArtifactResponse } from '@openkit/core-client';
-import { ApiCallError, createRequestId } from '@openkit/core-client';
-import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useRef, useState } from 'react';
+import type { QueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
+import { type Baseline, defineForm, type ReadSource } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
-import { operationFailure } from '../../app/operation-failure';
 import {
   changeKey,
   held,
@@ -19,13 +18,16 @@ import { useAccountCredentials, useAccountIdentity } from '../account/session';
 import { decisionKey, threadPath, threadRouteState } from '../chat/data';
 import { workspaceKeys } from '../workspace/data';
 import {
+  activeCoordinatorPermission,
+  buildDelegationProposal,
   type GoalAgentChoice,
   type GoalCard,
-  type GoalDelegationProposal,
   type GoalDelegationRecord,
+  type GoalPermissionAction,
   type GoalRecord,
   type GoalSettings,
   type GoalView,
+  parseOptionalFutureTimestamp,
   withGoalContainer,
 } from './goal-authority';
 
@@ -146,189 +148,492 @@ export function useGoalView(workspaceId: string | null, threadId: string) {
   });
 }
 type Intent = Omit<OperationInput<'goal.intent.revise'>, 'requestId'>;
-type NewGoal = { intent: string; delegation?: GoalDelegationProposal };
-function intentKey(workspaceId: string, goalId: string) {
-  return changeKey('goal.intent.revise', workspaceId, goalId);
-}
-
-export function useGoalChanges(workspaceId: string, threadId: string, goalId: string) {
-  const changes = useSentChanges(useCoreClient());
-  const cache = useQueryClient();
-  const view = goalKeys.view(workspaceId, threadId);
-  const refresh = () => cache.invalidateQueries({ queryKey: view });
-  const state = changes.get(intentKey(workspaceId, goalId));
-  function revise(input: Intent, onSuccess: () => void, onConflict: () => void) {
-    void changes.send({
-      operation: 'goal.intent.revise',
-      key: intentKey(input.workspaceId, input.goalId),
-      words: input.delegation ? 'the Coordinator received the permission' : 'the Goal was changed',
-      input,
-      confirmed: (result) => {
-        cache.setQueryData(view, result);
-        onSuccess();
-        void refresh();
-      },
-      settled: (result) => {
-        if (result.phase === 'refused' && result.code === 'revision_conflict') onConflict();
-      },
-    });
-  }
-  function approval(id: string, turnId: string) {
-    const key = decisionKey(workspaceId, threadId, id);
-    return {
-      state: changes.get(key),
-      decide: (decision: 'granted' | 'denied') =>
-        void changes.send({
-          key,
-          home: threadHome(workspaceId, threadId),
-          operation: 'approval.respond',
-          words: 'your decision was recorded',
-          input: { workspaceId, threadId, approvalRequestId: id, turnId, decision },
-          confirmed: refresh,
-        }),
-    };
-  }
-  const creationPermissionRefused = state?.phase === 'refused' && state.reference === 'goal.create';
-  return { changes, state, revise, approval, creationPermissionRefused };
-}
-
-export function useCreateGoal(
-  workspaceId: string,
-  surface: { originThreadId: string } | { open: boolean; close: () => void }
-) {
-  const originThreadId = 'originThreadId' in surface ? surface.originThreadId : undefined;
-  const active = !('open' in surface) || surface.open;
-  const navigate = useNavigate();
-  const changes = useSentChanges(useCoreClient());
-  const cache = useQueryClient();
-  const key = changeKey('goal.create', workspaceId, originThreadId);
-  const state = changes.get(key);
-  useChangeResult(changes, active ? key : undefined, 'goal.create', ({ destination }) => {
-    if (!destination) return;
-    if ('close' in surface) surface.close();
-    navigate(threadPath(destination.receivingWorkspaceId, destination.receivingThreadId), {
-      state: threadRouteState('goal'),
-    });
+export type PermissionChoice = {
+  selectedAgents: readonly string[];
+  selectedActions: readonly GoalPermissionAction[];
+  notAfterRaw: string;
+};
+type PermissionEditor = PermissionChoice & {
+  mode: 'grant' | 'change';
+  scopeKind: '' | 'whole' | 'card';
+  selectedCardId: string;
+};
+type NewGoal = { intent: string; permission?: PermissionChoice };
+function initialPermission(workspaceId: string, choice: PermissionChoice) {
+  // The expiry is checked before creation. Once the press is accepted, keep
+  // that exact time even if the answer arrives after it has elapsed.
+  return buildDelegationProposal({
+    workspaceId,
+    rootCardId: null,
+    agentIds: choice.selectedAgents,
+    actions: choice.selectedActions,
+    notAfter: choice.notAfterRaw.trim()
+      ? new Date(choice.notAfterRaw.trim()).toISOString()
+      : undefined,
   });
-  function mutate(input: NewGoal) {
-    const { intent, delegation } = input;
-    void changes.send({
-      key,
-      words: 'the Goal was created',
-      operation: 'goal.create',
-      input: { workspaceId, intent, ...(originThreadId ? { originThreadId } : {}) },
-      context: input,
-      followUp: (created) => {
-        const opening = finishCreation(created);
-        return () => opening;
-      },
-    });
-    async function finishCreation(created: GoalView) {
-      const goal = created.goal;
-      let view: GoalView = created;
-      if (goal?.goalId && delegation) {
-        await changes.send({
-          key: intentKey(workspaceId, goal.goalId),
-          reference: 'goal.create',
-          words: 'the Coordinator received the permission',
-          operation: 'goal.intent.revise',
-          input: {
-            workspaceId,
-            threadId: goal.threadId,
-            goalId: goal.goalId,
-            intent: goal.intent,
-            expectedRevision: goal.intentRevision,
-            delegation: withGoalContainer(delegation, workspaceId, goal.goalId),
-          },
-          confirmed: (revised) => {
-            view = revised;
-          },
-        });
-        if (changes.ended) return;
-      }
-      if (goal) cache.setQueryData(goalKeys.view(workspaceId, goal.threadId), view);
-      if (goal)
-        return {
-          receivingWorkspaceId: workspaceId,
-          receivingThreadId: goal.threadId,
-        };
-    }
-  }
+}
+function readyToCreate({ intent, permission }: NewGoal) {
+  return (
+    !!intent.trim() &&
+    (!permission ||
+      (permission.selectedAgents.length > 0 &&
+        permission.selectedActions.length > 0 &&
+        parseOptionalFutureTimestamp(permission.notAfterRaw).ok))
+  );
+}
+type Scope = { workspaceId: string; threadId: string; goalId: string };
+type CardScope = Scope & { cardId: string };
+const goalPath = (t: Scope) => ['goal', t.workspaceId, t.goalId];
+const governance = (t: Scope) => [...goalPath(t), 'settings'];
+const cardPath = (t: CardScope) => [...goalPath(t), 'card', t.cardId];
+function scope({ workspaceId, threadId, goalId }: Scope) {
+  return { workspaceId, threadId, goalId };
+}
+function install(cache: QueryClient, t: Scope, view: GoalView) {
+  if (
+    view?.goal?.goalId !== t.goalId ||
+    view.goal.workspaceId !== t.workspaceId ||
+    view.goal.threadId !== t.threadId
+  )
+    return;
+  const key = goalKeys.view(t.workspaceId, t.threadId);
+  void cache.cancelQueries({ queryKey: key, exact: true });
+  cache.setQueryData<GoalView>(key, (old) =>
+    old?.goal && old.goal.changeRevision > view.goal!.changeRevision ? old : view
+  );
+}
+const intentPath = (t: Scope) => [...goalPath(t), 'intent'];
+// A single board read covers the Goal and every card, including filtered rows.
+const boardRead: ReadSource = (cache, key) => {
+  if (key.length !== 3 || key[0] !== 'goal') return [];
+  const view = cache.getQueryData<GoalView>(key);
+  const goal = view?.goal;
+  if (!goal || goal.workspaceId !== key[1] || goal.threadId !== key[2]) return [];
+  return [
+    { thing: goalPath(goal), revision: goal.changeRevision },
+    { thing: intentPath(goal), revision: goal.intentRevision },
+    ...(view.cards ?? []).map((card) => ({
+      thing: cardPath({ ...scope(goal), cardId: card.cardId }),
+      revision: card.revision,
+    })),
+  ];
+};
+const board = {
+  reads: boardRead,
+  home: (t: Scope) => changeKey(...goalPath(t)),
+  identity: goalPath,
+  refresh: (cache: QueryClient, t: Scope) =>
+    cache.invalidateQueries(
+      { queryKey: goalKeys.view(t.workspaceId, t.threadId), exact: true },
+      { throwOnError: true }
+    ),
+  install,
+};
+const governanceAction = { ...board, things: (t: Scope) => [governance(t)] };
+const cardAction = {
+  ...board,
+  identity: cardPath,
+  things: (t: CardScope) => [cardPath(t)],
+  reference: (t: CardScope) => t.cardId,
+};
+
+export function settingsFields(settings: GoalSettings) {
+  return {
+    maxConcurrent: String(settings.maxConcurrentTasks ?? ''),
+    boardChangesMode: settings.approvalPolicy.boardChanges,
+    maxReturns: String(settings.maxReturnsBeforeStop ?? ''),
+    reviewCadence: String(settings.reviewCadenceSeconds ?? ''),
+  };
+}
+type SettingsFields = ReturnType<typeof settingsFields>;
+function count(value: string) {
+  const n = Number(value);
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+export function settingsValues(v: SettingsFields): GoalSettings {
+  return {
+    maxConcurrentTasks: count(v.maxConcurrent),
+    approvalPolicy: { boardChanges: v.boardChangesMode },
+    maxReturnsBeforeStop: count(v.maxReturns),
+    reviewCadenceSeconds: count(v.reviewCadence),
+  };
+}
+export function cardFields(card: GoalCard) {
+  return {
+    description: card.description,
+    boardOrder: String(card.boardOrder),
+    line: card.line ?? '',
+    labelsText: card.labels.join(', '),
+    disposition: card.disposition === 'cut' ? ('parked' as const) : card.disposition,
+    dispositionReason: card.dispositionReason ?? '',
+  };
+}
+const labels = (value: string) =>
+  value
+    .split(',')
+    .map((x) => x.trim())
+    .filter(Boolean);
+const reasonLabels = { reason: 'Reason' };
+type Reason = { reason: string };
+type CancelScope = Scope & { confirmCascadeDigest?: string };
+const cancelGoal = defineForm<CancelScope, Reason, number>()({
+  ...board,
+  id: 'cancel-goal',
+  observes: goalPath,
+  operation: 'goal.cancel',
+  words: 'the Goal was cancelled',
+  labels: reasonLabels,
+  things: (t) => [goalPath(t)],
+  reference: (_, v) => v.reason,
+  input: (t, v, b) => ({
+    ...scope(t),
+    expectedRevision: b.revision,
+    reason: v.reason,
+    ...(t.confirmCascadeDigest ? { confirmCascadeDigest: t.confirmCascadeDigest } : {}),
+  }),
+});
+const cancelCard = defineForm<CancelScope & CardScope, Reason, number>()({
+  ...cardAction,
+  id: 'cancel-card',
+  observes: cardPath,
+  operation: 'goal.card.cancel',
+  words: 'the card was cancelled',
+  verb: (_, v) => `Cancel card — ${v.reason}`,
+  labels: reasonLabels,
+  input: (t, v, b) => ({
+    ...scope(t),
+    cardId: t.cardId,
+    expectedRevision: b.revision,
+    reason: v.reason,
+    ...(t.confirmCascadeDigest ? { confirmCascadeDigest: t.confirmCascadeDigest } : {}),
+  }),
+});
+
+export const goalForms = {
+  settings: defineForm<Scope, SettingsFields, number>()({
+    ...governanceAction,
+    id: 'goal-settings',
+    observes: goalPath,
+    overwrites: true,
+    operation: 'goal.settings.update',
+    words: 'the Goal settings were saved',
+    labels: {
+      maxConcurrent: 'Max concurrent Tasks',
+      boardChangesMode: 'Board change approval policy',
+      maxReturns: 'Max formal returns before stop',
+      reviewCadence: 'Review cadence in seconds',
+    },
+    input: (t, v, b) => ({
+      ...scope(t),
+      expectedRevision: b.revision,
+      settings: settingsValues(v),
+    }),
+  }),
+  pause: defineForm<Scope, Reason, number>()({
+    ...governanceAction,
+    id: 'pause',
+    observes: goalPath,
+    operation: 'goal.pause',
+    words: 'the Goal was paused',
+    labels: reasonLabels,
+    input: (t, v, b) => ({ ...scope(t), reason: v.reason.trim(), expectedRevision: b.revision }),
+  }),
+  resume: defineForm<Scope, {}, number>()({
+    ...governanceAction,
+    id: 'resume',
+    observes: goalPath,
+    operation: 'goal.resume',
+    words: 'the Goal was resumed',
+    labels: {},
+    input: (t, _v, b) => ({ ...scope(t), expectedRevision: b.revision }),
+  }),
+  continueCard: defineForm<CardScope, { settings: GoalSettings }, number>()({
+    ...cardAction,
+    id: 'continue-card',
+    observes: goalPath,
+    operation: 'goal.settings.update',
+    words: 'the card was continued',
+    labels: { settings: 'Goal settings' },
+    things: (t) => [governance(t), cardPath(t)],
+    input: (t, v, b) => ({
+      ...scope(t),
+      settings: v.settings,
+      expectedRevision: b.revision,
+      continueCardId: t.cardId,
+    }),
+  }),
+  editCard: defineForm<CardScope, ReturnType<typeof cardFields>, number>()({
+    ...cardAction,
+    id: 'edit-card',
+    observes: cardPath,
+    overwrites: true,
+    operation: 'goal.card.edit',
+    words: 'the card was changed',
+    labels: {
+      description: 'Card description',
+      line: 'Line',
+      labelsText: 'Labels',
+      boardOrder: 'Board order',
+      disposition: 'Disposition',
+      dispositionReason: 'Park reason',
+    },
+    input: (t, v, b) => ({
+      ...scope(t),
+      cardId: t.cardId,
+      expectedRevision: b.revision,
+      description: v.description,
+      boardOrder: Number(v.boardOrder),
+      line: v.line.trim() || null,
+      labels: labels(v.labelsText),
+      disposition: v.disposition,
+      dispositionReason: v.disposition === 'parked' ? v.dispositionReason.trim() : null,
+    }),
+  }),
+  cancelGoal,
+  cancelCard,
+  archive: archiveAction(false),
+  restore: archiveAction(true),
+  blockerGoal: { ...cancelGoal, id: 'blocker-cancel-goal' },
+  blockerCard: { ...cancelCard, id: 'blocker-cancel-card' },
+};
+export function useGoalBlocker() {
+  const changes = useSentChanges(useCoreClient());
+  const cache = useQueryClient();
+  return (
+    action: Extract<WorkspaceQuickAction, { operationId: 'goal.cancel' | 'goal.card.cancel' }>
+  ) => {
+    const current = {
+      revision: action.input.expectedRevision,
+      values: { reason: action.input.reason },
+    };
+    const form =
+      action.operationId === 'goal.cancel'
+        ? changes.forms.bind(goalForms.blockerGoal, action.input, current, cache)
+        : changes.forms.bind(goalForms.blockerCard, action.input, current, cache);
+    return { state: form.by ?? form.state, run: () => void form.send?.(), blocked: !form.send };
+  };
+}
+type EntryFields = {
+  body: string;
+  kind: 'note' | 'decision' | 'summary' | 'request-changes';
+  target: GoalView['tasks'][number]['turns'][number]['delivery'] | undefined;
+};
+const newCard = defineForm<
+  Scope & { propose: boolean },
+  { description: string; line: string; labels: string },
+  null
+>()({
+  ...board,
+  id: 'new-card',
+  operation: 'goal.card.create',
+  words: 'the card was added',
+  labels: { description: 'Description', line: 'Line', labels: 'Labels' },
+  things: (t) => [[...goalPath(t), 'new-card']],
+  reference: (t) => (t.propose ? 'Propose card' : 'Add card'),
+  input: (t, v) => ({
+    ...scope(t),
+    description: v.description,
+    ...(t.propose ? { disposition: 'proposed' as const } : {}),
+    ...(v.line.trim() ? { line: v.line.trim() } : {}),
+    ...(labels(v.labels).length ? { labels: labels(v.labels) } : {}),
+  }),
+});
+const link = defineForm<Scope, {}, null>()({
+  ...board,
+  id: 'link',
+  operation: 'goal.conversation.link',
+  words: 'the conversation was linked',
+  labels: {},
+  things: (t) => [[...goalPath(t), 'conversation']],
+  input: scope,
+});
+const intentForm = defineForm<Scope, { intent: string }, number>()({
+  ...board,
+  id: 'edit-intent',
+  observes: intentPath,
+  overwrites: true,
+  operation: 'goal.intent.revise',
+  words: 'the Goal was changed',
+  labels: { intent: 'Revised intent' },
+  things: (t) => [intentPath(t)],
+  input: (t, v, b) => ({ ...scope(t), intent: v.intent, expectedRevision: b.revision }),
+});
+function archiveAction(restore: boolean) {
+  return defineForm<CardScope, {}, number>()({
+    ...cardAction,
+    id: restore ? 'restore-card' : 'archive-card',
+    observes: cardPath,
+    operation: 'goal.change.propose',
+    words: restore ? 'the card was restored' : 'the card was archived',
+    labels: {},
+    input: (t, _v, b) => ({
+      ...scope(t),
+      summary: (restore ? 'Restore' : 'Archive') + ' card ' + t.cardId,
+      applyDirectly: true,
+      operations: [
+        restore
+          ? { op: 'card.restore', cardId: t.cardId, expectedRevision: b.revision }
+          : {
+              op: 'card.archive',
+              cardId: t.cardId,
+              expectedRevision: b.revision,
+              reason: 'Archived from Goal board.',
+            },
+      ],
+    }),
+  });
+}
+const entry = defineForm<CardScope & { requirementRevision: number }, EntryFields, number>()({
+  ...cardAction,
+  id: 'entry',
+  observes: cardPath,
+  operation: 'goal.entry.add',
+  words: 'your note was added',
+  labels: { body: 'Card entry', kind: 'Entry kind', target: 'Delivery' },
+  input: (t, v, b) => {
+    const body = v.body.trim();
+    const common = { goalId: t.goalId, cardId: t.cardId, cardRevision: b.revision, body };
+    const entry =
+      v.kind === 'request-changes'
+        ? {
+            ...common,
+            kind: 'review' as const,
+            outcome: 'request-changes' as const,
+            category: 'quality' as const,
+            deliveryItemId: v.target!.itemId,
+            deliveryDigest: v.target!.digest,
+          }
+        : v.kind === 'note'
+          ? { ...common, kind: 'note' as const }
+          : v.kind === 'decision'
+            ? {
+                ...common,
+                kind: 'decision' as const,
+                scope: 'card' as const,
+                rationale: body,
+                replacesItemId: null,
+              }
+            : {
+                ...common,
+                kind: 'summary' as const,
+                requirementRevision: t.requirementRevision,
+                nodeOrder: 1,
+                taskSequence: 0,
+                supersedesItemId: null,
+              };
+    return { ...scope(t), entry };
+  },
+});
+function completion(decision: 'granted' | 'denied') {
+  return defineForm<Scope & { pendingRequestId: string }, {}, null>()({
+    ...board,
+    id: 'completion-' + decision,
+    operation: 'goal.completion.accept',
+    words: decision === 'granted' ? 'the Goal was marked complete' : 'the completion was declined',
+    labels: {},
+    identity: (t) => [...goalPath(t), t.pendingRequestId],
+    things: (t) => [goalPath(t), ['pending', t.workspaceId, t.threadId, t.pendingRequestId]],
+    reference: (t) => (decision === 'granted' ? t.pendingRequestId : undefined),
+    input: (t) => ({ ...scope(t), pendingRequestId: t.pendingRequestId, decision }),
+  });
+}
+const accept = completion('granted');
+const deny = completion('denied');
+export function useBoardForms(
+  workspaceId: string,
+  threadId: string,
+  goal: GoalRecord | null,
+  propose: boolean
+) {
+  const changes = useSentChanges(useCoreClient());
+  const cache = useQueryClient();
+  const forms = changes.forms;
+  const target = { workspaceId, threadId, goalId: goal?.goalId ?? '' };
+  const home = board.home(target);
+  const revision = goal?.changeRevision;
+  const empty = { revision: null, values: {} };
   return {
     changes,
-    state,
-    mutate,
-    draft: state?.context as NewGoal | undefined,
-    isPending: held(state) || !!state?.opening,
+    states: changes.read().filter((s) => s.home === home),
+    settings: forms.bind(
+      goalForms.settings,
+      target,
+      goal ? { revision: goal.changeRevision, values: settingsFields(goal.settings) } : undefined,
+      cache
+    ),
+    pause: forms.bind(
+      goalForms.pause,
+      target,
+      revision === undefined ? undefined : { revision, values: { reason: '' } },
+      cache
+    ),
+    resume: forms.bind(
+      goalForms.resume,
+      target,
+      revision === undefined ? undefined : { revision, values: {} },
+      cache
+    ),
+    cancel: (confirmCascadeDigest?: string) =>
+      forms.bind(
+        cancelGoal,
+        { ...target, confirmCascadeDigest },
+        revision === undefined ? undefined : { revision, values: { reason: '' } },
+        cache
+      ),
+    intent: forms.bind(
+      intentForm,
+      target,
+      goal ? { revision: goal.intentRevision, values: { intent: '' } } : undefined,
+      cache
+    ),
+    create: forms.bind(
+      newCard,
+      { ...target, propose },
+      goal ? { revision: null, values: { description: '', line: '', labels: '' } } : undefined,
+      cache
+    ),
+    link: forms.bind(link, target, goal ? empty : undefined, cache),
+    complete: (pendingRequestId: string, decision: 'granted' | 'denied') =>
+      forms.bind(
+        decision === 'granted' ? accept : deny,
+        { ...target, pendingRequestId },
+        goal ? empty : undefined,
+        cache
+      ),
+    card: (card: GoalCard, confirmCascadeDigest?: string) => {
+      const t = { ...target, cardId: card.cardId };
+      const revision = card.revision;
+      return {
+        edit: forms.bind(goalForms.editCard, t, { revision, values: cardFields(card) }, cache),
+        cancel: forms.bind(
+          cancelCard,
+          { ...t, confirmCascadeDigest },
+          { revision, values: { reason: '' } },
+          cache
+        ),
+        resume: forms.bind(
+          goalForms.continueCard,
+          t,
+          goal ? { revision: goal.changeRevision, values: { settings: goal.settings } } : undefined,
+          cache
+        ),
+        archive: forms.bind(
+          card.archived ? goalForms.restore : goalForms.archive,
+          t,
+          { revision, values: {} },
+          cache
+        ),
+        note: forms.bind(
+          entry,
+          { ...t, requirementRevision: card.requirementRevision },
+          { revision, values: { kind: 'note', body: '', target: undefined } },
+          cache
+        ),
+      };
+    },
   };
 }
 
-type Command = Exclude<
-  keyof typeof GOAL_OPERATION_DEFINITIONS,
-  'goal.read' | 'goal.graph' | 'goal.create' | 'goal.intent.revise'
->;
-type GoalCommandInput = {
-  [K in Command]: { operation: K; input: Omit<OperationInput<K>, 'requestId'> };
-}[Command];
-/** A read after a lost reply cannot establish which request wrote the state. */
-export function isConfirmedGoalCommandRefusal(error: unknown): error is ApiCallError {
-  return operationFailure(error).kind === 'refused';
-}
-
-/** Keeps one exact command identity through uncertain retries and installs the returned owner view. */
-export function useGoalCommand(workspaceId: string, threadId: string) {
-  const client = useCoreClient();
-  const cache = useQueryClient();
-  const pending = useRef<{ signature: string; requestId: string } | null>(null);
-  const [unconfirmedAt, setUnconfirmedAt] = useState<number | null>(null);
-  const mutation = useMutation({
-    mutationFn: async (command: GoalCommandInput): Promise<GoalView | null> => {
-      const signature = JSON.stringify(command);
-      if (pending.current?.signature !== signature)
-        pending.current = { signature, requestId: createRequestId() };
-      const result = await client.operations[command.operation]({
-        ...command.input,
-        requestId: pending.current.requestId,
-      } as never);
-      return result as GoalView;
-    },
-    onError: (error) => {
-      setUnconfirmedAt(
-        isConfirmedGoalCommandRefusal(error)
-          ? null
-          : (cache.getQueryState(goalKeys.view(workspaceId, threadId))?.dataUpdatedAt ?? 0)
-      );
-    },
-    onSuccess: (view) => {
-      setUnconfirmedAt(null);
-      pending.current = null;
-      if (view) {
-        cache.setQueryData(goalKeys.view(workspaceId, view.goal?.threadId ?? threadId), view);
-      }
-      void cache.invalidateQueries({ queryKey: goalKeys.view(workspaceId, threadId) });
-    },
-  });
-  // Repeat the original inputs and completion handlers even if a read changed the form.
-  const handlers = useRef<Parameters<typeof mutation.mutate>[1]>(undefined);
-  const mutate: typeof mutation.mutate = (command, callbacks) => {
-    handlers.current = callbacks;
-    mutation.mutate(command, callbacks);
-  };
-  return {
-    ...mutation,
-    mutate,
-    retry: () => {
-      if (mutation.variables) mutation.mutate(mutation.variables, handlers.current);
-    },
-    isUnconfirmed: unconfirmedAt !== null,
-    unconfirmedAt,
-    leaveUnconfirmed: () => {
-      pending.current = null;
-      setUnconfirmedAt(null);
-      mutation.reset();
-    },
-  };
-}
 /** Load one artifact for the review surface. */
 export function useArtifact(workspaceId: string | null, artifactId: string) {
   const client = useCoreClient();
@@ -356,101 +661,275 @@ export function useArtifactReviews(workspaceId: string | null, artifactId: strin
   });
 }
 
-/** Identifies contract-defined refusal before any Review or follow-up effect. */
-function reviewCommandRefused(error: unknown) {
-  return (
-    error instanceof ApiCallError &&
-    ['conflict', 'thread_busy', 'invalid_request', 'forbidden', 'not_found', 'stale'].includes(
-      error.code ?? ''
-    )
-  );
-}
-
-/** Submit one exact decision, retaining its identity until an authoritative outcome or refusal. */
-export function useSubmitArtifactReview(
+type ReviewTarget = { workspaceId: string; artifactId: string; artifactVersion: number };
+const reviewPath = (t: ReviewTarget) => [
+  'review',
+  t.workspaceId,
+  t.artifactId,
+  String(t.artifactVersion),
+];
+const reviewChoice = defineForm<
+  ReviewTarget & { contentDigest: string },
+  { reason: string },
+  null
+>()({
+  id: 'select-version',
+  operation: 'artifact.review.select',
+  words: 'your choice was recorded',
+  identity: reviewPath,
+  things: (t) => [[...reviewPath(t), 'select']],
+  labels: { reason: 'Selection reason' },
+  input: (t, { reason }) => ({ ...t, ...(reason.trim() ? { reason: reason.trim() } : {}) }),
+  refresh: (cache, t) =>
+    cache.invalidateQueries({ queryKey: goalKeys.reviews(t.workspaceId, t.artifactId) }),
+});
+type Feedback = {
+  feedback: string;
+  rangeFeedback: NonNullable<ArtifactReviewDecisionInput['rangeFeedback']> | null;
+};
+const reviewDecision = defineForm<
+  ReviewTarget & { decision: ArtifactReviewDecisionInput['decision'] },
+  Feedback,
+  null
+>()({
+  id: 'decide-version',
+  operation: 'artifact.review.decide',
+  words: 'your review was recorded',
+  identity: reviewPath,
+  things: (t) => [[...reviewPath(t), 'decide']],
+  labels: { feedback: 'Feedback', rangeFeedback: 'Feedback range' },
+  reference: (t) => t.decision,
+  input: (t, { feedback, rangeFeedback }) => ({
+    ...t,
+    ...(feedback.trim() ? { feedback: feedback.trim() } : {}),
+    ...(rangeFeedback ? { rangeFeedback } : {}),
+  }),
+  refresh: (cache, t) =>
+    Promise.all(
+      [goalKeys.reviews(t.workspaceId, t.artifactId), workspaceKeys.attention(t.workspaceId)].map(
+        (queryKey) => cache.invalidateQueries({ queryKey })
+      )
+    ),
+});
+export function useArtifactReviewChanges(
   workspaceId: string,
   artifactId: string,
-  artifactVersion: number
+  review: ArtifactReview
 ) {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  const pending = useRef<{ signature: string; requestId: string } | null>(null);
-  const mutationKey = ['artifact.review.decide', workspaceId, artifactId, artifactVersion];
-  const inFlight = useIsMutating({ mutationKey });
-  const mutation = useMutation({
-    mutationKey,
-    retry: false,
-    mutationFn: (input: ArtifactReviewDecisionInput) => {
-      const signature = JSON.stringify({ workspaceId, artifactId, artifactVersion, input });
-      if (pending.current && pending.current.signature !== signature)
-        throw new Error('Inspect or retry the unconfirmed Review decision before changing it.');
-      pending.current ??= { signature, requestId: input.requestId ?? createRequestId() };
-      return client.operations['artifact.review.decide']({
-        workspaceId,
-        artifactId,
-        artifactVersion,
-        ...input,
-        requestId: pending.current.requestId,
-      });
-    },
-    onError: (error) => {
-      if (reviewCommandRefused(error)) pending.current = null;
-    },
-    onSuccess: async () => {
-      pending.current = null;
-      await queryClient.invalidateQueries({ queryKey: goalKeys.reviews(workspaceId, artifactId) });
-      await queryClient.invalidateQueries({ queryKey: workspaceKeys.attention(workspaceId) });
-    },
-  });
+  const changes = useSentChanges(useCoreClient());
+  const cache = useQueryClient();
+  const target = { workspaceId, artifactId, artifactVersion: review.artifactVersion };
+  const bind = (decision: ArtifactReviewDecisionInput['decision']) =>
+    changes.forms.bind(
+      reviewDecision,
+      { ...target, decision },
+      { revision: null, values: { feedback: '', rangeFeedback: null } },
+      cache
+    );
+  const feedbackForm = bind('accepted');
+  const choiceForm = changes.forms.bind(
+    reviewChoice,
+    { ...target, contentDigest: review.contentDigest },
+    { revision: null, values: { reason: '' } },
+    cache
+  );
   return {
-    ...mutation,
-    isPending: mutation.isPending || inFlight > 0,
-    isUncertain: mutation.isError && !reviewCommandRefused(mutation.error),
+    changes,
+    feedbackForm,
+    choiceForm,
+    decision: feedbackForm.state,
+    choice: choiceForm.state,
+    decide: (decision: ArtifactReviewDecisionInput['decision']) => void bind(decision).send?.(),
+    select: () => void choiceForm.send?.(),
   };
 }
 
-/** Records an exact candidate choice with one request identity retained through uncertain retry. */
-export function useSelectArtifactCandidate(
-  workspaceId: string,
-  artifactId: string,
-  artifactVersion: number,
-  contentDigest: string
-) {
-  const client = useCoreClient();
-  const cache = useQueryClient();
-  const pending = useRef<{ signature: string; requestId: string } | null>(null);
-  const mutation = useMutation({
-    retry: false,
-    mutationFn: (reason: string | undefined) => {
-      const signature = JSON.stringify({
-        workspaceId,
-        artifactId,
-        artifactVersion,
-        contentDigest,
-        reason,
-      });
-      if (pending.current && pending.current.signature !== signature)
-        throw new Error('Inspect or retry the unconfirmed candidate choice before changing it.');
-      pending.current ??= { signature, requestId: createRequestId() };
-      return client.operations['artifact.review.select']({
-        workspaceId,
-        artifactId,
-        artifactVersion,
-        contentDigest,
-        requestId: pending.current.requestId,
-        ...(reason ? { reason } : {}),
-      });
-    },
-    onError: (error) => {
-      if (reviewCommandRefused(error)) pending.current = null;
-    },
-    onSuccess: async () => {
-      pending.current = null;
-      await cache.refetchQueries({
-        queryKey: goalKeys.reviews(workspaceId, artifactId),
-        exact: true,
-      });
-    },
+type Permission = Scope & { delegation?: Intent['delegation']; intent: string; initial?: boolean };
+const permissionForm = defineForm<Permission, {}, number>()({
+  ...board,
+  id: 'permission',
+  operation: 'goal.intent.revise',
+  words: (t) =>
+    t.delegation === null
+      ? "the Coordinator's permission was taken back"
+      : 'the Coordinator received the permission',
+  identity: intentPath,
+  observes: intentPath,
+  things: (t) => [intentPath(t)],
+  labels: {},
+  reference: (t) => (t.initial ? 'goal.create' : undefined),
+  input: (t, _v, b) => ({
+    ...scope(t),
+    expectedRevision: b.revision,
+    intent: t.intent,
+    delegation: t.delegation,
+  }),
+});
+const permissionEdit = defineForm<
+  Scope & { goal: GoalRecord },
+  { editor?: PermissionEditor },
+  number
+>()({
+  ...board,
+  id: 'permission-edit',
+  operation: 'goal.intent.revise',
+  words: 'the Coordinator received the permission',
+  identity: intentPath,
+  observes: intentPath,
+  things: (t) => [intentPath(t)],
+  overwrites: true,
+  labels: { editor: 'Coordinator permission' },
+  input(t, { editor }, base) {
+    if (!editor) throw new Error('Choose a permission.');
+    const delegation = permissionProposal(t.goal, editor);
+    if (!delegation) throw new Error('Check the permission.');
+    return { ...scope(t), expectedRevision: base.revision, intent: t.goal.intent, delegation };
+  },
+});
+export function permissionProposal(goal: GoalRecord, editor: PermissionEditor) {
+  const time = parseOptionalFutureTimestamp(editor.notAfterRaw);
+  if (!time.ok || !editor.scopeKind || (editor.scopeKind === 'card' && !editor.selectedCardId))
+    return null;
+  return buildDelegationProposal({
+    workspaceId: goal.workspaceId,
+    goalId: goal.goalId,
+    rootCardId: editor.scopeKind === 'whole' ? null : editor.selectedCardId,
+    agentIds: editor.selectedAgents,
+    actions: editor.selectedActions,
+    preservedResources:
+      editor.mode === 'change'
+        ? activeCoordinatorPermission(goal)?.delegation.scope.resources
+        : undefined,
+    notAfter: time.value,
   });
-  return { ...mutation, isUncertain: mutation.isError && !reviewCommandRefused(mutation.error) };
+}
+export function useGoalChanges(workspaceId: string, threadId: string, goal: GoalRecord | null) {
+  const changes = useSentChanges(useCoreClient());
+  const cache = useQueryClient();
+  const refresh = () => cache.invalidateQueries({ queryKey: goalKeys.view(workspaceId, threadId) });
+  const current: Baseline<{ editor?: PermissionEditor }, number> | undefined = goal
+    ? { revision: goal.intentRevision, values: {} }
+    : undefined;
+  const editor = goal
+    ? changes.forms.bind(permissionEdit, { ...scope(goal), goal }, current, cache)
+    : undefined;
+  const withdraw = goal
+    ? changes.forms.bind(
+        permissionForm,
+        { ...scope(goal), intent: goal.intent, delegation: null },
+        current,
+        cache
+      )
+    : undefined;
+  const state = held(withdraw?.state) || !editor?.values.editor ? withdraw?.state : editor.state;
+  function revise(
+    mode: 'grant' | 'change' | 'withdraw',
+    onSuccess: () => void,
+    onConflict: () => void
+  ) {
+    const action = mode === 'withdraw' ? withdraw : editor;
+    void action?.send?.().then((result) => {
+      if (result?.phase === 'confirmed') onSuccess();
+      if (result?.phase === 'refused' && result.code === 'revision_conflict') onConflict();
+    });
+  }
+  function approval(id: string, turnId: string) {
+    const key = decisionKey(workspaceId, threadId, id);
+    return {
+      state: changes.get(key),
+      decide: (decision: 'granted' | 'denied') =>
+        void changes.send({
+          key,
+          home: threadHome(workspaceId, threadId),
+          operation: 'approval.respond',
+          words: 'your decision was recorded',
+          input: { workspaceId, threadId, approvalRequestId: id, turnId, decision },
+          confirmed: refresh,
+        }),
+    };
+  }
+  const creationPermissionRefused = state?.phase === 'refused' && state.reference === 'goal.create';
+  return { changes, state, editor, revise, approval, creationPermissionRefused };
+}
+
+type CreationTarget = { workspaceId: string; originThreadId?: string };
+const creationPath = (t: CreationTarget) => ['new-goal', t.workspaceId, t.originThreadId ?? ''];
+const createForm = defineForm<CreationTarget, NewGoal, null>()({
+  id: 'create',
+  operation: 'goal.create',
+  identity: creationPath,
+  things: (t) => [creationPath(t)],
+  words: 'the Goal was created',
+  labels: { intent: 'Goal intent', permission: 'Coordinator permission' },
+  input: ({ workspaceId, originThreadId }, { intent }) => ({
+    workspaceId,
+    intent,
+    ...(originThreadId ? { originThreadId } : {}),
+  }),
+  refresh: async () => {},
+  followUp(created, { workspaceId }, { permission }, _id, cache, forms) {
+    // Start the optional permission once. Reopening never runs either write.
+    const finish = async () => {
+      const goal = created.goal;
+      if (!goal) return;
+      const target = scope(goal);
+      install(cache, target, created);
+      const delegation = permission && initialPermission(workspaceId, permission);
+      if (delegation) {
+        const form = forms.bind(
+          permissionForm,
+          {
+            ...target,
+            intent: goal.intent,
+            initial: true,
+            delegation: withGoalContainer(delegation, workspaceId, goal.goalId),
+          },
+          { revision: goal.intentRevision, values: {} },
+          cache
+        );
+        await form.send?.();
+      }
+      return { receivingWorkspaceId: workspaceId, receivingThreadId: goal.threadId };
+    };
+    const destination = finish();
+    return () => destination;
+  },
+});
+export function useCreateGoal(
+  workspaceId: string,
+  surface: { originThreadId: string } | { open: boolean; close: () => void }
+) {
+  const originThreadId = 'originThreadId' in surface ? surface.originThreadId : undefined;
+  const active = !('open' in surface) || surface.open;
+  const navigate = useNavigate();
+  const changes = useSentChanges(useCoreClient());
+  const cache = useQueryClient();
+
+  const form = changes.forms.bind(
+    createForm,
+    { workspaceId, originThreadId },
+    { revision: null, values: { intent: '' } },
+    cache
+  );
+  const { key, state } = form;
+  useChangeResult(changes, active ? key : undefined, 'goal.create', ({ destination }) => {
+    if (!destination) return;
+    if ('close' in surface) surface.close();
+    navigate(threadPath(destination.receivingWorkspaceId, destination.receivingThreadId), {
+      state: threadRouteState('goal'),
+    });
+  });
+
+  return {
+    changes,
+    state,
+    draft: form.values,
+    canCreate: !!form.send && readyToCreate(form.values),
+    setPermission: (permission: PermissionChoice | undefined) => form.edit({ permission }),
+    setIntent: (intent: string) => form.edit({ intent }),
+    mutate: () => {
+      if (readyToCreate(form.values)) void form.send?.();
+    },
+    isPending: form.locked || !!state?.opening,
+  };
 }

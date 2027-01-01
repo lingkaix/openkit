@@ -1,19 +1,16 @@
-import { ApiCallError } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { coreFailure } from '../../test/operation-failure';
 import { MaterialJudgements } from './MaterialJudgements';
 
 const { add, correct } = vi.hoisted(() => ({ add: vi.fn(), correct: vi.fn() }));
-vi.mock('../../app/core-client', () => ({
-  useCoreClient: () => ({
-    operations: {
-      'evaluation.judgement-add': add,
-      'material.range-correct': correct,
-    },
-  }),
-}));
+const core = () => ({
+  operations: { 'evaluation.judgement-add': add, 'material.range-correct': correct },
+});
+let current: ReturnType<typeof core>;
+vi.mock('../../app/core-client', () => ({ useCoreClient: () => current }));
 const digest = `sha256:${'a'.repeat(64)}`;
 const resultDigest = `sha256:${'b'.repeat(64)}`;
 const revision = {
@@ -31,6 +28,7 @@ const revision = {
 let client: QueryClient;
 beforeEach(() => {
   vi.resetAllMocks();
+  current = core();
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   correct.mockImplementation(async (input) => ({
     judgement: {
@@ -111,7 +109,7 @@ it('applies a pasted replacement with its blank and final lines intact', async (
 });
 
 it('reports a stale correction without a resulting revision and keeps the typed replacement', async () => {
-  correct.mockRejectedValue(new ApiCallError(409, 'internal', { code: 'stale' }));
+  correct.mockRejectedValue(await coreFailure(409, 'stale', 'internal'));
   const user = await prepare();
   await user.click(screen.getByRole('button', { name: 'Apply range correction' }));
   expect(await screen.findByRole('alert')).toHaveTextContent('stale');

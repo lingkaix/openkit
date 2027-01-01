@@ -2,17 +2,12 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { repeatChange, unknownOutcome } from '../../test/sent-change';
 import { ArtifactJudgements } from './ArtifactJudgements';
 
 const { add, reviews } = vi.hoisted(() => ({ add: vi.fn(), reviews: vi.fn() }));
-vi.mock('../../app/core-client', () => ({
-  useCoreClient: () => ({
-    operations: {
-      'evaluation.judgement-add': add,
-      'artifact.review-list': reviews,
-    },
-  }),
-}));
+const useCoreClient = vi.hoisted(() => vi.fn());
+vi.mock('../../app/core-client', () => ({ useCoreClient }));
 const pin = {
   artifactId: 'artifact-a',
   artifactVersion: 1,
@@ -23,6 +18,12 @@ const recordedAt = '2026-10-17T01:00:00.000Z';
 let client: QueryClient;
 beforeEach(() => {
   vi.resetAllMocks();
+  useCoreClient.mockReturnValue({
+    operations: {
+      'evaluation.judgement-add': add,
+      'artifact.review-list': reviews,
+    },
+  });
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   reviews.mockResolvedValue({ reviews: [] });
   add.mockImplementation(async (input) => ({
@@ -94,7 +95,7 @@ it('records an exact historical version rating with explicit scale and displays 
   expect(screen.getByText('Useful first draft', { selector: 'p' })).toBeVisible();
 });
 it('retains an unknown assessment request and hides history after a current read failure', async () => {
-  add.mockRejectedValueOnce(new Error('network lost'));
+  add.mockRejectedValueOnce(new TypeError('network lost'));
   const view = mount();
   const user = userEvent.setup();
   await user.click(screen.getByRole('button', { name: 'Assess exact version' }));
@@ -103,9 +104,9 @@ it('retains an unknown assessment request and hides history after a current read
     'Keep this draft'
   );
   await user.click(screen.getByRole('button', { name: 'Record accept assessment' }));
-  expect(await screen.findByRole('alert')).toHaveTextContent('result is unknown');
+  expect(await screen.findByRole('alert')).toHaveTextContent(unknownOutcome.assessment);
   expect(screen.getByRole('button', { name: 'Record reject assessment' })).toBeDisabled();
-  const attempted = add.mock.calls[0][0];
+  const attempted = structuredClone(add.mock.calls[0]);
   view.rerender(
     <QueryClientProvider client={client}>
       <ArtifactJudgements workspaceId="workspace-a" {...pin} disabled={false} unavailable />
@@ -119,9 +120,9 @@ it('retains an unknown assessment request and hides history after a current read
     </QueryClientProvider>
   );
   expect(screen.getByRole('textbox', { name: 'Assessment note' })).toHaveValue('Keep this draft');
-  await user.click(screen.getByRole('button', { name: 'Retry same request' }));
+  await repeatChange(user);
   await waitFor(() => expect(add).toHaveBeenCalledTimes(2));
-  expect(add.mock.calls[1][0]).toEqual(attempted);
+  expect(add.mock.calls[1]).toEqual(attempted);
   expect(await screen.findByText('human-reader')).toBeVisible();
   reviews.mockRejectedValue(new Error('access changed'));
   await act(async () => {

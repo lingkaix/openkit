@@ -4,6 +4,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { coreFailure } from '../../test/operation-failure';
+import { lookAgain, repeatChange, repeatLabel, unknownOutcome } from '../../test/sent-change';
 import { ArtifactVersionHistory } from './ArtifactVersionHistory';
 
 const { list, read, headRead, commit, commitFile, threads } = vi.hoisted(() => ({
@@ -14,22 +16,8 @@ const { list, read, headRead, commit, commitFile, threads } = vi.hoisted(() => (
   commitFile: vi.fn(),
   threads: vi.fn(),
 }));
-vi.mock('../../app/core-client', () => ({
-  useCoreClient: () => ({
-    operations: {
-      'artifact.version-list': list,
-      'artifact.version-read': read,
-      'artifact.read': headRead,
-      'artifact.version-commit': commit,
-      'thread.list': threads,
-    },
-    artifactFiles: {
-      commitVersion: commitFile,
-      browserDownloadUrl: (input: { artifactId: string; artifactVersion: number }) =>
-        `/download/${input.artifactId}/${input.artifactVersion}`,
-    },
-  }),
-}));
+const useCoreClient = vi.hoisted(() => vi.fn());
+vi.mock('../../app/core-client', () => ({ useCoreClient }));
 
 const recordedAt = '2026-10-17T01:00:00.000Z';
 const actor = { kind: 'user' as const, id: 'usr_00000000-0000-7000-8000-000000000001' };
@@ -95,6 +83,20 @@ afterEach(() => {
 });
 beforeEach(() => {
   vi.clearAllMocks();
+  useCoreClient.mockReturnValue({
+    operations: {
+      'artifact.version-list': list,
+      'artifact.version-read': read,
+      'artifact.read': headRead,
+      'artifact.version-commit': commit,
+      'thread.list': threads,
+    },
+    artifactFiles: {
+      commitVersion: commitFile,
+      browserDownloadUrl: (input: { artifactId: string; artifactVersion: number }) =>
+        `/download/${input.artifactId}/${input.artifactVersion}`,
+    },
+  });
   list.mockResolvedValue({ items: [firstVersion, secondVersion] });
   read.mockResolvedValue({ artifact: first, version: firstVersion });
   headRead.mockResolvedValue(current);
@@ -108,7 +110,7 @@ beforeEach(() => {
       },
     ],
   });
-  commit.mockRejectedValue(new Error('uncertain private transport failure'));
+  commit.mockRejectedValue(new TypeError('uncertain private transport failure'));
   commitFile.mockRejectedValue(new Error('uncertain private transport failure'));
 });
 
@@ -135,6 +137,45 @@ function mount(artifact = current) {
   };
 }
 
+function supplyFileReader() {
+  // JSDOM needs FileReader to supply the browser Blob byte-read method.
+  Object.defineProperty(Blob.prototype, 'arrayBuffer', {
+    configurable: true,
+    value: function (this: Blob) {
+      return new Promise<ArrayBuffer>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result as ArrayBuffer);
+        reader.onerror = () => reject(reader.error);
+        reader.readAsArrayBuffer(this);
+      });
+    },
+  });
+}
+function advanceHead() {
+  const advanced = ArtifactSchema.parse({
+    ...current,
+    version: 3,
+    content: { format: 'markdown', body: '# Another committed version' },
+    contentDigest: `sha256:${'c'.repeat(64)}`,
+    lastMutationRequestId: 'req_third',
+  });
+  list.mockResolvedValue({
+    items: [
+      firstVersion,
+      secondVersion,
+      {
+        ...secondVersion,
+        artifactVersion: 3,
+        parentVersion: 2,
+        contentDigest: advanced.contentDigest,
+        requestId: 'req_third',
+      },
+    ],
+  });
+  headRead.mockResolvedValue(advanced);
+  return advanced;
+}
+
 describe('Artifact version history', () => {
   it('keeps an unknown commit frozen when another version becomes the current head', async () => {
     const view = mount();
@@ -143,55 +184,27 @@ describe('Artifact version history', () => {
     await user.click(await screen.findByRole('button', { name: /Publishing conversation/ }));
     await user.click(await screen.findByRole('option', { name: 'Report discussion' }));
     await user.click(screen.getByRole('button', { name: 'Save new version' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent('The result is unknown.');
-    const advanced = ArtifactSchema.parse({
-      ...current,
-      version: 3,
-      content: { format: 'markdown', body: '# Another committed version' },
-      contentDigest: `sha256:${'c'.repeat(64)}`,
-      lastMutationRequestId: 'req_third',
-    });
-    list.mockResolvedValue({
-      items: [
-        firstVersion,
-        secondVersion,
-        {
-          ...secondVersion,
-          artifactVersion: 3,
-          parentVersion: 2,
-          contentDigest: advanced.contentDigest,
-          requestId: 'req_third',
-        },
-      ],
-    });
-    headRead.mockResolvedValue(advanced);
+    expect(await screen.findByRole('alert')).toHaveTextContent(unknownOutcome.version);
+    const attempted = structuredClone(commit.mock.calls[0]);
+    const advanced = advanceHead();
     view.showHead(advanced);
     await user.click(await screen.findByRole('button', { name: 'View version 3' }));
-    await user.click(screen.getByRole('button', { name: 'Refresh current version' }));
+    await lookAgain(user);
+    await screen.findByText('Current version: 3.');
+    expect(commit).toHaveBeenCalledOnce();
     await waitFor(() => expect(headRead).toHaveBeenCalledTimes(2));
     expect(
       screen.queryByRole('button', { name: 'Use version 3 as parent' })
     ).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Save new version' })).toBeDisabled();
-    await user.click(screen.getByRole('button', { name: 'Retry same version request' }));
+    await repeatChange(user);
     await waitFor(() => expect(commit).toHaveBeenCalledTimes(2));
-    expect(commit.mock.calls[1]).toEqual(commit.mock.calls[0]);
+    expect(commit.mock.calls[1]).toEqual(attempted);
     expect(commit.mock.calls[1][0].expectedArtifactVersion).toBe(2);
   });
 
   it('streams exact selected replacement bytes with their digest under the retained parent', async () => {
-    // JSDOM needs FileReader to supply the browser Blob byte-read method.
-    Object.defineProperty(Blob.prototype, 'arrayBuffer', {
-      configurable: true,
-      value: function (this: Blob) {
-        return new Promise<ArrayBuffer>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(reader.result as ArrayBuffer);
-          reader.onerror = () => reject(reader.error);
-          reader.readAsArrayBuffer(this);
-        });
-      },
-    });
+    supplyFileReader();
     mount();
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: 'Create next version' }));
@@ -237,7 +250,7 @@ describe('Artifact version history', () => {
   });
 
   it('requires a current read and explicit parent choice after a version conflict', async () => {
-    commit.mockRejectedValue(new ApiCallError(409, 'private conflict', { code: 'conflict' }));
+    commit.mockRejectedValue(await coreFailure(409, 'conflict', 'private conflict'));
     mount();
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: 'Create next version' }));
@@ -245,9 +258,7 @@ describe('Artifact version history', () => {
     await user.click(await screen.findByRole('option', { name: 'Report discussion' }));
     await user.click(screen.getByRole('button', { name: 'Save new version' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('The artifact changed.');
-    expect(
-      screen.queryByRole('button', { name: 'Retry same version request' })
-    ).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: repeatLabel })).not.toBeInTheDocument();
     expect(
       screen.queryByRole('button', { name: 'Use version 2 as parent' })
     ).not.toBeInTheDocument();
@@ -285,13 +296,14 @@ describe('Artifact version history', () => {
     await user.click(await screen.findByRole('option', { name: 'Report discussion' }));
     await user.click(screen.getByRole('button', { name: 'Save new version' }));
     const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent('The result is unknown.');
+    expect(alert).toHaveTextContent(unknownOutcome.version);
+    const attempted = structuredClone(commit.mock.calls[0]);
     expect(alert).not.toHaveTextContent('private transport');
     expect(content).toHaveValue('# Explicit next version');
     expect(screen.getByRole('button', { name: 'Save new version' })).toBeDisabled();
-    await user.click(screen.getByRole('button', { name: 'Retry same version request' }));
+    await repeatChange(user);
     await waitFor(() => expect(commit).toHaveBeenCalledTimes(2));
-    expect(commit.mock.calls[1]).toEqual(commit.mock.calls[0]);
+    expect(commit.mock.calls[1]).toEqual(attempted);
     expect(commit.mock.calls[0][0]).toMatchObject({
       workspaceId: current.workspaceId,
       artifactId: current.id,
@@ -416,3 +428,61 @@ describe('Artifact version history', () => {
     );
   });
 });
+
+it.each(['text', 'file'])(
+  'shows the sent version while its answer is missing, also after coming back (%s)',
+  async (kind) => {
+    const user = userEvent.setup();
+    const view = mount();
+    await user.click(await screen.findByRole('button', { name: 'Create next version' }));
+    await user.click(await screen.findByRole('button', { name: /Publishing conversation/ }));
+    await user.click(await screen.findByRole('option', { name: 'Report discussion' }));
+    const chosen = kind === 'file';
+    const write = chosen ? commitFile : commit;
+    const file = new File([new Uint8Array([0, 255, 128, 13, 10])], 'field-notes.bin', {
+      type: 'application/octet-stream',
+    });
+    const text = 'Edited from the second version';
+    if (chosen) {
+      supplyFileReader();
+      await user.upload(document.querySelector('input[type=file]') as HTMLInputElement, file);
+    } else {
+      const content = screen.getByLabelText('Version content');
+      await user.clear(content);
+      await user.type(content, text);
+    }
+    await user.click(screen.getByRole('button', { name: 'Save new version' }));
+    await screen.findByText(unknownOutcome.version);
+    const original = structuredClone(write.mock.calls[0]![0]);
+    expect(original).toMatchObject({
+      artifactId: current.id,
+      expectedArtifactVersion: 2,
+      threadId: secondVersion.threadId,
+      requestId: expect.any(String),
+    });
+    if (chosen) expect(write.mock.calls[0]![1]).toBe(file);
+    else expect(original.content.body).toBe(text);
+    view.unmount();
+    mount(advanceHead());
+    await user.click(await screen.findByRole('button', { name: 'Create next version' }));
+    expect(await screen.findByText(unknownOutcome.version)).toBeVisible();
+    expect(screen.getByText(/^Parent: version 2\./)).toBeVisible();
+    const conversation = screen.getByRole('button', { name: /Publishing conversation/ });
+    expect(conversation).toHaveTextContent('Report discussion');
+    expect(conversation).toBeDisabled();
+    if (chosen) {
+      expect(screen.getByText(/field-notes\.bin/)).toBeVisible();
+      for (const button of screen.queryAllByRole('button', { name: 'Remove replacement file' }))
+        expect(button).toBeDisabled();
+    } else {
+      expect(screen.getByLabelText('Version content')).toHaveValue(text);
+      expect(screen.getByLabelText('Version content')).toBeDisabled();
+    }
+    expect(screen.getByRole('button', { name: 'Save new version' })).toBeDisabled();
+    expect(write).toHaveBeenCalledOnce();
+    await repeatChange(user);
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(2));
+    expect(write.mock.calls[1]).toEqual(chosen ? [original, file] : [original]);
+    if (chosen) expect(write.mock.calls[1]![1]).toBe(file);
+  }
+);

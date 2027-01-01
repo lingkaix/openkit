@@ -1,7 +1,7 @@
 import { ApiCallError, type CoreClient, type GetArtifactResponse } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
@@ -10,6 +10,14 @@ import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
 import { SURFACES } from '../../app/surfaces';
 import { deferred } from '../../test/deferred';
+import { coreFailure } from '../../test/operation-failure';
+import {
+  leaveChange,
+  lookAgain,
+  repeatChange,
+  repeatLabel,
+  unknownOutcome,
+} from '../../test/sent-change';
 import type { ArtifactReview } from '../goal/data';
 import { useWorkspaceStore } from '../workspace-store';
 import { materialKeys, useSaveWorkspaceMaterialRevision } from './data';
@@ -608,53 +616,7 @@ describe('Workspace Material Plane 1 S11', () => {
     expect(screen.getByText(/unsaved/i)).toBeInTheDocument();
   });
 
-  it('keeps a dirty draft when a newer saved revision arrives', async () => {
-    const user = userEvent.setup();
-    const nextRevisionId = 'mrev_00000000-0000-7d6b-9c3a-1a2dc21c80d1';
-    const nextRevision = {
-      ...REVISION_2,
-      revisionId: nextRevisionId,
-      parentRevisionId: REVISION_2.revisionId,
-      content: '# Release notes\nServer replaced this.\n',
-      contentDigest: `sha256:${'c'.repeat(64)}`,
-    };
-    let material = MATERIAL;
-    const client = makeClient({
-      operations: {
-        'material.read': vi.fn(async () => ({ material })),
-        'material.revision-read': vi.fn(async ({ revisionId }: { revisionId: string }) => ({
-          revision:
-            revisionId === nextRevision.revisionId
-              ? nextRevision
-              : revisionId === REVISION_1.revisionId
-                ? REVISION_1
-                : REVISION_2,
-        })),
-      },
-    });
-    const queryClient = renderMaterial(client);
-    const editor = await screen.findByRole('textbox', { name: 'Release notes' });
-    await user.type(editor, 'Keep this draft.');
-    const draft = `${REVISION_2.content}Keep this draft.`;
-    expect(editor).toHaveValue(draft);
-    expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
-
-    material = { ...MATERIAL, currentRevisionId: nextRevisionId };
-    await act(async () => {
-      await queryClient.invalidateQueries({
-        queryKey: materialKeys.material(WORKSPACE_ID, MATERIAL_ID),
-      });
-    });
-
-    expect(await screen.findByText(/changed since you opened it/i)).toBeInTheDocument();
-    expect(screen.getByRole('textbox', { name: 'Release notes' })).toBe(editor);
-    expect(editor).toHaveValue(draft);
-    expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled();
-    expect(screen.getByText(/unsaved/i)).toBeInTheDocument();
-    expect(editor).not.toHaveValue(nextRevision.content);
-  });
-
-  it('sends the opened revision when saving a dirty draft over a newer head', async () => {
+  it('saves a draft over a newer revision only after the person chose to keep it', async () => {
     const user = userEvent.setup();
     const nextRevisionId = 'mrev_00000000-0000-7d6b-9c3a-1a2dc21c80d1';
     const nextRevision = {
@@ -703,23 +665,27 @@ describe('Workspace Material Plane 1 S11', () => {
         queryKey: materialKeys.material(WORKSPACE_ID, MATERIAL_ID),
       });
     });
-    expect(await screen.findByText(/changed since you opened it/i)).toBeInTheDocument();
-
-    await user.click(screen.getByRole('button', { name: 'Save' }));
-    await waitFor(() => expect(saveWorkspaceMaterialRevision).toHaveBeenCalled());
+    const keep = await screen.findByRole('button', { name: 'Keep my draft on newer version' });
+    expect(screen.getByRole('textbox', { name: 'Release notes' })).toBe(editor);
+    expect(editor).toHaveValue(draft);
+    expect(screen.getByText(/Server replaced this\./)).toBeVisible();
+    expect(screen.getByText(/unsaved/i)).toBeInTheDocument();
+    const save = screen.getByRole('button', { name: 'Save' });
+    expect(save).toBeDisabled();
+    expect(saveWorkspaceMaterialRevision).not.toHaveBeenCalled();
+    await user.click(keep);
+    await waitFor(() => expect(save).toBeEnabled());
+    expect(editor).toHaveValue(draft);
+    await user.click(save);
+    await waitFor(() => expect(saveWorkspaceMaterialRevision).toHaveBeenCalledOnce());
     expect(saveWorkspaceMaterialRevision).toHaveBeenCalledWith(
       expect.objectContaining({
         workspaceId: WORKSPACE_ID,
         materialId: MATERIAL_ID,
-        expectedRevisionId: REVISION_2.revisionId,
+        expectedRevisionId: nextRevisionId,
         content: draft,
       })
     );
-    expect(material.currentRevisionId).toBe(nextRevisionId);
-    expect(screen.getByRole('textbox', { name: 'Release notes' })).toBe(editor);
-    expect(editor).toHaveValue(draft);
-    expect(editor).not.toHaveValue(nextRevision.content);
-    expect(screen.getByText(/unsaved/i)).toBeInTheDocument();
   });
 
   it('advances the draft base after a successful save without a self-conflict banner', async () => {
@@ -795,8 +761,8 @@ describe('Workspace Material Plane 1 S11', () => {
   });
 
   it.each([false, true])(
-    'keeps the accepted base when typing resumes after Saved while detail is pending (release before next save: %s)',
-    async (releaseBeforeSave) => {
+    'waits for the saved revision before sending the next draft (older read first: %s)',
+    async (olderFirst) => {
       const user = userEvent.setup();
       const firstAcceptedId = 'mrev_00000000-0000-7d6b-9c3a-1a2dc21c80d4';
       const secondAcceptedId = 'mrev_00000000-0000-7d6b-9c3a-1a2dc21c80d5';
@@ -827,7 +793,7 @@ describe('Workspace Material Plane 1 S11', () => {
         head = revisionId;
         return { materialId: MATERIAL_ID, revisionId };
       });
-      renderMaterial(
+      const queryClient = renderMaterial(
         makeClient({
           operations: {
             'material.read': read,
@@ -846,114 +812,42 @@ describe('Workspace Material Plane 1 S11', () => {
       expect(editor).toHaveValue(`${REVISION_2.content}First save.`);
       await user.type(editor, ' Second draft.');
       expect(screen.getByText('Unsaved')).toBeInTheDocument();
-      if (releaseBeforeSave) {
+      const expectHeld = () => {
+        expect(editor).toHaveValue(`${REVISION_2.content}First save. Second draft.`);
+        expect(screen.queryByText(/changed since you opened it/i)).toBeNull();
+        expect(screen.queryByRole('button', { name: 'Keep my draft on newer version' })).toBeNull();
+        expect(saveButton).toBeDisabled();
+        expect(save).toHaveBeenCalledOnce();
+      };
+      expectHeld();
+      const saved = { material: { ...MATERIAL, currentRevisionId: firstAcceptedId } };
+      await act(async () => {
+        staleDetail.resolve(olderFirst ? { material: MATERIAL } : saved);
+      });
+      if (olderFirst) {
+        expectHeld();
+        read.mockResolvedValueOnce(saved);
         await act(async () => {
-          staleDetail.resolve({
-            material: { ...MATERIAL, currentRevisionId: firstAcceptedId },
+          await queryClient.invalidateQueries({
+            queryKey: materialKeys.material(WORKSPACE_ID, MATERIAL_ID),
           });
         });
-        await waitFor(() =>
-          expect(readRevision).toHaveBeenCalledWith(
-            expect.objectContaining({ revisionId: firstAcceptedId })
-          )
-        );
       }
-      const bannerBeforeSecondSave = Boolean(screen.queryByText(/changed since you opened it/i));
+      await waitFor(() =>
+        expect(readRevision).toHaveBeenCalledWith(
+          expect.objectContaining({ revisionId: firstAcceptedId })
+        )
+      );
+      await waitFor(() => expect(saveButton).toBeEnabled());
+      expect(screen.queryByText(/changed since you opened it/i)).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Keep my draft on newer version' })).toBeNull();
       await user.click(saveButton);
       await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
-      expect({
-        expectedRevisionId: save.mock.calls[1]?.[0].expectedRevisionId,
-        bannerBeforeSecondSave,
-        serverHead: head,
-      }).toEqual({
+      expect(save.mock.calls[1]?.[0]).toMatchObject({
         expectedRevisionId: firstAcceptedId,
-        bannerBeforeSecondSave: false,
-        serverHead: secondAcceptedId,
+        content: `${REVISION_2.content}First save. Second draft.`,
       });
-    }
-  );
-
-  it.each([false, true])(
-    'keeps the accepted base across two saves while the detail remains at the original head (type during second save: %s)',
-    async (typeDuringSecond) => {
-      const user = userEvent.setup();
-      const ids = [
-        'mrev_00000000-0000-7d6b-9c3a-1a2dc21c80d4',
-        'mrev_00000000-0000-7d6b-9c3a-1a2dc21c80d5',
-        'mrev_00000000-0000-7d6b-9c3a-1a2dc21c80d6',
-      ];
-      const pendingDetail = deferred<{ material: typeof MATERIAL }>();
-      const secondGate = deferred<void>();
-      const revisionsById = new Map(
-        [REVISION_1, REVISION_2].map((revision) => [revision.revisionId, revision])
-      );
-      let head = REVISION_2.revisionId;
-      const read = vi.fn(async () =>
-        head === REVISION_2.revisionId ? { material: MATERIAL } : pendingDetail.promise
-      );
-      let accepted = 0;
-      const save = vi.fn(async (input: { expectedRevisionId: string; content: string }) => {
-        if (accepted === 1) await secondGate.promise;
-        if (input.expectedRevisionId !== head) {
-          throw new ApiCallError(409, 'Base changed.', { code: 'conflict' });
-        }
-        const revisionId = ids[accepted++];
-        if (!revisionId) throw new Error('Missing accepted revision id');
-        revisionsById.set(revisionId, {
-          ...REVISION_2,
-          revisionId,
-          parentRevisionId: head,
-          content: input.content,
-        });
-        head = revisionId;
-        return { materialId: MATERIAL_ID, revisionId };
-      });
-      renderMaterial(
-        makeClient({
-          operations: {
-            'material.read': read,
-            'material.revision-read': vi.fn(async ({ revisionId }: { revisionId: string }) => ({
-              revision: revisionsById.get(revisionId),
-            })),
-            'material.revision-save': save,
-          },
-        })
-      );
-
-      const editor = await screen.findByRole('textbox', { name: 'Release notes' });
-      const saveButton = screen.getByRole('button', { name: 'Save' });
-      await user.type(editor, 'First save.');
-      await user.click(saveButton);
-      await screen.findByText('Saved');
-      expect(head).toBe(ids[0]);
-      expect(read.mock.calls.length).toBeGreaterThan(1);
-
-      await user.type(editor, ' Second save.');
-      await user.click(saveButton);
-      await screen.findByText('Saving');
-      await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
-      expect(save.mock.calls[1]?.[0].expectedRevisionId).toBe(ids[0]);
-      if (typeDuringSecond) await user.type(editor, ' Third draft.');
-      await act(async () => secondGate.resolve());
-      expect(head).toBe(ids[1]);
-      await screen.findByText(typeDuringSecond ? 'Unsaved' : 'Saved');
-
-      if (!typeDuringSecond) await user.type(editor, ' Third draft.');
-      expect(editor).toHaveValue(`${REVISION_2.content}First save. Second save. Third draft.`);
-      expect(screen.getByRole('textbox', { name: 'Release notes' })).toBe(editor);
-      const bannerBeforeThirdSave = Boolean(screen.queryByText(/changed since you opened it/i));
-
-      await user.click(saveButton);
-      await waitFor(() => expect(save).toHaveBeenCalledTimes(3));
-      expect({
-        expectedRevisionId: save.mock.calls[2]?.[0].expectedRevisionId,
-        bannerBeforeThirdSave,
-        serverHead: head,
-      }).toEqual({
-        expectedRevisionId: ids[1],
-        bannerBeforeThirdSave: false,
-        serverHead: ids[2],
-      });
+      expect(head).toBe(secondAcceptedId);
     }
   );
 
@@ -966,7 +860,9 @@ describe('Workspace Material Plane 1 S11', () => {
       string,
       Omit<typeof REVISION_2, 'parentRevisionId'> & { parentRevisionId: string | null }
     >();
-    const pendingDetail = deferred<{ material: typeof empty }>();
+    const pendingDetail = deferred<{
+      material: Omit<typeof MATERIAL, 'currentRevisionId'> & { currentRevisionId: string | null };
+    }>();
     let head: string | null = null;
     let holdDetail = false;
     let saveGate: ReturnType<typeof deferred<void>> | null = null;
@@ -1023,18 +919,24 @@ describe('Workspace Material Plane 1 S11', () => {
     await screen.findByText('Unsaved');
     expect(head).toBe(ownB);
     expect(editor).toHaveValue('First revision. Later typing.');
-    const bannerAfterFirstSave = Boolean(screen.queryByText(/changed since you opened it/i));
-    await user.click(screen.getByRole('button', { name: 'Save' }));
+    const saveButton = screen.getByRole('button', { name: 'Save' });
+    expect(saveButton).toBeDisabled();
+    expect(screen.queryByText(/changed since you opened it/i)).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Keep my draft on newer version' })).toBeNull();
+    expect(save).toHaveBeenCalledOnce();
+    holdDetail = false;
+    await act(async () =>
+      pendingDetail.resolve({ material: { ...empty, currentRevisionId: ownB } })
+    );
+    await waitFor(() => expect(saveButton).toBeEnabled());
+    expect(editor).toHaveValue('First revision. Later typing.');
+    await user.click(saveButton);
     await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
-    expect({
-      bannerAfterFirstSave,
-      secondExpectedRevisionId: save.mock.calls[1]?.[0].expectedRevisionId,
-      head,
-    }).toEqual({
-      bannerAfterFirstSave: false,
-      secondExpectedRevisionId: ownB,
-      head: ownC,
+    expect(save.mock.calls[1]?.[0]).toMatchObject({
+      expectedRevisionId: ownB,
+      content: 'First revision. Later typing.',
     });
+    expect(head).toBe(ownC);
   });
 
   it('keeps the current Material when a list refresh puts another row first', async () => {
@@ -1107,16 +1009,440 @@ describe('Workspace Material Plane 1 S11', () => {
     expect(client.operations['material.revision-save']).toHaveBeenCalledOnce();
   });
 
+  const nextRevision = {
+    ...REVISION_2,
+    revisionId: 'mrev_00000000-0000-7d6b-9c3a-1a2dc21c80d1',
+    parentRevisionId: REVISION_2.revisionId,
+    content: '# Corrected notes\n',
+    contentDigest: `sha256:${'b'.repeat(64)}`,
+    judgements: [],
+  };
+  const currentRevisionShown =
+    'The main editor shows the current revision now. Check there whether your correction is in it.';
+  async function selectCorrectionRange(user: ReturnType<typeof userEvent.setup>) {
+    await user.click(screen.getByRole('button', { name: 'Assess selected revision' }));
+    await user.type(await screen.findByRole('textbox', { name: 'Range start' }), '2');
+    await user.type(screen.getByRole('textbox', { name: 'Range end' }), '9');
+    await user.click(screen.getByRole('button', { name: 'Use feedback range' }));
+    await user.type(screen.getByRole('textbox', { name: 'Replacement text' }), 'Corrected');
+  }
+
+  function twoMaterials() {
+    const other = {
+      ...MATERIAL,
+      materialId: 'mat_00000000-0000-72a5-8964-fa2b62341db0',
+      title: 'Launch checklist',
+      currentRevisionId: null,
+    };
+    let head = REVISION_2.revisionId;
+    const current = () => ({ ...MATERIAL, currentRevisionId: head });
+    const read = vi.fn(async ({ materialId }: { materialId: string }) => ({
+      material: materialId === other.materialId ? other : current(),
+    }));
+    const correct = vi.fn().mockRejectedValue(new TypeError('Response lost'));
+    const save = vi.fn().mockResolvedValue({
+      materialId: MATERIAL_ID,
+      revisionId: 'mrev_00000000-0000-7d6b-9c3a-1a2dc21c80d2',
+    });
+    const assess = vi.fn().mockRejectedValue(new TypeError('Answer lost'));
+    const client = makeClient({
+      operations: {
+        'material.list': vi.fn(async () => ({ materials: [current(), other] })),
+        'material.read': read,
+        'material.revision-list': vi.fn(async ({ materialId }) => ({
+          revisions:
+            materialId === other.materialId
+              ? []
+              : (head === nextRevision.revisionId
+                  ? [REVISION_1, REVISION_2, nextRevision]
+                  : [REVISION_1, REVISION_2]
+                ).map(({ content: _content, ...revision }) => revision),
+        })),
+        'material.revision-read': vi.fn(async ({ revisionId }) => ({
+          revision:
+            revisionId === nextRevision.revisionId
+              ? nextRevision
+              : {
+                  ...(revisionId === REVISION_1.revisionId ? REVISION_1 : REVISION_2),
+                  judgements: [],
+                },
+        })),
+        'evaluation.judgement-add': assess,
+        'material.range-correct': correct,
+        'material.revision-save': save,
+      },
+    });
+    const cache = renderMaterial(client);
+    const user = userEvent.setup();
+    return {
+      user,
+      read,
+      assess,
+      other,
+      readNext: async () => {
+        head = nextRevision.revisionId;
+        await act(async () => {
+          await cache.invalidateQueries({
+            queryKey: materialKeys.material(WORKSPACE_ID, MATERIAL_ID),
+          });
+        });
+      },
+      correct,
+      save,
+      visitOther: async (advance: boolean) => {
+        await user.click(screen.getByRole('button', { name: other.title }));
+        expect(await screen.findByRole('textbox', { name: other.title })).toBeEnabled();
+        if (advance) head = nextRevision.revisionId;
+        const count = read.mock.calls.length;
+        await user.click(screen.getByRole('button', { name: MATERIAL.title }));
+        await waitFor(() =>
+          expect(read.mock.calls.slice(count)).toContainEqual([
+            expect.objectContaining({ materialId: MATERIAL_ID }),
+          ])
+        );
+        return screen.findByRole('textbox', { name: MATERIAL.title });
+      },
+    };
+  }
+
+  it('keeps the accepted text until the page reads it, when a save answers after the person left it', async () => {
+    const { user, save, read, readNext } = twoMaterials();
+    const field = () => screen.getByRole('textbox', { name: MATERIAL.title });
+    const submit = () => screen.getByRole('button', { name: 'Save' });
+    const editor = await screen.findByRole('textbox', { name: MATERIAL.title });
+    fireEvent.change(editor, { target: { value: nextRevision.content } });
+    const entered = deferred<void>();
+    const answer = deferred<{ materialId: string; revisionId: string }>();
+    save.mockImplementationOnce(() => {
+      entered.resolve();
+      return answer.promise;
+    });
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(submit());
+      await act(async () => {
+        await entered.promise;
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    await screen.findByText("We don't know if the revision was saved.");
+    expect(save.mock.calls[0][0]).toMatchObject({
+      content: nextRevision.content,
+      expectedRevisionId: REVISION_2.revisionId,
+    });
+    await leaveChange(user);
+    const count = read.mock.calls.length;
+    await act(async () =>
+      answer.resolve({ materialId: MATERIAL_ID, revisionId: nextRevision.revisionId })
+    );
+    await waitFor(() => expect(read.mock.calls.length).toBeGreaterThan(count));
+    expect(field()).toHaveValue(nextRevision.content);
+    expect(submit()).toBeDisabled();
+    await readNext();
+    await waitFor(() => expect(field()).toHaveValue(nextRevision.content));
+    expect(save).toHaveBeenCalledOnce();
+    await user.type(field(), 'New line.');
+    await waitFor(() => expect(submit()).toBeEnabled());
+    await user.click(submit());
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+    expect(save.mock.calls[1][0]).toMatchObject({
+      expectedRevisionId: nextRevision.revisionId,
+      content: nextRevision.content + 'New line.',
+    });
+  });
+
+  it('keeps the editor locked until the corrected revision was read, also after another Material was open', async () => {
+    const { user, correct, save, read, other, readNext } = twoMaterials();
+    const answer = deferred<unknown>();
+    correct.mockReturnValueOnce(answer.promise);
+    await screen.findByRole('textbox', { name: MATERIAL.title });
+    await selectCorrectionRange(user);
+    await user.click(screen.getByRole('button', { name: 'Apply range correction' }));
+    await waitFor(() => expect(correct).toHaveBeenCalledOnce());
+    const request = structuredClone(correct.mock.calls[0][0]);
+    expect(request.target.revisionId).toBe(REVISION_2.revisionId);
+    await user.click(screen.getByRole('button', { name: other.title }));
+    await screen.findByRole('textbox', { name: other.title });
+    await act(async () =>
+      answer.resolve({
+        judgement: {
+          schemaVersion: 1,
+          workspaceId: WORKSPACE_ID,
+          requestId: request.requestId,
+          actor: { kind: 'user', id: REVISION_2.authorId },
+          recordedAt: TIMESTAMP,
+          kind: 'correct',
+          target: request.target,
+          note: request.note,
+          extensions: {},
+          choice: {
+            outcome: 'apply',
+            replacementText: request.replacementText,
+            resultingRevision: {
+              materialId: MATERIAL_ID,
+              revisionId: nextRevision.revisionId,
+              contentDigest: nextRevision.contentDigest,
+            },
+          },
+        },
+      })
+    );
+    const pending = deferred<{ material: typeof MATERIAL }>();
+    const before = read.mock.calls.length;
+    read.mockReturnValueOnce(pending.promise);
+    await user.click(screen.getByRole('button', { name: MATERIAL.title }));
+    await waitFor(() =>
+      expect(read.mock.calls.slice(before)).toContainEqual([
+        expect.objectContaining({ materialId: MATERIAL_ID }),
+      ])
+    );
+    await screen.findByRole('textbox', { name: MATERIAL.title });
+    const editor = () => screen.getByRole('textbox', { name: MATERIAL.title });
+    const choice = () => screen.getByRole('button', { name: new RegExp(REVISION_1.revisionId) });
+    const held = () => {
+      expect(editor()).toBeDisabled();
+      expect(choice()).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+      expect(save).not.toHaveBeenCalled();
+    };
+    held();
+    await act(async () => pending.resolve({ material: MATERIAL }));
+    held();
+    await readNext();
+    await waitFor(() => expect(editor()).toHaveValue(nextRevision.content));
+    expect(editor()).toBeEnabled();
+    expect(choice()).toBeEnabled();
+    expect(correct).toHaveBeenCalledOnce();
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('waits for a choice also when the draft is emptied beside the first revision of another person', async () => {
+    const user = userEvent.setup();
+    const empty = { ...MATERIAL, currentRevisionId: null };
+    const read = vi.fn().mockResolvedValue({ material: empty });
+    const save = vi.fn();
+    const list = vi.fn().mockResolvedValue({ revisions: [] });
+    const cache = renderMaterial(
+      makeClient({
+        operations: {
+          'material.list': vi.fn().mockResolvedValue({ materials: [empty] }),
+          'material.read': read,
+          'material.revision-list': list,
+          'material.revision-save': save,
+        },
+      })
+    );
+    const editor = await screen.findByRole('textbox', { name: MATERIAL.title });
+    await user.type(editor, 'My draft');
+    read.mockResolvedValue({ material: { ...MATERIAL, currentRevisionId: REVISION_1.revisionId } });
+    list.mockResolvedValue({ revisions: [REVISION_1] });
+    await act(async () => {
+      await cache.invalidateQueries({ queryKey: materialKeys.material(WORKSPACE_ID, MATERIAL_ID) });
+    });
+    const keep = { name: 'Keep my draft on newer version' };
+    await screen.findByRole('button', keep);
+    await user.clear(editor);
+    expect(screen.getByRole('textbox', { name: MATERIAL.title })).toHaveValue('');
+    expect(screen.getByRole('button', keep)).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+    expect(save).not.toHaveBeenCalled();
+  });
+
+  it('does not offer another passage while the correction waits for another change', async () => {
+    const { user, save, assess } = twoMaterials();
+    save.mockRejectedValueOnce(new TypeError('Lost answer'));
+    const field = await screen.findByRole('textbox', { name: MATERIAL.title });
+    await selectCorrectionRange(user);
+    await user.type(field, 'Draft');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await screen.findByText("We don't know if the revision was saved.");
+    expect(screen.getByRole('button', { name: 'Use feedback range' })).toBeDisabled();
+    expect(screen.getByLabelText('Range start')).toBeDisabled();
+    expect(screen.getByLabelText('Range end')).toBeDisabled();
+    expect(screen.getByText('Waiting to find out if the revision was saved.')).toBeVisible();
+    expect(screen.getByText('Feedback range: 2–9')).toBeVisible();
+    expect(screen.getByText('Release')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Record accept assessment' }));
+    await waitFor(() => expect(assess).toHaveBeenCalledOnce());
+    expect(assess.mock.calls[0][0].judgement).toMatchObject({
+      kind: 'accept',
+      target: {
+        kind: 'material-range',
+        materialId: MATERIAL_ID,
+        revisionId: REVISION_2.revisionId,
+        start: 2,
+        end: 9,
+        originalText: 'Release',
+      },
+    });
+    expect(save).toHaveBeenCalledOnce();
+  });
+
+  it.each(['Apply', 'Reject'])(
+    'keeps the editor locked for an unanswered correction after another Material was open (%s)',
+    async (decision) => {
+      const { user, correct, save, visitOther } = twoMaterials();
+      const editor = await screen.findByRole('textbox', { name: MATERIAL.title });
+      const draft = 'Keep this change.';
+      if (decision === 'Reject') await user.type(editor, draft);
+      await selectCorrectionRange(user);
+      const action = `${decision} range correction`;
+      await user.click(screen.getByRole('button', { name: action }));
+      await screen.findByText(unknownOutcome.correction);
+      expect(correct).toHaveBeenCalledOnce();
+      expect(correct.mock.calls[0][0].target.revisionId).toBe(REVISION_2.revisionId);
+      const current = await visitOther(true);
+      expect(await screen.findByText(unknownOutcome.correction)).toBeVisible();
+      expect(screen.getByText(`You sent: ${action}.`)).toBeVisible();
+      expect(screen.getByText(`Revision ${REVISION_2.revisionId}`)).toBeVisible();
+      await waitFor(() =>
+        expect(current).toHaveValue(
+          decision === 'Apply' ? nextRevision.content : REVISION_2.content + draft
+        )
+      );
+      const choice = () => screen.getByRole('button', { name: new RegExp(REVISION_1.revisionId) });
+      expect(current).toBeDisabled();
+      expect(choice()).toBeDisabled();
+      await leaveChange(user);
+      await waitFor(() => expect(current).toBeEnabled());
+      expect(choice()).toBeEnabled();
+      expect(correct).toHaveBeenCalledOnce();
+      expect(save).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([false, true])(
+    'keeps the text when the answer to a save is lost (newer revision: %s)',
+    async (advanced) => {
+      const { user, save, read, visitOther } = twoMaterials();
+      const answer = deferred<{ materialId: string; revisionId: string }>();
+      save.mockReturnValueOnce(answer.promise);
+      const editor = await screen.findByRole('textbox', { name: MATERIAL.title });
+      const sent = `${REVISION_2.content}Sent.`;
+      const draft = `${sent} Still typing.`;
+      const submit = () => screen.getByRole('button', { name: 'Save' });
+      await user.type(editor, 'Sent.');
+      await user.click(submit());
+      await waitFor(() => expect(save).toHaveBeenCalledOnce());
+      const first = structuredClone(save.mock.calls[0][0]);
+      expect(first).toMatchObject({
+        expectedRevisionId: REVISION_2.revisionId,
+        content: sent,
+        requestId: expect.any(String),
+      });
+      await user.type(editor, ' Still typing.');
+      expect(editor).toHaveValue(draft);
+      await act(async () => answer.reject(new TypeError('Response lost')));
+      const notice = "We don't know if the revision was saved.";
+      const held = async (field: HTMLElement) => {
+        expect(await screen.findByText(notice)).toBeVisible();
+        expect(field).toHaveValue(draft);
+        expect(field).toHaveAttribute('readonly');
+        expect(submit()).toBeDisabled();
+        expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+        expect(save).toHaveBeenCalledOnce();
+      };
+      await held(editor);
+      const current = await visitOther(advanced);
+      await held(current);
+      const before = read.mock.calls.length;
+      await lookAgain(user);
+      await waitFor(() =>
+        expect(read.mock.calls.slice(before)).toContainEqual([
+          expect.objectContaining({ materialId: MATERIAL_ID }),
+        ])
+      );
+      await held(current);
+      await leaveChange(user);
+      expect(current).toHaveValue(draft);
+      if (advanced) {
+        const keep = await screen.findByRole('button', { name: 'Keep my draft on newer version' });
+        expect(submit()).toBeDisabled();
+        expect(save).toHaveBeenCalledOnce();
+        await user.click(keep);
+      }
+      await waitFor(() => expect(submit()).toBeEnabled());
+      await user.click(submit());
+      await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+      const second = save.mock.calls[1][0];
+      expect(second).toMatchObject({
+        materialId: MATERIAL_ID,
+        expectedRevisionId: advanced ? nextRevision.revisionId : REVISION_2.revisionId,
+        content: draft,
+        requestId: expect.any(String),
+      });
+      expect(second.requestId).not.toBe(first.requestId);
+    }
+  );
+
+  it.each([
+    {
+      decision: 'apply',
+      title: 'shows the saved correction after Look again when only its answer was lost',
+    },
+    { decision: 'reject', title: 'keeps unsaved text when a rejected range is looked at again' },
+  ] as const)('$title', async ({ decision }) => {
+    const user = userEvent.setup();
+    const materialRead = vi.fn().mockResolvedValue({ material: MATERIAL });
+    const correct = vi.fn().mockRejectedValue(new TypeError('Response lost'));
+    const client = makeClient({
+      operations: {
+        'material.read': materialRead,
+        'material.revision-read': vi.fn().mockImplementation(async ({ revisionId }) => ({
+          revision:
+            revisionId === nextRevision.revisionId
+              ? nextRevision
+              : {
+                  ...(revisionId === REVISION_1.revisionId ? REVISION_1 : REVISION_2),
+                  judgements: [],
+                },
+        })),
+        'material.range-correct': correct,
+      },
+    });
+    renderMaterial(client);
+    const editor = await screen.findByRole('textbox', { name: 'Release notes' });
+    const unsaved = 'Keep this change.';
+    if (decision === 'reject') await user.type(editor, unsaved);
+    await selectCorrectionRange(user);
+    await user.click(
+      screen.getByRole('button', {
+        name: decision === 'apply' ? 'Apply range correction' : 'Reject range correction',
+      })
+    );
+    expect(await screen.findByText(unknownOutcome.correction)).toBeVisible();
+    const reads = materialRead.mock.calls.length;
+    materialRead.mockResolvedValue({
+      material: { ...MATERIAL, currentRevisionId: nextRevision.revisionId },
+    });
+    await lookAgain(user);
+    await waitFor(() => expect(materialRead.mock.calls.length).toBeGreaterThan(reads));
+    if (decision === 'apply') {
+      expect(await screen.findByText(currentRevisionShown)).toBeVisible();
+    } else {
+      expect(
+        await screen.findByText('A newer revision may exist. Your unsaved text is still here.')
+      ).toBeVisible();
+      expect(screen.queryByText(currentRevisionShown)).toBeNull();
+    }
+    const current = screen.getByRole('textbox', { name: 'Release notes' });
+    expect(current).toHaveValue(
+      decision === 'apply' ? nextRevision.content : REVISION_2.content + unsaved
+    );
+    expect(current).toBeDisabled();
+    expect(screen.getByText(unknownOutcome.correction)).toBeVisible();
+    expect(correct).toHaveBeenCalledTimes(1);
+    expect(correct.mock.calls[0]![0]).toMatchObject({
+      decision,
+      target: { revisionId: REVISION_2.revisionId },
+    });
+    expect(client.operations['material.revision-save']).not.toHaveBeenCalled();
+  });
+
   it('protects the dirty main editor from a range correction head advance', async () => {
     const user = userEvent.setup();
-    const nextRevision = {
-      ...REVISION_2,
-      revisionId: 'mrev_00000000-0000-7d6b-9c3a-1a2dc21c80d1',
-      parentRevisionId: REVISION_2.revisionId,
-      content: '# Corrected notes\n',
-      contentDigest: `sha256:${'b'.repeat(64)}`,
-      judgements: [],
-    };
     const pendingApply =
       deferred<Awaited<ReturnType<CoreClient['operations']['material.range-correct']>>>();
     const pendingHead = deferred<{ material: typeof MATERIAL }>();
@@ -1146,11 +1472,7 @@ describe('Workspace Material Plane 1 S11', () => {
     const editor = await screen.findByRole('textbox', { name: 'Release notes' });
     const dirtyDraft = `${REVISION_2.content}Keep my unsaved text.\n`;
     await user.type(editor, 'Keep my unsaved text.\n');
-    await user.click(screen.getByRole('button', { name: 'Assess selected revision' }));
-    await user.type(await screen.findByRole('textbox', { name: 'Range start' }), '2');
-    await user.type(screen.getByRole('textbox', { name: 'Range end' }), '9');
-    await user.click(screen.getByRole('button', { name: 'Use feedback range' }));
-    await user.type(screen.getByRole('textbox', { name: 'Replacement text' }), 'Corrected');
+    await selectCorrectionRange(user);
     const apply = screen.getByRole('button', { name: 'Apply range correction' });
     expect(apply).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Record accept assessment' })).toBeEnabled();
@@ -1165,11 +1487,22 @@ describe('Workspace Material Plane 1 S11', () => {
     await user.click(apply);
     await waitFor(() => expect(rangeCorrect).toHaveBeenCalledOnce());
     expect(editor).toBeDisabled();
-    await act(async () => pendingApply.reject(new Error('Response lost')));
-    expect(await screen.findByRole('alert')).toHaveTextContent('result is unknown');
+    await act(async () => pendingApply.reject(new TypeError('Response lost')));
+    expect(await screen.findByRole('alert')).toHaveTextContent(unknownOutcome.correction);
     expect(editor).toBeDisabled();
-    expect(screen.getByText(/main editor and revision selection are locked/i)).toBeVisible();
-    const request = rangeCorrect.mock.calls[0][0];
+    expect(
+      screen.getByText(
+        'The main editor and the revision choice are locked until this correction is settled.'
+      )
+    ).toBeVisible();
+    const readsBeforeLook = materialRead.mock.calls.length;
+    await lookAgain(user);
+    expect(await screen.findByText(currentRevisionShown)).toBeVisible();
+    expect(materialRead.mock.calls.length).toBeGreaterThan(readsBeforeLook);
+    expect(editor).toBeDisabled();
+    expect(rangeCorrect).toHaveBeenCalledOnce();
+    const attempt = structuredClone(rangeCorrect.mock.calls[0]);
+    const request = attempt[0];
     expect(request.target).toEqual({
       kind: 'material-range',
       materialId: MATERIAL_ID,
@@ -1205,11 +1538,11 @@ describe('Workspace Material Plane 1 S11', () => {
       };
     });
     const readsBeforeRetry = materialRead.mock.calls.length;
-    await user.click(screen.getByRole('button', { name: 'Retry same request' }));
+    await repeatChange(user);
     await waitFor(() => expect(materialRead.mock.calls.length).toBeGreaterThan(readsBeforeRetry));
-    expect(rangeCorrect.mock.calls[1][0]).toEqual(request);
+    expect(rangeCorrect.mock.calls[1]).toEqual(attempt);
     expect(editor).toBeDisabled();
-    expect(screen.queryByText('Applied correction')).not.toBeInTheDocument();
+    expect(screen.getByText('Applied correction')).toBeVisible();
     await act(async () =>
       pendingHead.resolve({ material: { ...MATERIAL, currentRevisionId: nextRevision.revisionId } })
     );
@@ -1223,11 +1556,15 @@ describe('Workspace Material Plane 1 S11', () => {
 
   it('surfaces a typed stale-precondition conflict while preserving the unsaved draft', async () => {
     const user = userEvent.setup();
-    const saveWorkspaceMaterialRevision = vi.fn().mockRejectedValue(
-      new ApiCallError(409, 'Mutation rejected.', {
-        code: 'conflict',
-      })
-    );
+    const saveWorkspaceMaterialRevision = vi
+      .fn()
+      .mockRejectedValue(
+        await coreFailure(
+          409,
+          'conflict',
+          'The Material current revision does not match the request.'
+        )
+      );
     const client = makeClient({
       operations: { 'material.revision-save': saveWorkspaceMaterialRevision },
     });
@@ -1497,7 +1834,12 @@ describe('Workspace Material Plane 1 S12', () => {
     });
     renderMaterial(client);
 
-    await user.click(await screen.findByRole('button', { name: /^bind material$/i }));
+    const pressReady = async (name: RegExp) => {
+      const button = await screen.findByRole('button', { name });
+      await waitFor(() => expect(button).toBeEnabled());
+      await user.click(button);
+    };
+    await pressReady(/^bind material$/i);
     await waitFor(() => expect(getThreadMaterial).toHaveBeenCalledTimes(2));
     expect(bindThreadMaterial).toHaveBeenCalledWith({
       workspaceId: WORKSPACE_ID,
@@ -1522,7 +1864,7 @@ describe('Workspace Material Plane 1 S12', () => {
       bindThreadMaterial.mock.invocationCallOrder[0]
     );
 
-    await user.click(await screen.findByRole('button', { name: /exclude/i }));
+    await pressReady(/exclude/i);
     await waitFor(() => expect(getThreadMaterial).toHaveBeenCalledTimes(3));
     expect(excludeThreadMaterial).toHaveBeenCalledWith({
       workspaceId: WORKSPACE_ID,
@@ -1538,7 +1880,7 @@ describe('Workspace Material Plane 1 S12', () => {
       excludeThreadMaterial.mock.invocationCallOrder[0]
     );
 
-    await user.click(await screen.findByRole('button', { name: /restore/i }));
+    await pressReady(/restore/i);
     await waitFor(() => expect(getThreadMaterial).toHaveBeenCalledTimes(4));
     expect(restoreThreadMaterial).toHaveBeenCalledWith({
       workspaceId: WORKSPACE_ID,
@@ -1556,7 +1898,7 @@ describe('Workspace Material Plane 1 S12', () => {
     expect(panel).toHaveTextContent(THREAD_RESTORED_QUEUE_ID);
     expect(panel).not.toHaveTextContent(THREAD_QUEUED_REVISION_ID);
 
-    await user.click(await screen.findByRole('button', { name: /unbind/i }));
+    await pressReady(/unbind/i);
     await waitFor(() => expect(getThreadMaterial).toHaveBeenCalledTimes(5));
     expect(unbindThreadMaterial).toHaveBeenCalledWith({
       workspaceId: WORKSPACE_ID,

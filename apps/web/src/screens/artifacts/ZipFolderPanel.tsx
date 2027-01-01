@@ -1,19 +1,38 @@
+import { useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
+import { ChangeStatus } from '../../app/ChangeStatus';
+import { useCoreClient } from '../../app/core-client';
+import { held, useChangeResult, useSentChanges } from '../../app/sent-change';
 import { ActionButton, Button, InlineAlert, StatusLight } from '../../primitives';
-import { type ArtifactFolderInput, useArtifactFolder, useExtractArtifactFolder } from './data';
+import { type ArtifactFolderInput, extractFolder, useArtifactFolder } from './data';
 
 /** Explicit bounded ZIP inspection; original download remains on the Artifact surface. Remount with the exact source identity to discard prior pages and mutation state. */
 export function ZipFolderPanel(props: { source: ArtifactFolderInput; disabled: boolean }) {
   const [offset, setOffset] = useState(0);
   const folder = useArtifactFolder(props.source, offset);
-  const extract = useExtractArtifactFolder();
-  const extractFailed =
-    extract.isError || (extract.isSuccess && extract.data.status === 'unavailable');
+  const changes = useSentChanges(useCoreClient());
+  const form = changes.forms.bind(
+    extractFolder,
+    props.source,
+    { revision: null, values: {} },
+    useQueryClient()
+  );
+  const state = form.state;
+  const unavailable = state?.phase === 'confirmed' && state.reference === 'unavailable';
+  useChangeResult(changes, form.key, 'artifact.folder-extract', () => {
+    setOffset(0);
+    if (offset === 0) void folder.refetch();
+  });
+  const extractFailed = state?.phase === 'refused' || unavailable;
   const ready =
-    !extractFailed && folder.isSuccess && !folder.isFetching && folder.data.status === 'ready'
+    !held(state) &&
+    !extractFailed &&
+    folder.isSuccess &&
+    !folder.isFetching &&
+    folder.data.status === 'ready'
       ? folder.data
       : null;
-  const pending = extract.isPending || folder.isFetching;
+  const pending = held(state) || folder.isFetching;
   return (
     <section className="flex flex-col gap-3" aria-label="ZIP folder snapshot">
       <p className="text-sm text-fg-muted">
@@ -22,7 +41,7 @@ export function ZipFolderPanel(props: { source: ArtifactFolderInput; disabled: b
       </p>
       {pending ? (
         <StatusLight tone="notice">
-          {extract.isPending ? 'Extracting folder snapshot' : 'Checking folder snapshot'}
+          {held(state) ? 'Extracting folder snapshot' : 'Checking folder snapshot'}
         </StatusLight>
       ) : null}
       {folder.isError ? (
@@ -31,10 +50,22 @@ export function ZipFolderPanel(props: { source: ArtifactFolderInput; disabled: b
           onRetry={() => void folder.refetch()}
         />
       ) : null}
-      {extractFailed ? (
+      <ChangeStatus
+        changes={changes}
+        state={state}
+        refresh={() => folder.refetch()}
+        current={
+          state?.looked &&
+          folder.isSuccess && (
+            <p>Folder status: {folder.data.status === 'ready' ? 'Ready' : 'Unavailable'}.</p>
+          )
+        }
+        refused={false}
+      />
+      {extractFailed && !held(state) ? (
         <InlineAlert
           message={
-            extract.isError
+            state?.phase === 'refused'
               ? 'Folder extraction is unconfirmed. Check the original download before retrying.'
               : 'Folder extraction did not complete. The original file is retained. Retry uses the same original.'
           }
@@ -45,12 +76,7 @@ export function ZipFolderPanel(props: { source: ArtifactFolderInput; disabled: b
         size="sm"
         isDisabled={props.disabled || pending || folder.isError}
         onPress={() => {
-          extract.mutate(props.source, {
-            onSuccess: () => {
-              setOffset(0);
-              void folder.refetch();
-            },
-          });
+          void form.send?.();
         }}
       >
         {ready
@@ -59,7 +85,7 @@ export function ZipFolderPanel(props: { source: ArtifactFolderInput; disabled: b
             ? 'Retry folder extraction'
             : 'Extract ZIP as folder'}
       </Button>
-      {ready && !extract.isPending ? (
+      {ready && !held(state) ? (
         <>
           <p className="text-sm text-fg-muted">
             Folder snapshot ready: {ready.fileCount.toLocaleString()} files,{' '}

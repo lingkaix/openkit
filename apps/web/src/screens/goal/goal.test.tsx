@@ -7,6 +7,8 @@ import { MemoryRouter, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
+import { coreFailure } from '../../test/operation-failure';
+import { leaveChange, repeatChange, unknownOutcome } from '../../test/sent-change';
 import { useWorkspaceStore } from '../workspace-store';
 
 const TIMESTAMP = '2026-07-21T00:00:00.000Z';
@@ -387,9 +389,7 @@ describe('Artifact Review S14', () => {
     const submitArtifactReviewDecision = vi
       .fn()
       .mockRejectedValueOnce(
-        new ApiCallError(409, 'Material changed since the proposal base.', {
-          code: 'conflict',
-        })
+        await coreFailure(409, 'conflict', 'Material changed since the proposal base.')
       )
       .mockResolvedValueOnce({
         reviewId: PROPOSAL_REVIEW.reviewId,
@@ -933,7 +933,7 @@ describe('Review read and selection failure boundaries', () => {
 
   it('retains an uncertain selection request identity on retry and never enables use optimistically', async () => {
     const user = userEvent.setup();
-    const select = vi.fn().mockRejectedValue(new Error('unknown transport result'));
+    const select = vi.fn().mockRejectedValue(new TypeError('unknown transport result'));
     const client = makeClient({ operations: { 'artifact.review.select': select } });
     renderApp(path, client);
     const button = await screen.findByRole('button', { name: 'Select candidate' });
@@ -942,13 +942,13 @@ describe('Review read and selection failure boundaries', () => {
       'Keep exact candidate'
     );
     await user.click(button);
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      /selection.*could not be confirmed/i
-    );
+    await screen.findByText(unknownOutcome.choice);
+    const first = structuredClone(select.mock.calls[0]);
+    expect(screen.getByRole('textbox', { name: 'Selection reason' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Use in next Turn' })).toBeDisabled();
-    await user.click(button);
+    await repeatChange(user);
     await waitFor(() => expect(select).toHaveBeenCalledTimes(2));
-    expect(select.mock.calls[0][0]).toEqual(select.mock.calls[1][0]);
+    expect(select.mock.calls[1]).toEqual(first);
     expect(screen.getByRole('textbox', { name: 'Selection reason' })).toHaveValue(
       'Keep exact candidate'
     );
@@ -1128,7 +1128,7 @@ describe('Review read and selection failure boundaries', () => {
 describe('Exact decision retry', () => {
   it('retains the range and request identity while an unknown result blocks a different decision', async () => {
     const user = userEvent.setup();
-    const decide = vi.fn().mockRejectedValue(new Error('unknown result'));
+    const decide = vi.fn().mockRejectedValue(new TypeError('unknown result'));
     const reviews = vi.fn().mockResolvedValue({ reviews: [PROPOSAL_REVIEW] });
     const client = makeClient({
       operations: {
@@ -1146,17 +1146,20 @@ describe('Exact decision retry', () => {
     await user.click(screen.getByRole('button', { name: 'Use feedback range' }));
     const accept = screen.getByRole('button', { name: 'Accept' });
     await user.click(accept);
-    expect(await screen.findByRole('alert')).toHaveTextContent(/decision could not be confirmed/i);
+    await screen.findByText(unknownOutcome.review);
+    const first = structuredClone(decide.mock.calls[0]);
+    expect(accept).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Reject' })).toBeDisabled();
     expect(screen.getByRole('textbox', { name: 'Review feedback' })).toBeDisabled();
-    await user.click(accept);
+    expect(screen.getByRole('button', { name: 'Clear feedback range' })).toBeDisabled();
+    await repeatChange(user);
     await waitFor(() => expect(decide).toHaveBeenCalledTimes(2));
     expect(decide.mock.calls[0][0].requestId).toEqual(expect.any(String));
     expect(decide.mock.calls[0][0].rangeFeedback).toEqual(
       expect.objectContaining({ start: 2, end: 9, originalText: 'Release' })
     );
     expect(screen.getByRole('button', { name: 'Clear feedback range' })).toBeDisabled();
-    expect(decide.mock.calls[0][0]).toEqual(decide.mock.calls[1][0]);
+    expect(decide.mock.calls[1]).toEqual(first);
     reviews.mockResolvedValue({
       reviews: [
         {
@@ -1175,10 +1178,12 @@ describe('Exact decision retry', () => {
     expect(await screen.findByRole('status', { name: 'Artifact review' })).toHaveTextContent(
       'Approved'
     );
-    expect(
-      screen.queryByRole('alert'),
-      'Confirmed Review must clear the unconfirmed-decision banner'
-    ).toBeNull();
+    expect(screen.getByText(unknownOutcome.review)).toBeVisible();
+    for (const button of screen.queryAllByRole('button', { name: /^(Accept|Reject)$/ }))
+      expect(button).toBeDisabled();
+    await leaveChange(user);
+    expect(screen.queryByText(unknownOutcome.review)).toBeNull();
+    expect(decide).toHaveBeenCalledTimes(2);
   });
 
   it('displays recorded range evidence on the decided Review', async () => {
@@ -1223,7 +1228,7 @@ describe('Same-candidate read failure recovery', () => {
       .mockResolvedValueOnce(PROPOSAL_ARTIFACT)
       .mockRejectedValueOnce(new ApiCallError(403, 'Denied'))
       .mockResolvedValue(PROPOSAL_ARTIFACT);
-    const select = vi.fn().mockRejectedValue(new Error('unknown selection result'));
+    const select = vi.fn().mockRejectedValue(new TypeError('unknown selection result'));
     const client = makeClient({
       operations: {
         'artifact.read': read,
@@ -1247,7 +1252,8 @@ describe('Same-candidate read failure recovery', () => {
       'Preserve this reason'
     );
     await user.click(screen.getByRole('button', { name: 'Select candidate' }));
-    await screen.findByRole('alert');
+    await screen.findByText(unknownOutcome.choice);
+    const first = structuredClone(select.mock.calls[0]);
     await cache.refetchQueries({ queryKey: ['artifact', ARTIFACT.workspaceId, ARTIFACT.id] });
     await waitFor(() =>
       expect(screen.getByRole('alert')).toHaveTextContent("Couldn't load this artifact review.")
@@ -1257,6 +1263,8 @@ describe('Same-candidate read failure recovery', () => {
     ).not.toBeInTheDocument();
     expect(screen.queryByRole('textbox', { name: 'Review feedback' })).not.toBeInTheDocument();
     expect(screen.queryByText('Preserve this reason')).not.toBeInTheDocument();
+    expect(document.body).not.toHaveTextContent('Preserve this feedback');
+    expect(document.body).not.toHaveTextContent('Preserve this reason');
     await user.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByRole('textbox', { name: 'Review feedback' })).toHaveValue(
       'Preserve this feedback'
@@ -1265,9 +1273,10 @@ describe('Same-candidate read failure recovery', () => {
       'Preserve this reason'
     );
     expect(screen.getByRole('button', { name: 'Clear feedback range' })).toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Select candidate' }));
+    expect(screen.getByRole('textbox', { name: 'Selection reason' })).toBeDisabled();
+    await repeatChange(user);
     await waitFor(() => expect(select).toHaveBeenCalledTimes(2));
-    expect(select.mock.calls[0][0]).toEqual(select.mock.calls[1][0]);
+    expect(select.mock.calls[1]).toEqual(first);
     cache.setQueryData(['artifact', ARTIFACT.workspaceId, ARTIFACT.id], {
       ...PROPOSAL_ARTIFACT,
       version: 2,
@@ -1284,8 +1293,9 @@ describe('Same-candidate read failure recovery', () => {
     expect(screen.getByRole('textbox', { name: 'Selection reason' })).toHaveValue(
       'Preserve this reason'
     );
-    await user.click(screen.getByRole('button', { name: 'Select candidate' }));
+    expect(screen.getByRole('textbox', { name: 'Selection reason' })).toBeDisabled();
+    await repeatChange(user);
     await waitFor(() => expect(select).toHaveBeenCalledTimes(3));
-    expect(select.mock.calls[0][0]).toEqual(select.mock.calls[2][0]);
+    expect(select.mock.calls[2]).toEqual(first);
   });
 });

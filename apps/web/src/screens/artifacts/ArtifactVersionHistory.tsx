@@ -1,9 +1,12 @@
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import type { CoreClient } from '@openkit/core-client';
 import type { EvaluationCandidate } from '@openkit/protocol/retained';
+import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { Link as AriaLink, FileTrigger } from 'react-aria-components';
 import { Link } from 'react-router-dom';
+import { ChangeStatus } from '../../app/ChangeStatus';
 import { useCoreClient } from '../../app/core-client';
+import { held, useChangeResult, useSentChanges } from '../../app/sent-change';
 import {
   ActionButton,
   Button,
@@ -21,16 +24,13 @@ import { BackLink } from '../chat/timeline/BackLink';
 import { hrefOf, isUnavailable, resolve } from '../chat/timeline/resolve';
 import { ArtifactJudgements } from './ArtifactJudgements';
 import {
-  type ArtifactVersionCommitInput,
   artifactVersionCommitErrorMessage,
-  createRequestId,
-  isArtifactImportMediaType,
-  isRetryableArtifactVersionCommit,
   isWorkspaceAccessDenied,
+  publishFile,
+  publishText,
   useArtifact,
   useArtifactVersion,
   useArtifactVersions,
-  useCommitArtifactVersion,
   useThreads,
 } from './data';
 import { ZipFolderPanel } from './ZipFolderPanel';
@@ -388,16 +388,35 @@ function ArtifactVersionCreate(props: {
   const current = props.currentArtifact;
   const head = useArtifact(current.workspaceId, current.id);
   const threads = useThreads(current.workspaceId);
-  const commit = useCommitArtifactVersion();
-  const [parentVersion, setParentVersion] = useState(current.version);
-  const [title, setTitle] = useState(current.title);
-  const [summary, setSummary] = useState(current.summary ?? '');
-  const [body, setBody] = useState(current.content.format === 'file' ? '' : current.content.body);
-  const [format, setFormat] = useState<'markdown' | 'text' | 'json'>(
-    current.content.format === 'file' ? 'text' : current.content.format
+  const cache = useQueryClient();
+  const changes = useSentChanges(useCoreClient());
+  const target = { workspaceId: current.workspaceId, artifactId: current.id };
+  const baseline = {
+    revision: current.version,
+    values: {
+      title: current.title,
+      summary: current.summary ?? '',
+      body: current.content.format === 'file' ? '' : current.content.body,
+      format: current.content.format === 'file' ? ('text' as const) : current.content.format,
+      file: null as File | null,
+      threadId: current.threadId ?? '',
+    },
+  };
+  const textForm = changes.forms.bind(publishText, target, baseline, cache);
+  const form = textForm.values.file
+    ? changes.forms.bind(publishFile, target, baseline, cache)
+    : textForm;
+  const { key, state } = form;
+  const refused = state?.phase === 'refused';
+  const { title, summary, body, format, file, threadId } = form.values;
+  const parentVersion = form.base?.revision ?? current.version;
+  const update = form.edit;
+  useChangeResult(changes, key, 'artifact.version-commit', (state) =>
+    props.onCommitted(Number(state.reference))
   );
-  const [file, setFile] = useState<File | null>(null);
-  const [threadId, setThreadId] = useState(current.threadId ?? '');
+  useChangeResult(changes, key, 'artifact.version-file-commit', (state) =>
+    props.onCommitted(Number(state.reference))
+  );
   const [refreshFailed, setRefreshFailed] = useState(false);
   const [refreshedAfterFailure, setRefreshedAfterFailure] = useState(false);
   const availableThreads = threads.isSuccess
@@ -413,8 +432,8 @@ function ArtifactVersionCreate(props: {
   const changedParent = current.version !== parentVersion;
   const blocked =
     props.disabled ||
-    commit.isPending ||
-    commit.isError ||
+    held(state) ||
+    refused ||
     head.isError ||
     head.isFetching ||
     threads.isFetching ||
@@ -423,29 +442,8 @@ function ArtifactVersionCreate(props: {
 
   function submit() {
     if (blocked || !title.trim() || !threadAvailable || (!file && !body)) return;
-    const input = {
-      workspaceId: current.workspaceId,
-      artifactId: current.id,
-      threadId,
-      expectedArtifactVersion: parentVersion,
-      title,
-      summary: summary || null,
-      requestId: createRequestId(),
-    };
-    const command: ArtifactVersionCommitInput = file
-      ? {
-          kind: 'file',
-          input: {
-            ...input,
-            mediaType: isArtifactImportMediaType(file.type)
-              ? file.type
-              : 'application/octet-stream',
-          },
-          file,
-        }
-      : { kind: 'inline', input: { ...input, content: { format, body } } };
     setRefreshedAfterFailure(false);
-    commit.mutate(command, { onSuccess: (result) => props.onCommitted(result.artifact.version) });
+    void form.send?.();
   }
 
   async function refreshCurrent() {
@@ -455,18 +453,27 @@ function ArtifactVersionCreate(props: {
   }
 
   return (
-    <section className="flex flex-col gap-3" aria-label="Create next Artifact version">
+    <section
+      data-held={form.locked}
+      className="flex flex-col gap-3"
+      aria-label="Create next Artifact version"
+    >
       <h3 className="text-sm font-bold text-fg">Create next version</h3>
       <p className="text-sm text-fg-muted">
         Parent: version {parentVersion}. Previous versions stay available. The publishing
         conversation must be idle. Saving does not start agent work.
       </p>
-      {commit.isPending ? <StatusLight tone="notice">Saving new version</StatusLight> : null}
-      <TextField label="Version title" value={title} onChange={setTitle} isDisabled={blocked} />
+      {held(state) ? <StatusLight tone="notice">Saving new version</StatusLight> : null}
+      <TextField
+        label="Version title"
+        value={title}
+        onChange={(title) => update({ title })}
+        isDisabled={blocked}
+      />
       <TextField
         label="Version summary"
         value={summary}
-        onChange={setSummary}
+        onChange={(summary) => update({ summary })}
         isDisabled={blocked}
       />
       <Picker
@@ -476,7 +483,7 @@ function ArtifactVersionCreate(props: {
           label: thread.name ?? 'Untitled conversation',
         }))}
         selectedKey={threadId || null}
-        onSelectionChange={(key) => setThreadId(key === null ? '' : String(key))}
+        onSelectionChange={(key) => update({ threadId: key === null ? '' : String(key) })}
         isDisabled={blocked}
       />
       {threads.isError ? (
@@ -490,7 +497,7 @@ function ArtifactVersionCreate(props: {
       <FileTrigger
         onSelect={(files) => {
           const chosen = files?.item(0);
-          if (chosen) setFile(chosen);
+          if (chosen) update({ file: chosen });
         }}
       >
         <Button size="sm" variant="secondary" isDisabled={blocked}>
@@ -502,7 +509,12 @@ function ArtifactVersionCreate(props: {
           <p className="text-sm text-fg-muted">
             {file.name} · {file.size.toLocaleString()} bytes
           </p>
-          <ActionButton size="sm" isQuiet isDisabled={blocked} onPress={() => setFile(null)}>
+          <ActionButton
+            size="sm"
+            isQuiet
+            isDisabled={blocked}
+            onPress={() => update({ file: null })}
+          >
             Remove replacement file
           </ActionButton>
         </>
@@ -517,7 +529,7 @@ function ArtifactVersionCreate(props: {
             ]}
             selectedKey={format}
             onSelectionChange={(key) => {
-              if (key === 'markdown' || key === 'text' || key === 'json') setFormat(key);
+              if (key === 'markdown' || key === 'text' || key === 'json') update({ format: key });
             }}
             isDisabled={blocked}
           />
@@ -525,14 +537,19 @@ function ArtifactVersionCreate(props: {
             label="Version content"
             rows={5}
             value={body}
-            onChange={setBody}
+            onChange={(body) => update({ body })}
             isDisabled={blocked}
           />
         </>
       )}
-      {commit.isError ? (
-        <InlineAlert message={artifactVersionCommitErrorMessage(commit.error)} />
-      ) : null}
+      <ChangeStatus
+        changes={changes}
+        state={state}
+        refresh={() => head.refetch()}
+        current={state?.looked && head.isSuccess && <p>Current version: {head.data.version}.</p>}
+        allowRepeat={!props.disabled && !head.isError && threadAvailable}
+        refused={refused && <InlineAlert message={artifactVersionCommitErrorMessage(state)} />}
+      />
       {refreshFailed || head.isError ? (
         <InlineAlert
           message="Couldn't refresh the current version. The draft is retained."
@@ -545,46 +562,27 @@ function ArtifactVersionCreate(props: {
           {parentVersion} as its parent.
         </p>
       ) : null}
-      {commit.isError && isRetryableArtifactVersionCommit(commit.error) ? (
-        <Button
-          size="sm"
-          isDisabled={props.disabled || commit.isPending}
-          onPress={() => {
-            if (commit.variables)
-              commit.mutate(commit.variables, {
-                onSuccess: (result) => props.onCommitted(result.artifact.version),
-              });
-          }}
-        >
-          Retry same version request
-        </Button>
-      ) : null}
-      {commit.isError || changedParent ? (
+      {refused || (changedParent && !held(state)) ? (
         <Button
           size="sm"
           variant="secondary"
-          isDisabled={props.disabled || commit.isPending || head.isFetching}
+          isDisabled={props.disabled || held(state) || head.isFetching}
           onPress={() => void refreshCurrent()}
         >
           Refresh current version
         </Button>
       ) : null}
       {/* A newer head cannot discard a request whose publication still needs reconciliation. */}
-      {((changedParent && commit.isIdle) ||
-        (commit.isError &&
-          refreshedAfterFailure &&
-          !isRetryableArtifactVersionCommit(commit.error) &&
-          commit.error instanceof ApiCallError &&
-          commit.error.code !== 'recovery_required')) &&
+      {((changedParent && !held(state) && !refused) || (refused && refreshedAfterFailure)) &&
       head.isSuccess &&
       !head.isFetching ? (
         <Button
           size="sm"
           variant="secondary"
-          isDisabled={props.disabled || commit.isPending}
+          isDisabled={props.disabled || held(state)}
           onPress={() => {
-            setParentVersion(head.data.version);
-            commit.reset();
+            form.continueFromCurrent();
+            changes.dismiss(key);
           }}
         >
           Use version {head.data.version} as parent
@@ -601,8 +599,12 @@ function ArtifactVersionCreate(props: {
         <Button
           size="sm"
           variant="secondary"
-          isDisabled={commit.isPending}
-          onPress={props.onCancel}
+          isDisabled={held(state)}
+          onPress={() => {
+            form.discard();
+            changes.dismiss(key);
+            props.onCancel();
+          }}
         >
           Cancel version draft
         </Button>

@@ -12,7 +12,11 @@ export function SteerOutcome({
   onLook?: () => void;
 }) {
   const { text, turnId } = receipt;
-  const copy = steerOutcomeCopy(receipt.state, receipt.reason, receipt.lateReport);
+  const retry =
+    receipt.state === 'not-delivered' && text && onRetry
+      ? () => onRetry({ text, turnId })
+      : undefined;
+  const copy = steerOutcomeCopy(receipt.state, receipt.reason, !!retry, receipt.lateReport);
   return (
     <div
       className="ok-outcome max-w-full break-words"
@@ -28,8 +32,8 @@ export function SteerOutcome({
           {steerCopy.check}
         </button>
       ) : null}
-      {receipt.state === 'not-delivered' && text && onRetry ? (
-        <button type="button" className="underline" onClick={() => onRetry({ text, turnId })}>
+      {retry ? (
+        <button type="button" className="underline" onClick={retry}>
           {steerCopy.retry}
         </button>
       ) : null}

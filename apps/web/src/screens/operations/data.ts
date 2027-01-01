@@ -1,7 +1,10 @@
 import { ApiCallError, createRequestId } from '@openkit/core-client';
 import { useMutation, useQuery } from '@tanstack/react-query';
+import { defineForm } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
+import { changeKey } from '../../app/sent-change';
 import { useObservedQuery } from '../../primitives';
+import { automationKeys } from '../automations/data';
 import { threadPath, useCurrentWorkspaceId, useWorkspaces } from '../chat/data';
 import { threadItemHref } from '../chat/timeline/resolve';
 import { projectSafeValue } from '../settings/secret-safe';
@@ -110,19 +113,6 @@ export function isRecoveryRequired(error: unknown): boolean {
 export function workerActionMessage(error: unknown): string {
   if (isRecoveryRequired(error)) return 'Recovery required';
   return "Couldn't release the checkpoint.";
-}
-
-/**
- * Maps a scheduler mutation failure to public action copy.
- *
- * @param error Unknown mutation failure.
- * @returns Safe message with no private server text.
- */
-export function schedulerActionMessage(error: unknown): string {
-  if (error instanceof ApiCallError && error.code === 'workspace_access_denied') {
-    return 'Access denied.';
-  }
-  return "Couldn't cancel scheduler admission.";
 }
 
 /**
@@ -296,19 +286,6 @@ export function useRetryInterruptedWorker() {
 }
 
 /**
- * Cancels one queued or denied scheduler admission through `client.operations['scheduler.cancel']`.
- *
- * @returns Mutation over the typed client; settlement stays with the admissions read.
- */
-export function useCancelSchedulerAdmission() {
-  const client = useCoreClient();
-  return useMutation({
-    mutationFn: (input: SchedulerAdmissionTarget) => client.operations['scheduler.cancel'](input),
-    retry: false,
-  });
-}
-
-/**
  * Rechecks selected App search reads through `client.operations['app.search']` without admitting departed responses.
  *
  * @param query Submitted search string; the query stays idle until non-empty.
@@ -346,4 +323,23 @@ export function useAppSearch(query: string) {
     retry: false,
     staleTime: 0,
   });
+}
+
+/** A queue entry is the same cancellation target in Recovery, history and Workspace blockers. */
+const queueEntry = (t: SchedulerAdmissionTarget) => ['scheduler', t.workspaceId, t.queueEntryId];
+export const cancelScheduledWork = defineForm<SchedulerAdmissionTarget, {}, null>()({
+  id: 'cancel-admission',
+  labels: {},
+  operation: 'scheduler.cancel',
+  identity: queueEntry,
+  things: (t) => [queueEntry(t)],
+  home: (t) => changeKey('scheduler', t.workspaceId),
+  reference: (t) => t.queueEntryId,
+  words: 'the scheduled work was cancelled',
+  refusal: "Couldn't cancel the scheduled work.",
+  input: ({ workspaceId, queueEntryId }) => ({ workspaceId, queueEntryId }),
+  refresh: (cache, t) => cache.invalidateQueries({ queryKey: automationKeys.list(t.workspaceId) }),
+});
+export function scheduledState(status: string) {
+  return 'The scheduled work is ' + status + ' now.';
 }

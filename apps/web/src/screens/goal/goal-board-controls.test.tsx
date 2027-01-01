@@ -3,20 +3,23 @@ import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { ItemSchema } from '@openkit/protocol';
 import { GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE } from '@openkit/protocol/retained';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 import { CoreClientProvider } from '../../app/core-client';
 import { NewGoalDialog } from '../../app/StartWorkDialogs';
+import { deferred } from '../../test/deferred';
 import { boardDefaults, firstAssignment, selectedCard } from '../../test/goal-fixtures';
 import { coreFailure } from '../../test/operation-failure';
 import {
   leaveChange,
   leaveLabel,
   lookAgain,
+  lookLabel,
   repeatChange,
+  repeatLabel,
   unknownOutcome,
 } from '../../test/sent-change';
 import type { GoalMentionDelivery } from '../chat/ItemView';
@@ -231,7 +234,9 @@ function mountGoal(
     'goal.create': vi.fn(async () => currentView),
     'goal.card.create': vi.fn(async () => currentView),
     'goal.card.edit': vi.fn(async () => currentView),
+    'goal.card.cancel': vi.fn(async () => currentView),
     'goal.settings.update': vi.fn(async () => currentView),
+    'goal.pause': vi.fn(async () => currentView),
     'goal.conversation.link': vi.fn(async () => currentView),
     'goal.entry.add': vi.fn(async () => currentView),
     'approval.respond': vi.fn(async () => ({})),
@@ -329,31 +334,37 @@ function mountGoal(
     })),
   };
   const client = { operations } as unknown as CoreClient;
-  const rendered = render(
-    <QueryClientProvider client={queryClient}>
-      <CoreClientProvider client={client}>
-        <MemoryRouter initialEntries={[`/w/${WS}/t/${GOAL_THREAD}`]}>
-          <Routes>
-            <Route
-              path="/w/:workspaceId/t/:threadId"
-              element={
-                options.otherThread ? (
-                  <GoalRouteNavWrapper targetPath={`/w/${WS}/t/${options.otherThread}`} allowBack />
-                ) : (
-                  <GoalScreen />
-                )
-              }
-            />
-          </Routes>
-        </MemoryRouter>
-      </CoreClientProvider>
-    </QueryClientProvider>
-  );
+  const mount = () =>
+    render(
+      <QueryClientProvider client={queryClient}>
+        <CoreClientProvider client={client}>
+          <MemoryRouter initialEntries={[`/w/${WS}/t/${GOAL_THREAD}`]}>
+            <Routes>
+              <Route
+                path="/w/:workspaceId/t/:threadId"
+                element={
+                  options.otherThread ? (
+                    <GoalRouteNavWrapper
+                      targetPath={`/w/${WS}/t/${options.otherThread}`}
+                      allowBack
+                    />
+                  ) : (
+                    <GoalScreen />
+                  )
+                }
+              />
+            </Routes>
+          </MemoryRouter>
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+  const rendered = mount();
   const setServerView = (next: GoalView) => {
     currentView = next;
   };
   return {
     ...rendered,
+    mount,
     operations,
     queryClient,
     setServerView,
@@ -506,6 +517,172 @@ describe('Goal Web — Coordinator permission (#6)', () => {
       },
     };
   }
+
+  function newGoalPermission() {
+    const user = userEvent.setup();
+    const result = (goalId: string, intent: string, threadId: string) => {
+      const goal = baseView().goal!;
+      return baseView({
+        goal: {
+          ...goal,
+          goalId,
+          threadId,
+          intent,
+          intentHistory: [{ ...goal.intentHistory[0]!, intent }],
+        },
+        cards: [],
+        board: { cardStates: {}, issues: [] },
+      });
+    };
+    const first = result('g_first', 'First guide', GOAL_THREAD);
+    const second = result('g_second', 'Second guide', 'th_00000000-0000-7000-8000-000000000099');
+    const create = vi.fn().mockResolvedValue(second);
+    const revise = vi.fn(async ({ goalId }: { goalId: string }) =>
+      goalId === 'g_first' ? first : second
+    );
+    const client = {
+      operations: {
+        'goal.create': create,
+        'goal.intent.revise': revise,
+        'workspace.resources': vi.fn(async () => ({ agents: WORKSPACE_AGENTS })),
+      },
+    } as unknown as CoreClient;
+    render(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <CoreClientProvider client={client}>
+          <MemoryRouter>
+            <Routes>
+              <Route path="/" element={<NewGoalDialog workspaceId={WS} />} />
+              <Route path="/w/:workspaceId/t/:threadId" element={<div>Goal created route</div>} />
+            </Routes>
+          </MemoryRouter>
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+    const open = async () => {
+      await user.click(screen.getByRole('button', { name: 'New Goal' }));
+      return screen.findByRole('dialog', { name: 'New Goal' });
+    };
+    const submit = () => screen.getByRole('button', { name: 'Create Goal' });
+    const intent = () => screen.getByLabelText('Goal intent');
+    const permission = () =>
+      screen.getByRole('checkbox', {
+        name: 'Give the Coordinator permission to start Workers now',
+      });
+    const pi = () => screen.findByRole('checkbox', { name: /Pi Worker/ });
+    const run = () => screen.getByRole('checkbox', { name: /Start and continue Worker runs/ });
+    const finish = async () => {
+      await user.click(submit());
+      await screen.findByText('Goal created route');
+      expect(create).toHaveBeenLastCalledWith(expect.objectContaining({ intent: 'Second guide' }));
+      expect(create.mock.calls.at(-1)![0]).not.toHaveProperty('delegation');
+      return revise.mock.calls
+        .map(([command]) => command)
+        .filter(({ goalId }) => goalId === 'g_second');
+    };
+    return { user, first, create, open, submit, intent, permission, pi, run, finish };
+  }
+
+  async function startAfterLateGoal() {
+    const form = newGoalPermission();
+    const { user, first, create, open, intent, permission, pi, run, submit } = form;
+    const entered = deferred<void>();
+    const answer = deferred<GoalView>();
+    create.mockImplementationOnce(() => {
+      entered.resolve();
+      return answer.promise;
+    });
+    const dialog = await open();
+    await user.type(intent(), 'First guide');
+    await user.click(permission());
+    await user.click(await pi());
+    await user.click(run());
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(submit());
+      await act(async () => {
+        await entered.promise;
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    await within(dialog).findByText(unknownOutcome.goal);
+    await leaveChange(user, within(dialog));
+    await act(async () => answer.resolve(first));
+    await waitFor(() => expect(intent()).toHaveValue(''));
+    expect(dialog).toBeVisible();
+    expect(permission()).not.toBeChecked();
+    await user.type(intent(), 'Second guide');
+    return form;
+  }
+
+  it('starts a new Goal without the permission of the one before', async () => {
+    const { create, finish } = await startAfterLateGoal();
+    expect(await finish()).toEqual([]);
+    expect(create).toHaveBeenCalledTimes(2);
+  });
+
+  it('sends only the newly selected Worker and action for the next Goal', async () => {
+    const { user, permission, pi, run, finish } = await startAfterLateGoal();
+    await user.click(permission());
+    const codex = await screen.findByRole('checkbox', { name: /Codex Worker/ });
+    const tools = screen.getByRole('checkbox', { name: /Let Workers use allowed Workspace tools/ });
+    await user.click(codex);
+    await user.click(tools);
+    expect(await pi()).not.toBeChecked();
+    expect(run()).not.toBeChecked();
+    expect(screen.getAllByRole('checkbox', { checked: true })).toEqual([
+      permission(),
+      codex,
+      tools,
+    ]);
+    expect(await finish()).toMatchObject([
+      {
+        delegation: {
+          scope: { subjects: [{ kind: 'agent', id: 'agent_codex' }], actions: ['tool.use'] },
+        },
+      },
+    ]);
+  });
+
+  it('keeps an incomplete permission when the New Goal dialog opens again', async () => {
+    const { user, open, intent, permission, pi, run, submit, finish } = newGoalPermission();
+    await open();
+    await user.type(intent(), 'Second guide');
+    await user.click(permission());
+    await user.click(await pi());
+    expect(submit()).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'Close New Goal' }));
+    await open();
+    expect(intent()).toHaveValue('Second guide');
+    expect(permission()).toBeChecked();
+    expect(await pi()).toBeChecked();
+    expect(submit()).toBeDisabled();
+    await user.click(run());
+    expect(await finish()).toMatchObject([
+      {
+        delegation: {
+          scope: { subjects: [{ kind: 'agent', id: 'agent_pi' }], actions: ['turn.run'] },
+        },
+      },
+    ]);
+  });
+
+  it('names the permission taken back when its answer is lost', async () => {
+    const user = userEvent.setup();
+    const { operations } = mountGoal(withGrantedPermission(baseView()));
+    const revise = operations['goal.intent.revise'];
+    revise.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+    await user.click(await screen.findByRole('button', { name: 'Take back permission' }));
+    expect(await screen.findByText(unknownOutcome.permissionTakenBack)).toBeVisible();
+    expect(screen.queryByText(unknownOutcome.permission)).not.toBeInTheDocument();
+    expect(revise).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ goalId: 'g1', delegation: null })
+    );
+  });
 
   async function grantPermission(
     user: ReturnType<typeof userEvent.setup>,
@@ -758,7 +935,8 @@ describe('Goal Web — Coordinator permission (#6)', () => {
     expect(alert).toHaveTextContent(unknownOutcome.goal);
     const first = structuredClone(goalCreate.mock.calls[0]);
     // While the first create outcome is unknown, the original form cannot submit a second write with a fresh requestId.
-    expect(screen.getByLabelText('Goal intent')).toBeDisabled();
+    expect(intentField).toHaveValue('Build trail guide');
+    expect(intentField).toHaveAttribute('readonly');
     expect(screen.getByRole('button', { name: 'Create Goal' })).toBeDisabled();
     expect(goalCreate).toHaveBeenCalledTimes(1);
 
@@ -2675,84 +2853,61 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
     expect(screen.getByRole('button', { name: 'Reject' })).toBeEnabled();
   });
 
-  it('conveys unknown and refreshes without writing on a lost reply or 5xx while preserving request identity, and keeps definitive refusal for confirmed 4xx', async () => {
+  it('keeps a lost conversation link uncertain across failed repeats and starts fresh after a refusal', async () => {
     const user = userEvent.setup();
     const { operations } = mountGoal(baseView());
+    const link = operations['goal.conversation.link'];
+    const calls = link.mock.calls as unknown as [{ requestId: string }][];
+    const start = () => screen.findByRole('button', { name: 'Start conversation' });
+    const checkWithoutWriting = async (count: number) => {
+      await screen.findByText(unknownOutcome.conversation);
+      expect(document.body.textContent).not.toMatch(
+        /not saved|Network error|internal_error|Server error/i
+      );
+      expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+      const reads = operations['goal.read'].mock.calls.length;
+      await lookAgain(user);
+      await waitFor(() => expect(operations['goal.read'].mock.calls.length).toBeGreaterThan(reads));
+      await screen.findByText('The Goal is active now.');
+      expect(link).toHaveBeenCalledTimes(count);
+    };
 
-    // 1. Lost reply (network failure): outcome is unknown; Refresh to check reads goal.read
-    //    without sending a second write, and a later explicit submit reuses the same requestId.
-    operations['goal.conversation.link'].mockRejectedValueOnce(new Error('Network error'));
-    await user.click(await screen.findByRole('button', { name: 'Start conversation' }));
-    const lostAlert = await screen.findByRole('alert');
-    expect(
-      within(lostAlert).getByText(
-        'Could not confirm whether this change was saved. Refresh to check the current Goal state before trying again.'
-      )
-    ).toBeVisible();
-    expect(lostAlert.textContent).not.toMatch(/not saved|Network error/i);
-    expect(within(lostAlert).queryByRole('button', { name: 'Try again' })).toBeNull();
-    const readsBeforeLostRefresh = operations['goal.read'].mock.calls.length;
-    await user.click(within(lostAlert).getByRole('button', { name: 'Refresh to check' }));
-    await waitFor(() => {
-      expect(operations['goal.read'].mock.calls.length).toBeGreaterThan(readsBeforeLostRefresh);
-    });
-    expect(operations['goal.conversation.link']).toHaveBeenCalledTimes(1);
+    link.mockRejectedValueOnce(new TypeError('Network error'));
+    await user.click(await start());
+    await checkWithoutWriting(1);
+    const first = structuredClone(calls[0]!);
+    expect(first[0].requestId).toBeTruthy();
 
-    // 2. 5xx server error on explicit repeat: preserves the exact same requestId, stays unknown,
-    //    hides raw codes, and refreshes without writing.
-    operations['goal.conversation.link'].mockRejectedValueOnce(
-      new ApiCallError(500, 'Server error', { code: 'internal_error' })
+    link.mockRejectedValueOnce(new ApiCallError(500, 'Server error', { code: 'internal_error' }));
+    await repeatChange(user);
+    await checkWithoutWriting(2);
+    expect(calls[1]).toEqual(first);
+
+    const refusal = await coreFailure(409, 'goal_task_not_allowed', 'Task not allowed');
+    link.mockRejectedValueOnce(refusal);
+    await repeatChange(user);
+    await waitFor(() => expect(link).toHaveBeenCalledTimes(3));
+    expect(calls[2]).toEqual(first);
+    expect(screen.getByText(unknownOutcome.conversation)).toBeVisible();
+    expect(document.body.textContent).not.toMatch(/not saved|goal_task_not_allowed/i);
+    await leaveChange(user);
+
+    link.mockRejectedValueOnce(refusal);
+    await user.click(await start());
+    await screen.findByText(
+      'The change was not saved. This card is not ready for that change right now.'
     );
-    await user.click(screen.getByRole('button', { name: 'Start conversation' }));
-    await waitFor(() => {
-      expect(operations['goal.conversation.link']).toHaveBeenCalledTimes(2);
-    });
-    const callRequestId = (index: number) =>
-      (
-        (
-          operations['goal.conversation.link'].mock.calls[index] as readonly unknown[] | undefined
-        )?.[0] as { readonly requestId?: string } | undefined
-      )?.requestId;
-    const firstRequestId = callRequestId(0);
-    const secondRequestId = callRequestId(1);
-    expect(firstRequestId).toBeTruthy();
-    expect(secondRequestId).toBe(firstRequestId);
-    const serverErrAlert = await screen.findByRole('alert');
-    expect(
-      within(serverErrAlert).getByText(
-        'Could not confirm whether this change was saved. Refresh to check the current Goal state before trying again.'
-      )
-    ).toBeVisible();
-    expect(serverErrAlert.textContent).not.toMatch(/not saved|internal_error|Server error/i);
-    expect(within(serverErrAlert).queryByRole('button', { name: 'Try again' })).toBeNull();
-    const readsBefore5xxRefresh = operations['goal.read'].mock.calls.length;
-    await user.click(within(serverErrAlert).getByRole('button', { name: 'Refresh to check' }));
-    await waitFor(() => {
-      expect(operations['goal.read'].mock.calls.length).toBeGreaterThan(readsBefore5xxRefresh);
-    });
-    expect(operations['goal.conversation.link']).toHaveBeenCalledTimes(2);
-
-    // 3. Confirmed 4xx refusal control: definitively states the change was not saved (without raw
-    //    codes) and offers Try again while open, preserving the exact same requestId on retry.
-    operations['goal.conversation.link'].mockRejectedValueOnce(
-      await coreFailure(409, 'goal_task_not_allowed', 'Task not allowed')
-    );
-    await user.click(screen.getByRole('button', { name: 'Start conversation' }));
-    const refusedAlert = await screen.findByRole('alert');
-    expect(
-      within(refusedAlert).getByText(
-        'The change was not saved. This card is not ready for that change right now.'
-      )
-    ).toBeVisible();
-    expect(refusedAlert.textContent).not.toMatch(/goal_task_not_allowed/);
-    expect(within(refusedAlert).queryByRole('button', { name: 'Refresh to check' })).toBeNull();
-    operations['goal.conversation.link'].mockResolvedValueOnce(baseView());
-    await user.click(within(refusedAlert).getByRole('button', { name: 'Try again' }));
-    await waitFor(() => {
-      expect(operations['goal.conversation.link']).toHaveBeenCalledTimes(4);
-    });
-    const fourthRequestId = callRequestId(3);
-    expect(fourthRequestId).toBe(firstRequestId);
+    expect(document.body.textContent).not.toMatch(/goal_task_not_allowed/);
+    expect(screen.queryByRole('button', { name: lookLabel })).toBeNull();
+    expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+    const refused = structuredClone(calls[3]!);
+    expect(refused[0].requestId).not.toBe(first[0].requestId);
+    expect(refused).toEqual([{ ...first[0], requestId: expect.any(String) }]);
+    link.mockResolvedValueOnce(baseView());
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(link).toHaveBeenCalledTimes(5));
+    expect(calls[4]).toEqual([{ ...refused[0], requestId: expect.any(String) }]);
+    expect(calls[4]![0].requestId).not.toBe(refused[0].requestId);
   });
 });
 
@@ -2843,41 +2998,574 @@ it('shows only the pending question on the linked Task and explains unavailable 
   expect(index).not.toHaveTextContent(/Which map format|hidden-card|pending_question/);
 });
 
-it('keeps a lost result after a successful read and checks the same request on retry', async () => {
+it('holds the card description across a read and repeats the same change', async () => {
   const user = userEvent.setup();
   const { operations } = mountGoal(baseView());
   const description = await screen.findByLabelText('New card description');
   await user.type(description, 'Review map scale');
   const create = operations['goal.card.create'];
-  create.mockRejectedValueOnce(new Error('Lost reply'));
+  create.mockRejectedValueOnce(new TypeError('Lost reply'));
   await user.click(await screen.findByRole('button', { name: 'Add card' }));
-  await user.click(await screen.findByRole('button', { name: 'Refresh to check' }));
-  const notice = await screen.findByText(/shows the latest Goal state/i);
-  expect(notice).toHaveTextContent(/could not confirm/i);
-  expect(screen.queryByRole('button', { name: 'Refresh to check' })).toBeNull();
+  await screen.findByText(unknownOutcome.card);
+  const first = structuredClone(create.mock.calls[0]);
+  expect(first).toEqual([expect.objectContaining({ requestId: expect.any(String) })]);
+  await lookAgain(user);
+  await screen.findByText('The Goal is active now.');
+  expect(screen.getByText(unknownOutcome.card)).toBeVisible();
+  expect(description).toHaveValue('Review map scale');
+  expect(description).toHaveAttribute('readonly');
   expect(create).toHaveBeenCalledOnce();
-  expect(screen.getByRole('button', { name: 'Start conversation' })).toBeDisabled();
-  await user.click(screen.getByRole('button', { name: 'Try again' }));
+  expect(screen.getByRole('button', { name: 'Start conversation' })).toBeEnabled();
+  await repeatChange(user);
   await waitFor(() => expect(create).toHaveBeenCalledTimes(2));
-  expect(create.mock.calls[1]).toEqual(create.mock.calls[0]);
-  await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+  expect(create.mock.calls[1]).toEqual(first);
+  await waitFor(() => expect(screen.queryByText(unknownOutcome.card)).toBeNull());
   expect(description).toHaveValue('');
 });
 
-it('keeps refresh guidance when reading fails and lets the person leave an uncertain change', async () => {
+it('keeps a conversation link uncertain when reading fails and lets the person leave it', async () => {
   const user = userEvent.setup();
   const { operations } = mountGoal(baseView());
   const start = await screen.findByRole('button', { name: 'Start conversation' });
   const link = operations['goal.conversation.link'];
-  link.mockRejectedValueOnce(new Error('Lost reply'));
+  link.mockRejectedValueOnce(new TypeError('Lost reply'));
   await user.click(start);
+  await screen.findByText(unknownOutcome.conversation);
+  const first = structuredClone(link.mock.calls[0]) as unknown as [{ requestId: string }];
+  expect(first[0].requestId).toBeTruthy();
   operations['goal.read'].mockRejectedValueOnce(new Error('Offline'));
-  await user.click(await screen.findByRole('button', { name: 'Refresh to check' }));
-  await screen.findByText(/Couldn't refresh this Goal/);
-  expect(screen.getByRole('button', { name: 'Refresh to check' })).toBeEnabled();
-  await user.click(screen.getByRole('button', { name: 'Leave unconfirmed' }));
-  expect(screen.queryByText(/could not confirm/i)).toBeNull();
-  await user.click(start);
+  await lookAgain(user);
+  await screen.findByText("Couldn't check just now. Check your access and connection.");
+  expect(screen.getByText(unknownOutcome.conversation)).toBeVisible();
+  expect(screen.getByRole('button', { name: lookLabel })).toBeEnabled();
+  await leaveChange(user);
+  expect(screen.queryByText(unknownOutcome.conversation)).toBeNull();
+  expect(link).toHaveBeenCalledOnce();
+  await user.click(screen.getByRole('button', { name: 'Start conversation' }));
   await waitFor(() => expect(link).toHaveBeenCalledTimes(2));
-  expect(link.mock.calls[1]).not.toEqual(link.mock.calls[0]);
+  expect(link.mock.calls[1]).toEqual([{ ...first[0], requestId: expect.any(String) }]);
+  expect(link.mock.calls[1]).not.toEqual(first);
+});
+
+it('sends the new card that is on the page after a refusal', async () => {
+  const user = userEvent.setup();
+  const { operations } = mountGoal(baseView());
+  const create = operations['goal.card.create'];
+  create.mockRejectedValueOnce(await coreFailure(403, 'forbidden', 'Forbidden'));
+  const description = await screen.findByLabelText('New card description');
+  await user.type(description, 'Check map scale');
+  await user.click(screen.getByRole('button', { name: 'Add card' }));
+  await waitFor(() => expect(create).toHaveBeenCalledOnce());
+  const first = structuredClone(create.mock.calls[0]) as unknown as [{ requestId: string }];
+  expect(first[0]).toMatchObject({ description: 'Check map scale', requestId: expect.any(String) });
+  await waitFor(() => expect(description).toBeEnabled());
+  expect(description).toHaveValue('Check map scale');
+  await user.clear(description);
+  await user.type(description, 'Check route numbers');
+  const retry = screen.queryByRole('button', { name: 'Try again' });
+  await user.click(
+    retry && !retry.hasAttribute('disabled')
+      ? retry
+      : screen.getByRole('button', { name: 'Add card' })
+  );
+  await waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+  expect(create.mock.calls[1]).toEqual([
+    { ...first[0], description: 'Check route numbers', requestId: expect.any(String) },
+  ]);
+  expect(create.mock.calls[1]).not.toEqual([{ ...first[0], description: 'Check route numbers' }]);
+  await waitFor(() => expect(description).toHaveValue(''));
+  expect(screen.getByLabelText('Line (optional)')).toHaveValue('');
+  expect(screen.getByLabelText('Labels (optional, comma-separated)')).toHaveValue('');
+});
+
+it('uses up a confirmed new card also after leaving and coming back', async () => {
+  const user = userEvent.setup();
+  const { operations, unmount, mount } = mountGoal(baseView());
+  const create = operations['goal.card.create'];
+  create.mockRejectedValueOnce(new TypeError('Lost reply'));
+  const fields = [
+    ['New card description', 'Review map scale'],
+    ['Line (optional)', 'Maps'],
+    ['Labels (optional, comma-separated)', 'print, paper'],
+  ] as const;
+  for (const [label, value] of fields) await user.type(await screen.findByLabelText(label), value);
+  await user.click(screen.getByRole('button', { name: 'Add card' }));
+  await screen.findByText(unknownOutcome.card);
+  const first = structuredClone(create.mock.calls[0]);
+  expect(first).toEqual([
+    expect.objectContaining({
+      description: 'Review map scale',
+      line: 'Maps',
+      labels: ['print', 'paper'],
+      requestId: expect.any(String),
+    }),
+  ]);
+  unmount();
+  mount();
+  await screen.findByText(unknownOutcome.card);
+  for (const [label, value] of fields) {
+    expect(screen.getByLabelText(label)).toHaveValue(value);
+    expect(screen.getByLabelText(label)).toHaveAttribute('readonly');
+  }
+  expect(create).toHaveBeenCalledOnce();
+  await repeatChange(user);
+  await waitFor(() => expect(create.mock.calls).toEqual([first, first]));
+  await waitFor(() => expect(screen.queryByText(unknownOutcome.card)).toBeNull());
+  for (const [label] of fields) expect(screen.getByLabelText(label)).toHaveValue('');
+  expect(screen.getByRole('button', { name: 'Add card' })).toBeDisabled();
+  expect(create).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  {
+    kind: 'Card edit',
+    action: 'goal.card.edit',
+    field: 'Card description',
+    draft: 'Map with contours',
+    save: 'Save card',
+    sentence: "We don't know if the card was changed.",
+  },
+  {
+    kind: 'Goal settings',
+    action: 'goal.settings.update',
+    field: 'Max concurrent Tasks (blank for unlimited)',
+    draft: '4',
+    save: 'Save settings',
+    sentence: "We don't know if the Goal settings were saved.",
+  },
+  {
+    kind: 'Goal intent',
+    action: 'goal.intent.revise',
+    field: 'Revised intent',
+    draft: 'Publish the alpine guide',
+    save: 'Save intent',
+    sentence: "We don't know if the Goal was changed.",
+  },
+] as const)(
+  'keeps the held text when Look again brings a newer revision for $kind',
+  async ({ kind, action, field, draft, save, sentence }) => {
+    const user = userEvent.setup();
+    const initial = baseView();
+    const { operations, setServerView } = mountGoal(initial);
+    const write = operations[action];
+    write.mockRejectedValueOnce(new TypeError('Lost reply'));
+    const goal = initial.goal!;
+    const newer = { ...goal, changeRevision: 2 };
+    const next: GoalView = { ...initial, goal: newer };
+    if (kind === 'Card edit') {
+      const card = await screen.findByRole('listitem', { name: 'Draft trail map sheet' });
+      await user.click(within(card).getByRole('button', { name: 'Details' }));
+      next.cards = [
+        { ...initial.cards[0]!, revision: 2, description: 'Trail map with rivers' },
+        initial.cards[1]!,
+      ];
+    } else if (kind === 'Goal settings') {
+      await user.click(await screen.findByRole('button', { name: 'Goal settings' }));
+      next.goal = { ...newer, settings: { ...goal.settings, maxConcurrentTasks: 2 } };
+    } else {
+      const intent = 'Publish the coastal guide';
+      next.goal = {
+        ...newer,
+        intent,
+        intentRevision: 1,
+        intentHistory: [
+          ...goal.intentHistory,
+          {
+            ...goal.intentHistory[0]!,
+            revision: 1,
+            intent,
+            commandRequestId: '00000000-0000-7000-8000-000000000011',
+          },
+        ],
+      };
+    }
+    const input = await screen.findByLabelText(field);
+    await user.clear(input);
+    await user.type(input, draft);
+    await user.click(screen.getByRole('button', { name: save }));
+    await screen.findByText(sentence);
+    const sent =
+      kind === 'Card edit'
+        ? { expectedRevision: 1, cardId: 'c_map', description: draft }
+        : kind === 'Goal settings'
+          ? { expectedRevision: 1, settings: expect.objectContaining({ maxConcurrentTasks: 4 }) }
+          : { expectedRevision: 0, intent: draft };
+    expect(write.mock.calls).toEqual([
+      [expect.objectContaining({ ...sent, requestId: expect.any(String) })],
+    ]);
+    const reads = operations['goal.read'].mock.calls.length;
+    setServerView(next);
+    await lookAgain(user);
+    if (kind === 'Goal intent')
+      await screen.findByRole('heading', { name: 'Publish the coastal guide' });
+    else await screen.findByText('The Goal is active now.');
+    expect(operations['goal.read'].mock.calls.length).toBeGreaterThan(reads);
+    expect(screen.getByText(sentence)).toBeVisible();
+    expect(screen.getByLabelText(field)).toHaveValue(draft);
+    expect(screen.getByLabelText(field)).toHaveAttribute('readonly');
+    expect(screen.getByRole('button', { name: save })).toBeDisabled();
+    const conflict = `${kind} conflict`;
+    const panel = screen.queryByRole('region', { name: conflict });
+    if (panel)
+      for (const control of within(panel).queryAllByRole('button')) expect(control).toBeDisabled();
+    await leaveChange(user);
+    const choice = await screen.findByRole('region', { name: conflict });
+    expect(screen.getByLabelText(field)).toHaveValue(draft);
+    for (const name of ['Use newer version', 'Keep my draft on newer version', 'Cancel'])
+      expect(within(choice).getByRole('button', { name })).toBeEnabled();
+    expect(write).toHaveBeenCalledOnce();
+  }
+);
+
+it.each(['pending', 'failed'])(
+  'still names a held card as it was sent when the page does not know who is looking (%s)',
+  async (status) => {
+    const user = userEvent.setup();
+    const { operations, unmount, mount, queryClient } = mountGoal(baseView());
+    const create = operations['goal.card.create'];
+    create.mockRejectedValueOnce(new TypeError('Lost reply'));
+    await user.type(await screen.findByLabelText('New card description'), 'Review map scale');
+    await user.click(await screen.findByRole('button', { name: 'Add card' }));
+    await screen.findByText(unknownOutcome.card);
+    const first = structuredClone(create.mock.calls[0]);
+    expect(first).toEqual([
+      expect.objectContaining({ description: 'Review map scale', requestId: expect.any(String) }),
+    ]);
+    expect(first?.at(0)).not.toHaveProperty('disposition');
+    unmount();
+    queryClient.removeQueries({ queryKey: ['goal-viewer-caller'] });
+    const caller = operations['caller.read'].mockClear();
+    if (status === 'failed') caller.mockRejectedValue(new TypeError('Offline'));
+    else caller.mockImplementation(() => new Promise<never>(() => {}));
+    mount();
+    await waitFor(() => expect(caller).toHaveBeenCalled());
+    expect(await screen.findByText(unknownOutcome.card)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Add card' })).toBeDisabled();
+    expect(screen.queryByText('Propose card')).toBeNull();
+    expect(create).toHaveBeenCalledOnce();
+    await repeatChange(user);
+    await waitFor(() => expect(create.mock.calls).toEqual([first, first]));
+  }
+);
+
+const taskLimit = 'Max concurrent Tasks (blank for unlimited)';
+function goalWithTwoTasks() {
+  const view = baseView();
+  view.goal = { ...view.goal!, settings: { ...view.goal!.settings, maxConcurrentTasks: 2 } };
+  return view;
+}
+
+it.each(['Goal settings', 'card edit'] as const)(
+  'asks before a second save when the form was saved as it stood and changed meanwhile (%s)',
+  async (kind) => {
+    const user = userEvent.setup();
+    const initial = goalWithTwoTasks();
+    const { operations, setServerView } = mountGoal(initial);
+    const card = kind === 'card edit';
+    const write = operations[card ? 'goal.card.edit' : 'goal.settings.update'];
+    write.mockRejectedValueOnce(new TypeError('Lost reply'));
+    if (card) {
+      const row = await screen.findByRole('listitem', { name: 'Draft trail map sheet' });
+      await user.click(within(row).getByRole('button', { name: 'Details' }));
+    } else await user.click(await screen.findByRole('button', { name: 'Goal settings' }));
+    const field = card ? 'Card description' : taskLimit;
+    const value = card ? 'Draft trail map sheet' : '2';
+    const save = () => screen.getByRole('button', { name: card ? 'Save card' : 'Save settings' });
+    expect(screen.getByLabelText(field)).toHaveValue(value);
+    await user.click(save());
+    const notice = card
+      ? "We don't know if the card was changed."
+      : "We don't know if the Goal settings were saved.";
+    await screen.findByText(notice);
+    const first = structuredClone(write.mock.calls[0]) as unknown as [
+      { requestId: string; expectedRevision: number },
+    ];
+    expect(first[0]).toMatchObject({
+      expectedRevision: 1,
+      requestId: expect.any(String),
+      ...(card
+        ? { cardId: 'c_map', description: value }
+        : { settings: expect.objectContaining({ maxConcurrentTasks: 2 }) }),
+    });
+    const updated = goalWithTwoTasks();
+    updated.goal = { ...updated.goal!, changeRevision: 2 };
+    if (card)
+      updated.cards = [
+        { ...updated.cards[0]!, description: 'Trail map with rivers', revision: 2 },
+        updated.cards[1]!,
+      ];
+    else updated.goal.settings = { ...updated.goal.settings, maxConcurrentTasks: 5 };
+    setServerView(updated);
+    const reads = operations['goal.read'].mock.calls.length;
+    await lookAgain(user);
+    await screen.findByText('The Goal is active now.');
+    expect(operations['goal.read'].mock.calls.length).toBeGreaterThan(reads);
+    expect(screen.getByLabelText(field)).toHaveValue(value);
+    expect(screen.getByText(notice)).toBeVisible();
+    await leaveChange(user);
+    const keep = await screen.findByRole('button', { name: 'Keep my draft on newer version' });
+    expect(save()).toBeDisabled();
+    expect(write).toHaveBeenCalledOnce();
+    await user.click(keep);
+    await waitFor(() => expect(save()).toBeEnabled());
+    expect(screen.getByLabelText(field)).toHaveValue(value);
+    await user.click(save());
+    await waitFor(() => expect(write).toHaveBeenCalledTimes(2));
+    expect(write.mock.calls[1]).toEqual([
+      { ...first[0], expectedRevision: 2, requestId: expect.any(String) },
+    ]);
+    expect(write.mock.calls[1]).not.toEqual([{ ...first[0], expectedRevision: 2 }]);
+  }
+);
+
+it('can cancel the Goal after a saved card left the filter', async () => {
+  const user = userEvent.setup();
+  const { operations, setServerView } = mountGoal(goalWithTwoTasks());
+  const updated = goalWithTwoTasks();
+  updated.goal = { ...updated.goal!, changeRevision: 2 };
+  updated.cards = [{ ...updated.cards[0]!, labels: [], revision: 2 }, updated.cards[1]!];
+  const write = operations['goal.card.edit'];
+  write.mockImplementationOnce(async () => {
+    setServerView(updated);
+    return updated;
+  });
+  const filter = await screen.findByRole('textbox', { name: 'Filter board' });
+  await user.type(filter, 'cartography');
+  const row = () => screen.queryByRole('listitem', { name: 'Draft trail map sheet' });
+  const controls = within(row()!);
+  await user.click(controls.getByRole('button', { name: 'Details' }));
+  await user.clear(controls.getByLabelText('Labels (comma-separated)'));
+  await user.click(controls.getByRole('button', { name: 'Save card' }));
+  await waitFor(() => expect(row()).not.toBeInTheDocument());
+  expect(write).toHaveBeenCalledOnce();
+  expect(write.mock.calls[0]).toEqual([expect.objectContaining({ cardId: 'c_map', labels: [] })]);
+  expect(screen.getByRole('textbox', { name: 'Filter board' })).toHaveValue('cartography');
+  await user.type(screen.getByLabelText('Goal cancellation reason'), 'Project ended');
+  expect(screen.getByRole('button', { name: 'Cancel Goal' })).toBeEnabled();
+});
+
+function stoppedAtReturnLimit() {
+  const initial = goalWithTwoTasks();
+  initial.goal!.settings = { ...initial.goal!.settings, maxReturnsBeforeStop: 3 };
+  initial.board!.cardStates.c_map = {
+    status: 'blocked',
+    blockedReasons: ['stagnation_limit:3/3'],
+    returnCount: 3,
+    upstreamChanged: false,
+  };
+  return initial;
+}
+it('can edit a card again after a save that changed nothing', async () => {
+  const user = userEvent.setup();
+  const view = stoppedAtReturnLimit();
+  view.cards = [{ ...view.cards[0]!, line: null }, view.cards[1]!];
+  const { operations, setServerView } = mountGoal(view);
+  const write = operations['goal.card.edit'];
+  write.mockImplementationOnce(async () => {
+    const updated = structuredClone(view);
+    updated.goal = { ...updated.goal!, changeRevision: 2 };
+    setServerView(updated);
+    return updated;
+  });
+  const row = within(await screen.findByRole('listitem', { name: 'Draft trail map sheet' }));
+  await user.click(row.getByRole('button', { name: 'Details' }));
+  const line = () => row.getByLabelText('Line');
+  const save = () => row.getByRole('button', { name: 'Save card' });
+  await user.type(line(), ' ');
+  expect(line()).toHaveValue(' ');
+  await user.click(save());
+  await waitFor(() => expect(write).toHaveBeenCalledOnce());
+  const first = structuredClone(write.mock.calls[0]) as unknown as [{ requestId: string }];
+  expect(first).toEqual([
+    expect.objectContaining({
+      cardId: 'c_map',
+      line: null,
+      expectedRevision: 1,
+      requestId: expect.any(String),
+    }),
+  ]);
+  await waitFor(() => expect(line()).toBeEnabled());
+  expect(line()).toHaveValue('');
+  await user.type(row.getByLabelText('Card cancellation reason'), 'Route changed');
+  expect(row.getByRole('button', { name: 'Cancel card' })).toBeEnabled();
+  await user.type(line(), 'Maps');
+  await user.click(save());
+  await waitFor(() => expect(write).toHaveBeenCalledTimes(2));
+  expect(write.mock.calls[1]).toEqual([
+    { ...first[0], line: 'Maps', requestId: expect.any(String) },
+  ]);
+  expect(write.mock.calls[1]).not.toEqual([{ ...first[0], line: 'Maps' }]);
+});
+
+it('can continue a card after an unanswered attempt and a newer Goal revision', async () => {
+  const user = userEvent.setup();
+  const initial = stoppedAtReturnLimit();
+  const { operations, setServerView, unmount, mount } = mountGoal(initial);
+  const write = operations['goal.settings.update'];
+  write.mockRejectedValueOnce(new TypeError('Lost reply'));
+  const row = async () =>
+    within(await screen.findByRole('listitem', { name: 'Draft trail map sheet' }));
+  const button = async () => (await row()).findByRole('button', { name: 'Continue this card' });
+  await user.click(await button());
+  await (await row()).findByText("We don't know if the card was continued.");
+  const first = structuredClone(write.mock.calls[0]) as unknown as [{ requestId: string }];
+  expect(first).toEqual([
+    expect.objectContaining({
+      expectedRevision: 1,
+      continueCardId: 'c_map',
+      requestId: expect.any(String),
+    }),
+  ]);
+  const updated = structuredClone(initial);
+  updated.goal = { ...updated.goal!, changeRevision: 2 };
+  updated.goal.settings = { ...updated.goal.settings, maxConcurrentTasks: 5 };
+  setServerView(updated);
+  await lookAgain(user, await row());
+  await screen.findByText('The Goal is active now.');
+  await leaveChange(user, await row());
+  expect(await button()).toBeEnabled();
+  unmount();
+  mount();
+  const again = await button();
+  expect(again).toBeEnabled();
+  expect(write).toHaveBeenCalledOnce();
+  await user.click(again);
+  await waitFor(() => expect(write).toHaveBeenCalledTimes(2));
+  expect(write.mock.calls[1]).toEqual([
+    {
+      ...first[0],
+      expectedRevision: 2,
+      settings: updated.goal.settings,
+      requestId: expect.any(String),
+    },
+  ]);
+  expect(write.mock.calls[1]).not.toEqual([
+    { ...first[0], expectedRevision: 2, settings: updated.goal.settings },
+  ]);
+});
+
+it('sends a typed cancellation reason for the version that is shown', async () => {
+  const user = userEvent.setup();
+  const initial = goalWithTwoTasks();
+  const { operations, setServerView, queryClient } = mountGoal(initial);
+  const row = () => within(screen.getByRole('listitem', { name: /Draft trail map sheet/ }));
+  await screen.findByRole('listitem', { name: 'Draft trail map sheet' });
+  await user.click(row().getByRole('button', { name: 'Details' }));
+  const reason = 'Use the updated map';
+  await user.type(row().getByLabelText('Card cancellation reason'), reason);
+  const updated = goalWithTwoTasks();
+  updated.goal = { ...updated.goal!, changeRevision: 2 };
+  updated.cards = [
+    { ...updated.cards[0]!, revision: 2, description: 'Draft trail map sheet with rivers' },
+    updated.cards[1]!,
+  ];
+  setServerView(updated);
+  await act(async () => {
+    await queryClient.invalidateQueries({ queryKey: ['goal', WS, GOAL_THREAD] });
+  });
+  await screen.findByRole('listitem', { name: 'Draft trail map sheet with rivers' });
+  expect(row().getByLabelText('Card cancellation reason')).toHaveValue(reason);
+  expect(screen.queryByRole('button', { name: 'Keep my draft on newer version' })).toBeNull();
+  const cancel = row().getByRole('button', { name: 'Cancel card' });
+  expect(cancel).toBeEnabled();
+  const write = operations['goal.card.cancel'];
+  expect(write).not.toHaveBeenCalled();
+  await user.click(cancel);
+  await waitFor(() =>
+    expect(write).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ reason, cardId: 'c_map', expectedRevision: 2 })
+    )
+  );
+});
+
+it.each(['lost', 'confirmed'])(
+  'continues a card without touching an open settings draft (%s)',
+  async (outcome) => {
+    const user = userEvent.setup();
+    const view = stoppedAtReturnLimit();
+    const { operations, setServerView } = mountGoal(view);
+    const write = operations['goal.settings.update'];
+    let finish!: (v: GoalView) => void;
+    let fail!: (e: Error) => void;
+    write.mockImplementationOnce(
+      () =>
+        new Promise<GoalView>((resolve, reject) => {
+          finish = resolve;
+          fail = reject;
+        })
+    );
+    await user.click(await screen.findByRole('button', { name: 'Goal settings' }));
+    const field = () => screen.getByLabelText(taskLimit);
+    expect(field()).toHaveValue('2');
+    await user.clear(field());
+    await user.type(field(), '3');
+    const row = () => within(screen.getByRole('listitem', { name: 'Draft trail map sheet' }));
+    const settings = structuredClone(view.goal!.settings);
+    await user.click(row().getByRole('button', { name: 'Continue this card' }));
+    await waitFor(() => expect(write).toHaveBeenCalledOnce());
+    expect(write.mock.calls[0]).toEqual([
+      expect.objectContaining({ continueCardId: 'c_map', expectedRevision: 1, settings }),
+    ]);
+    expect(field()).toHaveValue('3');
+    expect(field()).toBeDisabled();
+    if (outcome === 'lost') {
+      await act(async () => fail(new TypeError('Lost reply')));
+      await row().findByText("We don't know if the card was continued.");
+      expect(screen.queryByText("We don't know if the Goal settings were saved.")).toBeNull();
+      expect(field()).toHaveValue('3');
+      await leaveChange(user, row());
+    } else {
+      const updated = goalWithTwoTasks();
+      updated.goal = { ...updated.goal!, changeRevision: 2, settings: structuredClone(settings) };
+      setServerView(updated);
+      await act(async () => finish(updated));
+      const keep = await screen.findByRole('button', { name: 'Keep my draft on newer version' });
+      const save = () => screen.getByRole('button', { name: 'Save settings' });
+      expect(field()).toHaveValue('3');
+      expect(save()).toBeDisabled();
+      await user.click(keep);
+      await waitFor(() => expect(save()).toBeEnabled());
+    }
+    await waitFor(() => expect(field()).toBeEnabled());
+    expect(field()).toHaveValue('3');
+    expect(write).toHaveBeenCalledOnce();
+  }
+);
+
+it('holds the settings and no card while a pause has no answer, also after coming back', async () => {
+  const user = userEvent.setup();
+  const { operations, unmount, mount } = mountGoal(goalWithTwoTasks());
+  operations['goal.pause'].mockRejectedValueOnce(new TypeError('Lost reply'));
+  await user.click(await screen.findByRole('button', { name: 'Goal settings' }));
+  await user.clear(screen.getByLabelText(taskLimit));
+  await user.type(screen.getByLabelText(taskLimit), '3');
+  await user.type(screen.getByLabelText('Pause reason'), 'Check the forecast');
+  await user.click(screen.getByRole('button', { name: 'Pause Goal' }));
+  const save = () => screen.getByRole('button', { name: 'Save settings' });
+  async function held() {
+    await screen.findByText("We don't know if the Goal was paused.");
+    expect(screen.getByLabelText(taskLimit)).toHaveValue('3');
+    expect(save()).toBeDisabled();
+    const row = within(screen.getByRole('listitem', { name: 'Draft trail map sheet' }));
+    await user.click(row.getByRole('button', { name: 'Details' }));
+    expect(row.getByLabelText('Card description')).toBeEnabled();
+    expect(row.getByRole('button', { name: 'Save card' })).toBeEnabled();
+    return row;
+  }
+  await held();
+  unmount();
+  mount();
+  const row = await held();
+  await user.type(row.getByLabelText('Card description'), ' with contours');
+  await user.click(row.getByRole('button', { name: 'Save card' }));
+  await waitFor(() => expect(operations['goal.card.edit']).toHaveBeenCalledOnce());
+  expect(operations['goal.card.edit']).toHaveBeenCalledWith(
+    expect.objectContaining({ cardId: 'c_map', description: 'Draft trail map sheet with contours' })
+  );
+  expect(save()).toBeDisabled();
+  await leaveChange(user);
+  await waitFor(() => expect(save()).toBeEnabled());
+  expect(screen.getByLabelText(taskLimit)).toHaveValue('3');
+  expect(operations['goal.settings.update']).not.toHaveBeenCalled();
+  expect(operations['goal.pause']).toHaveBeenCalledOnce();
 });

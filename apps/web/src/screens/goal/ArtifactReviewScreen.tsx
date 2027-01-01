@@ -1,8 +1,10 @@
-import { ApiCallError, type GetArtifactResponse } from '@openkit/core-client';
-import { useEffect, useRef, useState } from 'react';
+import type { GetArtifactResponse } from '@openkit/core-client';
+import { useEffect, useRef } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { ChangeStatus } from '../../app/ChangeStatus';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { useSurfaceParams } from '../../app/route-params';
+import { held } from '../../app/sent-change';
 import {
   ArtifactRow,
   Button,
@@ -29,10 +31,9 @@ import {
   type ArtifactReview,
   type ArtifactReviewDecisionInput,
   useArtifact,
+  useArtifactReviewChanges,
   useArtifactReviews,
   useCurrentWorkspaceId,
-  useSelectArtifactCandidate,
-  useSubmitArtifactReview,
 } from './data';
 
 /**
@@ -156,10 +157,13 @@ function ReviewContent({
   }
 
   const sourceUnavailable = reviews.isError || artifact.isError || !loadedHead;
-  const refresh = () => {
-    void reviews.refetch();
-    void artifact.refetch();
-    if (review && !headIsExact && !sourceUnavailable) void exactVersion.refetch();
+  const refresh = async () => {
+    const results = await Promise.all([
+      reviews.refetch(),
+      artifact.refetch(),
+      ...(review && !headIsExact && !sourceUnavailable ? [exactVersion.refetch()] : []),
+    ]);
+    return results.find((result) => result.isError);
   };
   if (!review && (sourceUnavailable || addressed)) {
     return (
@@ -264,18 +268,17 @@ function ExactArtifactReview({
           navigation.isSuccess ? navigation.data : undefined
         );
   const { checking, failed: disconnected } = useConnection();
-  const [feedback, setFeedback] = useState('');
-  const [reason, setReason] = useState('');
-  const [rangeFeedback, setRangeFeedback] = useState<NonNullable<
-    ArtifactReviewDecisionInput['rangeFeedback']
-  > | null>(null);
-  const decide = useSubmitArtifactReview(workspaceId, artifactId, review.artifactVersion);
-  const select = useSelectArtifactCandidate(
-    workspaceId,
-    artifactId,
-    review.artifactVersion,
-    review.contentDigest
-  );
+  const {
+    changes,
+    feedbackForm,
+    choiceForm,
+    decision: decide,
+    choice: select,
+    decide: sendDecision,
+    select: sendChoice,
+  } = useArtifactReviewChanges(workspaceId, artifactId, review);
+  const { feedback, rangeFeedback } = feedbackForm.values;
+  const reason = choiceForm.values.reason;
   const outcome = useRef<HTMLDivElement>(null);
   const submitted = useRef(false);
   useEffect(() => {
@@ -292,10 +295,7 @@ function ExactArtifactReview({
   );
   const fileProposal = Boolean(proposal && exactArtifact?.content.format === 'file');
   const proposalText = useMaterialProposalText(workspaceId, fileProposal ? exactArtifact : null);
-  const conflict =
-    decide.error instanceof ApiCallError &&
-    decide.error.status === 409 &&
-    decide.error.code === 'conflict';
+  const conflict = decide?.phase === 'refused' && decide.code === 'conflict';
   if (sourceUnavailable)
     return (
       <div className="mx-auto w-full max-w-[960px] px-6 py-8">
@@ -342,8 +342,8 @@ function ExactArtifactReview({
     blocked ||
     checking ||
     disconnected ||
-    decide.isPending ||
-    select.isPending ||
+    decide?.phase === 'sending' ||
+    select?.phase === 'sending' ||
     baseUnavailable ||
     proposalUnavailable;
   const reviewStatusText =
@@ -395,10 +395,7 @@ function ExactArtifactReview({
   /** Submits one exact decision without projecting the mutation response. */
   const submitDecision = (decision: ArtifactReviewDecisionInput['decision']) => {
     submitted.current = true;
-    const input: ArtifactReviewDecisionInput = trimmedFeedback
-      ? { decision, feedback: trimmedFeedback }
-      : { decision };
-    decide.mutate(rangeFeedback ? { ...input, rangeFeedback } : input);
+    sendDecision(decision);
   };
 
   return (
@@ -457,12 +454,14 @@ function ExactArtifactReview({
           />
         )}
         {review.decision === null && exactBase ? (
-          <MaterialRangeFeedback
-            revision={exactBase}
-            value={rangeFeedback}
-            onChange={setRangeFeedback}
-            isDisabled={writeBlocked || decide.isUncertain}
-          />
+          <div className="contents" data-held={held(decide)}>
+            <MaterialRangeFeedback
+              revision={exactBase}
+              value={rangeFeedback}
+              onChange={(rangeFeedback) => feedbackForm.edit({ feedback, rangeFeedback })}
+              isDisabled={writeBlocked || held(decide)}
+            />
+          </div>
         ) : null}
         {review.rangeFeedback ? (
           <section
@@ -511,29 +510,45 @@ function ExactArtifactReview({
           </div>
         </div>
 
-        <div>
+        <div data-held={held(decide)}>
           <Eyebrow>Review gate</Eyebrow>
           {review.decision === null ? (
-            <div className="mt-2 flex flex-col gap-2">{reviewStatus}</div>
+            <div className="my-2 flex flex-col gap-2">{reviewStatus}</div>
           ) : (
             <div
               ref={outcome}
               tabIndex={-1}
               role="status"
               aria-label="Artifact review"
-              className="mt-2 flex flex-col gap-2 focus-visible:outline-2 focus-visible:outline-focus"
+              className="my-2 flex flex-col gap-2 focus-visible:outline-2 focus-visible:outline-focus"
             >
               {reviewStatus}
             </div>
           )}
 
-          {review.decision === null && decide.isError && !conflict ? (
-            <InlineAlert
-              message="The review decision could not be confirmed. Inspect the review or retry the same decision."
-              onRetry={onRefresh}
-            />
-          ) : null}
-          {decide.isPending ? (
+          <ChangeStatus
+            changes={changes}
+            state={decide}
+            refresh={onRefresh}
+            current={
+              <>
+                <p>You sent: {verdicts.find(([name]) => name === decide?.reference)?.[1]}.</p>
+                {decide?.looked && <p>Review status: {reviewStatusText}.</p>}
+              </>
+            }
+            allowRepeat={!writeBlocked && review.decision === null}
+            refused={
+              conflict ? (
+                <></>
+              ) : (
+                <InlineAlert
+                  message={decide?.reason ?? 'The review was refused.'}
+                  onRetry={onRefresh}
+                />
+              )
+            }
+          />
+          {decide?.phase === 'sending' ? (
             <p role="status" className="mt-2 text-sm text-fg-muted">
               Recording review decision.
             </p>
@@ -555,8 +570,8 @@ function ExactArtifactReview({
                 label="Review feedback"
                 description="Required for refinement and redo. Both start a follow-up Turn."
                 value={feedback}
-                onChange={setFeedback}
-                isDisabled={writeBlocked || decide.isUncertain}
+                onChange={(feedback) => feedbackForm.edit({ feedback, rangeFeedback })}
+                isDisabled={writeBlocked || held(decide)}
               />
               <div className="flex flex-wrap gap-3 pointer-coarse:gap-3.5">
                 {verdicts.map(([decision, label]) => (
@@ -569,7 +584,7 @@ function ExactArtifactReview({
                     onPress={() => submitDecision(decision)}
                     isDisabled={
                       writeBlocked ||
-                      (decide.isUncertain && decide.variables?.decision !== decision) ||
+                      held(decide) ||
                       ((decision === 'needs_refinement' || decision === 'redo') && !trimmedFeedback)
                     }
                   >
@@ -614,6 +629,7 @@ function ExactArtifactReview({
           )}
         </div>
         <section
+          data-held={held(select)}
           aria-label="Candidate choice"
           className="flex flex-col gap-3 pointer-coarse:gap-3.5"
         >
@@ -634,34 +650,45 @@ function ExactArtifactReview({
             label="Selection reason"
             description="Optional. Selection records a choice and starts no work."
             value={reason}
-            onChange={setReason}
-            isDisabled={writeBlocked || candidateUnavailable || select.isUncertain}
+            onChange={(reason) => choiceForm.edit({ reason })}
+            isDisabled={writeBlocked || candidateUnavailable || held(select)}
           />
           <Button
             size="sm"
             className="self-start"
             variant="secondary"
-            isDisabled={writeBlocked || candidateUnavailable}
-            onPress={() => select.mutate(reason.trim() || undefined)}
+            isDisabled={writeBlocked || candidateUnavailable || held(select)}
+            onPress={() => sendChoice()}
           >
             Select candidate
           </Button>
-          {select.isPending ? (
+          {select?.phase === 'sending' ? (
             <p role="status" className="text-sm text-fg-muted">
               Recording candidate choice.
             </p>
           ) : null}
-          {select.isError ? (
-            <InlineAlert
-              message={
-                select.error instanceof ApiCallError &&
-                (select.error.code === 'stale' || select.error.status === 404)
-                  ? 'This exact candidate is unavailable. Refresh the review.'
-                  : 'Candidate selection could not be confirmed. Inspect the review or retry the same choice.'
-              }
-              onRetry={onRefresh}
-            />
-          ) : null}
+          <ChangeStatus
+            changes={changes}
+            state={select}
+            refresh={onRefresh}
+            allowRepeat={!writeBlocked && !candidateUnavailable}
+            current={
+              select?.looked &&
+              (review.candidateSelections?.length
+                ? exactArtifact?.title + ' is chosen now.'
+                : 'No choice is recorded.')
+            }
+            refused={
+              <InlineAlert
+                message={
+                  select?.code === 'stale' || select?.status === 404
+                    ? 'This exact candidate is unavailable. Refresh the review.'
+                    : (select?.reason ?? 'The choice was refused.')
+                }
+                onRetry={onRefresh}
+              />
+            }
+          />
           <Button
             size="sm"
             className="self-start"
@@ -670,6 +697,7 @@ function ExactArtifactReview({
               writeBlocked ||
               !exactArtifact ||
               !sourceDestination ||
+              held(select) ||
               !review.candidateSelections?.length
             }
             onPress={() => {

@@ -1,7 +1,9 @@
 import type { CoreClient, GetArtifactResponse } from '@openkit/core-client';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { createContentDigest } from '../../app/content-digest';
+import { type QueryClient, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { type Baseline, defineForm, type ReadSource } from '../../app/change-form';
+import { createContentDigest, sha256DigestOfUtf8 } from '../../app/content-digest';
 import { useCoreClient } from '../../app/core-client';
+import { useSentChanges } from '../../app/sent-change';
 import { workspaceReadSignal } from '../account/leave-scope';
 import { useCurrentWorkspaceId } from '../chat/data';
 
@@ -300,47 +302,111 @@ export function useCreateWorkspaceMaterial(workspaceId: string | null) {
   });
 }
 
-/**
- * Saves one exact draft and re-reads its registered-route Thread projection.
- *
- * @param workspaceId Workspace that owns the Material.
- * @param materialId Material receiving the immutable revision.
- * @param threadId Exact Thread from the registered Material route.
- * @returns The save mutation and its authoritative completion state.
- */
-export function useSaveWorkspaceMaterialRevision(
-  workspaceId: string | null,
-  materialId: string,
-  threadId: string
-) {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (input: {
-      expectedRevisionId: string | null;
-      contentDigest: string;
-      content: string;
-    }) =>
-      client.operations['material.revision-save']({
-        workspaceId: workspaceId as string,
-        materialId: materialId,
-        ...input,
-      }),
-    onSuccess: async () => {
-      if (!workspaceId) return;
-      void queryClient.invalidateQueries({ queryKey: materialKeys.list(workspaceId) });
-      void queryClient.invalidateQueries({
-        queryKey: materialKeys.material(workspaceId, materialId),
-      });
-      void queryClient.invalidateQueries({
-        queryKey: materialKeys.revisions(workspaceId, materialId),
-      });
-      await queryClient.refetchQueries({
-        queryKey: materialKeys.thread(workspaceId, threadId),
-        exact: true,
-      });
-    },
+type MaterialTarget = { workspaceId: string; materialId: string };
+type EditorTarget = MaterialTarget & { threadId: string };
+type Content = { content: string };
+type Head = string | null;
+export const materialContent = (t: MaterialTarget) => [
+  'material',
+  t.workspaceId,
+  t.materialId,
+  'content',
+];
+function heads(cache: QueryClient, key: readonly unknown[]): readonly WorkspaceMaterial[] {
+  const [kind, workspaceId, id] = key;
+  if (typeof workspaceId !== 'string') return [];
+  if (kind === 'materials') return cache.getQueryData<WorkspaceMaterial[]>(key) ?? [];
+  if (kind === 'thread-material') {
+    const view =
+      cache.getQueryData<Awaited<ReturnType<CoreClient['operations']['material.thread-read']>>>(
+        key
+      )?.material;
+    return view && view.threadId === id && view.workspaceId === workspaceId ? [view.resource] : [];
+  }
+  if (kind !== 'material') return [];
+  const head =
+    cache.getQueryData<Awaited<ReturnType<CoreClient['operations']['material.read']>>>(
+      key
+    )?.material;
+  return head && head.materialId === id ? [head] : [];
+}
+export const materialRead: ReadSource = (cache, key) => {
+  const [kind, workspaceId, id, selected] = key;
+  if (typeof workspaceId !== 'string') return [];
+  // Reading immutable history can complete an observed head, never establish it.
+  const textOnly = kind === 'material-revision';
+  const projections =
+    textOnly && typeof id === 'string' && typeof selected === 'string'
+      ? [{ workspaceId, materialId: id, currentRevisionId: selected }]
+      : heads(cache, key);
+  return projections.flatMap((head) => {
+    const { materialId, currentRevisionId: revision } = head;
+    if (head.workspaceId !== workspaceId || !revision) return [];
+    const detail = cache.getQueryData<
+      Awaited<ReturnType<CoreClient['operations']['material.revision-read']>>
+    >(materialKeys.revision(workspaceId, materialId, revision))?.revision;
+    const values =
+      detail?.workspaceId === workspaceId &&
+      detail.materialId === materialId &&
+      detail.revisionId === revision
+        ? { content: detail.content }
+        : undefined;
+    return textOnly && !values
+      ? []
+      : [{ thing: materialContent(head), revision, values, textOnly }];
   });
+};
+export const materialSave = defineForm<EditorTarget, Content, Head>()({
+  id: 'material-save',
+  overwrites: true,
+  operation: 'material.revision-save',
+  words: 'the revision was saved',
+  duringSave: 'editable',
+  resultRevision: (result) => result.revisionId,
+  labels: { content: 'Text' },
+  identity: materialContent,
+  observes: materialContent,
+  reads: materialRead,
+  things: (t) => [materialContent(t)],
+  input: async ({ workspaceId, materialId }, { content }, base) => ({
+    workspaceId,
+    materialId,
+    content,
+    expectedRevisionId: base.revision,
+    contentDigest: (await sha256DigestOfUtf8(content)).digest,
+  }),
+  validate(result, _id, t) {
+    if (!result.revisionId || result.materialId !== t.materialId)
+      throw new Error('The saved revision could not be identified.');
+  },
+  async refresh(cache, { workspaceId, materialId, threadId }) {
+    await Promise.all([
+      cache.invalidateQueries({ queryKey: materialKeys.list(workspaceId) }),
+      cache.invalidateQueries(
+        { queryKey: materialKeys.material(workspaceId, materialId) },
+        { throwOnError: true }
+      ),
+      cache.invalidateQueries({ queryKey: materialKeys.revisions(workspaceId, materialId) }),
+      cache.refetchQueries({ queryKey: materialKeys.thread(workspaceId, threadId), exact: true }),
+    ]);
+  },
+});
+
+export function useSaveWorkspaceMaterialRevision(
+  workspaceId: string,
+  materialId: string,
+  threadId: string,
+  current: Baseline<Content, Head> | undefined
+) {
+  const changes = useSentChanges(useCoreClient());
+  const cache = useQueryClient();
+  const form = changes.forms.bind(
+    materialSave,
+    { workspaceId, materialId, threadId },
+    current,
+    cache
+  );
+  return { changes, form };
 }
 
 /** Re-exports the shared Workspace selection owner for the Material screen. */

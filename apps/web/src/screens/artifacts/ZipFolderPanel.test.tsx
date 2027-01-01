@@ -3,14 +3,12 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { unknownOutcome } from '../../test/sent-change';
 import { ZipFolderPanel } from './ZipFolderPanel';
 
 const { read, extract } = vi.hoisted(() => ({ read: vi.fn(), extract: vi.fn() }));
-vi.mock('../../app/core-client', () => ({
-  useCoreClient: () => ({
-    operations: { 'artifact.folder-read': read, 'artifact.folder-extract': extract },
-  }),
-}));
+const useCoreClient = vi.hoisted(() => vi.fn());
+vi.mock('../../app/core-client', () => ({ useCoreClient }));
 const source = {
   workspaceId: allocateEntityId('ws'),
   artifactId: allocateEntityId('ar'),
@@ -41,6 +39,9 @@ afterEach(() => {
 });
 beforeEach(() => {
   vi.clearAllMocks();
+  useCoreClient.mockReturnValue({
+    operations: { 'artifact.folder-read': read, 'artifact.folder-extract': extract },
+  });
   read.mockResolvedValue(unavailable);
   extract.mockResolvedValue(ready);
 });
@@ -69,12 +70,15 @@ describe('explicit ZIP folder choice', () => {
     read.mockResolvedValue(ready);
     await userEvent.click(button);
     expect(await screen.findByText('note.txt · 9 bytes')).toBeInTheDocument();
-    expect(extract).toHaveBeenCalledWith({
-      workspaceId: source.workspaceId,
-      artifactId: source.artifactId,
-      artifactVersion: 1,
-      offset: 0,
-    });
+    expect(extract).toHaveBeenCalledWith(
+      {
+        workspaceId: source.workspaceId,
+        artifactId: source.artifactId,
+        artifactVersion: 1,
+        offset: 0,
+      },
+      { requestId: expect.any(String) }
+    );
   });
 
   it('reports failure and retries extraction from the same original without importing again', async () => {
@@ -87,8 +91,13 @@ describe('explicit ZIP folder choice', () => {
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Retry folder extraction' })).toBeEnabled()
     );
+    const [input, options] = structuredClone(extract.mock.calls[0]);
+    expect(options?.requestId).toEqual(expect.any(String));
     await userEvent.click(screen.getByRole('button', { name: 'Retry folder extraction' }));
-    expect(extract.mock.calls[1]).toEqual(extract.mock.calls[0]);
+    await waitFor(() => expect(extract).toHaveBeenCalledTimes(2));
+    expect(extract.mock.calls[1][0]).toEqual(input);
+    expect(extract.mock.calls[1][1].requestId).toEqual(expect.any(String));
+    expect(extract.mock.calls[1][1].requestId).not.toBe(options.requestId);
   });
 
   it('hides previously cached names when a current read fails', async () => {
@@ -107,11 +116,11 @@ describe('explicit ZIP folder choice', () => {
 
   it('hides cached names after a current extraction request fails', async () => {
     read.mockResolvedValue(ready);
-    extract.mockRejectedValue(new Error('current access refused'));
+    extract.mockRejectedValue(new TypeError('current access refused'));
     mount();
     expect(await screen.findByText('note.txt · 9 bytes')).toBeInTheDocument();
     await userEvent.click(screen.getByRole('button', { name: 'Recheck folder snapshot' }));
-    expect(await screen.findByText(/Folder extraction is unconfirmed/)).toBeInTheDocument();
+    expect(await screen.findByText(unknownOutcome.zip)).toBeInTheDocument();
     expect(screen.queryByText('note.txt · 9 bytes')).not.toBeInTheDocument();
   });
 

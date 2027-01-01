@@ -1,26 +1,23 @@
-import { createRequestId } from '@openkit/core-client';
 import { useState } from 'react';
+import { ChangeStatus } from '../../app/ChangeStatus';
+import { currentList } from '../../app/sent-change';
 import { Button, InlineAlert, Skeleton, TextAreaField, TextField } from '../../primitives';
 import {
   type AssessmentInput,
   type EvaluationJudgement,
   judgementError,
-  judgementRefused,
-  judgementRetryable,
-  useAddJudgement,
   useArtifactJudgements,
+  useJudgement,
 } from './judgement-data';
 
 /** Shared human assessment fields retain explicit rating bounds and never select actor or time. */
 export function AssessmentForm(props: {
   target: EvaluationJudgement['target'] | null;
   disabled: boolean;
-  onRecord: (judgement: AssessmentInput['judgement']) => void;
+  form: ReturnType<typeof useJudgement>['assessment'];
+  onRecord: (kind: AssessmentInput['judgement']['kind']) => void;
 }) {
-  const [note, setNote] = useState('');
-  const [value, setValue] = useState('');
-  const [lower, setLower] = useState('');
-  const [upper, setUpper] = useState('');
+  const { note, value, lower, upper } = props.form.values;
   const rating = { value: Number(value), lowerBound: Number(lower), upperBound: Number(upper) };
   const validRating =
     [value, lower, upper].every((text) => text.trim() !== '') &&
@@ -31,17 +28,14 @@ export function AssessmentForm(props: {
   const blocked = props.disabled || !props.target;
   function record(kind: 'accept' | 'reject' | 'rate') {
     if (!props.target || blocked || (kind === 'rate' && !validRating)) return;
-    const shared = { target: props.target, note: note.trim() || null, extensions: {} };
-    props.onRecord(
-      kind === 'rate' ? { ...shared, kind, choice: rating } : { ...shared, kind, choice: null }
-    );
+    props.onRecord(kind);
   }
   return (
-    <div className="flex flex-col gap-3">
+    <div className="flex flex-col gap-3" data-held={props.form.locked}>
       <TextAreaField
         label="Assessment note"
         value={note}
-        onChange={setNote}
+        onChange={(note) => props.form.edit({ note })}
         isDisabled={props.disabled}
       />
       <div className="flex flex-wrap gap-2">
@@ -57,21 +51,21 @@ export function AssessmentForm(props: {
           label="Rating value"
           inputMode="decimal"
           value={value}
-          onChange={setValue}
+          onChange={(value) => props.form.edit({ value })}
           isDisabled={props.disabled}
         />
         <TextField
           label="Scale lower bound"
           inputMode="decimal"
           value={lower}
-          onChange={setLower}
+          onChange={(lower) => props.form.edit({ lower })}
           isDisabled={props.disabled}
         />
         <TextField
           label="Scale upper bound"
           inputMode="decimal"
           value={upper}
-          onChange={setUpper}
+          onChange={(upper) => props.form.edit({ upper })}
           isDisabled={props.disabled}
         />
       </div>
@@ -159,26 +153,40 @@ export function JudgementHistory({ items }: { items: EvaluationJudgement[] }) {
 
 /** A command result offers only explicit same-request replay while its outcome is uncertain. */
 export function JudgementCommandStatus(props: {
-  pending: boolean;
-  failed: boolean;
-  error: unknown;
+  command: ReturnType<typeof useJudgement>;
+  current?: string | null;
   disabled: boolean;
-  onRetry: () => void;
+  refresh?: () => unknown;
 }) {
-  return (
-    <>
-      {props.pending ? (
-        <p role="status" className="text-sm text-fg-muted">
-          Recording judgement…
-        </p>
-      ) : null}
-      {props.failed ? <InlineAlert message={judgementError(props.error)} /> : null}
-      {props.failed && judgementRetryable(props.error) ? (
-        <Button size="sm" variant="secondary" isDisabled={props.disabled} onPress={props.onRetry}>
-          Retry same request
-        </Button>
-      ) : null}
-    </>
+  const { changes, state, refused } = props.command;
+  const label =
+    state?.operation === 'material.range-correct'
+      ? state.reference === 'apply'
+        ? 'Apply range correction'
+        : 'Reject range correction'
+      : state?.reference === 'rate'
+        ? 'Record rating'
+        : state?.reference === 'accept'
+          ? 'Record accept assessment'
+          : 'Record reject assessment';
+  return state?.phase === 'sending' ? (
+    <p role="status" className="text-sm text-fg-muted">
+      Recording judgement…
+    </p>
+  ) : (
+    <ChangeStatus
+      changes={changes}
+      state={state}
+      allowRepeat={!props.disabled}
+      refresh={props.refresh}
+      current={
+        <>
+          <p>You sent: {label}.</p>
+          {state?.looked && (props.current === undefined ? currentList : props.current)}
+        </>
+      }
+      refused={refused && state && <InlineAlert message={judgementError(state)} />}
+    />
   );
 }
 
@@ -220,7 +228,6 @@ function ArtifactAssessment(props: Parameters<typeof ArtifactJudgements>[0]) {
     props.artifactVersion,
     props.contentDigest
   );
-  const command = useAddJudgement();
   const ready = history.isSuccess && !history.isFetching && !props.unavailable;
   const target = {
     kind: 'artifact-version' as const,
@@ -228,12 +235,11 @@ function ArtifactAssessment(props: Parameters<typeof ArtifactJudgements>[0]) {
     artifactVersion: props.artifactVersion,
     contentDigest: props.contentDigest,
   };
+  const command = useJudgement(props.workspaceId, target);
   const items = history.isSuccess ? history.data : [];
-  const receipt = command.data;
+  const receipt = command.state?.judgement;
   const displayed =
-    receipt && !items.some((entry) => entry.requestId === receipt.requestId)
-      ? [...items, receipt]
-      : items;
+    receipt && !items.some((r) => r.requestId === receipt.requestId) ? [...items, receipt] : items;
   return (
     <>
       {props.unavailable ? (
@@ -250,26 +256,17 @@ function ArtifactAssessment(props: Parameters<typeof ArtifactJudgements>[0]) {
       ) : null}
       {history.isSuccess && !props.unavailable ? <JudgementHistory items={displayed} /> : null}
       <AssessmentForm
+        form={command.assessment}
         target={target}
-        disabled={props.disabled || !ready || command.isPending || command.isError}
-        onRecord={(judgement) =>
-          command.mutate({
-            workspaceId: props.workspaceId,
-            requestId: createRequestId(),
-            judgement,
-          })
-        }
+        disabled={props.disabled || !ready || command.locked}
+        onRecord={command.assess}
       />
       <JudgementCommandStatus
-        pending={command.isPending}
-        failed={command.isError}
-        error={command.error}
+        command={command}
         disabled={props.disabled || !ready}
-        onRetry={() => {
-          if (command.variables) command.mutate(command.variables);
-        }}
+        refresh={() => history.refetch()}
       />
-      {command.isError && judgementRefused(command.error) ? (
+      {command.refused ? (
         <Button
           size="sm"
           variant="secondary"

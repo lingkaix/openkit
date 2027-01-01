@@ -11,12 +11,12 @@ export type Automation = Awaited<
 export type HistoryItem = Awaited<
   ReturnType<CoreClient['operations']['automation.history']>
 >['items'][number];
+
 /** Exact operation inputs, including the read definition revision on every update. */
 export type AutomationCommand =
   | { kind: 'create'; input: Parameters<CoreClient['operations']['automation.create']>[0] }
   | { kind: 'update'; input: Parameters<CoreClient['operations']['automation.update']>[0] }
-  | { kind: 'delete'; input: Parameters<CoreClient['operations']['automation.delete']>[0] }
-  | { kind: 'cancel'; input: Parameters<CoreClient['operations']['scheduler.cancel']>[0] };
+  | { kind: 'delete'; input: Parameters<CoreClient['operations']['automation.delete']>[0] };
 
 /** Workspace-separated cache identity even though Core lists all authorized Workspaces. */
 export const automationKeys = {
@@ -76,8 +76,7 @@ export function useAutomationCommand(workspaceId: string) {
     mutationFn: async (command: AutomationCommand) => {
       if (command.kind === 'create') return client.operations['automation.create'](command.input);
       if (command.kind === 'update') return client.operations['automation.update'](command.input);
-      if (command.kind === 'delete') return client.operations['automation.delete'](command.input);
-      return client.operations['scheduler.cancel'](command.input);
+      return client.operations['automation.delete'](command.input);
     },
     retry: false,
     onSuccess: async () => {

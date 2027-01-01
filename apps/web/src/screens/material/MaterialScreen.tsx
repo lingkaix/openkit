@@ -1,8 +1,8 @@
-import { ApiCallError } from '@openkit/core-client';
-import { useRef, useState } from 'react';
+import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { sha256DigestOfUtf8 } from '../../app/content-digest';
+import { ChangeStatus } from '../../app/ChangeStatus';
 import { useConnection } from '../../app/core-client';
+import { DraftConflictNotice } from '../../app/DraftConflictNotice';
 import { useSurfaceParams } from '../../app/route-params';
 import {
   ActionButton,
@@ -12,13 +12,13 @@ import {
   EmptyState,
   Eyebrow,
   InlineAlert,
-  MaterialEditor,
   Page,
   PageHeader,
   Skeleton,
   ToggleButton,
 } from '../../primitives';
 import { capInlineOutput, utf8ByteLength } from '../../primitives/inline-output';
+import { MaterialEditorField } from '../../primitives/MaterialEditor';
 import { useCurrentWorkspaceId, useWorkspaces } from '../chat/data';
 import {
   type MaterialKind,
@@ -147,29 +147,6 @@ function NewMaterialForm({
   );
 }
 
-/** Revisions this editor has saved since the detail read last matched its latest accept. */
-interface OwnRevisionRecord {
-  revisionIds: Array<string | null>;
-  latestAcceptedRevisionId: string;
-}
-
-/**
- * Classifies a detail read against revisions this editor has saved.
- * An older saved id, including a null base this editor saved from, is a stale read.
- * The latest id has caught up. A null head this editor did not save from stays unread.
- * Any other id is foreign.
- */
-function classifyOwnDetailRead(
-  record: OwnRevisionRecord | null,
-  currentRevisionId: string | null
-): 'none' | 'latest' | 'older' | 'foreign' {
-  if (!record) return 'none';
-  if (currentRevisionId === record.latestAcceptedRevisionId) return 'latest';
-  if (record.revisionIds.includes(currentRevisionId)) return 'older';
-  if (currentRevisionId === null) return 'none';
-  return 'foreign';
-}
-
 /**
  * Renders one Material's authoritative identity, editor baseline, and revision views.
  *
@@ -192,49 +169,29 @@ function MaterialDetail({
   const revisions = useWorkspaceMaterialRevisions(workspaceId, materialId);
   const [openedRevisionId, setOpenedRevisionId] = useState<string | null>(null);
   const [comparisonOpen, setComparisonOpen] = useState(false);
-  const [conflict, setConflict] = useState(false);
-  const [editorDirty, setEditorDirty] = useState(false);
-  const [rangeApplyBusy, setRangeApplyBusy] = useState(false);
-  const [saveInFlight, setSaveInFlight] = useState(false);
-  const [ownRevisions, setOwnRevisions] = useState<OwnRevisionRecord | null>(null);
-  const heldRevisionId = useRef<string | null>(null);
-  const heldContent = useRef<string | undefined>(undefined);
-  const saveBaseRevisionId = useRef<string | null>(null);
   const record = material.data?.material;
   const currentRevisionId = record?.currentRevisionId ?? null;
-  const selectedRevisionId = openedRevisionId ?? currentRevisionId;
-  const revision = useWorkspaceMaterialRevision(workspaceId, materialId, selectedRevisionId);
   const currentRevision = useWorkspaceMaterialRevision(workspaceId, materialId, currentRevisionId);
+  const head = currentRevision.data?.revision;
+  const current =
+    record &&
+    material.isSuccess &&
+    (currentRevisionId === null ||
+      (currentRevision.isSuccess && head?.revisionId === currentRevisionId))
+      ? { revision: currentRevisionId, values: { content: head?.content ?? '' } }
+      : undefined;
+  const { changes, form } = useSaveWorkspaceMaterialRevision(
+    workspaceId,
+    materialId,
+    threadId,
+    current
+  );
+  const editorDirty = form.dirty;
+  const correctionBusy = form.by?.operation === 'material.range-correct';
+  const heldRevision = correctionBusy ? form.by?.reference : undefined;
+  const selectedRevisionId = heldRevision ?? openedRevisionId ?? currentRevisionId;
+  const revision = useWorkspaceMaterialRevision(workspaceId, materialId, selectedRevisionId);
   const selectedRevision = openedRevisionId ? revision.data?.revision : undefined;
-  const currentContent = currentRevision.data?.revision.content;
-  // A dirty editor keeps the revision it started from. A clean editor follows the server head.
-  if (!editorDirty) {
-    heldRevisionId.current = currentRevisionId;
-    heldContent.current = currentContent;
-  }
-  // A detail read still showing an older revision this editor saved is stale. Keep the
-  // latest accept until the read shows that revision, or adopt a foreign head when clean.
-  const detailRead = classifyOwnDetailRead(ownRevisions, currentRevisionId);
-  if (ownRevisions) saveBaseRevisionId.current = ownRevisions.latestAcceptedRevisionId;
-  if (detailRead === 'latest' || (detailRead === 'foreign' && !editorDirty)) {
-    if (detailRead === 'foreign') saveBaseRevisionId.current = currentRevisionId;
-    setOwnRevisions(null);
-  } else if (!editorDirty && !ownRevisions) {
-    saveBaseRevisionId.current = currentRevisionId;
-  }
-  const draftBaseRevisionId = ownRevisions
-    ? ownRevisions.latestAcceptedRevisionId
-    : editorDirty
-      ? saveBaseRevisionId.current
-      : currentRevisionId;
-  saveBaseRevisionId.current = draftBaseRevisionId;
-  const revisionHeld =
-    editorDirty &&
-    !saveInFlight &&
-    detailRead !== 'older' &&
-    currentRevisionId !== draftBaseRevisionId;
-  const editorRevisionId = editorDirty ? heldRevisionId.current : currentRevisionId;
-  const editorContent = editorDirty ? heldContent.current : currentContent;
   const revisionItems = revisions.data?.revisions ?? [];
   const compareBeforeId =
     selectedRevisionId === currentRevisionId
@@ -243,7 +200,6 @@ function MaterialDetail({
   const compareAfterId = currentRevisionId;
   const compareBefore = useWorkspaceMaterialRevision(workspaceId, materialId, compareBeforeId);
   const compareAfter = useWorkspaceMaterialRevision(workspaceId, materialId, compareAfterId);
-  const save = useSaveWorkspaceMaterialRevision(workspaceId, materialId, threadId);
 
   if (!record && material.isLoading) return <Skeleton lines={7} />;
   if (!record) {
@@ -251,37 +207,6 @@ function MaterialDetail({
       <InlineAlert message="Couldn't load this material." onRetry={() => void material.refetch()} />
     );
   }
-
-  /** Saves the exact editor draft only while the live connection permits mutation. */
-  const saveDraft = async (content: string) => {
-    if (disconnected) throw new Error('Material save is unavailable while disconnected.');
-    const baseRevisionId = saveBaseRevisionId.current;
-    setConflict(false);
-    setSaveInFlight(true);
-    try {
-      const saved = await save.mutateAsync({
-        expectedRevisionId: baseRevisionId,
-        contentDigest: (await sha256DigestOfUtf8(content)).digest,
-        content,
-      });
-      setOwnRevisions((existing) => {
-        const revisionIds = [...(existing?.revisionIds ?? [])];
-        const remember = (revisionId: string | null) => {
-          if (!revisionIds.includes(revisionId)) revisionIds.push(revisionId);
-        };
-        remember(baseRevisionId);
-        remember(saved.revisionId);
-        return { revisionIds, latestAcceptedRevisionId: saved.revisionId };
-      });
-    } catch (error) {
-      if (error instanceof ApiCallError && error.status === 409 && error.code === 'conflict') {
-        setConflict(true);
-      }
-      throw error;
-    } finally {
-      setSaveInFlight(false);
-    }
-  };
 
   return (
     <div className="flex flex-col gap-4">
@@ -296,9 +221,15 @@ function MaterialDetail({
             {record.sensitivity}
           </span>
         </div>
-        {conflict || revisionHeld ? (
-          <div className="mt-4">
-            <InlineAlert message="This material changed since you opened it. Keep the draft and save again after reviewing the current revision." />
+        {form.phase === 'check' ? (
+          <div className="mt-4 space-y-3">
+            <p>This material changed since you opened it.</p>
+            <DraftConflictNotice
+              form={form}
+              label="Material conflict"
+              currentText={current?.values.content ?? ''}
+              draftText={form.values.content}
+            />
           </div>
         ) : null}
         {material.isError ? (
@@ -318,27 +249,48 @@ function MaterialDetail({
           </div>
         ) : null}
         <div className="mt-5">
-          {editorContent !== undefined || editorRevisionId === null ? (
+          {form.base ? (
             <fieldset
+              data-held={form.locked}
               disabled={
-                disconnected ||
-                rangeApplyBusy ||
-                material.isError ||
-                (currentRevision.isError && !revisionHeld)
+                disconnected || correctionBusy || material.isError || currentRevision.isError
               }
             >
-              <MaterialEditor
-                key={editorRevisionId ?? 'empty'}
+              <MaterialEditorField
                 label={record.title}
                 kind={record.kind}
-                initialValue={editorContent ?? ''}
-                onSave={saveDraft}
-                onDirtyChange={setEditorDirty}
+                draft={form.values.content}
+                setDraft={(content) => form.edit({ content })}
+                isUnsaved={editorDirty}
+                isSaving={form.state?.phase === 'sending'}
+                readOnly={!form.editable}
+                canSave={editorDirty && !!form.send}
+                onCommit={() => void form.send?.()}
               />
             </fieldset>
           ) : currentRevision.isError ? null : (
             <Skeleton lines={4} />
           )}
+          {form.phase !== 'check' ? (
+            <ChangeStatus changes={changes} state={form.state} refresh={() => material.refetch()} />
+          ) : null}
+          {(form.behind || form.by?.phase === 'confirmed') &&
+          !material.isFetching &&
+          !currentRevision.isFetching &&
+          !material.isError &&
+          !currentRevision.isError ? (
+            <Button variant="secondary" onPress={() => void material.refetch()}>
+              Refresh
+            </Button>
+          ) : null}
+          {correctionBusy && !revision.data ? (
+            <ChangeStatus
+              changes={changes}
+              state={form.by}
+              allowRepeat={false}
+              refresh={() => material.refetch()}
+            />
+          ) : null}
         </div>
       </Card>
 
@@ -359,7 +311,7 @@ function MaterialDetail({
               onRetry={() => void revisions.refetch()}
             />
           ) : null}
-          <fieldset disabled={rangeApplyBusy}>
+          <fieldset disabled={correctionBusy}>
             <RevisionHistory
               revisions={revisionItems}
               selectedRevisionId={selectedRevisionId}
@@ -380,10 +332,21 @@ function MaterialDetail({
           revision={revision.data.revision}
           disabled={disconnected || revision.isFetching || material.isFetching}
           unavailable={!revision.isSuccess || material.isError}
-          applyDisabled={editorDirty || save.isPending}
-          onApplyBusyChange={setRangeApplyBusy}
+          applyDisabled={editorDirty && !form.locked}
+          heldRevision={heldRevision}
           onInspect={() => setOpenedRevisionId(selectedRevisionId)}
-          onRefresh={async () => (await revision.refetch()).isSuccess}
+          onRefresh={async (correction) =>
+            correction ? (await material.refetch()).isSuccess : (await revision.refetch()).isSuccess
+          }
+          correctionStatus={
+            editorDirty
+              ? 'A newer revision may exist. Your unsaved text is still here.'
+              : material.isSuccess &&
+                  currentRevision.isSuccess &&
+                  currentRevision.data.revision.revisionId === currentRevisionId
+                ? 'The main editor shows the current revision now. Check there whether your correction is in it.'
+                : null
+          }
         />
       ) : null}
 

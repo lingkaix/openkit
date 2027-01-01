@@ -1,4 +1,4 @@
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import type { CoreClient } from '@openkit/core-client';
 import { ArtifactSchema } from '@openkit/protocol';
 import {
   StagedWorkspaceReviewSchema,
@@ -866,6 +866,50 @@ describe('Workspace changes', () => {
     expect(client.operations['sync.recovery-decide']).not.toHaveBeenCalled();
   });
 
+  it('holds every decision on the unanswered record while another record stays available', async () => {
+    const user = userEvent.setup();
+    const decide = vi.fn().mockRejectedValue(new TypeError('private decision detail'));
+    const list = vi.fn().mockResolvedValue({ items: [RECOVERY_RECORD, RECOVERY_RECORD_B] });
+    const client = makeClient({ 'sync.reconciliation-list': list, 'sync.recovery-decide': decide });
+    renderApp('/workspace-changes', client);
+    const recovery = await screen.findByRole('region', { name: 'Recovery' });
+    const region = within(recovery);
+    const actions = ['Resume collection', 'Stage verified', 'Abandon'];
+    await user.click(
+      await region.findByRole('button', { name: `Quarantine ${RECOVERY_RECORD.id}` })
+    );
+    await region.findByText(unknownOutcome.recovery);
+    expect(recovery).not.toHaveTextContent('private decision detail');
+    expect(region.queryByRole('button', { name: repeatLabel })).toBeNull();
+    for (const action of actions) {
+      expect(
+        region.getByRole('button', { name: `${action} ${RECOVERY_RECORD.id}` })
+      ).toBeDisabled();
+      expect(
+        region.getByRole('button', { name: `${action} ${RECOVERY_RECORD_B.id}` })
+      ).toBeEnabled();
+    }
+    expect(decide).toHaveBeenCalledExactlyOnceWith({
+      workspaceId: WORKSPACE.id,
+      reconciliationRecordId: RECOVERY_RECORD.id,
+      decision: 'quarantine',
+      requestId: expect.any(String),
+    });
+    const before = list.mock.calls.length;
+    list.mockResolvedValue({ items: [QUARANTINED_RECORD, RECOVERY_RECORD_B] });
+    await lookAgain(user, region);
+    await region.findByText('Recovery status: Quarantined.');
+    expect(list.mock.calls.length).toBeGreaterThan(before);
+    expect(region.getByText(unknownOutcome.recovery)).toBeVisible();
+    expect(region.getByText('Quarantined')).toBeVisible();
+    for (const action of [...actions, 'Quarantine']) {
+      expect(region.queryByRole('button', { name: `${action} ${RECOVERY_RECORD.id}` })).toBeNull();
+    }
+    await leaveChange(user, region);
+    expect(region.queryByText(unknownOutcome.recovery)).toBeNull();
+    expect(decide).toHaveBeenCalledOnce();
+  });
+
   it('submits one recovery decision and refetches authoritative rows', async () => {
     const user = userEvent.setup();
     const listWorkspaceReconciliationRecords = vi
@@ -1117,6 +1161,11 @@ describe('Workspace changes', () => {
 
   it('binds mutation, pending, and error state to the selected workspaceId', async () => {
     const user = userEvent.setup();
+    const recoveryRequired = await coreFailure(
+      409,
+      'recovery_required',
+      'ws_00000000-0000-7d13-8697-d4a979b4c6e2 failure'
+    );
     const workspaceADecision = deferred<{
       review: typeof ACCEPTED_REVIEW.review;
       workspaceApplyResult: typeof APPLY_RESULT;
@@ -1179,11 +1228,7 @@ describe('Workspace changes', () => {
     ).not.toBeInTheDocument();
 
     await act(async () => {
-      workspaceADecision.reject(
-        new ApiCallError(409, 'ws_00000000-0000-7d13-8697-d4a979b4c6e2 failure', {
-          code: 'recovery_required',
-        })
-      );
+      workspaceADecision.reject(recoveryRequired);
       await workspaceADecision.promise.catch(() => undefined);
     });
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();

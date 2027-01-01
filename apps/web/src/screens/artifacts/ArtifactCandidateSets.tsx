@@ -1,9 +1,11 @@
-import { createRequestId } from '@openkit/core-client';
 import type { EvaluationCandidate } from '@openkit/protocol/retained';
+import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { Link as AriaLink } from 'react-aria-components';
 import { Link, useNavigate } from 'react-router-dom';
+import { ChangeStatus } from '../../app/ChangeStatus';
 import { useCoreClient } from '../../app/core-client';
+import { currentList, useChangeResult, useSentChanges } from '../../app/sent-change';
 import {
   ActionButton,
   Button,
@@ -18,15 +20,13 @@ import { InlineOutput, utf8ByteLength } from '../../primitives/inline-output';
 import { classifiedThreadPath, threadPath, useConversationNavigation } from '../chat/data';
 import { useThreads } from './data';
 import {
+  candidateChoice,
   candidateCommandError,
-  canEditCandidateCommand,
-  canRetryCandidateCommand,
+  comparisonCreation,
   sameCandidate,
   useCandidateSet,
   useCandidateSets,
   useCandidateVersions,
-  useCreateCandidateSet,
-  useSelectCandidate,
 } from './evaluation-data';
 
 /** Exact candidate comparison uses existing unsent Artifact pins; no selection starts work. */
@@ -35,8 +35,8 @@ export function ArtifactCandidateSets(props: {
   draftCandidates: EvaluationCandidate[];
   disabled: boolean;
   onRemoveCandidate: (candidate: EvaluationCandidate) => void;
-  onClearDraft: () => void;
-  onDraftLockedChange: (locked: boolean) => void;
+  onClearDraft?: () => void;
+  onDraftLockedChange?: (locked: boolean) => void;
 }) {
   const { workspaceId } = props;
   const client = useCoreClient();
@@ -55,25 +55,40 @@ export function ArtifactCandidateSets(props: {
   const originals = useCandidateVersions(workspaceId, visibleSet);
   const threads = useThreads(workspaceId);
   const navigation = useConversationNavigation(workspaceId);
-  const create = useCreateCandidateSet();
-  const select = useSelectCandidate();
-  const [draft, setDraft] = useState<{
-    workspaceId: string;
-    candidateSetId: string;
-    candidateIndex: string;
-    note: string;
-    threadId: string;
-  } | null>(null);
-  const local =
-    draft?.workspaceId === workspaceId && draft.candidateSetId === selectedId ? draft : null;
-  const [refreshed, setRefreshed] = useState(false);
+  const changes = useSentChanges(client);
+  const cache = useQueryClient();
+  const comparison = changes.forms.bind(
+    comparisonCreation,
+    { workspaceId },
+    { revision: null, values: { candidates: props.draftCandidates } },
+    cache
+  );
+  const form = changes.forms.bind(
+    candidateChoice,
+    { workspaceId, candidateSetId: selectedId ?? '' },
+    { revision: null, values: { candidate: null, note: '' } },
+    cache
+  );
+  const creation = comparison.state;
+  const choice = form.state;
+  const [destinations, setDestinations] = useState<Record<string, string>>({});
+  const destination = destinations[form.key] ?? '';
+  const local = form.values;
+  const candidate = local.candidate;
+  const candidateIndex = candidate
+    ? (visibleSet?.candidates.findIndex((c) => sameCandidate(c, candidate)) ?? -1)
+    : -1;
+  function changeDraft(change: Partial<typeof local>) {
+    form.edit(change);
+  }
+  const [refreshed, setRefreshed] = useState<string>();
   const context = useRef({ workspaceId, selectedId });
   context.current = { workspaceId, selectedId };
-  const commandLocked = create.isPending || create.isError || select.isPending || select.isError;
+  const creationLocked = comparison.locked || creation?.phase === 'refused';
   const onDraftLockedChange = props.onDraftLockedChange;
   useEffect(() => {
-    onDraftLockedChange(commandLocked);
-  }, [commandLocked, onDraftLockedChange]);
+    onDraftLockedChange?.(creationLocked);
+  }, [creationLocked, onDraftLockedChange]);
   const current = visibleSet?.judgements.filter((judgement) => judgement.kind === 'select').at(-1);
   const currentCandidate = current?.kind === 'select' ? current.choice : null;
   const authorizedThreads = threads.isSuccess
@@ -86,12 +101,12 @@ export function ArtifactCandidateSets(props: {
       !detail.isFetching &&
       !originals.isFetching
   );
-  const writeBlocked = props.disabled || commandLocked || !readReady;
+  const writeBlocked = props.disabled || form.locked || choice?.phase === 'refused' || !readReady;
   const selectedOriginal =
     originals.isSuccess && currentCandidate
       ? originals.data.find((record) => sameCandidate(record.version, currentCandidate))
       : null;
-  const nextThread = authorizedThreads.find((thread) => thread.id === local?.threadId);
+  const nextThread = authorizedThreads.find((thread) => thread.id === destination);
   const nextDestination = nextThread
     ? classifiedThreadPath(
         workspaceId,
@@ -100,67 +115,38 @@ export function ArtifactCandidateSets(props: {
       )
     : null;
 
-  /** Keeps local controls bound to the inspected set without rewriting a frozen command. */
-  function changeDraft(change: Partial<NonNullable<typeof draft>>) {
-    if (!selectedId) return;
-    setDraft({
-      workspaceId,
-      candidateSetId: selectedId,
-      candidateIndex: '',
-      note: '',
-      threadId: '',
-      ...local,
-      ...change,
-    });
-  }
-
   function createComparison() {
     if (
       props.disabled ||
-      commandLocked ||
-      props.draftCandidates.length < 2 ||
+      creationLocked ||
+      comparison.values.candidates.length < 2 ||
       !list.isSuccess ||
       list.isFetching
     )
       return;
-    const source = { workspaceId, selectedId };
-    setRefreshed(false);
-    create.mutate(
-      {
-        workspaceId,
-        requestId: createRequestId(),
-        candidates: props.draftCandidates.map((candidate) => ({ ...candidate })),
-      },
-      {
-        onSuccess: (record) => {
-          if (
-            context.current.workspaceId !== source.workspaceId ||
-            context.current.selectedId !== source.selectedId
-          )
-            return;
-          props.onClearDraft();
-          setInspection({ workspaceId: source.workspaceId, candidateSetId: record.candidateSetId });
-        },
-      }
-    );
+    createdFrom.current = { workspaceId, selectedId };
+    setRefreshed(undefined);
+    void comparison.send?.();
   }
-
-  function recordChoice() {
-    if (writeBlocked || !visibleSet || !local || !originals.isSuccess || !local.candidateIndex)
+  const createdFrom = useRef<{ workspaceId: string; selectedId: string | null } | undefined>(
+    undefined
+  );
+  useChangeResult(changes, comparison.key, 'evaluation.candidate-set-create', (state) => {
+    if (
+      !state.reference ||
+      createdFrom.current?.workspaceId !== workspaceId ||
+      createdFrom.current.selectedId !== selectedId
+    )
       return;
-    const index = Number(local.candidateIndex);
-    if (!Number.isSafeInteger(index) || !visibleSet.candidates[index]) return;
-    setRefreshed(false);
-    select.mutate({
-      workspaceId,
-      candidateSetId: visibleSet.candidateSetId,
-      requestId: createRequestId(),
-      choice: visibleSet.candidates[index],
-      ...(local.note.trim() ? { note: local.note } : {}),
-    });
+    props.onClearDraft?.();
+    setInspection({ workspaceId, candidateSetId: state.reference });
+  });
+  function recordChoice() {
+    if (writeBlocked || !visibleSet || !originals.isSuccess || candidateIndex < 0) return;
+    setRefreshed(undefined);
+    void form.send?.();
   }
-
-  async function refreshComparison() {
+  async function refreshComparison(key: string) {
     const source = { workspaceId, selectedId };
     const results = await Promise.all([
       list.refetch(),
@@ -170,9 +156,75 @@ export function ArtifactCandidateSets(props: {
       context.current.workspaceId === source.workspaceId &&
       context.current.selectedId === source.selectedId
     )
-      setRefreshed(results.every((result) => result.isSuccess));
+      setRefreshed(results.every((result) => result.isSuccess) ? key : undefined);
+    return results.find((r) => r.isError);
   }
 
+  function notice(state: typeof choice) {
+    return (
+      state &&
+      state.phase !== 'confirmed' && (
+        <div key={state.key} className="flex flex-col gap-2">
+          {state.phase === 'sending' ? (
+            <StatusLight tone="notice">
+              {state === creation ? 'Creating comparison' : 'Recording choice'}
+            </StatusLight>
+          ) : null}
+          <ChangeStatus
+            changes={changes}
+            state={state}
+            refresh={state === creation ? () => list.refetch() : () => refreshComparison(state.key)}
+            allowRepeat={
+              !props.disabled &&
+              list.isSuccess &&
+              (state === creation || (readReady && candidateIndex >= 0))
+            }
+            current={
+              state?.looked && (
+                <p>
+                  {state === creation
+                    ? currentList
+                    : selectedOriginal
+                      ? `${selectedOriginal.artifact.title} is chosen now.`
+                      : 'No choice is recorded.'}
+                </p>
+              )
+            }
+            refused={
+              state.phase === 'refused' && <InlineAlert message={candidateCommandError(state)} />
+            }
+          />
+          {state.phase === 'refused' ? (
+            <>
+              <Button
+                size="sm"
+                variant="secondary"
+                isDisabled={props.disabled}
+                onPress={() => void refreshComparison(state.key)}
+              >
+                Refresh comparisons
+              </Button>
+              {refreshed === state.key &&
+              list.isSuccess &&
+              !list.isFetching &&
+              (!selectedId || readReady) ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  isDisabled={props.disabled}
+                  onPress={() => {
+                    changes.dismiss(state.key);
+                  }}
+                >
+                  Edit refused request
+                </Button>
+              ) : null}
+            </>
+          ) : null}
+        </div>
+      )
+    );
+  }
   return (
     <section className="flex flex-col gap-3" aria-label="Artifact comparisons">
       <h2 className="text-sm font-bold text-fg">Compare exact candidates</h2>
@@ -180,9 +232,9 @@ export function ArtifactCandidateSets(props: {
         Add at least two exact versions from Artifact history. A comparison keeps its original
         members. Recording a choice starts no work.
       </p>
-      {props.draftCandidates.length ? (
+      {comparison.values.candidates.length ? (
         <ol className="flex flex-col gap-2" aria-label="New comparison candidates">
-          {props.draftCandidates.map((candidate) => (
+          {comparison.values.candidates.map((candidate) => (
             <li
               key={`${candidate.artifactId}:${candidate.artifactVersion}`}
               className="flex flex-wrap items-center gap-2 text-sm text-fg"
@@ -193,7 +245,7 @@ export function ArtifactCandidateSets(props: {
               <ActionButton
                 size="sm"
                 isQuiet
-                isDisabled={commandLocked || props.disabled}
+                isDisabled={creationLocked || props.disabled}
                 onPress={() => props.onRemoveCandidate(candidate)}
               >
                 Remove version {candidate.artifactVersion}
@@ -208,8 +260,8 @@ export function ArtifactCandidateSets(props: {
         size="sm"
         isDisabled={
           props.disabled ||
-          commandLocked ||
-          props.draftCandidates.length < 2 ||
+          creationLocked ||
+          comparison.values.candidates.length < 2 ||
           !list.isSuccess ||
           list.isFetching
         }
@@ -217,67 +269,8 @@ export function ArtifactCandidateSets(props: {
       >
         Create comparison
       </Button>
-      {create.isPending || select.isPending ? (
-        <StatusLight tone="notice">
-          {create.isPending ? 'Creating comparison' : 'Recording choice'}
-        </StatusLight>
-      ) : null}
-      {create.isError ? <InlineAlert message={candidateCommandError(create.error)} /> : null}
-      {select.isError ? <InlineAlert message={candidateCommandError(select.error)} /> : null}
-      {create.isError && canRetryCandidateCommand(create.error) ? (
-        <Button
-          size="sm"
-          variant="secondary"
-          isDisabled={props.disabled || create.variables?.workspaceId !== workspaceId}
-          onPress={() => {
-            if (create.variables) create.mutate(create.variables);
-          }}
-        >
-          Retry same comparison request
-        </Button>
-      ) : null}
-      {select.isError && canRetryCandidateCommand(select.error) ? (
-        <Button
-          size="sm"
-          variant="secondary"
-          isDisabled={props.disabled || select.variables?.workspaceId !== workspaceId}
-          onPress={() => {
-            if (select.variables) select.mutate(select.variables);
-          }}
-        >
-          Retry same choice request
-        </Button>
-      ) : null}
-      {create.isError || select.isError ? (
-        <>
-          <Button
-            size="sm"
-            variant="secondary"
-            isDisabled={props.disabled || create.isPending || select.isPending}
-            onPress={() => void refreshComparison()}
-          >
-            Refresh comparisons
-          </Button>
-          {refreshed &&
-          list.isSuccess &&
-          !list.isFetching &&
-          (!selectedId || readReady) &&
-          ((create.isError && canEditCandidateCommand(create.error)) ||
-            (select.isError && canEditCandidateCommand(select.error))) ? (
-            <Button
-              size="sm"
-              variant="secondary"
-              isDisabled={props.disabled}
-              onPress={() => {
-                if (create.isError && canEditCandidateCommand(create.error)) create.reset();
-                if (select.isError && canEditCandidateCommand(select.error)) select.reset();
-              }}
-            >
-              Edit refused request
-            </Button>
-          ) : null}
-        </>
-      ) : null}
+      {notice(creation)}
+      {(!visibleSet || !originals.isSuccess) && notice(choice)}
       {list.isError ? (
         <InlineAlert
           message="Couldn't load comparisons. Their current content is unavailable."
@@ -296,7 +289,7 @@ export function ArtifactCandidateSets(props: {
                     variant="secondary"
                     onPress={() => {
                       setInspection({ workspaceId, candidateSetId: record.candidateSetId });
-                      setRefreshed(false);
+                      setRefreshed(undefined);
                     }}
                   >
                     Open comparison {record.candidateSetId}
@@ -405,31 +398,36 @@ export function ArtifactCandidateSets(props: {
                       </article>
                     ))}
                   </section>
-                  <Picker
-                    label="Candidate choice"
-                    items={originals.data.map((record, index) => ({
-                      id: String(index),
-                      label: `${record.artifact.title} · version ${record.artifact.version} · ${record.artifact.id}`,
-                    }))}
-                    selectedKey={local?.candidateIndex || null}
-                    onSelectionChange={(key) =>
-                      changeDraft({ candidateIndex: key === null ? '' : String(key) })
-                    }
-                    isDisabled={writeBlocked}
-                  />
-                  <TextAreaField
-                    label="Choice note"
-                    value={local?.note ?? ''}
-                    onChange={(note) => changeDraft({ note })}
-                    isDisabled={writeBlocked}
-                  />
-                  <Button
-                    size="sm"
-                    isDisabled={writeBlocked || !local?.candidateIndex}
-                    onPress={recordChoice}
-                  >
-                    Record choice
-                  </Button>
+                  <div className="contents" data-held={form.locked}>
+                    <Picker
+                      label="Candidate choice"
+                      items={originals.data.map((record, index) => ({
+                        id: String(index),
+                        label: `${record.artifact.title} · version ${record.artifact.version} · ${record.artifact.id}`,
+                      }))}
+                      selectedKey={candidateIndex < 0 ? null : String(candidateIndex)}
+                      onSelectionChange={(key) =>
+                        changeDraft({
+                          candidate: key === null ? null : visibleSet.candidates[Number(key)],
+                        })
+                      }
+                      isDisabled={writeBlocked}
+                    />
+                    <TextAreaField
+                      label="Choice note"
+                      value={local.note}
+                      onChange={(note) => changeDraft({ note })}
+                      isDisabled={writeBlocked}
+                    />
+                    <Button
+                      size="sm"
+                      isDisabled={writeBlocked || candidateIndex < 0}
+                      onPress={recordChoice}
+                    >
+                      Record choice
+                    </Button>
+                    {notice(choice)}
+                  </div>
                   <h3 className="text-sm font-bold text-fg">Choice history</h3>
                   {visibleSet.judgements.length ? (
                     <ol className="flex flex-col gap-2" aria-label="Comparison judgement history">
@@ -472,9 +470,12 @@ export function ArtifactCandidateSets(props: {
                       id: thread.id,
                       label: thread.name ?? 'Untitled conversation',
                     }))}
-                    selectedKey={local?.threadId || null}
+                    selectedKey={destination || null}
                     onSelectionChange={(key) =>
-                      changeDraft({ threadId: key === null ? '' : String(key) })
+                      setDestinations((old) => ({
+                        ...old,
+                        [form.key]: key === null ? '' : String(key),
+                      }))
                     }
                     isDisabled={writeBlocked || !threads.isSuccess}
                   />

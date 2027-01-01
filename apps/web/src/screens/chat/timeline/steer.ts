@@ -63,6 +63,7 @@ export function steerReasonSentence(reason: string | null | undefined): string |
 export function steerOutcomeCopy(
   state: SteerDeliveryState,
   reason: string | null,
+  canRetry: boolean,
   lateReport?: SteerReceiptView['lateReport']
 ): { title: string; detail: string | null } {
   switch (state) {
@@ -73,7 +74,9 @@ export function steerOutcomeCopy(
     case 'not-delivered':
       return {
         title: steerCopy.notDelivered,
-        detail: steerReasonSentence(reason) ?? steerCopy.notDeliveredDetail,
+        detail:
+          steerReasonSentence(reason) ??
+          (canRetry ? steerCopy.notDeliveredDetail : 'The worker did not receive this note.'),
       };
     case 'unknown':
       return {

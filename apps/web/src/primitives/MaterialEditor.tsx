@@ -26,7 +26,6 @@ export function MaterialEditor({
   onSave,
   onDirtyChange,
 }: MaterialEditorProps) {
-  const editorId = useId();
   const [draft, setDraft] = useState(initialValue);
   const [savedValue, setSavedValue] = useState(initialValue);
   const [isSaving, setIsSaving] = useState(false);
@@ -36,6 +35,58 @@ export function MaterialEditor({
     onDirtyChange?.(isUnsaved || isSaving);
   }, [isUnsaved, isSaving, onDirtyChange]);
 
+  return (
+    <MaterialEditorField
+      label={label}
+      kind={kind}
+      draft={draft}
+      setDraft={setDraft}
+      isUnsaved={isUnsaved}
+      isSaving={isSaving}
+      saveFailed={saveFailed}
+      canSave={isUnsaved && !isSaving}
+      onCommit={async () => {
+        const value = draft;
+        setIsSaving(true);
+        setSaveFailed(false);
+        try {
+          await onSave(value);
+          setSavedValue(value);
+        } catch {
+          setSaveFailed(true);
+        } finally {
+          setIsSaving(false);
+        }
+      }}
+    />
+  );
+}
+
+/** The Workspace editor supplies its visit-scoped draft directly. */
+export function MaterialEditorField({
+  label,
+  kind,
+  draft,
+  setDraft,
+  isUnsaved,
+  isSaving,
+  saveFailed,
+  canSave,
+  onCommit,
+  readOnly,
+}: {
+  label: string;
+  kind: MaterialEditorKind;
+  draft: string;
+  setDraft: (text: string) => void;
+  isUnsaved: boolean;
+  isSaving: boolean;
+  saveFailed?: boolean;
+  canSave: boolean;
+  onCommit: () => void;
+  readOnly?: boolean;
+}) {
+  const editorId = useId();
   return (
     <div className="flex min-w-0 flex-col gap-2">
       <span className="flex items-center justify-between gap-3">
@@ -55,27 +106,12 @@ export function MaterialEditor({
       <textarea
         id={editorId}
         value={draft}
+        readOnly={readOnly}
         onChange={(event) => setDraft(event.currentTarget.value)}
         className="min-h-48 resize-y rounded-ok border border-border bg-card p-3 font-mono text-sm text-fg outline-none transition-colors hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
       />
       <span className="flex justify-end">
-        <Button
-          size="sm"
-          isDisabled={!isUnsaved || isSaving}
-          onPress={async () => {
-            const value = draft;
-            setIsSaving(true);
-            setSaveFailed(false);
-            try {
-              await onSave(value);
-              setSavedValue(value);
-            } catch {
-              setSaveFailed(true);
-            } finally {
-              setIsSaving(false);
-            }
-          }}
-        >
+        <Button size="sm" isDisabled={!canSave} onPress={onCommit}>
           Save
         </Button>
       </span>

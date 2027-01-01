@@ -4,6 +4,7 @@ import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { lookAgain, repeatChange, unknownOutcome } from '../../test/sent-change';
 import { ArtifactCandidateSets } from './ArtifactCandidateSets';
 
 const { create, list, read, select, versionRead, threads, navigation } = vi.hoisted(() => ({
@@ -15,23 +16,8 @@ const { create, list, read, select, versionRead, threads, navigation } = vi.hois
   threads: vi.fn(),
   navigation: vi.fn(),
 }));
-vi.mock('../../app/core-client', () => ({
-  useCoreClient: () => ({
-    operations: {
-      'evaluation.candidate-set-create': create,
-      'evaluation.candidate-set-list': list,
-      'evaluation.candidate-set-read': read,
-      'evaluation.candidate-set-select': select,
-      'artifact.version-read': versionRead,
-      'thread.list': threads,
-      'conversation.navigation': navigation,
-    },
-    artifactFiles: {
-      browserDownloadUrl: (input: { artifactVersion: number }) =>
-        `/download/${input.artifactVersion}`,
-    },
-  }),
-}));
+const useCoreClient = vi.hoisted(() => vi.fn());
+vi.mock('../../app/core-client', () => ({ useCoreClient }));
 
 const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
 const artifactId = 'ar_00000000-0000-7000-8000-000000000002';
@@ -84,6 +70,21 @@ afterEach(() => {
 });
 beforeEach(() => {
   vi.clearAllMocks();
+  useCoreClient.mockReturnValue({
+    operations: {
+      'evaluation.candidate-set-create': create,
+      'evaluation.candidate-set-list': list,
+      'evaluation.candidate-set-read': read,
+      'evaluation.candidate-set-select': select,
+      'artifact.version-read': versionRead,
+      'thread.list': threads,
+      'conversation.navigation': navigation,
+    },
+    artifactFiles: {
+      browserDownloadUrl: (input: { artifactVersion: number }) =>
+        `/download/${input.artifactVersion}`,
+    },
+  });
   list.mockResolvedValue({ items: [] });
   create.mockImplementation((input) => {
     const result = { ...set, candidateSetId: input.requestId };
@@ -172,7 +173,7 @@ function mount() {
 describe('exact Artifact candidate comparison', () => {
   it('keeps an unknown choice frozen through current refresh and retries its exact request', async () => {
     list.mockResolvedValue({ items: [set] });
-    select.mockRejectedValue(new Error('private transport failure'));
+    select.mockRejectedValue(new TypeError('private transport failure'));
     mount();
     const user = userEvent.setup();
     await user.click(
@@ -183,14 +184,19 @@ describe('exact Artifact candidate comparison', () => {
     await user.click(await screen.findByRole('option', { name: /Report · version 1/ }));
     await user.type(screen.getByRole('textbox', { name: 'Choice note' }), 'Frozen choice.');
     await user.click(screen.getByRole('button', { name: 'Record choice' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent('The result is unknown.');
-    await user.click(screen.getByRole('button', { name: 'Refresh comparisons' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(unknownOutcome.choice);
+    const first = structuredClone(select.mock.calls[0]);
+    const reads = list.mock.calls.length;
+    await lookAgain(user);
+    await screen.findByText('No choice is recorded.');
+    expect(list.mock.calls.length).toBeGreaterThan(reads);
+    expect(select).toHaveBeenCalledOnce();
     expect(screen.getByRole('textbox', { name: 'Choice note' })).toHaveValue('Frozen choice.');
     expect(screen.getByRole('button', { name: 'Record choice' })).toBeDisabled();
     expect(screen.queryByRole('button', { name: 'Edit refused request' })).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Retry same choice request' }));
+    await repeatChange(user);
     await waitFor(() => expect(select).toHaveBeenCalledTimes(2));
-    expect(select.mock.calls[1]).toEqual(select.mock.calls[0]);
+    expect(select.mock.calls[1]).toEqual(first);
     expect(screen.queryByText('private transport failure')).not.toBeInTheDocument();
   });
 
@@ -411,3 +417,95 @@ describe('exact Artifact candidate comparison', () => {
     expect(screen.queryByLabelText('Draft handoff')).not.toBeInTheDocument();
   });
 });
+
+async function openComparison(user: ReturnType<typeof userEvent.setup>, id: string) {
+  await user.click(await screen.findByRole('button', { name: `Open comparison ${id}` }));
+  await screen.findByText('# First exact original');
+}
+async function chooseReport(
+  user: ReturnType<typeof userEvent.setup>,
+  version: 1 | 2,
+  note: string
+) {
+  await user.click(screen.getByRole('button', { name: /Candidate choice/ }));
+  await user.click(
+    await screen.findByRole('option', { name: new RegExp(`Report · version ${version}`) })
+  );
+  await user.type(screen.getByLabelText('Choice note'), note);
+}
+it('keeps the choice of each comparison apart while one has no answer', async () => {
+  const user = userEvent.setup();
+  const other = { ...set, candidateSetId: 'another-comparison' };
+  list.mockResolvedValue({ items: [set, other] });
+  read.mockImplementation(async ({ candidateSetId }) =>
+    candidateSetId === set.candidateSetId ? set : other
+  );
+  select.mockRejectedValue(new TypeError('Lost reply'));
+  mount();
+  await openComparison(user, set.candidateSetId);
+  await chooseReport(user, 1, 'The first draft.');
+  await user.click(screen.getByRole('button', { name: 'Record choice' }));
+  await screen.findByText(unknownOutcome.choice);
+  const original = structuredClone(select.mock.calls[0]);
+  expect(original[0]).toMatchObject({
+    candidateSetId: set.candidateSetId,
+    note: 'The first draft.',
+    choice: first,
+    requestId: expect.any(String),
+  });
+  await openComparison(user, other.candidateSetId);
+  await chooseReport(user, 2, 'Another note.');
+  await openComparison(user, set.candidateSetId);
+  expect(await screen.findByText(unknownOutcome.choice)).toBeVisible();
+  const picker = screen.getByRole('button', { name: /Candidate choice/ });
+  expect(picker).toHaveTextContent('Report · version 1');
+  expect(picker).toBeDisabled();
+  expect(screen.getByLabelText('Choice note')).toHaveValue('The first draft.');
+  expect(screen.getByLabelText('Choice note')).toBeDisabled();
+  expect(select).toHaveBeenCalledOnce();
+  await repeatChange(user);
+  await waitFor(() => expect(select.mock.calls).toEqual([original, original]));
+  await openComparison(user, other.candidateSetId);
+  expect(screen.getByLabelText('Choice note')).toHaveValue('Another note.');
+  expect(screen.getByRole('button', { name: /Candidate choice/ })).toHaveTextContent(
+    'Report · version 2'
+  );
+  await user.click(screen.getByRole('button', { name: 'Record choice' }));
+  await waitFor(() => expect(select).toHaveBeenCalledTimes(3));
+  expect(select.mock.calls[2]![0]).toMatchObject({
+    candidateSetId: other.candidateSetId,
+    note: 'Another note.',
+    choice: second,
+  });
+});
+
+it.each(['choice', 'creation'])(
+  'holds only the comparison or the choice that has no answer (%s)',
+  async (held) => {
+    const user = userEvent.setup();
+    list.mockResolvedValue({ items: [set] });
+    create.mockRejectedValueOnce(new TypeError('Lost reply'));
+    select.mockRejectedValueOnce(new TypeError('Lost reply'));
+    mount();
+    await openComparison(user, set.candidateSetId);
+    await chooseReport(user, 1, 'Best fit.');
+    const record = screen.getByRole('button', { name: 'Record choice' });
+    const compare = screen.getByRole('button', { name: 'Create comparison' });
+    const selecting = held === 'choice';
+    await user.click(selecting ? record : compare);
+    await screen.findByText(
+      selecting ? unknownOutcome.choice : "We don't know if the candidate set was created."
+    );
+    expect(selecting ? record : compare).toBeDisabled();
+    expect(selecting ? compare : record).toBeEnabled();
+    await user.click(selecting ? compare : record);
+    await waitFor(() => expect(select).toHaveBeenCalledOnce());
+    await waitFor(() => expect(create).toHaveBeenCalledOnce());
+    expect(select.mock.calls[0]![0]).toMatchObject({
+      candidateSetId: set.candidateSetId,
+      choice: first,
+      note: 'Best fit.',
+    });
+    expect(create.mock.calls[0]![0]).toMatchObject({ workspaceId, candidates: [first, second] });
+  }
+);

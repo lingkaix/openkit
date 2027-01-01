@@ -1,5 +1,6 @@
-import { ApiCallError, type CoreClient, createRequestId } from '@openkit/core-client';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import type { CoreClient } from '@openkit/core-client';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { defineForm } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import { changeKey, threadHome, useSentChanges } from '../../app/sent-change';
 import { useCurrentWorkspaceId, useWorkspaces } from '../chat/data';
@@ -112,47 +113,6 @@ export function useReviewDecision(workspaceId: string, threadId?: string) {
   return { home, changes, decide, state: (id: string) => changes.get(key(id)) };
 }
 
-/** @returns Mutation that records one Workspace recovery decision. */
-export function useSubmitWorkspaceRecoveryDecision() {
-  const client = useCoreClient();
-  return useMutation({
-    mutationFn: (input: {
-      workspaceId: string;
-      reconciliationRecordId: string;
-      decision: WorkspaceRecoveryDecision;
-    }) =>
-      client.operations['sync.recovery-decide']({
-        workspaceId: input.workspaceId,
-        reconciliationRecordId: input.reconciliationRecordId,
-        ...{
-          decision: input.decision,
-          requestId: createRequestId(),
-        },
-      }),
-    retry: false,
-  });
-}
-
-/**
- * Maps a typed command failure to product-safe copy without server-private text.
- *
- * @param error Command failure retained by TanStack Query.
- * @param fallback Plain-language fallback when the code is not a known typed failure.
- * @returns Safe banner copy.
- */
-export function workspaceSyncCommandError(error: unknown, fallback: string): string {
-  if (error instanceof ApiCallError && error.code === 'recovery_required') {
-    return 'Recovery required';
-  }
-  if (error instanceof ApiCallError && error.code === 'idempotency_key_conflict') {
-    return 'Request conflict';
-  }
-  if (error instanceof ApiCallError && error.code === 'workspace_access_denied') {
-    return 'Workspace access denied';
-  }
-  return fallback;
-}
-
 /**
  * Turns a durable status or kind token into a short product label.
  *
@@ -240,3 +200,28 @@ async function loadWorkspaceSyncProjection(
     quarantine: quarantine.items,
   };
 }
+
+type RecoveryTarget = {
+  workspaceId: string;
+  reconciliationRecordId: string;
+  decision: WorkspaceRecoveryDecision;
+};
+const recoveryPath = (t: RecoveryTarget) => [
+  'sync.recovery',
+  t.workspaceId,
+  t.reconciliationRecordId,
+];
+export const recoveryDecision = defineForm<RecoveryTarget, {}, null>()({
+  id: 'recovery',
+  labels: {},
+  identity: recoveryPath,
+  things: (t) => [recoveryPath(t)],
+  operation: 'sync.recovery-decide',
+  home: (t) => changeKey('sync.recovery', t.workspaceId),
+  reference: (t) => t.reconciliationRecordId,
+  words: 'your recovery decision was recorded',
+  refusal: "Couldn't submit that recovery decision.",
+  input: (t) => t,
+  refresh: (cache, t) =>
+    cache.invalidateQueries({ queryKey: workspaceSyncKeys.projection(t.workspaceId) }),
+});
