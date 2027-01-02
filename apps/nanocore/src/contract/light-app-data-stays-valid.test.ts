@@ -11,6 +11,10 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import {
+  waitForPublishedSnapshot,
+  waitForSnapshotStage,
+} from '../test-support/light-app-snapshot-stage.js';
 
 const DEFINITION = {
   format: 'openkit.light-app',
@@ -202,26 +206,91 @@ describe('the data of a Light App', () => {
     // A-GEN-29, A-GEN-14
     const notes = Array.from({ length: 60 }, (_, index) => `bird ${index}`).sort();
     const birds = await Birds.create(...notes);
-    const proposal = await birds.define((fields) => [...fields, field('place', 'text', false)]);
+    const before = await birds.read();
+    const summarizeFields = (items: readonly { name: string; type: string; required: boolean }[]) =>
+      items.map(({ name, type, required }) => ({ name, type, required }));
+    const formerFields = summarizeFields(before.fields);
+    const place = field('place', 'text', false);
+    const expectedNewFields = [...formerFields, { name: 'place', type: 'text', required: false }];
+    const proposal = await birds.define((fields) => [...fields, place]);
     await core.stop();
     const original = core.dataRoot;
+    const verifyRecovered = async (requireCommitted: boolean) => {
+      const { fields, schemaRevision } = await birds.read();
+      expect([1, 2]).toContain(schemaRevision);
+      expect(summarizeFields(fields)).toEqual(
+        schemaRevision === 1 ? formerFields : expectedNewFields
+      );
+      if (requireCommitted) expect(schemaRevision).toBe(2);
+      expect(await birds.notes()).toEqual(notes);
+      // The definition that a reader sees is the one that holds for the next record.
+      const next = { note: 'next', ...(schemaRevision === 1 ? {} : { place: 'nest' }) };
+      ok(await birds.add(next, schemaRevision));
+    };
+    const maxAttempts = 5;
     try {
-      for (const delay of [10, 40, 80, 150, 300, 600]) {
+      // Crash while the snapshot stage is active before the commit begins.
+      let interruptedStage = false;
+      for (let attempt = 0; attempt < maxAttempts && !interruptedStage; attempt += 1) {
         core = await startCore({ dataRoot: await copyRoot(original), mode: 'server' });
-        const reply = birds.call('kernel.schema.update', proposal).catch(() => undefined);
-        await new Promise((resolve) => setTimeout(resolve, delay));
+        const stage = waitForSnapshotStage(core.dataRoot, team.workspaceId);
+        let settled = false;
+        const replyPromise = birds
+          .call('kernel.schema.update', proposal)
+          .finally(() => {
+            settled = true;
+          })
+          .catch(() => undefined);
+        let observed: Awaited<typeof stage.entered>;
+        try {
+          observed = await stage.entered;
+        } finally {
+          stage.close();
+        }
+        const unfinishedAtKill = !settled && observed.stillPresent();
         await core.kill();
-        const answered = (await reply)?.status === 200;
+        const answered = (await replyPromise)?.status === 200;
         core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
-        const { fields, schemaRevision } = await birds.read();
-        expect(fields).toHaveLength(schemaRevision === 1 ? 2 : 3);
-        if (answered) expect(schemaRevision).toBe(2);
-        expect(await birds.notes()).toEqual(notes);
-        // The definition that a reader sees is the one that holds for the next record.
-        const next = { note: 'next', ...(schemaRevision === 1 ? {} : { place: 'nest' }) };
-        ok(await birds.add(next, schemaRevision));
+        await verifyRecovered(answered);
         await core.stop();
+        if (unfinishedAtKill) interruptedStage = true;
       }
+      expect(interruptedStage).toBe(true);
+
+      // Crash inside the schema-update write transaction when publishSnapshot moves the copy into snapshots/<id>.sqlite.
+      let interruptedCommit = false;
+      for (let attempt = 0; attempt < maxAttempts && !interruptedCommit; attempt += 1) {
+        core = await startCore({ dataRoot: await copyRoot(original), mode: 'server' });
+        const published = waitForPublishedSnapshot(core.dataRoot, team.workspaceId, birds.appId);
+        let settled = false;
+        const replyPromise = birds
+          .call('kernel.schema.update', proposal)
+          .finally(() => {
+            settled = true;
+          })
+          .catch(() => undefined);
+        try {
+          await published.published;
+        } finally {
+          published.close();
+        }
+        const unfinishedAtKill = !settled;
+        await core.kill();
+        const answered = (await replyPromise)?.status === 200;
+        core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
+        await verifyRecovered(answered);
+        await core.stop();
+        if (unfinishedAtKill) interruptedCommit = true;
+      }
+      expect(interruptedCommit).toBe(true);
+
+      // Crash immediately after a committed schema update returns so revision 2 must survive restart.
+      core = await startCore({ dataRoot: await copyRoot(original), mode: 'server' });
+      ok(await birds.call('kernel.schema.update', proposal));
+      await core.kill();
+      core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
+      await verifyRecovered(true);
+      await core.stop();
     } finally {
       core = await startCore({ dataRoot: original, mode: 'server' });
     }

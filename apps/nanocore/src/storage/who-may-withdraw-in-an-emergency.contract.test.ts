@@ -1,9 +1,15 @@
+import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
+import {
+  insertOpenKitAccessTokenRecordInTx,
+  revokeOpenKitAccessTokenRecordInTx,
+  setOperationsDelegationInTx,
+} from '../auth/identity-tx.js';
 import { loadStartupBootAndConfig } from '../config/runtime-config.js';
 import type { OperationInvocationContext } from '../operation-contract.js';
 import { createOperationEngine } from '../operation-invocation.js';
@@ -20,6 +26,8 @@ import {
   listVaultReferencesOffMain,
 } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { controlStoreFor } from './control-store.js';
+import type { StorageWriteTx } from './core-write-operation-table.js';
 import { shutdownFileWorker } from './file-worker-client.js';
 import { coreDbPath, ensureLayout, workspaceGenerationPath } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
@@ -38,11 +46,11 @@ let vault: ReturnType<typeof createVaultUnlockState>;
 let tokenId: string;
 let referenceId: string;
 
-function inServer(sql: string, ...values: readonly string[]): void {
-  const db = new Database(coreDbPath(fixture.dataRoot));
+function inIdentityTx(write: (tx: StorageWriteTx) => void): void {
+  const db = new Database(coreDbPath(fixture.dataRoot), { fileMustExist: true });
   try {
     db.pragma('busy_timeout = 5000');
-    expect(db.prepare(sql).run(...values).changes).toBe(1);
+    controlStoreFor(db).write(write);
   } finally {
     db.close();
   }
@@ -55,15 +63,21 @@ beforeEach(async () => {
   vault = createVaultUnlockState({ dataRoot });
   await vault.unlock({ masterKey: Buffer.alloc(32, 7) });
   tokenId = allocateEntityId('tok');
-  inServer(
-    `INSERT INTO openkit_access_tokens
-       (token_id, token_hash, owner_user_id, scope, status, issued_at, expires_at, principal_ref_json)
-     VALUES (?, 'hash', ?, 'server-admin', 'active', ?, '2099-01-01T00:00:00.000Z', ?)`,
-    tokenId,
-    memberIds[0]!,
-    ISSUED,
-    JSON.stringify({ kind: 'integration', id: tokenId, delegation: 'operations' })
-  );
+  inIdentityTx((tx) => {
+    insertOpenKitAccessTokenRecordInTx(tx, {
+      tokenId,
+      ownerUserId: memberIds[0]!,
+      tokenHash: randomBytes(32).toString('hex'),
+      scope: 'server-admin',
+      workspaceIds: [],
+      issuerRef: null,
+      issuedAt: ISSUED,
+      expiresAt: '2099-01-01T00:00:00.000Z',
+    });
+    expect(
+      setOperationsDelegationInTx(tx, { kind: 'session', userId: memberIds[0]! }, tokenId, true)
+    ).toBe(true);
+  });
   referenceId = allocateEntityId('vault');
   const backend = vault.backend();
   await backend.store(
@@ -162,22 +176,33 @@ function beforeTheLastStep(change: () => void) {
 
 // A-VLT-13
 it.each([
-  { change: 'nothing', sql: null, code: null },
+  { change: 'nothing', mutate: null, code: null },
   {
     change: 'its delegation',
-    sql: 'UPDATE openkit_access_tokens SET principal_ref_json = NULL WHERE token_id = ?',
+    mutate: (tx: StorageWriteTx, ownerUserId: string, targetTokenId: string) => {
+      expect(
+        setOperationsDelegationInTx(
+          tx,
+          { kind: 'session', userId: ownerUserId },
+          targetTokenId,
+          false
+        )
+      ).toBe(true);
+    },
     code: 'workspace_access_denied',
   },
   {
     change: 'the Token itself',
-    sql: "UPDATE openkit_access_tokens SET status = 'revoked' WHERE token_id = ?",
+    mutate: (tx: StorageWriteTx, _ownerUserId: string, targetTokenId: string) => {
+      expect(revokeOpenKitAccessTokenRecordInTx(tx, targetTokenId)?.status).toBe('revoked');
+    },
     code: expect.stringMatching(/./),
   },
 ])(
   'withdraws with an administrator Token only while the right stands: $change ended before the last step',
-  async ({ sql, code }) => {
+  async ({ mutate, code }) => {
     const ran = beforeTheLastStep(() => {
-      if (sql) inServer(sql, tokenId);
+      if (mutate) inIdentityTx((tx) => mutate(tx, fixture.memberIds[0]!, tokenId));
     });
     const call = withdraw({ kind: 'public', delivery: 'human', actor: administratorToken() });
     if (code === null) await expect(call).resolves.toMatchObject({ status: 'revoked' });

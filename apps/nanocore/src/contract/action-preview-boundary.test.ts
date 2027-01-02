@@ -189,6 +189,8 @@ it('A-MED-8/12, A-POL-105: private MCP destination blocks grant without revealin
     ok(await decide('denied'));
     expect(await pending()).toHaveLength(0);
     expect(received).toEqual([]);
+    expect(stub.observed).toEqual([]);
+    expect(stub.observedHeaders).toEqual([]);
   } finally {
     await stub.close();
   }

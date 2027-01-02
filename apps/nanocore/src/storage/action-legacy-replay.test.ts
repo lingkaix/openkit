@@ -59,9 +59,10 @@ it('A-PRT-103/106: an old MCP receipt needs the original Gate and both input pin
       return { input, approvalId: details.approvalRequestId, result };
     };
     const legacy = await issue('legacy');
+    const withoutGate = await issue('without-gate');
     const damaged = await issue('damaged');
     const missing = await issue('missing');
-    expect(received).toEqual(['legacy', 'damaged', 'missing']);
+    expect(received).toEqual(['legacy', 'without-gate', 'damaged', 'missing']);
     await core.stop();
     const db = new Database(
       workspaceGenerationPath(workspaceLiveDir(dataRoot, workspaceId), workspaceId, 1),
@@ -81,6 +82,11 @@ it('A-PRT-103/106: an old MCP receipt needs the original Gate and both input pin
           )
           .run(legacy.approvalId).changes
       ).toBe(1);
+      // An unpinned legacy receipt without its original Gate cannot prove input equality.
+      expect(dropPins.run(withoutGate.input.requestId).changes).toBe(1);
+      expect(
+        db.prepare(`DELETE FROM pending_requests WHERE request_id=?`).run(withoutGate.approvalId) // write-time-exception: remove the Gate row to simulate an unpinned legacy receipt without its original Gate
+      ).toHaveProperty('changes', 1);
       // The same lost pins alongside a current binding are damage, not legacy evidence.
       expect(dropPins.run(damaged.input.requestId).changes).toBe(1);
       expect(
@@ -106,13 +112,14 @@ it('A-PRT-103/106: an old MCP receipt needs the original Gate and both input pin
         'idempotency_key_conflict'
       );
     }
+    expect((await repeat(withoutGate.input)).body.code).toBe('idempotency_key_conflict');
     for (const { input } of [damaged, missing]) {
       expect((await repeat(input)).body.code).toBe('recovery_required');
       expect((await repeat({ ...input, arguments: { message: 'changed' } })).body.code).toBe(
         'recovery_required'
       );
     }
-    expect(received).toEqual(['legacy', 'damaged', 'missing']);
+    expect(received).toEqual(['legacy', 'without-gate', 'damaged', 'missing']);
   } finally {
     await core.stop();
   }

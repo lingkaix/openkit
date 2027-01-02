@@ -10,6 +10,7 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { waitForSnapshotStage } from '../test-support/light-app-snapshot-stage.js';
 import { issueToken } from '../test-support/outside-agent.js';
 
 const DEFINITION = {
@@ -36,7 +37,7 @@ beforeAll(async () => {
 
 afterAll(disposeCores);
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const MAX_RACE_ATTEMPTS = 5;
 
 /** Creates a populated Light App with one existing snapshot so updates and rollbacks run `withSnapshot`. */
 async function seedPopulatedApp(core: Core) {
@@ -92,87 +93,130 @@ async function seedPopulatedApp(core: Core) {
 describe('revocation while a Light App snapshot is being made stops commit', () => {
   it('stops kernel.schema.update when membership is removed while the snapshot is in flight', async () => {
     // A-POL-23, A-POL-26
-    const core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
     const { workspaceId, owner, member } = team;
-    const { appId } = await seedPopulatedApp(core);
-    const before = ok(await core.call('kernel.apps.get', { workspaceId, appId }, owner.session));
+    let hitWindow = false;
+    for (let attempt = 0; attempt < MAX_RACE_ATTEMPTS && !hitWindow; attempt += 1) {
+      const core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
+      try {
+        const { appId } = await seedPopulatedApp(core);
+        const before = ok(
+          await core.call('kernel.apps.get', { workspaceId, appId }, owner.session)
+        );
 
-    const startedAt = performance.now();
-    const updatePromise = core
-      .call(
-        'kernel.schema.update',
-        {
-          workspaceId,
-          appId,
-          expectedAppRevision: before.appRevision,
-          expectedSchemaRevision: before.schemaRevision,
-          schema: {
-            ...DEFINITION,
-            collections: before.schema.collections,
-            purpose: 'Should not commit after member-remove.',
-          },
-        },
-        member.session
-      )
-      .then((reply) => ({ reply, finishedAt: performance.now() }));
+        const stage = waitForSnapshotStage(core.dataRoot, workspaceId);
+        const startedAt = performance.now();
+        const updatePromise = core
+          .call(
+            'kernel.schema.update',
+            {
+              workspaceId,
+              appId,
+              expectedAppRevision: before.appRevision,
+              expectedSchemaRevision: before.schemaRevision,
+              schema: {
+                ...DEFINITION,
+                collections: before.schema.collections,
+                purpose: 'Should not commit after member-remove.',
+              },
+            },
+            member.session
+          )
+          .then((reply) => ({ reply, finishedAt: performance.now() }));
 
-    await sleep(15);
-    await removeMember(core, workspaceId, owner, member);
-    const revokedAt = performance.now();
-    const atRevoke = ok(await core.call('kernel.apps.get', { workspaceId, appId }, owner.session));
-    const { reply, finishedAt } = await updatePromise;
+        try {
+          await stage.entered;
+        } finally {
+          stage.close();
+        }
+        const revokeStartedAt = performance.now();
+        await removeMember(core, workspaceId, owner, member);
+        const atRevoke = ok(
+          await core.call('kernel.apps.get', { workspaceId, appId }, owner.session)
+        );
+        const { reply, finishedAt } = await updatePromise;
+        const after = ok(await core.call('kernel.apps.get', { workspaceId, appId }, owner.session));
 
-    expect(revokedAt).toBeGreaterThan(startedAt);
-    expect(
-      atRevoke.appRevision,
-      'revocation must complete before the snapshot update commits'
-    ).toBe(before.appRevision);
-    expect(finishedAt, 'revocation must finish while snapshot update is in flight').toBeGreaterThan(
-      revokedAt
-    );
-    expect([401, 403], reply.raw).toContain(reply.status);
-    const after = ok(await core.call('kernel.apps.get', { workspaceId, appId }, owner.session));
-    expect(after.appRevision).toBe(before.appRevision);
-    expect(after.schemaRevision).toBe(before.schemaRevision);
+        expect(revokeStartedAt).toBeGreaterThan(startedAt);
+        if (atRevoke.appRevision !== before.appRevision) {
+          // The snapshot update committed before revocation finished; verify consistency and retry on a fresh Core.
+          expect(reply.status, reply.raw).toBe(200);
+          expect(after.appRevision).toBe(before.appRevision + 1);
+          continue;
+        }
+        expect(
+          finishedAt,
+          'snapshot update must still be in flight when membership removal starts'
+        ).toBeGreaterThan(revokeStartedAt);
+        expect([401, 403], reply.raw).toContain(reply.status);
+        expect(after.appRevision).toBe(before.appRevision);
+        expect(after.schemaRevision).toBe(before.schemaRevision);
+        hitWindow = true;
+      } finally {
+        await core.stop();
+      }
+    }
+    expect(hitWindow, 'member removal never landed before snapshot commit').toBe(true);
   });
 
   it('stops kernel.snapshots.rollback when the user is disabled while the snapshot is in flight', async () => {
     // A-POL-23, A-POL-26, A-IDN-6
-    const core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
     const { workspaceId, administrator, owner, member } = team;
-    const { appId, snapshotId } = await seedPopulatedApp(core);
-    const before = ok(await core.call('kernel.apps.get', { workspaceId, appId }, owner.session));
+    let hitWindow = false;
+    for (let attempt = 0; attempt < MAX_RACE_ATTEMPTS && !hitWindow; attempt += 1) {
+      const core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
+      try {
+        const { appId, snapshotId } = await seedPopulatedApp(core);
+        const before = ok(
+          await core.call('kernel.apps.get', { workspaceId, appId }, owner.session)
+        );
 
-    const startedAt = performance.now();
-    const rollbackPromise = core
-      .call(
-        'kernel.snapshots.rollback',
-        {
-          workspaceId,
-          appId,
-          expectedAppRevision: before.appRevision,
-          snapshotId,
-        },
-        member.session
-      )
-      .then((reply) => ({ reply, finishedAt: performance.now() }));
+        const stage = waitForSnapshotStage(core.dataRoot, workspaceId);
+        const startedAt = performance.now();
+        const rollbackPromise = core
+          .call(
+            'kernel.snapshots.rollback',
+            {
+              workspaceId,
+              appId,
+              expectedAppRevision: before.appRevision,
+              snapshotId,
+            },
+            member.session
+          )
+          .then((reply) => ({ reply, finishedAt: performance.now() }));
 
-    await sleep(15);
-    ok(await core.call('user.disable', { targetUserId: member.userId }, administrator.session));
-    const revokedAt = performance.now();
-    const atRevoke = ok(await core.call('kernel.apps.get', { workspaceId, appId }, owner.session));
-    const { reply, finishedAt } = await rollbackPromise;
+        try {
+          await stage.entered;
+        } finally {
+          stage.close();
+        }
+        const revokeStartedAt = performance.now();
+        ok(await core.call('user.disable', { targetUserId: member.userId }, administrator.session));
+        const atRevoke = ok(
+          await core.call('kernel.apps.get', { workspaceId, appId }, owner.session)
+        );
+        const { reply, finishedAt } = await rollbackPromise;
+        const after = ok(await core.call('kernel.apps.get', { workspaceId, appId }, owner.session));
 
-    expect(revokedAt).toBeGreaterThan(startedAt);
-    expect(atRevoke.appRevision, 'disable must complete before the snapshot rollback commits').toBe(
-      before.appRevision
-    );
-    expect(finishedAt, 'disable must finish while snapshot rollback is in flight').toBeGreaterThan(
-      revokedAt
-    );
-    expect([401, 403], reply.raw).toContain(reply.status);
-    const after = ok(await core.call('kernel.apps.get', { workspaceId, appId }, owner.session));
-    expect(after.appRevision).toBe(before.appRevision);
+        expect(revokeStartedAt).toBeGreaterThan(startedAt);
+        if (atRevoke.appRevision !== before.appRevision) {
+          // The rollback committed before user disable finished; verify consistency and retry on a fresh Core.
+          expect(reply.status, reply.raw).toBe(200);
+          expect(after.appRevision).toBe(before.appRevision + 1);
+          continue;
+        }
+        expect(
+          finishedAt,
+          'snapshot rollback must still be in flight when user disable starts'
+        ).toBeGreaterThan(revokeStartedAt);
+        expect([401, 403], reply.raw).toContain(reply.status);
+        expect(after.appRevision).toBe(before.appRevision);
+        hitWindow = true;
+      } finally {
+        await core.stop();
+      }
+    }
+    expect(hitWindow, 'user disable never landed before snapshot rollback commit').toBe(true);
   });
 
   it('stops kernel.schema.update and kernel.snapshots.rollback when a token is revoked during snapshot creation', async () => {
@@ -181,111 +225,87 @@ describe('revocation while a Light App snapshot is being made stops commit', () 
     const { workspaceId, administrator, owner, member } = team;
     const { appId, snapshotId } = await seedPopulatedApp(core);
 
-    // Measure one unrevoked snapshot update so delays stay inside the snapshot copy phase.
-    const measureBefore = ok(
-      await core.call('kernel.apps.get', { workspaceId, appId }, owner.session)
-    );
-    const measureStart = performance.now();
-    ok(
-      await core.call(
-        'kernel.schema.update',
-        {
-          workspaceId,
-          appId,
-          expectedAppRevision: measureBefore.appRevision,
-          expectedSchemaRevision: measureBefore.schemaRevision,
-          schema: {
-            ...DEFINITION,
-            collections: measureBefore.schema.collections,
-            purpose: 'Baseline timing measurement',
-          },
-        },
-        owner.session
-      )
-    );
-    const baselineMs = Math.max(40, Math.round(performance.now() - measureStart));
+    for (const doRollback of [false, true]) {
+      let hitWindow = false;
+      for (let attempt = 0; attempt < MAX_RACE_ATTEMPTS && !hitWindow; attempt += 1) {
+        const issued = await issueToken(core, administrator, member, {
+          scope: 'workspace',
+          workspaceIds: [workspaceId],
+        });
+        const bearer = { authorization: `Bearer ${issued.token}` };
+        const before = ok(
+          await core.call('kernel.apps.get', { workspaceId, appId }, owner.session)
+        );
+        const stage = waitForSnapshotStage(core.dataRoot, workspaceId);
 
-    let inFlightSchemaUpdates = 0;
-    let inFlightRollbacks = 0;
-    const offsets = [
-      0,
-      Math.round(baselineMs * 0.2),
-      Math.round(baselineMs * 0.4),
-      Math.round(baselineMs * 0.6),
-    ];
-    for (const [index, delayMs] of offsets.entries()) {
-      const issued = await issueToken(core, administrator, member, {
-        scope: 'workspace',
-        workspaceIds: [workspaceId],
-      });
-      const bearer = { authorization: `Bearer ${issued.token}` };
-      const before = ok(await core.call('kernel.apps.get', { workspaceId, appId }, owner.session));
-      const doRollback = index % 2 === 1;
-
-      const startedAt = performance.now();
-      const mutationPromise = (
-        doRollback
-          ? core.call(
-              'kernel.snapshots.rollback',
-              {
-                workspaceId,
-                appId,
-                expectedAppRevision: before.appRevision,
-                snapshotId,
-              },
-              bearer
-            )
-          : core.call(
-              'kernel.schema.update',
-              {
-                workspaceId,
-                appId,
-                expectedAppRevision: before.appRevision,
-                expectedSchemaRevision: before.schemaRevision,
-                schema: {
-                  ...DEFINITION,
-                  collections: before.schema.collections,
-                  purpose: `Token race offset ${index} (${delayMs}ms)`,
+        const startedAt = performance.now();
+        const mutationPromise = (
+          doRollback
+            ? core.call(
+                'kernel.snapshots.rollback',
+                {
+                  workspaceId,
+                  appId,
+                  expectedAppRevision: before.appRevision,
+                  snapshotId,
                 },
-              },
-              bearer
-            )
-      ).then((reply) => ({ reply, finishedAt: performance.now() }));
+                bearer
+              )
+            : core.call(
+                'kernel.schema.update',
+                {
+                  workspaceId,
+                  appId,
+                  expectedAppRevision: before.appRevision,
+                  expectedSchemaRevision: before.schemaRevision,
+                  schema: {
+                    ...DEFINITION,
+                    collections: before.schema.collections,
+                    purpose: `Token revoked during snapshot creation (${attempt})`,
+                  },
+                },
+                bearer
+              )
+        ).then((reply) => ({ reply, finishedAt: performance.now() }));
 
-      if (delayMs > 0) await sleep(delayMs);
-      ok(
-        await core.call(
-          'credential.revoke',
-          { kind: 'access-token', id: issued.tokenId },
-          administrator.session
-        )
-      );
-      const revokedAt = performance.now();
-      const atRevoke = ok(
-        await core.call('kernel.apps.get', { workspaceId, appId }, owner.session)
-      );
-      const { reply, finishedAt } = await mutationPromise;
-      const after = ok(await core.call('kernel.apps.get', { workspaceId, appId }, owner.session));
+        try {
+          await stage.entered;
+        } finally {
+          stage.close();
+        }
+        const revokeStartedAt = performance.now();
+        ok(
+          await core.call(
+            'credential.revoke',
+            { kind: 'access-token', id: issued.tokenId },
+            administrator.session
+          )
+        );
+        const atRevoke = ok(
+          await core.call('kernel.apps.get', { workspaceId, appId }, owner.session)
+        );
+        const { reply, finishedAt } = await mutationPromise;
+        const after = ok(await core.call('kernel.apps.get', { workspaceId, appId }, owner.session));
 
-      if (atRevoke.appRevision === before.appRevision) {
-        // The mutation had definitively not committed when revocation completed; any later commit is a defect.
-        if (revokedAt > startedAt && revokedAt < finishedAt) {
-          if (doRollback) inFlightRollbacks += 1;
-          else inFlightSchemaUpdates += 1;
+        expect(revokeStartedAt).toBeGreaterThan(startedAt);
+        if (atRevoke.appRevision !== before.appRevision) {
+          // The mutation committed before revocation completed; verify consistency and retry on the next revision.
+          expect(reply.status, reply.raw).toBe(200);
+          expect(after.appRevision).toBe(before.appRevision + 1);
+          continue;
         }
         expect(
-          [401, 403],
-          `offset=${delayMs}ms (baseline=${baselineMs}ms, ${doRollback ? 'rollback' : 'schema.update'}) was uncommitted at revoke and finished ${(finishedAt - revokedAt).toFixed(1)}ms later with ${reply.status}: ${reply.raw}`
-        ).toContain(reply.status);
+          finishedAt,
+          `${doRollback ? 'rollback' : 'schema.update'} snapshot must still be in flight when token revocation starts`
+        ).toBeGreaterThan(revokeStartedAt);
+        expect([401, 403], reply.raw).toContain(reply.status);
         expect(after.appRevision).toBe(before.appRevision);
-      } else {
-        // The mutation had already committed before revocation completed; 200 is the only consistent answer.
-        expect(reply.status, reply.raw).toBe(200);
-        expect(after.appRevision).toBe(before.appRevision + 1);
+        hitWindow = true;
       }
+      expect(
+        hitWindow,
+        `token revocation never landed before ${doRollback ? 'rollback' : 'schema.update'} commit`
+      ).toBe(true);
     }
-
-    expect(inFlightSchemaUpdates).toBeGreaterThan(0);
-    expect(inFlightRollbacks).toBeGreaterThan(0);
   });
 });

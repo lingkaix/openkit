@@ -198,6 +198,13 @@ it('A-GEN-20/22: a template changes only future instances until an explicit, rec
   );
   expect(await ops['kernel.apps.instantiate'](instantiate, caller)).toEqual(app);
   expect((await ops['kernel.apps.get'](target, caller)).title).toBe('Notes');
+  const nextInstance = await ops['kernel.apps.instantiate'](
+    { ...key, requestId: randomUUID() },
+    caller
+  );
+  expect(nextInstance.appId).not.toBe(app.appId);
+  expect(nextInstance.title).toBe('Notebook');
+  expect(nextInstance.definitionSource).toEqual({ entryId, digest: next.version.digest });
   const pin = {
     ...key,
     digest: initial.version.digest,

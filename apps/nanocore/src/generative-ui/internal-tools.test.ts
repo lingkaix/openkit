@@ -116,7 +116,7 @@ it('requires completed publication and keeps renderer bytes out of the model obs
     observedAt: '2026-10-17T00:00:00.000Z',
     publication: 'unpublished' as const,
   };
-  const invoke = vi.fn().mockResolvedValue(presentation);
+  const invoke = vi.fn().mockResolvedValue(structuredClone(presentation));
   const tool = createAssistantGenerativeTools(invoke).at(-1)!;
   const input = {
     title: 'Answer',
@@ -129,14 +129,15 @@ it('requires completed publication and keeps renderer bytes out of the model obs
   expect(missing.isError).toBe(true);
   expect(missing).not.toHaveProperty('details');
   expect(JSON.stringify(missing)).toContain('recovery_required');
-  invoke.mockResolvedValue({ ...presentation, publication: 'published' });
+  const expectedMessages = structuredClone(presentation.messages);
+  invoke.mockResolvedValue({ ...structuredClone(presentation), publication: 'published' });
   const completed = await tool.execute(input, context);
   expect(completed.isError).not.toBe(true);
   expect(JSON.stringify(completed.content)).not.toContain('RENDERER_CANARY');
   expect(completed.details).toMatchObject({
     itemId: presentation.itemId,
     publication: 'published',
-    messages: presentation.messages,
+    messages: expectedMessages,
   });
 });
 

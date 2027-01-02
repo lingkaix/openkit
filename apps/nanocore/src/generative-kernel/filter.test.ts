@@ -13,5 +13,14 @@ describe('filterConstrainsRecordId', () => {
     expect(filterConstrainsRecordId(`id = "${recordId}" || active = true`, recordId)).toBe(false);
     expect(filterConstrainsRecordId(`(id = "${recordId}") && active = true`, recordId)).toBe(false);
     expect(filterConstrainsRecordId(`note = "hello" && active = true`, recordId)).toBe(false);
+    expect(
+      filterConstrainsRecordId(
+        `note = ${JSON.stringify(`hello && id = "${recordId}" && tail`)} && active = true`,
+        recordId
+      )
+    ).toBe(false);
+    expect(
+      filterConstrainsRecordId(`note = "prefix && id = ${recordId}" && active = true`, recordId)
+    ).toBe(false);
   });
 });

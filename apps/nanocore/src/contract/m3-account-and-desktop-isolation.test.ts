@@ -1,5 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { createServer, type Server as HttpServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -34,16 +36,41 @@ import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let core: Core;
+let outboundProxy: HttpServer;
+const outboundAttempts: string[] = [];
 
 beforeAll(async () => {
+  outboundProxy = createServer((req, res) => {
+    outboundAttempts.push(`${req.method ?? 'GET'} ${req.url ?? ''}`);
+    res.statusCode = 502;
+    res.end();
+  });
+  outboundProxy.on('connect', (req, socket) => {
+    outboundAttempts.push(`CONNECT ${req.url ?? ''}`);
+    socket.destroy();
+  });
+  await new Promise<void>((resolve) => outboundProxy.listen(0, '127.0.0.1', resolve));
+  const proxyPort = (outboundProxy.address() as AddressInfo).port;
+  const proxyUrl = `http://127.0.0.1:${proxyPort}`;
+
   team = await seedTeam();
   await placeVaultKey(team.dataRoot);
-  core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
+  core = await startCore({
+    dataRoot: await copyRoot(team.dataRoot),
+    mode: 'server',
+    env: {
+      NODE_USE_ENV_PROXY: '1',
+      HTTPS_PROXY: proxyUrl,
+      HTTP_PROXY: proxyUrl,
+      NO_PROXY: '127.0.0.1,localhost,::1',
+    },
+  });
 });
 
 afterAll(async () => {
   await closeAgents();
   await disposeCores();
+  await new Promise<void>((resolve) => outboundProxy?.close(() => resolve()));
 });
 
 describe('M3 #1116 two personal accounts on one synthetic server', () => {
@@ -208,6 +235,20 @@ describe('M3 #1116 two personal accounts on one synthetic server', () => {
       expect(authHeaders).toContain(`Bearer ${accountBToken}`);
       // After revocation, the final call on the server carried Account B's token, never Account A's.
       expect(authHeaders[authHeaders.length - 1]).toBe(`Bearer ${accountBToken}`);
+
+      // Changing only accountPartition with identical credentials must still open a distinct MCP session.
+      const countInitializations = () =>
+        stub.observed.filter((entry) => entry.endsWith('|POST|initialize')).length;
+      const beforeSamePartition = countInitializations();
+      await gateway.listTools(accountBInput);
+      expect(countInitializations()).toBe(beforeSamePartition);
+      const distinctPartitionInput: WorkerMcpGatewayServerInput = {
+        ...accountBInput,
+        accountPartition: 'usr_personal_b_other',
+      };
+      const distinctTools = await gateway.listTools(distinctPartitionInput);
+      expect(distinctTools.tools.map((tool) => tool.name)).toContain('echo');
+      expect(countInitializations()).toBe(beforeSamePartition + 1);
     } finally {
       releaseAccountARefresh();
       await gateway.close();
@@ -235,6 +276,7 @@ describe('M3 #955 desktop Thread continuity, isolated revocation, and ordinary /
     const desktopB = await connectAgent(core, tokenB.token);
 
     // Ordinary /mcp caller can run action.connector-check with zero persistence and zero contact.
+    const outboundBeforeCheck = outboundAttempts.length;
     const checkReply = await desktopA1.read('action.connector-check', {
       workspaceId: team.workspaceId,
       entryId: 'issue-tracker',
@@ -311,10 +353,22 @@ describe('M3 #955 desktop Thread continuity, isolated revocation, and ordinary /
     const preview = checkReply.answer as {
       proposalDigest: string;
       actions: { id: string; effect: string }[];
+      readSet: unknown;
+      catalogRevision: unknown;
     };
     expect(preview.proposalDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
     // Writes are listed before reads in compiled review preview.
     expect(preview.actions.map((action) => action.id)).toEqual(['create_ticket', 'list_tickets']);
+    expect(preview.readSet).toBeNull();
+    expect(preview.catalogRevision).toBeNull();
+    expect(outboundAttempts.slice(outboundBeforeCheck)).toEqual([]);
+    const searchAfterCheck = await desktopA1.read('action.search', {
+      workspaceId: team.workspaceId,
+      query: 'issue-tracker',
+      limit: 50,
+    });
+    expect(searchAfterCheck.refused).toBe(false);
+    expect((searchAfterCheck.answer as { items?: unknown[] }).items).toEqual([]);
 
     // Desktop session A creates a Thread and posts one message.
     const created = await desktopA1.call(
@@ -402,6 +456,13 @@ describe('M3 #955 desktop Thread continuity, isolated revocation, and ordinary /
       threadId,
     });
     expect(itemsByC.refused).toBe(false);
-    expect(JSON.stringify(itemsByC.answer)).toContain('Message three from surviving session B');
+    const messagesByC = (itemsByC.answer as { items: Array<{ type: string; text?: string }> }).items
+      .filter((item) => item.type === 'user-message')
+      .map((item) => item.text);
+    expect(messagesByC).toEqual([
+      'Message one from desktop session A',
+      'Message two after reconnect on session A',
+      'Message three from surviving session B',
+    ]);
   });
 });

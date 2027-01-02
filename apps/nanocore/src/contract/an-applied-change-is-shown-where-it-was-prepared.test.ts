@@ -144,10 +144,18 @@ describe('a change of the configuration that an administrator confirmed', () => 
     const { session } = team.administrator;
     const { workspaceId, threadId } = place;
     ok(await core.call('thread.archive', { workspaceId, threadId }, session));
+    const itemsBefore = ok(
+      await core.call('thread.items', { workspaceId, threadId }, session)
+    ).items;
+    expect(await shown(core, place)).toEqual([proposal.preview]);
     const requestId = randomUUID();
     const applied = ok(await confirm(core, proposal, requestId));
     expect(applied).toMatchObject({ persisted: true });
     expect(ok(await confirm(core, proposal, requestId))).toEqual(applied);
+    expect(await shown(core, place)).toEqual([proposal.preview]);
+    expect(ok(await core.call('thread.items', { workspaceId, threadId }, session)).items).toEqual(
+      itemsBefore
+    );
     await core.stop();
   }, 120_000);
 });

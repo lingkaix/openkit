@@ -121,6 +121,7 @@ describe('native A2UI admission', () => {
       actions: [],
     });
     expect(admitted.components.get('root')?.props.align).toBe('stretch');
+    expect(admitted.components.get('row')?.props.text).toEqual({ path: '/text' });
   });
 
   it('rejects declarations the official v0.9 component schemas reject', () => {

@@ -59,7 +59,7 @@ describe('external MCP Action approval words and Light App empty-condition guard
     });
   });
 
-  it('refuses an external MCP write with an internal error before touching storage when admission omitted approvalRequirement', async () => {
+  it('refuses an external MCP write with an internal error before touching storage when admission omitted checkAction', async () => {
     const calls = createActionCalls({
       dataRoot: '/nonexistent-should-not-be-touched',
     } as OperationAdmissionOwner);
@@ -80,18 +80,34 @@ describe('external MCP Action approval words and Light App empty-condition guard
       arguments: { message: 'must-not-send' },
       requestId: '019af584-1234-7abc-8123-456789abcde1',
     };
-    const contextWithoutDecision = {
+    const contextWithoutCheckAction = {
       kind: 'public',
       actor: { kind: 'session', userId },
       actorRef: { kind: 'user', id: userId },
       caller: { kind: 'user', userId, isDeploymentAdministrator: false },
-      approvalRequirement: undefined,
+      approvalRequirement: { policyWrites: 1, conditions: [] },
     } as unknown as AdmittedOperationContext;
 
-    await expect(calls.call(mcpInput, contextWithoutDecision)).rejects.toMatchObject({
+    await expect(calls.call(mcpInput, contextWithoutCheckAction)).rejects.toMatchObject({
       code: 'internal_error',
       message: 'Admission did not supply an approval decision for this external MCP write.',
       status: 500,
     });
+
+    let checkActionCalled = false;
+    const contextWithCheckAction = {
+      ...contextWithoutCheckAction,
+      approvalRequirement: undefined,
+      checkAction: async () => {
+        checkActionCalled = true;
+        throw new Error('checkAction must not run before storage receipt lookup');
+      },
+    } as unknown as AdmittedOperationContext;
+    await expect(calls.call(mcpInput, contextWithCheckAction)).rejects.toMatchObject({
+      name: 'ControlStoreWorkerError',
+      code: 'not-open',
+      commit: 'not-committed',
+    });
+    expect(checkActionCalled).toBe(false);
   });
 });
