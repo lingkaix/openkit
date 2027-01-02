@@ -473,7 +473,7 @@ it.each(['open', 'closed', 'closed and refused', 'late after leaving'])(
       }),
       refresh: async () => {},
     });
-    const expiresAt = '2040-01-01T00:00:00.000Z';
+    const expiresAt = '2099-01-01T00:00:00.000Z';
     const form = () =>
       changes.forms.bind(definition, 'work', { revision: null, values: { expiresAt } }, cache);
     const issued = crypto.randomUUID();

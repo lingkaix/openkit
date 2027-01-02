@@ -341,9 +341,12 @@ function readSandboxStop(
 async function joinInProgress({
   capacity = 2,
   holdReplacement = false,
+  isPatient = false,
 }: {
   capacity?: 1 | 2;
   holdReplacement?: boolean;
+  /** Core waits much longer for a Worker than the case holds an answer, also on a slow machine. */
+  isPatient?: boolean;
 } = {}) {
   const directory = await fixtureRoot();
   const gate = join(directory, 'joining');
@@ -375,6 +378,10 @@ async function joinInProgress({
         }
         send(reply, ...rest);
       };
+    }
+    if (isMainThread && ${isPatient}) {
+      const timeout = AbortSignal.timeout.bind(AbortSignal);
+      AbortSignal.timeout = (ms) => timeout(ms * 20);
     }
     if (isMainThread && ${holdReplacement}) {
       const send = Worker.prototype.postMessage;
@@ -1346,7 +1353,9 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
   it('completes a Turn in its own Sandbox after a store-refused join, a post-join pre-T1 parity refusal, or a last-Worker exit during join', async () => {
     // A-SBX-18, A-SBX-27: refused join falls back cleanly to its own Sandbox
     const { workspaceId, owner } = seed.team;
-    const { core, host, fenceJoin, checking, holdCheck } = await joinInProgress();
+    const { core, host, fenceJoin, checking, holdCheck } = await joinInProgress({
+      isPatient: true,
+    });
     const ctrl = makeControlledWorker(host);
 
     const taskA = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);

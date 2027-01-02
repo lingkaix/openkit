@@ -126,7 +126,7 @@ beforeEach(async () => {
       scope: 'nanohost-transport',
       status: 'active',
       issuedAt: '2026-12-20T00:00:00Z',
-      expiresAt: '2027-01-20T00:00:00Z',
+      expiresAt: '2099-01-20T00:00:00Z',
       responsibleServerAdminActorId: 'administrator',
       revokedAt: null,
       predecessorTokenId: null,

@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 
 import { randomUUID } from 'node:crypto';
-import { readdir, readFile } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -55,6 +55,7 @@ import {
   type Reply,
   seedTeam,
   startCore,
+  walkLiveTree,
 } from '../test-support/core-process.js';
 import { localMcp, mcpToolDef, workspaceMcpSetup } from '../test-support/mcp-action-fixture.js';
 import { createMcpHttpStub } from '../test-support/mcp-http-stub.js';
@@ -1443,9 +1444,8 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       )
     );
     let exportedCallsFile = '';
-    for (const entry of await readdir(core.dataRoot, { recursive: true, withFileTypes: true })) {
-      const fullPath = join(entry.parentPath, entry.name);
-      if (!entry.isFile() || !fullPath.includes(exportId)) continue;
+    for (const { kind, path: fullPath } of await walkLiveTree(core.dataRoot)) {
+      if (kind !== 'file' || !fullPath.includes(exportId)) continue;
       const text = await readFile(fullPath, 'utf8');
       expect(text, fullPath).not.toContain(smallCanary);
       expect(text, fullPath).not.toContain('big-canary-');

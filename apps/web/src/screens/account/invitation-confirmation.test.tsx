@@ -19,7 +19,7 @@ const pending = {
   invitationId: 'inv_00000000-0000-7d98-aedf-51772368ee4c',
   revision: 21,
   effectiveStatus: 'pending',
-  expiresAt: '2027-01-03T01:00:00Z',
+  expiresAt: '2099-01-03T01:00:00Z',
 };
 const accepted = { ...pending, revision: 31, effectiveStatus: 'accepted' };
 const joined = {

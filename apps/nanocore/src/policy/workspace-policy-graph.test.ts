@@ -213,7 +213,7 @@ describe('shared primary graph restriction composition', () => {
       throw new Error('The source run is closed.');
     });
     expect(evaluatePolicyKernel(current).effect).toBe('deny');
-    current.policy.now = Date.parse('2030-01-01T00:00:00Z');
+    current.policy.now = Date.parse('2099-01-01T00:00:00Z');
     expect(evaluatePolicyKernel(current).effect).toBe('deny');
     expect(current.policy.authorCurrent).not.toHaveBeenCalled();
     expect(current.policy.anchorCurrent).not.toHaveBeenCalled();

@@ -16,6 +16,7 @@ import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js'
 import {
   type Core,
   copyRoot,
+  daysPastMidnight,
   disposeCores,
   fixtureRoot,
   mergeBootConfig,
@@ -622,21 +623,6 @@ interface ShelfSnapshot {
   readonly retainingPaths: ReadonlySet<string>;
 }
 
-const UTC_DAY_MS = 86_400_000;
-const UTC_SAFE_WINDOW_MS = 300_000;
-const UTC_CUTOFF_MS = UTC_DAY_MS - UTC_SAFE_WINDOW_MS;
-const UTC_GUARD_OFFSET_DAYS = 1 / 256;
-
-/**
- * Selects one fixed forward offset at case start so all launches and daily checks stay inside one
- * UTC day for the 120 s case budget plus margin: 0 before 23:55 UTC, 1/256 day (337,500 ms) from
- * 23:55 UTC inclusive.
- */
-function selectStableUtcOffsetDays(nowMs: number): number {
-  const msIntoDay = ((nowMs % UTC_DAY_MS) + UTC_DAY_MS) % UTC_DAY_MS;
-  return msIntoDay >= UTC_CUTOFF_MS ? UTC_GUARD_OFFSET_DAYS : 0;
-}
-
 /**
  * A-VLT-7/23, A-STO-31/121. Independently enumerates the published Workspace backup directory,
  * fixes prior generation and row expectations from the known phase before inspecting each copy,
@@ -1115,18 +1101,11 @@ it('withdraws a Workspace item that has no value after a move', async () => {
 
 it('withdraws restored and locked values and waits for a reader before confirming erasure', async () => {
   const dataRoot = await copyRoot(team.dataRoot);
-  const daysLater = selectStableUtcOffsetDays(Date.now());
-  const shiftMs = daysLater * UTC_DAY_MS;
-  const currentUtcDay = () => new Date(Date.now() + shiftMs).toISOString().slice(0, 10);
-  const expectedDay = currentUtcDay();
-  const startCaseCore = () =>
-    startCore({
-      dataRoot,
-      mode: 'server',
-      identified: true,
-      ...(daysLater > 0 ? { daysLater } : {}),
-    });
+  const daysLater = daysPastMidnight();
+  const startCaseCore = () => startCore({ dataRoot, mode: 'server', identified: true, daysLater });
   let core = await startCaseCore();
+  const currentUtcDay = () => new Date(core.now()).toISOString().slice(0, 10);
+  const expectedDay = currentUtcDay();
   const { administrator, owner } = team;
   const createdWs = ok(
     await core.call('workspace.create', { name: 'Restore + lock check' }, owner.session)

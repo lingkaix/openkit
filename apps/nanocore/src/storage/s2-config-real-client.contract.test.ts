@@ -187,7 +187,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
             tlsRenewCount += 1;
             return {
               status: 'renewed',
-              certificateNotAfter: '2027-12-28T00:00:00.000Z',
+              certificateNotAfter: '2099-12-28T00:00:00.000Z',
             };
           },
           shutdown: stopping.signal,
@@ -230,7 +230,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       });
       const tlsRenew = await client.operations['runtime.tls-renew']({});
       expect(tlsRenew.status).toBe('renewed');
-      expect(tlsRenew.certificateNotAfter).toBe('2027-12-28T00:00:00.000Z');
+      expect(tlsRenew.certificateNotAfter).toBe('2099-12-28T00:00:00.000Z');
       expect(tlsRenewCount).toBe(1);
       const headsAfterTls = await client.operations['config.list']({
         scopeKind: 'server',
@@ -466,7 +466,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
           }),
           renewListenerTls: async () => ({
             status: 'renewed',
-            certificateNotAfter: '2027-12-28T00:00:00.000Z',
+            certificateNotAfter: '2099-12-28T00:00:00.000Z',
           }),
           shutdown: stopping.signal,
         },

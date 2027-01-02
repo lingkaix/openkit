@@ -82,7 +82,7 @@ describe('My channels', () => {
       await screen.findByRole('button', { name: `Close channel: ${ON_BRIDGE}` })
     ).toBeEnabled();
     // Access lasts a year. Without the year a new channel looks as if its access ended today.
-    expect(screen.getAllByText(/^Access valid until .*2027/)).toHaveLength(2);
+    expect(screen.getAllByText(/^Access valid until .*2098/)).toHaveLength(2);
     // Channels on connections that the person cannot see read alike and are numbered as one group.
     for (const number of ['1 of 2', '2 of 2'])
       expect(

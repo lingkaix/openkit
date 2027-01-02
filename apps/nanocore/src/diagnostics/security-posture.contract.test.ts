@@ -14,6 +14,7 @@ import {
   type Caller,
   type Core,
   copyRoot,
+  daysPastMidnight,
   disposeCores,
   freePort,
   mergeBootConfig,
@@ -30,6 +31,7 @@ import { copyTeam } from '../test-support/stopped-team.js';
 import { placeVaultKey } from '../test-support/stored-credentials.js';
 
 const DAY_MS = 86_400_000;
+const PAST_MIDNIGHT = daysPastMidnight();
 const RELEASE_TAG = 'v0.2.0';
 const OLDER_DATA_ROOT_ARCHIVE = fileURLToPath(
   new URL('../test-support/older-data-roots/v0.2.0-rc.4.tar.gz', import.meta.url)
@@ -80,6 +82,14 @@ async function listDailyPostureEvents(core: Core, caller: Caller) {
     createdAt: string;
   }>;
 }
+
+/** The reports that Core recorded for one UTC day. */
+async function dailyPostureReports(core: Core, caller: Caller, day: string) {
+  const events = await listDailyPostureEvents(core, caller);
+  return events.filter((event) => event.resource === `security-posture:${day}`);
+}
+
+const utcDayOf = (core: Core) => new Date(core.now()).toISOString().slice(0, 10);
 
 /** Creates a self-signed leaf certificate valid for `days` days for loopback TLS tests. */
 async function createSelfSignedTlsPair(dir: string, days: number) {
@@ -762,14 +772,14 @@ describe('Configuration posture report contract (gh-662; A-SEC-4, A-SEC-12)', ()
     await rm(backupRoot, { recursive: true, force: true });
     await writeFile(backupRoot, 'not-a-directory');
 
-    const tomorrow = new Date(Date.now() + DAY_MS).toISOString().slice(0, 10);
     const core = await startCore({
       dataRoot: team.dataRoot,
       mode: 'server',
       identified: true,
       releaseTag: RELEASE_TAG,
-      daysLater: 1,
+      daysLater: PAST_MIDNIGHT + 1,
     });
+    const tomorrow = utcDayOf(core);
     try {
       const report = ok(await core.call('diagnostics.security-posture', {}, adminBearer));
       expect(report.overall).toBe('attention');
@@ -812,15 +822,14 @@ describe('Configuration posture report contract (gh-662; A-SEC-4, A-SEC-12)', ()
 
   it('Case 9: records one daily Audit report per UTC day, stays idempotent across same-day restarts, and rolls over the next UTC day', async () => {
     const team = await seedHealthyServerRoot();
-    const today = new Date().toISOString().slice(0, 10);
-    const tomorrow = new Date(Date.now() + DAY_MS).toISOString().slice(0, 10);
-
     const first = await startCore({
       dataRoot: team.dataRoot,
       mode: 'server',
       identified: true,
       releaseTag: RELEASE_TAG,
+      daysLater: PAST_MIDNIGHT,
     });
+    const today = utcDayOf(first);
     let adminBearer: Caller;
     try {
       const admin = await openSession(first, 'administrator');
@@ -839,16 +848,13 @@ describe('Configuration posture report contract (gh-662; A-SEC-4, A-SEC-12)', ()
       adminBearer = { authorization: `Bearer ${token}` };
 
       await expect
-        .poll(async () => (await listDailyPostureEvents(first, adminBearer)).length, {
-          timeout: 30_000,
-        })
-        .toBe(1);
-      const [event1] = await listDailyPostureEvents(first, adminBearer);
+        .poll(() => dailyPostureReports(first, adminBearer, today), { timeout: 30_000 })
+        .toHaveLength(1);
+      const [event1] = await dailyPostureReports(first, adminBearer, today);
       expect(event1).toMatchObject({
         action: 'diagnostics.security-posture',
         category: 'system',
         outcome: 'succeeded',
-        resource: `security-posture:${today}`,
         actor: { kind: 'system', id: 'security-posture' },
       });
       expect(event1?.summary).not.toContain(team.dataRoot);
@@ -865,11 +871,11 @@ describe('Configuration posture report contract (gh-662; A-SEC-4, A-SEC-12)', ()
       mode: 'server',
       identified: true,
       releaseTag: RELEASE_TAG,
+      daysLater: PAST_MIDNIGHT,
     });
     try {
       await new Promise((resolve) => setTimeout(resolve, 1_500));
-      const events = await listDailyPostureEvents(sameDay, adminBearer);
-      expect(events).toHaveLength(1);
+      expect(await dailyPostureReports(sameDay, adminBearer, today)).toHaveLength(1);
     } finally {
       await sameDay.stop();
     }
@@ -880,16 +886,14 @@ describe('Configuration posture report contract (gh-662; A-SEC-4, A-SEC-12)', ()
       mode: 'server',
       identified: true,
       releaseTag: RELEASE_TAG,
-      daysLater: 1,
+      daysLater: PAST_MIDNIGHT + 1,
     });
+    const tomorrow = utcDayOf(nextDay);
     try {
       await expect
-        .poll(async () => (await listDailyPostureEvents(nextDay, adminBearer)).length, {
-          timeout: 30_000,
-        })
-        .toBe(2);
-      const events = await listDailyPostureEvents(nextDay, adminBearer);
-      expect(events.map((e) => e.resource)).toContain(`security-posture:${tomorrow}`);
+        .poll(() => dailyPostureReports(nextDay, adminBearer, tomorrow), { timeout: 30_000 })
+        .toHaveLength(1);
+      expect(await dailyPostureReports(nextDay, adminBearer, today)).toHaveLength(1);
       const read2 = ok(await nextDay.call('diagnostics.security-posture', {}, adminBearer));
       expect(read2.lastDailyReportAt?.slice(0, 10)).toBe(tomorrow);
     } finally {

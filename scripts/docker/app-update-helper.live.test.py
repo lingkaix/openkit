@@ -190,7 +190,7 @@ FIXTURE_TOKEN = {
     "workspaceIds": [],
     "status": "active",
     "issuedAt": "2026-09-10T00:00:00.000Z",
-    "expiresAt": "2027-09-10T00:00:00.000Z",
+    "expiresAt": "2099-09-10T00:00:00.000Z",
     "revokedAt": None,
     "predecessorTokenId": None,
     "rotatedGraceExpiresAt": None,

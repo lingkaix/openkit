@@ -401,7 +401,7 @@ describe('account selected Workspace', () => {
               workspaceName: PROJECT_WORKSPACE.name,
               effectiveStatus: 'pending',
               revision: 1,
-              expiresAt: '2027-01-03T01:00:00Z',
+              expiresAt: '2099-01-03T01:00:00Z',
             },
           ],
         }),

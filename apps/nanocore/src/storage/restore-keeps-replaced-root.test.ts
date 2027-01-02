@@ -398,7 +398,7 @@ describe('openkit-restore keeps the replaced Data Root (restore-keeps-replaced-r
     await cp(newerKeptPath, copiedNewer, { recursive: true });
     await cp(futureKeptPath, copiedOlder, { recursive: true });
     await utimes(copiedNewer, new Date('2020-01-01T00:00:00Z'), new Date('2020-01-01T00:00:00Z'));
-    await utimes(copiedOlder, new Date('2030-01-01T00:00:00Z'), new Date('2030-01-01T00:00:00Z'));
+    await utimes(copiedOlder, new Date('2099-01-01T00:00:00Z'), new Date('2099-01-01T00:00:00Z'));
 
     const sortedAfterCopy = (await readdir(copiedParent))
       .filter((name) => name.startsWith(`${basename(dataRoot)}.replaced-`))
