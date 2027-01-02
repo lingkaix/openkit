@@ -315,12 +315,11 @@ describe('Workspace lifecycle settings', () => {
   it('offers refresh for revision conflict instead of another delete attempt', async () => {
     const user = userEvent.setup();
     const listWorkspaces = vi.fn().mockResolvedValue({ items: [workspaceSummary()] });
-    const deleteWorkspace = vi.fn().mockRejectedValue(
-      await coreFailure(409, 'revision_conflict', 'The Workspace registry revision changed.', {
-        resource: 'workspace',
-        current: workspaceSummary(),
-      })
-    );
+    const deleteWorkspace = vi
+      .fn()
+      .mockRejectedValue(
+        await coreFailure(409, 'revision_conflict', 'The Workspace registry revision changed.')
+      );
     renderSettings(
       makeClient({ 'workspace.delete': deleteWorkspace, 'workspace.list': listWorkspaces })
     );

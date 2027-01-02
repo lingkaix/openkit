@@ -40,6 +40,7 @@ export function timelineAnchorFromKey(key: readonly unknown[]): TimelineAnchorRe
 }
 
 export interface HeldTimeline {
+  participants?: ThreadTimelineResponse['participants'];
   runs: TimelineRunEntry[];
   beforeCursor: string | null;
   afterCursor: string | null;
@@ -59,6 +60,7 @@ export interface HeldTimeline {
 }
 
 export interface HeldItems {
+  participants?: ThreadTimelineResponse['participants'];
   items: TimelineItem[];
   beforeCursor: string | null;
   afterCursor: string | null;
@@ -140,6 +142,7 @@ export function level2Input(
 
 export function holdFromResponse(page: ThreadTimelineResponse): HeldTimeline {
   return {
+    participants: page.participants,
     runs: page.runs,
     beforeCursor: page.beforeCursor,
     afterCursor: page.afterCursor,
@@ -162,8 +165,21 @@ export function mergeRuns(
   return [...byId.values()].sort((left, right) => left.admissionOrder - right.admissionOrder);
 }
 
+type Participants = ThreadTimelineResponse['participants'];
+
+/** Keep names with their pages. A later reading of an actor replaces their old label. */
+export function mergeParticipants(...pages: Participants[]) {
+  if (pages.length === 2 && !pages[0]?.length) return pages[1] ?? [];
+  const actors = new Map<string, NonNullable<Participants>[number]>();
+  for (const page of pages) {
+    for (const actor of page ?? []) actors.set(`${actor.kind}:${actor.id}`, actor);
+  }
+  return [...actors.values()];
+}
+
 type TimelinePage = Pick<
   ThreadTimelineResponse,
+  | 'participants'
   | 'runs'
   | 'beforeCursor'
   | 'afterCursor'
@@ -203,6 +219,7 @@ export function absorbPoll(held: HeldTimeline, fresh: TimelinePage): HeldTimelin
   const heldEdge = admissionSpan(held.runs);
   const freshEdge = admissionSpan(fresh.runs);
   const kept = {
+    participants: held.participants,
     anchor: fresh.anchor,
     catchUpAnchor: fresh.catchUpAnchor,
     itemWindow: fresh.itemWindow ?? held.itemWindow,
@@ -225,6 +242,7 @@ export function absorbPoll(held: HeldTimeline, fresh: TimelinePage): HeldTimelin
         return {
           ...kept,
           runs: fresh.runs,
+          participants: fresh.participants,
           beforeCursor: fresh.beforeCursor,
           afterCursor: fresh.afterCursor,
           pagedEarlier: false,
@@ -253,6 +271,10 @@ export function absorbPoll(held: HeldTimeline, fresh: TimelinePage): HeldTimelin
   return {
     ...kept,
     runs,
+    participants:
+      runs === fresh.runs && !kept.itemWindow
+        ? fresh.participants
+        : mergeParticipants(held.participants, fresh.participants),
     beforeCursor: !freshEdge || keepOlderCursor ? held.beforeCursor : fresh.beforeCursor,
     afterCursor: heldReachesNewest ? held.afterCursor : fresh.afterCursor,
   };
@@ -267,6 +289,7 @@ export function absorbEdge(
   return {
     ...held,
     runs: mergeRuns(held.runs, page.runs),
+    participants: mergeParticipants(held.participants, page.participants),
     beforeCursor: edge === 'before' ? page.beforeCursor : held.beforeCursor,
     afterCursor: edge === 'after' ? page.afterCursor : held.afterCursor,
     restrictedReferences: held.restrictedReferences || page.restrictedReferences,
@@ -295,18 +318,20 @@ export function mergeItemPage(
 export function holdItems(
   items: readonly TimelineItem[],
   beforeCursor: string | null,
-  afterCursor: string | null
+  afterCursor: string | null,
+  participants?: Participants
 ): HeldItems {
-  return { items: [...items], beforeCursor, afterCursor };
+  return { items: [...items], beforeCursor, afterCursor, participants };
 }
 
 export function absorbItemEdge(
   held: HeldItems,
-  page: { items: TimelineItem[]; beforeCursor: string | null; afterCursor: string | null },
+  page: HeldItems,
   edge: 'before' | 'after'
 ): HeldItems {
   return {
     items: mergeItemPage(held.items, page.items, edge),
+    participants: mergeParticipants(held.participants, page.participants),
     beforeCursor: edge === 'before' ? page.beforeCursor : held.beforeCursor,
     afterCursor: edge === 'after' ? page.afterCursor : held.afterCursor,
   };
@@ -381,6 +406,7 @@ export function completeThreadItems(runs: readonly TimelineRunEntry[]): ThreadIt
 /** A preview drawn at its narrative position. `afterItemId` null means it is first. */
 export interface NarrativePreview {
   id: string;
+  actor?: TimelineItem['actor'];
   type: TimelineItem['type'];
   field: Extract<TimelineItem['detail'], { kind: 'preview' }>['field'];
   loadFailed?: boolean;
@@ -403,6 +429,7 @@ export function narrativePreviews(items: readonly TimelineItem[]): NarrativePrev
     if (item.detail.kind === 'preview') {
       previews.push({
         id: item.id,
+        actor: item.actor,
         type: item.type,
         field: item.detail.field,
         afterItemId: previous[item.placement],

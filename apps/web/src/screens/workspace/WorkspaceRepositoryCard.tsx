@@ -53,7 +53,10 @@ export function WorkspaceRepositoryCard({
   refresh: () => Promise<unknown>;
 }) {
   const changes = useSentChanges(useCoreClient());
-  const current = { url: repository.state === 'configured' ? repository.url : '', branch: '' };
+  const current =
+    repository.state === 'configured'
+      ? { url: repository.url, branch: repository.branch ?? '' }
+      : { url: '', branch: '' };
   const form = changes.forms.bind(
     supply,
     workspaceId,
@@ -120,6 +123,13 @@ export function WorkspaceRepositoryCard({
               isDisabled={disabled}
               description="Refresh uses the branch you enter now. Blank means the default branch."
             />
+            {repository.state === 'configured' && (
+              <p className="break-words text-sm text-fg-muted">
+                {repository.branch
+                  ? `Saved branch: ${repository.branch}`
+                  : 'No branch is recorded.'}
+              </p>
+            )}
             {repository.state === 'configured' && (
               <p role="status" className="text-sm text-fg-muted">
                 {repository.active

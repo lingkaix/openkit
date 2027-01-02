@@ -372,6 +372,8 @@ test.describe('Phone composer', () => {
         workspaceId,
         threadId: thread.id,
       });
+      const reason =
+        'Model "core" has no usable provider now. An administrator can connect or check one in Models and providers.';
       let available = true;
       await page.route('**/api/app/operations/conversation.targets', async (route) => {
         if (route.request().postDataJSON().threadId !== thread.id) return route.continue();
@@ -384,7 +386,8 @@ test.describe('Phone composer', () => {
                 : {
                     ...target,
                     availability: available ? 'available' : 'unavailable',
-                    unavailableReason: available ? null : 'No model',
+                    unavailableReason: available ? null : reason,
+                    unavailableCode: available ? null : 'model_not_ready',
                   }
             ),
           },
@@ -421,9 +424,9 @@ test.describe('Phone composer', () => {
       await page.evaluate(() =>
         document.dispatchEvent(new Event('visibilitychange', { bubbles: true }))
       );
-      await expect(
-        page.getByText("No model is available, so messages can't be sent.")
-      ).toBeVisible();
+      await expect(page.getByText(reason)).toBeVisible();
+      // The way to the setup arrives with a second answer and belongs to the notice.
+      await expect(page.getByRole('link', { name: 'Open Models and providers' })).toBeVisible();
       await expect(send).toBeDisabled();
       await settleLayout(page);
       expect(await positions()).toEqual(before);

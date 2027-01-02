@@ -1,6 +1,8 @@
 import type { TimelineItem, TimelineRunEntry } from '@openkit/app-api-schemas';
 import { describe, expect, it } from 'vitest';
 import {
+  absorbEdge,
+  absorbItemEdge,
   absorbPoll,
   type HeldTimeline,
   narrativePreviews,
@@ -50,6 +52,29 @@ function ordersOf(page: HeldTimeline): number[] {
 }
 
 describe('timeline poll history', () => {
+  it('keeps the names of retained runs and accepts a new display name for the same actor', () => {
+    const cursors = { before: null, after: null };
+    const jo = {
+      kind: 'user' as const,
+      id: 'usr_00000000-0000-7000-8000-000000000001',
+      displayName: 'Jo',
+    };
+    const sam = { ...jo, id: 'usr_00000000-0000-7000-8000-000000000002', displayName: 'Sam' };
+    const main = { ...held([2], cursors), participants: [jo] };
+    const earlier = { ...fresh([1], cursors), participants: [sam] };
+    const both = absorbEdge(main, earlier, 'before');
+    expect(both.participants).toEqual(expect.arrayContaining([jo, sam]));
+    const renamed = { ...jo, displayName: 'Jordan' };
+    const poll = { ...fresh([2], cursors), participants: [renamed] };
+    expect(absorbPoll(both, poll).participants).toEqual(expect.arrayContaining([sam, renamed]));
+    expect(absorbPoll(both, poll).participants).not.toContainEqual(jo);
+    expect(absorbPoll(main, fresh([3], cursors)).participants ?? []).toEqual([]);
+    const items = { items: [], beforeCursor: null, afterCursor: null };
+    expect(
+      absorbItemEdge({ ...items, participants: [jo] }, { ...items, participants: [sam] }, 'before')
+        .participants
+    ).toEqual(expect.arrayContaining([jo, sam]));
+  });
   it('keeps the gap between a held window and a later poll reachable', () => {
     const polled = absorbPoll(
       held(

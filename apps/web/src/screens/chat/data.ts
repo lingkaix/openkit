@@ -1047,7 +1047,7 @@ async function replaceTimelineSnapshots(
         if (generation !== accountGeneration()) return;
         queryClient.setQueryData(
           query.queryKey,
-          holdItems(page.items, page.beforeCursor, page.afterCursor)
+          holdItems(page.items, page.beforeCursor, page.afterCursor, page.participants)
         );
       } catch {
         // A failed reread leaves the last admitted snapshot in place.

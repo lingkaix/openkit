@@ -1,9 +1,8 @@
 import type { ThreadDashboardResponse } from '@openkit/app-api-schemas';
 import { Fragment, type ReactNode, type Ref, useState } from 'react';
-import { useOptionalCoreClient } from '../../../app/core-client';
 import { ActionButton, Icon } from '../../../primitives';
 import { capInlineOutput, utf8ByteLength } from '../../../primitives/inline-output';
-import { type ThreadItem, useThreadDashboard } from '../data';
+import type { ThreadItem } from '../data';
 import { ItemView, MessageText } from '../ItemView';
 import { fillCopy, timelineCopy } from './copy';
 import {
@@ -159,7 +158,7 @@ function ClosedDecisionFold({
   );
 }
 
-function RunEntryBody({
+export function RunEntry({
   entry,
   items,
   turn,
@@ -182,8 +181,8 @@ function RunEntryBody({
   previews,
   onShowFullText,
   requests,
-  viewerUserId,
-  names,
+  viewerUserId = null,
+  names = new Map(),
   workspaceId = null,
   threadId = null,
 }: {
@@ -214,9 +213,9 @@ function RunEntryBody({
   /** Previews in read order. They stay at the Item they follow, including when not truncated. */
   previews?: readonly NarrativePreview[];
   onShowFullText?: (preview: NarrativePreview) => void;
-  requests: readonly AdmittedRequest[] | undefined;
-  viewerUserId: string | null;
-  names: ReadonlyMap<string, string>;
+  requests?: readonly AdmittedRequest[];
+  viewerUserId?: string | null;
+  names?: ReadonlyMap<string, string>;
 }) {
   const [localOpen, setLocalOpen] = useState(false);
   const [changesOpen, setChangesOpen] = useState(false);
@@ -499,7 +498,14 @@ function RunEntryBody({
       {narrative.map((item) => (
         <Fragment key={item.id}>
           {'afterItemId' in item ? (
-            <PreviewText preview={item} onShowFullText={onShowFullText} />
+            <>
+              {item.type === 'user-message' ? (
+                <p className="ok-meta">
+                  {deciderName(item.actor ?? undefined, viewerUserId, names)}
+                </p>
+              ) : null}
+              <PreviewText preview={item} onShowFullText={onShowFullText} />
+            </>
           ) : (
             row(item)
           )}
@@ -519,47 +525,5 @@ function RunEntryBody({
         </p>
       ) : null}
     </article>
-  );
-}
-
-function AdmittedRequests({
-  workspaceId,
-  threadId,
-  children,
-}: {
-  workspaceId: string;
-  threadId: string;
-  children: (lifecycle: {
-    requests: readonly AdmittedRequest[] | undefined;
-    viewerUserId: string | null;
-    names: ReadonlyMap<string, string>;
-  }) => ReactNode;
-}) {
-  const dashboard = useThreadDashboard(workspaceId, threadId, false);
-  const names = new Map(
-    (dashboard.data?.participants ?? []).map((participant) => [
-      `${participant.kind}:${participant.id}`,
-      participant.displayName,
-    ])
-  );
-  return children({
-    requests: dashboard.data?.pendingRequests,
-    viewerUserId: dashboard.data?.viewerUserId ?? null,
-    names,
-  });
-}
-
-export function RunEntry(
-  props: Omit<Parameters<typeof RunEntryBody>[0], 'requests' | 'viewerUserId' | 'names'>
-) {
-  const client = useOptionalCoreClient();
-  const scope = workspaceOf(props.items);
-  if (!client || !scope) {
-    return <RunEntryBody {...props} requests={undefined} viewerUserId={null} names={new Map()} />;
-  }
-  return (
-    <AdmittedRequests workspaceId={scope.workspaceId} threadId={scope.threadId}>
-      {(lifecycle) => <RunEntryBody {...props} {...lifecycle} />}
-    </AdmittedRequests>
   );
 }

@@ -229,6 +229,21 @@ function fixture(options: { sameTurn?: boolean; recordedEnvironment?: boolean } 
       restrictedReferences: false,
     });
   }
+  const currentTurn = ProductTurnSchema.parse({
+    id: turnId,
+    owner,
+    threadId,
+    status: 'completed',
+    items: [],
+    agentId: null,
+    triggerActor: { kind: 'user', id: userId },
+    error: null,
+    configVersion: 1,
+    durationMs: 1_860_000,
+    createdAt: at,
+    startedAt: at,
+    completedAt: endedAt,
+  });
   function dashboard() {
     if (threadRefused) return refused();
     return {
@@ -236,23 +251,7 @@ function fixture(options: { sameTurn?: boolean; recordedEnvironment?: boolean } 
       viewerUserId: userId,
       participants: [],
       taskInputs: [],
-      turns: [
-        ProductTurnSchema.parse({
-          id: turnId,
-          owner,
-          threadId,
-          status: 'completed',
-          items: [],
-          agentId: null,
-          triggerActor: { kind: 'user', id: userId },
-          error: null,
-          configVersion: 1,
-          durationMs: 1_860_000,
-          createdAt: at,
-          startedAt: at,
-          completedAt: endedAt,
-        }),
-      ],
+      turns: [currentTurn],
       pendingRequests: [],
       artifacts: [],
       workStatus: {
@@ -332,6 +331,7 @@ function fixture(options: { sameTurn?: boolean; recordedEnvironment?: boolean } 
       };
     },
     'environment.snapshot-list': () => ({ items: [] }),
+    'turn.read': (input) => ({ ...currentTurn, id: input.turnId, contextPackageDigest: null }),
     'sync.turn-changes': (input) => ({
       workspaceId,
       threadId,

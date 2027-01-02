@@ -2,16 +2,17 @@ import type { TimelineRunEntry } from '@openkit/app-api-schemas';
 import type { TurnErrorPresentation } from '@openkit/protocol';
 import { Fragment, type ReactNode, type Ref } from 'react';
 import { Link } from 'react-router-dom';
+import { useOptionalCoreClient } from '../../../app/core-client';
 import { ActionButton, Icon } from '../../../primitives';
 import { capInlineOutput, utf8ByteLength } from '../../../primitives/inline-output';
 import type { ThreadItem } from '../data';
 import { ItemView } from '../ItemView';
-import { timelineCopy } from './copy';
+import { fillCopy, timelineCopy } from './copy';
 import { RunEnvironment } from './environment';
 import { OwnerRunError } from './owner-error';
 import { isStepItem } from './present';
 import { auditUsageHref } from './resolve';
-import { TurnChangesPanel } from './TurnChangesPanel';
+import { TurnFacts } from './TurnFacts';
 
 function scopeOf(items: readonly ThreadItem[]): { workspaceId: string; threadId: string } | null {
   for (const item of items) {
@@ -29,12 +30,13 @@ function scopeOf(items: readonly ThreadItem[]): { workspaceId: string; threadId:
  */
 export function Inspector({
   turnId,
+  status,
   actorName,
   runNumber,
   stepDetails,
   rawError,
   items,
-  interrupted,
+  stoppedBy,
   onClose,
   panelRef,
   sheet,
@@ -48,6 +50,7 @@ export function Inspector({
   threadId = null,
 }: {
   turnId: string;
+  status?: string;
   actorName?: string;
   runNumber?: number;
   stepDetails?: ReactNode;
@@ -62,8 +65,7 @@ export function Inspector({
    */
   skillSupply?: readonly { id: string; digest: string; selectionSource: string | null }[] | null;
   items: readonly ThreadItem[];
-  /** Today's read has no interrupt actor, so an interrupted run says so here. */
-  interrupted?: boolean;
+  stoppedBy?: string;
   onClose: () => void;
   panelRef?: Ref<HTMLElement>;
   /** Phone sheet at 60% of the viewport, expandable. Desktop keeps the side slot. */
@@ -74,6 +76,7 @@ export function Inspector({
   workspaceId?: string | null;
   threadId?: string | null;
 }) {
+  const client = useOptionalCoreClient();
   const scope = workspaceId && threadId ? { workspaceId, threadId } : scopeOf(items);
   return (
     <aside
@@ -126,6 +129,9 @@ export function Inspector({
       </div>
       {runNumber != null ? <p className="ok-meta">Run {runNumber}</p> : null}
       {actorName ? <p className="ok-meta">{actorName}</p> : null}
+      {stoppedBy ? (
+        <p className="ok-meta">{fillCopy(timelineCopy.stoppedBy, { name: stoppedBy })}</p>
+      ) : null}
       <RunEnvironment
         usage={usage}
         fallback={fallback}
@@ -134,13 +140,8 @@ export function Inspector({
         threadId={scope?.threadId ?? null}
       />
       {presentation ? <OwnerRunError presentation={presentation} /> : null}
-      {scope ? (
-        <TurnChangesPanel
-          workspaceId={scope.workspaceId}
-          threadId={scope.threadId}
-          turnId={turnId}
-          hideWhenEmpty
-        />
+      {scope && client ? (
+        <TurnFacts {...scope} turnId={turnId} status={status} actorName={actorName} />
       ) : null}
       {skillSupply !== undefined ? (
         <section className="mt-3" aria-label={timelineCopy.skillsSupplied}>
@@ -201,9 +202,6 @@ export function Inspector({
           {timelineCopy.auditRecords}
         </Link>
       </p>
-      {interrupted ? (
-        <p className="mt-4 text-xs text-fg-muted">{timelineCopy.actorNotRecorded}</p>
-      ) : null}
     </aside>
   );
 }

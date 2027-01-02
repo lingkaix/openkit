@@ -116,6 +116,7 @@ import {
   holdItems,
   itemAnchorHasLevel2,
   mergeDisplayedItems,
+  mergeParticipants,
   mergeRuns,
   narrativePreviews,
   newContentExceedsScreen,
@@ -424,7 +425,10 @@ export function ThreadStream({
   const settleOpening = onOpeningSettle ?? setLocalSettled;
   const [followNew, setFollowNew] = useState({ count: 0, decision: false });
   const following = useRef(followLatest);
-  const paintedRuns = useRef<TimelineRunEntry[] | null>(null);
+  const paintedRuns = useRef<{
+    runs: TimelineRunEntry[];
+    participants: ReturnType<typeof mergeParticipants>;
+  } | null>(null);
   const retainedView = useRef<VisibleTextAnchor | null>(null);
   const retainArmed = useRef(false);
   const retainScope = useRef<string | null>(null);
@@ -788,12 +792,15 @@ export function ThreadStream({
     following.current = followLatest;
   }
   // A reader who left the tail keeps runs a latest poll would otherwise slide off screen.
-  if (!windowRuns || following.current) paintedRuns.current = windowRuns;
-  const visibleRuns =
-    windowRuns && paintedRuns.current && !following.current
-      ? mergeRuns(paintedRuns.current, windowRuns)
-      : windowRuns;
-  if (visibleRuns && !following.current) paintedRuns.current = visibleRuns;
+  const previous = following.current ? null : paintedRuns.current;
+  const visibleRuns = windowRuns && previous ? mergeRuns(previous.runs, windowRuns) : windowRuns;
+  const visibleParticipants = mergeParticipants(
+    previous?.participants,
+    timelineWindow.data?.participants
+  );
+  paintedRuns.current = visibleRuns
+    ? { runs: visibleRuns, participants: visibleParticipants }
+    : null;
   const {
     runs: loadedRuns,
     byTurn: earlierMessages,
@@ -1484,11 +1491,15 @@ export function ThreadStream({
       });
   const groups = timeline.groups;
   const entryByTurn = new Map(timeline.entries.map((entry) => [entry.turnId, entry]));
+  const participants = mergeParticipants(
+    ...Array.from(earlierMessages.values(), (page) => page.data?.participants),
+    level2.data?.participants,
+    inspectorPage.data?.participants,
+    visibleParticipants,
+    dashboard?.participants
+  );
   const participantNames = new Map(
-    dashboard?.participants?.map((participant) => [
-      `${participant.kind}:${participant.id}`,
-      participant.displayName,
-    ])
+    participants.map(({ kind, id, displayName }) => [`${kind}:${id}`, displayName])
   );
   const turnAuthors = new Map<string, string>();
   for (const turn of [...(shownRuns ?? []), ...(dashboard?.turns ?? [])]) {
@@ -1986,10 +1997,19 @@ export function ThreadStream({
   }
 
   function authorFor(item: ThreadItem): string | undefined {
-    const recorded =
+    const actor =
       'actor' in item
-        ? participantNames.get(`${item.actor.kind}:${item.actor.id}`)
-        : turnAuthors.get(item.turnId);
+        ? item.actor
+        : item.type !== 'status'
+          ? undefined
+          : item.goalEntry && item.goalEntry.kind !== 'unknown'
+            ? item.goalEntry.author
+            : item.goalBoardChange && { kind: 'user', id: item.goalBoardChange.actorId };
+    const recorded = actor
+      ? participantNames.get(`${actor.kind}:${actor.id}`)
+      : turnAuthors.get(item.turnId);
+    if (item.type === 'status' && (item.goalEntry || item.goalBoardChange))
+      return actor && recorded ? recorded : timelineCopy.someone;
     if (item.type === 'agent-handoff') {
       return participantNames.get(`agent:${item.toAgentId}`);
     }
@@ -2254,15 +2274,20 @@ export function ThreadStream({
       })
     : null;
   const inspectedError = runError(inspectedTurn, inspectedRun);
+  const interruption = inspectedRun?.interruptedBy;
+  const stoppedBy = interruption?.visibility === 'available' ? interruption.actor : null;
   const inspectorHost = phone ? document.body : portalNode;
   const inspector = activeInspectId ? (
     <Inspector
       turnId={activeInspectId}
+      status={inspectedRun?.status ?? inspectedTurn?.status}
       items={inspectedItems}
       workspaceId={workspaceId}
       threadId={threadId}
-      interrupted={
-        inspectedTurn?.status === 'interrupted' && inspectedError?.class !== 'unknown-outcome'
+      stoppedBy={
+        stoppedBy
+          ? (participantNames.get(`${stoppedBy.kind}:${stoppedBy.id}`) ?? timelineCopy.someone)
+          : undefined
       }
       onClose={closeInspector}
       panelRef={panelRef}
@@ -2515,6 +2540,9 @@ export function ThreadStream({
                     )
                   ) : null}
                   <RunEntry
+                    names={participantNames}
+                    requests={dashboard?.pendingRequests}
+                    viewerUserId={dashboard?.viewerUserId}
                     entry={entry}
                     items={group.items}
                     workspaceId={workspaceId}

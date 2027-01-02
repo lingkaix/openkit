@@ -386,6 +386,7 @@ export function CatalogScreen() {
             <CatalogContents
               workspaceId={workspaceId}
               summary={summary}
+              failed={catalog.isError}
               writeBlocked={writeBlocked}
             />
             {catalog.isError && (
@@ -406,10 +407,12 @@ export function CatalogScreen() {
 function CatalogContents({
   workspaceId,
   summary,
+  failed,
   writeBlocked,
 }: {
   workspaceId: string;
   summary: WorkspaceCatalogSummary;
+  failed: boolean;
   writeBlocked: boolean;
 }) {
   const changes = useSentChanges(useCoreClient());
@@ -671,7 +674,12 @@ function CatalogContents({
       <Card>
         <h2 className="text-sm font-bold text-fg">MCP servers</h2>
         <p className="text-xs text-fg-muted">New configurations start inactive.</p>
-        <WorkspaceMcpRules workspaceId={workspaceId} summary={summary} blocked={writeBlocked} />
+        <WorkspaceMcpRules
+          workspaceId={workspaceId}
+          summary={summary}
+          blocked={writeBlocked}
+          failed={failed}
+        />
       </Card>
 
       <SharedMcpPanel key={workspaceId} workspaceId={workspaceId} blocked={writeBlocked} />

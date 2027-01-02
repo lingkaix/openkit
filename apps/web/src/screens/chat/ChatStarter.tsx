@@ -1,4 +1,3 @@
-import type { ConversationTargetCatalog } from '@openkit/app-api-schemas';
 import { Link, useNavigate } from 'react-router-dom';
 import { ChangeStatus, DraftNotice } from '../../app/ChangeStatus';
 import { useConnection, useCoreClient } from '../../app/core-client';
@@ -70,7 +69,6 @@ export function ChatStarter() {
         }
         openingError="OpenKit couldn't open that conversation. Try again."
       />
-      {acceptsChanges ? <AssistantGuidance catalog={targets.data} /> : null}
       {!workspaceId && !workspaces.isError ? (
         <Skeleton lines={3} />
       ) : (
@@ -78,6 +76,7 @@ export function ChatStarter() {
           key={source}
           draft={draft}
           variant="assistant"
+          assistantNotice={acceptsChanges ? <AssistantGuidance targets={targets} /> : undefined}
           holdSubmit={
             !acceptsChanges || !workspaceId || disconnected || targets.isError
               ? undefined
@@ -169,21 +168,26 @@ export function ChatStarter() {
 }
 
 /** Explain why the Assistant cannot reply and offer setup to current server administrators. */
-function AssistantGuidance({ catalog }: { catalog?: ConversationTargetCatalog }) {
+export function AssistantGuidance({
+  targets,
+}: {
+  targets: ReturnType<typeof useConversationTargets>;
+}) {
   const { failed: disconnected } = useConnection();
-  const assistantTarget = catalog?.targets.find((target) => target.kind === 'assistant');
-  const assistantUnavailable =
-    !disconnected &&
-    assistantTarget?.availability === 'unavailable' &&
-    Boolean(assistantTarget.unavailableReason);
-  const canManageServerModels = useCanManageServerModels(assistantUnavailable);
-
-  return assistantUnavailable && assistantTarget?.unavailableReason ? (
+  const assistant = targets.data?.targets.find((target) => target.kind === 'assistant');
+  const setup = assistant?.unavailableCode === 'model_not_ready';
+  const canManageServerModels = useCanManageServerModels(setup);
+  if (disconnected) return null;
+  const retry = () => void targets.refetch();
+  if (targets.isError)
+    return <InlineAlert message="Couldn't load conversation agents." onRetry={retry} />;
+  return assistant?.availability === 'unavailable' && assistant.unavailableReason ? (
     <InlineAlert
       variant="notice"
-      message={assistantTarget.unavailableReason}
+      message={assistant.unavailableReason}
+      onRetry={assistant.unavailableCode === 'model_catalog_unreadable' ? retry : undefined}
       action={
-        canManageServerModels ? (
+        setup && canManageServerModels ? (
           <Link
             to="/settings/gateway"
             className="inline-flex items-center text-sm font-bold text-accent-content hover:underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
@@ -201,27 +205,4 @@ function useCanManageServerModels(unavailable: boolean) {
   const caller = identity.isSuccess && identity.fetchStatus === 'idle' ? identity.data : undefined;
   const { current } = useAccountCredentials(unavailable && !!caller && caller.kind !== 'local');
   return caller?.kind === 'local' || current?.canManageServerCredentials === true;
-}
-
-/** Both actions fit the same line while account permissions refresh. */
-export function MissingModel({ unavailable }: { unavailable: boolean }) {
-  const canManage = useCanManageServerModels(unavailable);
-  return (
-    <span
-      role="status"
-      className={`flex flex-wrap items-baseline gap-x-2 text-xs text-fg-muted ${unavailable ? '' : 'invisible'}`}
-    >
-      <span>No model is available, so messages can't be sent.</span>
-      {canManage ? (
-        <Link
-          to="/settings/gateway"
-          className="min-w-36 font-bold text-accent-content hover:underline focus-visible:outline-2 focus-visible:outline-focus"
-        >
-          Models and providers
-        </Link>
-      ) : (
-        <span className="min-w-36">Ask an administrator.</span>
-      )}
-    </span>
-  );
 }

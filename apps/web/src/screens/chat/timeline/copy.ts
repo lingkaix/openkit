@@ -139,7 +139,7 @@ export const timelineCopy = {
   generatedChip: 'Generated',
   someone: 'Someone',
   automationActor: 'Automation',
-  actorNotRecorded: 'actor not recorded',
+  stoppedBy: 'Stopped by {name}',
   identifiersHeading: 'Identifiers',
   skillsSupplied: 'Skills supplied',
   skillsSupplyExact: "Recorded in this run's exact environment package, not the current catalog.",

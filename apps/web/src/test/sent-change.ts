@@ -83,7 +83,7 @@ export const unknownOutcome = {
   recovery: "We don't know if your recovery decision was recorded.",
 
   deleteWorkspace: "We don't know if Market research was deleted.",
-  archiveWorkspace: "We don't know if Market research was archived.",
+  archiveWorkspace: "We don't know if archiving started for Market research.",
   reopenWorkspace: "We don't know if Market research was reopened.",
   saveName: "We don't know if the Workspace name was saved.",
   logout: "We don't know if Codex primary was logged out.",

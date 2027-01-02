@@ -1568,7 +1568,7 @@ const archiveWorkspace = defineForm<
   ...lifecycle,
   id: 'workspace.archive',
   operation: 'workspace.archive',
-  words: (w) => `${w.name} was archived`,
+  words: (w) => `archiving started for ${w.name}`,
   refusal: 'Archiving conflicts with the current Workspace state.',
   input: (w) => ({ workspaceId: w.id, ...(w.digest ? { confirmCascadeDigest: w.digest } : {}) }),
 });

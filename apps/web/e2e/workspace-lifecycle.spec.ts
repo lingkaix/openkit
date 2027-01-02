@@ -298,9 +298,12 @@ test('a lost archive answer can be checked and repeated without archiving twice'
     await lifecycle.getByRole('button', { name: 'Archive Workspace' }).click();
     const dialog = page.getByRole('dialog', { name: 'Archive Workspace' });
     await dialog.getByRole('button', { name: 'Archive Workspace' }).click();
-    const unknown = page.getByText(`We don't know if ${demo.workspaceName} was archived.`, {
-      exact: true,
-    });
+    const unknown = page.getByText(
+      `We don't know if archiving started for ${demo.workspaceName}.`,
+      {
+        exact: true,
+      }
+    );
     await expect(unknown).toBeVisible();
     await page.getByRole('button', { name: 'Look again', exact: true }).click();
     await expect(

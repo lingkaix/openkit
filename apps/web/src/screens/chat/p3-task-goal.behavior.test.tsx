@@ -2027,7 +2027,7 @@ describe('P3 review: Assistant admission', () => {
     });
     renderAt('/new', client);
 
-    expect(await screen.findByText('The Assistant is not available.')).toBeInTheDocument();
+    expect(await screen.findByText('Not configured')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Conversation agent/ })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled();
     expect(createThread).not.toHaveBeenCalled();

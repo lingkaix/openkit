@@ -2629,7 +2629,7 @@ describe('chat thread (boards 02/03)', () => {
 
     expect(await screen.findByText('Approve $5 spend')).toBeInTheDocument();
     expect(screen.getByText('Approved')).toBeInTheDocument();
-    expect(screen.getByText('by usr_00000000-0000-7a12-a95f-975ecdd21953')).toBeInTheDocument();
+    expect(screen.getByText('by Someone')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Deny' })).not.toBeInTheDocument();
   });
@@ -2857,7 +2857,7 @@ describe('chat thread (boards 02/03)', () => {
 
     expect(await screen.findByText('Answered')).toBeInTheDocument();
     expect(screen.queryByText('You answered')).not.toBeInTheDocument();
-    expect(screen.getByText(/usr_00000000-0000-7580-8c3b-db9da7a361ae/)).toBeInTheDocument();
+    expect(screen.getByText('by Someone')).toBeInTheDocument();
     expect(screen.queryByRole('textbox', { name: 'Audience' })).not.toBeInTheDocument();
     expect(screen.queryByRole('radio', { name: 'Concise' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Submit answers' })).not.toBeInTheDocument();
@@ -4047,54 +4047,65 @@ describe('thread lifecycle and attribution (S7)', () => {
     }
   );
 
-  it('renders the exact actors on approval decisions and user-input responses', async () => {
-    const client = makeClient({
-      'thread.items': vi.fn().mockResolvedValue({
-        items: ItemSchema.array().parse([
-          {
-            id: 'it_00000000-0000-799d-8511-6b79b6446a1d',
-            owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0' },
-            threadId: 'th_00000000-0000-70a0-9cde-4561f64881c6',
-            type: 'approval-decision',
-            turnId: 'tu_00000000-0000-7da3-a7fc-80982f9b215e',
-            status: 'completed',
-            actor: { kind: 'user', id: 'usr_00000000-0000-7a12-a95f-975ecdd21953' },
-            causationId: 'req_approval',
-            approvalRequestId: 'ap1',
-            decision: 'granted',
-            decidedAt: '2026-07-21T00:00:03.000Z',
-            createdAt: '2026-07-21T00:00:03.000Z',
-            completedAt: '2026-07-21T00:00:03.000Z',
-          },
-          {
-            id: 'it_00000000-0000-7ac7-8058-2f2d482b7437',
-            owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0' },
-            threadId: 'th_00000000-0000-70a0-9cde-4561f64881c6',
-            type: 'user-input-response',
-            turnId: 'tu_00000000-0000-7da3-a7fc-80982f9b215e',
-            status: 'completed',
-            actor: { kind: 'user', id: 'usr_00000000-0000-7580-8c3b-db9da7a361ae' },
-            causationId: 'req_response',
-            userInputRequestId: 'input1',
-            answers: { question1: ['Yes'] },
-            answeredAt: '2026-07-21T00:00:04.000Z',
-            createdAt: '2026-07-21T00:00:04.000Z',
-            completedAt: '2026-07-21T00:00:04.000Z',
-          },
-        ]),
-        nextCursor: null,
-      }),
-    });
+  it('names the person who decided at the decision and the person who answered at the answer', async () => {
+    const client = makeClient(
+      {
+        'thread.items': vi.fn().mockResolvedValue({
+          items: ItemSchema.array().parse([
+            {
+              id: 'it_00000000-0000-799d-8511-6b79b6446a1d',
+              owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0' },
+              threadId: 'th_00000000-0000-70a0-9cde-4561f64881c6',
+              type: 'approval-decision',
+              turnId: 'tu_00000000-0000-7da3-a7fc-80982f9b215e',
+              status: 'completed',
+              actor: { kind: 'user', id: 'usr_00000000-0000-7a12-a95f-975ecdd21953' },
+              causationId: 'req_approval',
+              approvalRequestId: 'ap1',
+              decision: 'granted',
+              decidedAt: '2026-07-21T00:00:03.000Z',
+              createdAt: '2026-07-21T00:00:03.000Z',
+              completedAt: '2026-07-21T00:00:03.000Z',
+            },
+            {
+              id: 'it_00000000-0000-7ac7-8058-2f2d482b7437',
+              owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0' },
+              threadId: 'th_00000000-0000-70a0-9cde-4561f64881c6',
+              type: 'user-input-response',
+              turnId: 'tu_00000000-0000-7da3-a7fc-80982f9b215e',
+              status: 'completed',
+              actor: { kind: 'user', id: 'usr_00000000-0000-7580-8c3b-db9da7a361ae' },
+              causationId: 'req_response',
+              userInputRequestId: 'input1',
+              answers: { question1: ['Yes'] },
+              answeredAt: '2026-07-21T00:00:04.000Z',
+              createdAt: '2026-07-21T00:00:04.000Z',
+              completedAt: '2026-07-21T00:00:04.000Z',
+            },
+          ]),
+          nextCursor: null,
+        }),
+      },
+      {
+        'thread.dashboard': vi.fn().mockResolvedValue({
+          participants: [
+            { kind: 'user', id: 'usr_00000000-0000-7580-8c3b-db9da7a361ae', displayName: 'Robin' },
+            { kind: 'user', id: 'usr_00000000-0000-7a12-a95f-975ecdd21953', displayName: 'Alex' },
+          ],
+          turns: [],
+        }),
+      }
+    );
 
     renderApp(
       '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       client
     );
 
-    expect(
-      await screen.findByText('by usr_00000000-0000-7a12-a95f-975ecdd21953')
-    ).toBeInTheDocument();
-    expect(screen.getByText(/usr_00000000-0000-7580-8c3b-db9da7a361ae/)).toBeInTheDocument();
+    const decision = (await screen.findByText('by Alex')).closest('[data-item-look]');
+    expect(decision).toHaveTextContent('Approved');
+    const answer = screen.getByText('by Robin').closest('[data-item-look]');
+    expect(answer).toHaveTextContent('Answered');
   });
 
   it.each([

@@ -242,7 +242,7 @@ function ApprovalDecisionView({
     <ItemCard
       kind={item.decision === 'granted' ? 'positive' : 'neutral'}
       title={item.decision === 'granted' ? 'Approved' : 'Denied'}
-      meta={`by ${system ? 'OpenKit system' : (authorName ?? item.actor.id)}`}
+      meta={`by ${system ? 'OpenKit system' : (authorName ?? timelineCopy.someone)}`}
     >
       <div className="flex flex-col gap-2">
         <p>Request: {requestTitle ?? item.approvalRequestId}</p>
@@ -611,7 +611,7 @@ export function ItemView({
         <ItemCard
           kind="neutral"
           title={item.actor.id === viewerUserId ? 'You answered' : 'Answered'}
-          meta={`by ${authorName ?? item.actor.id}`}
+          meta={`by ${authorName ?? timelineCopy.someone}`}
         />
       );
 
@@ -677,6 +677,7 @@ export function ItemView({
             title={`To ${targets.join(', ')}`}
             meta={entry.body ?? item.summary ?? undefined}
           >
+            <p className="ok-meta">by {authorName ?? timelineCopy.someone}</p>
             {deliveryLines.length > 0 ? (
               <div className="space-y-0.5 text-xs text-fg-muted">
                 {deliveryLines.map((line) => (
@@ -742,7 +743,11 @@ export function ItemView({
             kind={item.level === 'info' ? 'informative' : 'neutral'}
             title={title}
             meta={summary ?? undefined}
-          />
+          >
+            {entry || item.goalBoardChange ? (
+              <p className="ok-meta">by {authorName ?? timelineCopy.someone}</p>
+            ) : null}
+          </ItemCard>
           {revisionLink}
         </>
       );

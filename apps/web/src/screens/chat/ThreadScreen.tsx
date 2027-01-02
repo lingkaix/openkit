@@ -29,7 +29,7 @@ import {
   hasCascadePreviewSupport,
   useCascadePreview,
 } from './CascadeImpactList';
-import { MissingModel } from './ChatStarter';
+import { AssistantGuidance } from './ChatStarter';
 import {
   threadPath,
   threadRouteState,
@@ -375,12 +375,6 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
     thread.data?.entryPath === 'conversation' &&
     thread.data.status === 'active' &&
     thread.data.visibility === 'private';
-  const missingModel = targets.data?.targets.some(
-    (target) =>
-      target.kind === 'assistant' &&
-      target.availability === 'unavailable' &&
-      target.unavailableReason
-  );
   const taskDefaultTarget =
     mode === 'task'
       ? (targets.data?.targets.find(
@@ -763,7 +757,9 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                   }))}
                   variant={assistantChat ? 'assistant' : undefined}
                   assistantNotice={
-                    privateAssistant ? <MissingModel unavailable={!!missingModel} /> : undefined
+                    privateAssistant && acceptsChanges ? (
+                      <AssistantGuidance targets={targets} />
+                    ) : undefined
                   }
                   workerEnvironments={workerEnvironments}
                   disabledReason={composerDisabledReason}

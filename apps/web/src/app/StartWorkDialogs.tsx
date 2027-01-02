@@ -288,7 +288,9 @@ export function NewTaskDialog({
         {files.length ? (
           <p className="break-words">{files.map((file) => file.name).join(', ')}</p>
         ) : null}
-        {draft.pending && <p>Recipient: {selection.targetLabel}</p>}
+        {draft.pending && workers.some((worker) => worker.targetRef === selection.targetRef) && (
+          <p>Recipient: {selection.targetLabel}</p>
+        )}
         <details>
           <summary className="cursor-pointer text-sm font-bold">Someone already available</summary>
           <div className="mt-2 flex flex-col gap-1">

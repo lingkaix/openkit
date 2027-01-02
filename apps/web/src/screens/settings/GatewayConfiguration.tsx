@@ -1153,6 +1153,7 @@ export function GuidedSubscriptionSetup({
   // The automatic status read after a refusal does not start a login observation.
   const login =
     completed >= 3 && loginObservation.kind === 'observed' ? loginObservation.data : null;
+  const loginFailed = login?.status === 'error';
   const frozen = request !== null || slotForm.locked;
   const retainedSlots =
     accounts.find((row) => row.subscriptionProviderId === provider)?.accounts ?? [];
@@ -1256,11 +1257,17 @@ export function GuidedSubscriptionSetup({
           <>
             <p className="text-xs text-fg">Profile saved revision: {profile.revisionId}</p>
             <ActivationNotices horizons={profile.horizons} warnings={profile.warnings} />
-            <p className="text-xs text-fg-muted">
-              {savedProfileOnly
-                ? ACCOUNT_GUIDANCE
-                : 'Complete device login to connect the account slot. The provider profile activates as reported above once saved and signed in.'}
-            </p>
+            {loginFailed ? (
+              <InlineAlert
+                message={login.message ?? 'Check the account before starting another login.'}
+              />
+            ) : (
+              <p className="text-xs text-fg-muted">
+                {savedProfileOnly
+                  ? ACCOUNT_GUIDANCE
+                  : 'Complete device login to connect the account slot. The provider profile activates as reported above once saved and signed in.'}
+              </p>
+            )}
           </>
         ) : null}
         {login?.status === 'pending' ? (

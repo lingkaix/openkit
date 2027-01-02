@@ -6,6 +6,7 @@ import { DraftConflictNotice } from '../../app/DraftConflictNotice';
 import { changeKey, useSentChanges } from '../../app/sent-change';
 import { Button, EmptyState, ListRow, TextField } from '../../primitives';
 import { compareFields } from '../settings/setting-forms';
+import { AgentServerNotices, AgentServerUse, unknownAddition } from './AgentServerUse';
 import { workspaceKeys } from './data';
 
 type Catalog = OperationOutput<'catalog.read'>;
@@ -124,10 +125,12 @@ export function WorkspaceMcpRules({
   workspaceId,
   summary,
   blocked,
+  failed,
 }: {
   workspaceId: string;
   summary: Catalog;
   blocked: boolean;
+  failed?: boolean;
 }) {
   const changes = useSentChanges(useCoreClient());
   const cache = useQueryClient();
@@ -141,8 +144,10 @@ export function WorkspaceMcpRules({
   const { id, displayName, endpoint, allowed } = add.values;
   return (
     <>
+      <AgentServerNotices workspaceId={workspaceId} shared={false} servers={summary.mcp} />
       {summary.mcp.length ? (
         summary.mcp.map((server) => {
+          if (unknownAddition(changes, workspaceId, false, server.id)) return null;
           const t = { workspaceId, mcpId: server.id };
           const { bindingRevision, enabled, schemaPolicy, timeoutMs, allowedTools } = server;
           const revision = {
@@ -178,6 +183,14 @@ export function WorkspaceMcpRules({
                   {enabled ? 'Disable' : 'Enable'}
                 </Button>
               </ListRow>
+              {enabled && (
+                <AgentServerUse
+                  workspaceId={workspaceId}
+                  server={server}
+                  blocked={blocked}
+                  failed={failed}
+                />
+              )}
               <section
                 data-held={edit.locked}
                 aria-label={`${server.displayName} configured tools`}

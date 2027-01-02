@@ -111,6 +111,7 @@ export const workspaceKeys = {
   knowledgeSources: (workspaceId: string) => ['knowledge-sources', workspaceId] as const,
   knowledgeIndexes: (workspaceId: string) => ['knowledge-indexes', workspaceId] as const,
   catalog: (workspaceId: string) => ['catalog', workspaceId] as const,
+  sharedMcp: (workspaceId: string) => ['catalog', 'shared-mcp', workspaceId] as const,
 };
 
 /** Re-export workspace selection and Worker conversation paths for Overview / Agents / Knowledge / First-run. */
@@ -1217,6 +1218,26 @@ export function useWorkspaceCatalog(workspaceId: string | null) {
     queryFn: () => client.operations['catalog.read']({ workspaceId: workspaceId as string }),
     enabled: Boolean(workspaceId),
     retry: false,
+  });
+}
+
+/** Share the same redacted read between the catalog and run details. */
+export function useSharedMcp(workspaceId: string) {
+  const client = useCoreClient();
+  return useQuery({
+    queryKey: workspaceKeys.sharedMcp(workspaceId),
+    queryFn: async () => {
+      try {
+        return await client.operations['catalog.shared-mcp-list']({ workspaceId });
+      } catch (error) {
+        throw new ApiCallError(
+          error instanceof ApiCallError ? error.status : 0,
+          'Shared supply request failed.'
+        );
+      }
+    },
+    retry: false,
+    refetchOnWindowFocus: false,
   });
 }
 

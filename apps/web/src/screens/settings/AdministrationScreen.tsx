@@ -72,6 +72,7 @@ import {
   PreUpdatePolicyConfigurationCandidateSchema,
 } from './AdministrationConfigurationReview';
 import { serverConfigKey } from './config-draft';
+import { SignInCheck } from './SignInCheck';
 import { useRecipient } from './setting-forms';
 
 const adminMessage = defineForm<
@@ -481,10 +482,13 @@ export function AdministrationScreen() {
         subtitle="Invite people, prepare changes in a private conversation, or inspect Sandboxes."
         actions={
           access.isFetchedAfterMount && access.data && !denied ? (
-            <InvitePerson
-              workspaces={summaries.data ?? []}
-              checkAccess={currentAccess ? undefined : () => void access.refetch()}
-            />
+            <div className="flex flex-wrap gap-2">
+              {currentAccess ? <SignInCheck /> : null}
+              <InvitePerson
+                workspaces={summaries.data ?? []}
+                checkAccess={currentAccess ? undefined : () => void access.refetch()}
+              />
+            </div>
           ) : null
         }
       />

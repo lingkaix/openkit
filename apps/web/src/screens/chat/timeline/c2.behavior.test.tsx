@@ -184,6 +184,20 @@ function fixture(empty = false) {
       restrictedReferences: false,
     });
   }
+  const currentTurn = {
+    id: currentTurnId,
+    owner,
+    threadId,
+    status: 'completed',
+    items: [],
+    agentId: null,
+    triggerActor: { kind: 'user', id: userId },
+    error: null,
+    configVersion: 1,
+    durationMs: 1_860_000,
+    startedAt: at,
+    completedAt: endedAt,
+  };
   function dashboard() {
     return {
       ...(answer === 'omitted'
@@ -210,22 +224,7 @@ function fixture(empty = false) {
       viewerUserId: userId,
       participants: [],
       taskInputs: [],
-      turns: [
-        {
-          id: currentTurnId,
-          owner,
-          threadId,
-          status: 'completed',
-          items: [],
-          agentId: null,
-          triggerActor: { kind: 'user', id: userId },
-          error: null,
-          configVersion: 1,
-          durationMs: 1_860_000,
-          startedAt: at,
-          completedAt: endedAt,
-        },
-      ],
+      turns: [currentTurn],
       pendingRequests: [],
       artifacts: [],
       workStatus: {
@@ -242,6 +241,7 @@ function fixture(empty = false) {
   const handlers: Partial<Record<OperationId, (input: Record<string, unknown>) => unknown>> = {
     'thread.timeline': timeline,
     'thread.dashboard': dashboard,
+    'turn.read': (input) => ({ ...currentTurn, id: input.turnId, contextPackageDigest: null }),
     'thread.read': () => thread,
     'thread.read-state': () => ({ scope: 'window', readItemIds: [], unreadItemIds: [] }),
     'conversation.navigation': () => ({ items: [], nextCursor: null }),

@@ -39,6 +39,7 @@ function renderChatStarter(options: {
   useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE_ID });
   const defaultAssistant = {
     availability: 'unavailable' as const,
+    unavailableCode: 'model_not_ready',
     unavailableReason:
       'Model "core" has no usable provider now. An administrator can connect or check one in Models and providers.',
     defaultLogicalModelId: 'core',
@@ -80,6 +81,7 @@ function renderChatStarter(options: {
             description: 'OpenKit Core Assistant.',
             availability: assistant.availability,
             unavailableReason: assistant.unavailableReason,
+            unavailableCode: assistant.unavailableReason ? assistant.unavailableCode : null,
             threadId: null,
             profileId: null,
             logicalModels: assistant.logicalModels ?? [],

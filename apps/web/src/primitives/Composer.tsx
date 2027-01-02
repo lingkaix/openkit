@@ -381,7 +381,7 @@ export function Composer({
       data-held={frozenRequest}
       className="@container/composer relative flex min-w-0 flex-col rounded-ok-xl border border-border bg-card p-2 data-[held=true]:bg-sunken data-[held=true]:border-transparent has-[textarea:focus-visible]:border-accent has-[textarea:focus-visible]:outline-2 has-[textarea:focus-visible]:outline-solid has-[textarea:focus-visible]:outline-offset-2 has-[textarea:focus-visible]:outline-focus"
     >
-      {!frozenRequest && assistantNotice}
+      {!draft.pending && assistantNotice}
       <textarea
         ref={textareaRef}
         value={value}
@@ -693,7 +693,7 @@ export function Composer({
       {reasoningEffort && !effortLevels.includes(reasoningEffort) ? (
         <p className="mt-2 text-xs text-fg-muted">{retainedEffort(reasoningEffort)}</p>
       ) : null}
-      {selectedEnvironment && !environmentApplicable && !draft.takenBack ? (
+      {selectedEnvironment && !environmentApplicable && !draft.pending ? (
         <div className="mt-2 flex flex-col items-start gap-1">
           <p className="text-xs text-fg-muted">
             Reset this Sandbox to new, or choose a Task target.

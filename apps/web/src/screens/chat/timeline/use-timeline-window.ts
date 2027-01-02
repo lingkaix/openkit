@@ -275,7 +275,7 @@ export function useEarlierMessages(
           );
           return held
             ? absorbItemEdge(held, page, 'before')
-            : holdItems(page.items, page.beforeCursor, null);
+            : holdItems(page.items, page.beforeCursor, null, page.participants);
         },
       };
     }),
@@ -426,7 +426,7 @@ export function useRunItemWindow(options: {
         : await client.operations['thread.timeline'](
             level2Input(workspaceId, threadId, turnId as string, placement)
           );
-      return holdItems(page.items, page.beforeCursor, page.afterCursor);
+      return holdItems(page.items, page.beforeCursor, page.afterCursor, page.participants);
     },
   });
   const page = useMutation({
