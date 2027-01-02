@@ -1811,13 +1811,17 @@ export async function proposeMaintainedMemory(
   return { proposalId, versionNumber, candidateRevision };
 }
 
+/**
+ * Reads one Proposal of the person for every use of it: to show, to revise and to decide. Only a
+ * rejection may reach a Proposal that comes from something forgotten.
+ */
 async function readStoredUserProposalAsync(
   dataRoot: string,
   userId: string,
   caller: StorageCaller,
   proposalId: string,
   signal?: AbortSignal,
-  options?: { readonly allowSuppressed?: boolean | undefined }
+  options?: { readonly toReject?: boolean | undefined }
 ) {
   if (!/^kp_[a-f0-9]{64}$/.test(proposalId)) {
     throw new NotebookError('invalid_request');
@@ -1847,10 +1851,7 @@ async function readStoredUserProposalAsync(
     proposalState: snapshot.proposal,
     headCommit: snapshot.head.notebookCommit,
   });
-  if (!options?.allowSuppressed) {
-    await assertPagesNotSuppressedAsync(dataRoot, userId, caller, verified.paths, signal);
-  }
-  return {
+  const selected = {
     loaded,
     head: snapshot.head,
     suppressions: snapshot.suppressions,
@@ -1862,26 +1863,34 @@ async function readStoredUserProposalAsync(
     baseFiles: verified.baseFiles,
     candidateFiles: verified.candidateFiles,
   };
+  if (!options?.toReject) {
+    await assertProposalNotForgottenAsync(dataRoot, selected, userId, caller, signal);
+  }
+  return selected;
 }
 
 /**
- * Refuses to show a Proposal that comes from something that the person forgot: its pages cite that
- * Source, or it was drafted when the forgotten page was there to be read. Such a Proposal can no
- * longer be accepted. The person can still reject it, and it stays hidden then: only what they
- * accepted became a page of its own.
+ * Refuses a Proposal that comes from something that the person forgot: it changes that page, its
+ * pages cite that Source, or it was drafted when the forgotten page was there to be read. Such a
+ * Proposal can no longer be shown, revised or accepted. The person can still reject it, and it
+ * stays hidden then: only what they accepted became a page of its own.
  */
 async function assertProposalNotForgottenAsync(
   dataRoot: string,
-  selected: Awaited<ReturnType<typeof readStoredUserProposalAsync>>,
+  selected: {
+    readonly loaded: NonNullable<Awaited<ReturnType<typeof loadExistingUserMemoryAsync>>>;
+    readonly verified: VerifiedUserProposalVersion;
+    readonly status: string;
+  },
   userId: string,
   caller: StorageCaller,
   signal?: AbortSignal
 ): Promise<void> {
-  const { baseFiles, candidateFiles, loaded, paths, verified, status } = selected;
+  const { loaded, verified, status } = selected;
+  const { baseFiles, candidateFiles, paths } = verified;
   const { knowledgeBaseId, notebook, scopeSchemaText } = loaded;
-  if (status !== 'accepted') {
-    await assertPagesNotSuppressedAsync(dataRoot, userId, caller, Object.keys(baseFiles), signal);
-  }
+  const pagesThatCount = status === 'accepted' ? paths : [...paths, ...Object.keys(baseFiles)];
+  await assertPagesNotSuppressedAsync(dataRoot, userId, caller, pagesThatCount, signal);
   const rawSources = await notebook.readSourcePointersAsync(verified.version.proposedRevision);
   const pointers = await decodeUserSourcePointers({
     userId,
@@ -1903,7 +1912,6 @@ export async function readUserProposalForRevisionAsync(
   signal?: AbortSignal
 ): Promise<RevisingProposalContext> {
   const selected = await readStoredUserProposalAsync(dataRoot, userId, caller, proposalId, signal);
-  await assertProposalNotForgottenAsync(dataRoot, selected, userId, caller, signal);
   if (
     selected.proposalState.status === 'accepted' ||
     selected.proposalState.status === 'rejected' ||
@@ -3063,13 +3071,6 @@ export function createUserMemoryOperationImplementations(dependencies: {
           input.proposalId,
           context.signal
         );
-        await assertProposalNotForgottenAsync(
-          dataRoot,
-          selected,
-          userId,
-          context.caller,
-          context.signal
-        );
         const suppressions = indexActiveSuppressions('user', selected.suppressions);
         const previousVersionRow =
           selected.verified.version.versionNumber > 1
@@ -3249,7 +3250,7 @@ export function createUserMemoryOperationImplementations(dependencies: {
             context.caller,
             input.proposalId,
             context.signal,
-            { allowSuppressed: input.decision === 'rejected' }
+            { toReject: input.decision === 'rejected' }
           );
           const { loaded, proposalState, verified } = selected;
           if (verified.version.proposedRevision !== input.candidateRevision) {

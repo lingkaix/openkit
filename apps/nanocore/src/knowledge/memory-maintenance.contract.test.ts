@@ -253,6 +253,12 @@ it('A-POL-59: what comes from something that the person forgot is not shown, not
   await staysHidden();
   // What the person accepted is a page of its own, which they can forget by itself.
   expect(await read('chart')).toContain('31 metres');
+  // A person who saw a draft before cannot publish it now, with or without a named Source.
+  for (const { path, decide } of drafts.slice(0, 2)) {
+    const refused = await decide('accepted');
+    expect([path, refused.status >= 400]).toEqual([path, true]);
+    expect(JSON.stringify(refused.body)).not.toContain('31 metres');
+  }
   // A decision that says no is possible, and shows nothing again.
   for (const { decide } of drafts.slice(0, 2)) ok(await decide('rejected'));
   await staysHidden();
