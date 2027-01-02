@@ -1,8 +1,11 @@
-import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { expect, it } from 'vitest';
 import { fixtureMaterial } from '../test-support/vault-values.js';
-import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
+import {
+  admitMember,
+  createWorkspaceFixture,
+  removeMember,
+} from '../test-support/workspace-fixture.js';
 import { prepareVaultAdminAudit } from '../vault/vault-admin-audit-events.js';
 import { VaultAuditEventSchema } from '../vault/vault-native-codecs.js';
 import {
@@ -12,8 +15,6 @@ import {
   rebindWorkspaceVaultReferenceOffMain,
   revokeVaultReferenceOffMain,
 } from '../vault/vault-storage.js';
-import { deriveWorkspaceInvitationId } from '../workspace/workspace-provisioning.js';
-import { workspaceStorageOperations } from '../workspace/workspace-storage-operations.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { withReadOnlySqliteInWorker } from './migrate.js';
 import { createStorageFixture } from './test-support/storage-fixture.js';
@@ -93,49 +94,16 @@ it('gives a returning member a fresh membership without changing the owner membe
   const fixture = await createWorkspaceFixture([owner, member]);
   const { dataRoot, workspaceId } = fixture;
   try {
-    const client = getCoreStorageClient(dataRoot);
+    const _client = getCoreStorageClient(dataRoot);
     const target = await workspaceTarget(dataRoot, workspaceId);
-    const caller = (userId: string) =>
-      ({ kind: 'user', userId, isDeploymentAdministrator: false }) as const;
     const membership = (id: string) =>
       withReadOnlySqliteInWorker(target.dbPath, (db) =>
         db.prepare('SELECT membership_id FROM workspace_members WHERE user_id=?').pluck().get(id)
       );
     const first = membership(member);
     const unchanged = membership(owner);
-    await client.write(target, workspaceStorageOperations.ops.memberRemove, {
-      caller: caller(owner),
-      remove: {
-        mode: 'remove',
-        workspaceId,
-        memberUserId: member,
-        requestId: randomUUID(),
-        expectedRevision: 1,
-      },
-    });
-    const requestId = randomUUID();
-    const invitationId = deriveWorkspaceInvitationId(workspaceId, owner, requestId);
-    const invitation = await client.write(target, workspaceStorageOperations.ops.invitationCreate, {
-      caller: caller(owner),
-      create: {
-        workspaceId,
-        invitationId,
-        requestId,
-        inviteeUserId: member,
-        inviteeActive: true,
-        codeDigest: null,
-        expiresAt: null,
-      },
-    });
-    await client.write(target, workspaceStorageOperations.ops.invitationAccept, {
-      caller: caller(member),
-      transition: {
-        workspaceId,
-        invitationId,
-        requestId: randomUUID(),
-        expectedRevision: invitation.value.revision,
-      },
-    });
+    await removeMember({ dataRoot, workspaceId, ownerId: owner, memberId: member });
+    await admitMember({ dataRoot, workspaceId, ownerId: owner, memberId: member });
     const returned = membership(member);
     expect(returned).toEqual(expect.any(String));
     expect(returned).not.toEqual(first);

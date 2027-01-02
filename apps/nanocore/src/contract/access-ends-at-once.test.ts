@@ -7,6 +7,7 @@ import {
   copyRoot,
   disposeCores,
   joinWorkspace,
+  MOVABLE_CLOCK,
   ok,
   openSession,
   removeMember,
@@ -47,16 +48,16 @@ afterAll(async () => {
  * Starts Core and waits until the Workspace has its backup of the day, because the Workspace refuses
  * changes while Core makes it. The copies of the seed have one already, unless the day has changed.
  */
-async function startWithBackup(dataRoot: string): Promise<Core> {
+async function startWithBackup(dataRoot: string, clock = {}): Promise<Core> {
   const day = new Date().toISOString().slice(0, 10);
-  const core = await startCore({ dataRoot, mode: 'server' });
+  const core = await startCore({ dataRoot, mode: 'server', ...clock });
   await dailyBackupIsMade(core, team, day);
   return core;
 }
 
 /** Starts one case on its own copy of the same deployment. */
-async function openDeployment(): Promise<Core> {
-  return startWithBackup(await copyRoot(team.dataRoot));
+async function openDeployment(clock = {}): Promise<Core> {
+  return startWithBackup(await copyRoot(team.dataRoot), clock);
 }
 
 /** Ends the process as a crash does and starts the same deployment again. */
@@ -225,6 +226,7 @@ describe('access ends with the fact that granted it', () => {
       );
     const revoked = await issue();
     const kept = await issue();
+    await expectAccess(core, { authorization: `Bearer ${revoked.token}` });
     ok(
       await core.call(
         'credential.revoke',
@@ -261,9 +263,9 @@ describe('access ends with the fact that granted it', () => {
 
   it('refuses an expired Token', async () => {
     // A-IDN-28, A-POL-79
-    const core = await openDeployment();
+    const core = await openDeployment(MOVABLE_CLOCK);
     const { administrator, member, workspaceId } = team;
-    const expiresAt = Date.now() + 3000;
+    const lifetimeMs = 600_000;
     const { token } = ok(
       await core.call(
         'token.create',
@@ -271,15 +273,14 @@ describe('access ends with the fact that granted it', () => {
           scope: 'workspace',
           workspaceIds: [workspaceId],
           ownerUserId: member.userId,
-          expiresAt: new Date(expiresAt).toISOString(),
+          expiresAt: new Date(core.now() + lifetimeMs).toISOString(),
         },
         administrator.session
       )
     );
     const bearer = { authorization: `Bearer ${token}` };
-    const [first] = content;
-    ok(await core.call(first!.operation, first!.input, bearer));
-    await new Promise((resolve) => setTimeout(resolve, expiresAt - Date.now() + 50));
+    await expectAccess(core, bearer);
+    await core.passTime(lifetimeMs);
     await expectNoAccess(core, bearer, [401]);
   });
 
@@ -460,7 +461,8 @@ describe('access that ends while requests are on their way', () => {
     expect(await rest(await open())).toBe('whole');
 
     const reader = await open();
-    await reader.read();
+    const first = await reader.read();
+    expect(first.value?.length).toBeGreaterThan(0);
     await losesTheToken(core, tokenId);
     await expect(rest(reader)).rejects.toThrow();
   });

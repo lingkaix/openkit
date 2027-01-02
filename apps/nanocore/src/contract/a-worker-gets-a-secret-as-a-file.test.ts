@@ -228,20 +228,27 @@ describe('a rotated secret for a Worker that has the earlier one in a file', () 
 
   it('is refused when it is not a newer current one, for another conversation, and without a caller', async () => {
     const { core, turn, request, complete } = await workerAtWork();
-    const { workspaceId } = seed.team;
-    const refused = [
-      // The Worker has this version already.
-      { ...request, materialVersion: 1 },
-      // Nobody rotated the secret yet.
-      request,
-      { ...request, bindingThreadId: `thread_${randomUUID()}` },
-      { ...request, useId: allocateEntityId('vu') },
-    ];
-    for (const input of refused) {
-      const { status } = await asAdministrator(core, 'vault.binding-replace', input);
-      expect([404, 409], JSON.stringify(input)).toContain(status);
-    }
+    const { workspaceId, owner } = seed.team;
+    const replace = async (input: typeof request) => {
+      const { status, body } = await asAdministrator(core, 'vault.binding-replace', input);
+      return [status, body.code];
+    };
+    // The Worker has version 1 already, and nobody made version 2 yet.
+    for (const materialVersion of [1, 2])
+      expect(await replace({ ...request, materialVersion })).toEqual([
+        409,
+        'credential_material_changed',
+      ]);
     ok(await rotate(core));
+    // From here on only the other conversation, or the other use, can be the cause.
+    const input = { workspaceId, name: 'Another conversation', visibility: 'workspace' };
+    const { id: bindingThreadId } = ok(await core.call('thread.create', input, owner.session));
+    for (const other of [{ bindingThreadId }, { useId: allocateEntityId('vu') }])
+      expect(await replace({ ...request, ...other })).toEqual([
+        404,
+        'credential_binding_not_found',
+      ]);
+    expect(turn.place.secretFiles.get(SECRET_FILE)).toBe(SECRET);
     ok(await withdrawSecret(core, seed, secret, 'vault.secret-emergency-revoke'));
     // The emergency withdrawal stopped the Worker, so nobody has the file any more.
     const late = await asAdministrator(core, 'vault.binding-replace', request);

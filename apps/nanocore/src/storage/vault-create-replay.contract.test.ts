@@ -1,7 +1,6 @@
 // openkit-test-platform: posix
 import './db.js';
 import { randomUUID } from 'node:crypto';
-import { renameSync } from 'node:fs';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
@@ -17,10 +16,8 @@ import {
 } from '../test-support/core-process.js';
 import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
-import { keepCurrentVault } from '../vault/vault-port.js';
 import { makeVaultHistoryInert } from '../vault/vault-portable.js';
 import { vaultStorageOperations } from '../vault/vault-storage.js';
-import { controlStoreFor } from './control-store.js';
 import {
   createStorageOperationRegistry,
   executeRegisteredStorageWrite,
@@ -217,89 +214,6 @@ async function creation(route: (typeof routes)[number]) {
   };
 }
 
-it('keeps later creations through an earlier Workspace restore without a Core outcome (A-PRT-104/106, A-VLT-30)', async () => {
-  const root = team.dataRoot;
-  const candidate = join(root, 'prior.sqlite');
-  const portable = join(root, 'portable.sqlite');
-  await core.stop();
-  const source = workspaceDbPath(root, team.workspaceId);
-  snapshotSqliteToPortableCopy(source, candidate);
-  core = await startCore({ dataRoot: root, mode: 'server', identified: true });
-  const later = [];
-  for (const route of routes) {
-    const request = await creation(route);
-    const id = result(await request.send(), request.key);
-    later.push({ route, request, id });
-  }
-  await core.stop();
-  // Only the Workspace is replaced. The Server transaction and the User owner keep their receipts.
-  const kernel = new Database(coreDbPath(root));
-  try {
-    for (const { route, request } of later) {
-      if (route === 'workspace' || route === 'grant')
-        expect(
-          kernel
-            .prepare('DELETE FROM audit_events WHERE request_id=? AND outcome=?')
-            .run(request.requestId, 'succeeded').changes
-        ).toBe(1);
-    }
-  } finally {
-    kernel.close();
-  }
-  const copy = new Database(candidate);
-  try {
-    withReadOnlyTxInWorker(source, (live) =>
-      controlStoreFor(copy).write((tx) =>
-        keepCurrentVault(tx, live, { restoreId: randomUUID(), now: new Date().toISOString() })
-      )
-    );
-    for (const { route, request, id } of later) {
-      if (request.scope !== 'workspace') continue;
-      const { table, column } = request;
-      expect(
-        copy.prepare('SELECT 1 FROM idempotency_requests WHERE request_id=?').get(request.requestId)
-      ).toBeUndefined();
-      expect(
-        copy
-          .prepare(`SELECT creation_request_json IS NOT NULL FROM ${table} WHERE ${column}=?`)
-          .pluck()
-          .get(id)
-      ).toBe(1);
-      if (route === 'grant')
-        expect(
-          copy
-            .prepare('SELECT ended_at IS NOT NULL FROM vault_grants WHERE grant_id=?')
-            .pluck()
-            .get(id)
-        ).toBe(1);
-    }
-  } finally {
-    copy.close();
-  }
-  snapshotSqliteToPortableCopy(candidate, portable, { scrubVault: makeVaultHistoryInert });
-  const scrubbed = new Database(portable, { readonly: true });
-  try {
-    for (const table of ['vault_references', 'vault_grants'])
-      expect(
-        scrubbed.prepare(`SELECT 1 FROM ${table} WHERE creation_request_json IS NOT NULL`).get()
-      ).toBeUndefined();
-  } finally {
-    scrubbed.close();
-  }
-  renameSync(source, join(root, 'replaced.sqlite'));
-  renameSync(candidate, source);
-  core = await startCore({ dataRoot: root, mode: 'server', identified: true });
-  for (const { route, request, id } of later) {
-    const reply = await request.send();
-    const local = request.scope === 'workspace';
-    if (local) expect.soft(reply.body.code, route).toBe('recovery_required');
-    else expect.soft(result(reply, request.key), route).toBe(id);
-    expect
-      .soft((await request.send(true)).body.code, route)
-      .toBe(local ? 'recovery_required' : 'idempotency_key_conflict');
-  }
-});
-
 it('requires matching live creation instants before comparison on all five owners (A-PRT-105/106/109)', async () => {
   const root = team.dataRoot;
   await core.stop();
@@ -451,20 +365,9 @@ it('keeps the owner identity through restart, expiry, pruning and incomplete evi
     workspace: new Database(workspaceDbPath(root, team.workspaceId)),
     user: new Database(userDbPath(root, team.member.userId)),
   };
-  const sampledNow = Date.now();
-  const oneTickClock = vi
-    .spyOn(Date, 'now')
-    .mockReturnValueOnce(sampledNow)
-    .mockReturnValueOnce(sampledNow + 1);
-  let start: string;
-  let end: string;
-  try {
-    const createdAtMs = Date.now() - 9 * 86400000;
-    start = new Date(createdAtMs).toISOString();
-    end = new Date(createdAtMs + 7 * 86400000).toISOString();
-  } finally {
-    oneTickClock.mockRestore();
-  }
+  const createdAtMs = Date.now() - 9 * 86400000;
+  const start = new Date(createdAtMs).toISOString();
+  const end = new Date(createdAtMs + 7 * 86400000).toISOString();
   try {
     for (const { route, scope, kind, id, request } of examples) {
       const owner = db[scope];
@@ -579,6 +482,10 @@ it('publishes the earlier Workspace backup without repeating later Vault effects
   } finally {
     kernel.close();
   }
+  const has = (db: Database.Database, sql: string, value: string) =>
+    db.prepare(sql).get(value) !== undefined;
+  const proofs = (items: ReturnType<typeof inventory>) =>
+    Object.fromEntries(items.flatMap(({ route, proof }) => (proof ? [[route, proof]] : [])));
   const inventory = () => {
     // Read the child process's publication, not the parent's previous selection.
     const server = new Database(coreDbPath(dataRoot), { readonly: true });
@@ -613,7 +520,23 @@ it('publishes the earlier Workspace backup without repeating later Vault effects
                 .pluck()
                 .get(id)
             : null;
-        return { route, ids, ended, generation };
+        // Only for what the Workspace owns: the evidence of the creation, and the receipt of its request.
+        const proof =
+          scope === 'workspace'
+            ? {
+                isCreationKept: has(
+                  native,
+                  `SELECT 1 FROM ${table} WHERE ${column}=? AND creation_request_json IS NOT NULL`,
+                  id
+                ),
+                hasReceipt: has(
+                  native,
+                  'SELECT 1 FROM idempotency_requests WHERE request_id=?',
+                  request.requestId
+                ),
+              }
+            : null;
+        return { route, ids, ended, generation, proof };
       });
     } finally {
       for (const native of Object.values(db)) native.close();
@@ -621,6 +544,21 @@ it('publishes the earlier Workspace backup without repeating later Vault effects
   };
   const first = inventory();
   expect(first.find((item) => item.route === 'grant')?.ended).toBe(0);
+  const withReceipt = { isCreationKept: true, hasReceipt: true };
+  expect(proofs(first)).toEqual({ workspace: withReceipt, grant: withReceipt });
+  // A copy that leaves the deployment carries no evidence of who asked for a secret or a grant.
+  const source = workspaceDbPath(dataRoot, workspaceId);
+  const portable = join(dataRoot, 'portable.sqlite');
+  snapshotSqliteToPortableCopy(source, portable, { scrubVault: makeVaultHistoryInert });
+  const evidence = (path: string) =>
+    withReadOnlyTxInWorker(path, (tx) =>
+      ['vault_references', 'vault_grants'].map(
+        (table) =>
+          tx.all(`SELECT 1 FROM ${table} WHERE creation_request_json IS NOT NULL`).length > 0
+      )
+    );
+  expect(evidence(source)).toEqual([true, true]);
+  expect(evidence(portable)).toEqual([false, false]);
   core = await start();
   const archive = await core.call('workspace.archive', { workspaceId }, owner.session);
   expect(archive.body.state, archive.body.code).toBe('archived');
@@ -635,6 +573,9 @@ it('publishes the earlier Workspace backup without repeating later Vault effects
   expect(published[0]!.generation).not.toBe(first[0]!.generation);
   expect(published.map((item) => item.ids)).toEqual(first.map((item) => item.ids));
   expect(published.find((item) => item.route === 'grant')?.ended).toBe(1);
+  // The restore keeps the evidence of each later creation, but not the receipt of its request.
+  const withoutReceipt = { isCreationKept: true, hasReceipt: false };
+  expect(proofs(published)).toEqual({ workspace: withoutReceipt, grant: withoutReceipt });
   core = await start();
   for (const { route, request, id } of later) {
     const reply = await request.send();
@@ -668,8 +609,8 @@ it('decides the original key before fresh expiry checks (A-PRT-103/105/106)', as
   await startDecisionFixture();
   const { workspaceId, administrator, dataRoot } = team;
   const referenceId = result(await command('workspace').send(), 'referenceId');
-  const until = Date.now() + 10000;
-  const expiresAt = new Date(until).toISOString();
+  const minutes = 10;
+  const expiresAt = new Date(Date.now() + minutes * 60_000).toISOString();
   const pending = [];
   for (const scope of ['server', 'workspace', 'user', 'grant'] as const) {
     for (const missing of [false, true]) {
@@ -714,8 +655,8 @@ it('decides the original key before fresh expiry checks (A-PRT-103/105/106)', as
       db.close();
     }
   }
-  await new Promise((resolve) => setTimeout(resolve, Math.max(0, until - Date.now() + 10)));
-  core = await startCore({ dataRoot, mode: 'server', identified: true });
+  const daysLater = minutes / (24 * 60);
+  core = await startCore({ dataRoot, mode: 'server', identified: true, daysLater });
   for (const { scope, missing, send, id, key } of pending) {
     const retry = await send();
     expect

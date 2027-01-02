@@ -7,8 +7,10 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   type Caller,
   type Core,
+  type CoreStart,
   disposeCores,
   joinWorkspace,
+  MOVABLE_CLOCK,
   ok,
   runningCore,
   seedTeam,
@@ -62,8 +64,8 @@ afterAll(async () => {
   await upstream?.close();
 });
 
-function start(dataRoot: string): Promise<Core> {
-  return startCore({ dataRoot, mode: 'server' });
+function start(dataRoot: string, clock: Partial<CoreStart> = {}): Promise<Core> {
+  return startCore({ dataRoot, mode: 'server', ...clock });
 }
 
 async function administer(operation: string, input: Readonly<Record<string, unknown>>) {
@@ -110,10 +112,10 @@ async function expectRefused(grantId: string): Promise<void> {
 }
 
 /** The use is refused, and a crash does not bring it back. */
-async function expectUnusable(grantId: string): Promise<void> {
+async function expectUnusable(grantId: string, clock: Partial<CoreStart> = {}): Promise<void> {
   await expectRefused(grantId);
   await core.kill();
-  core = await start(core.dataRoot);
+  core = await start(core.dataRoot, clock);
   await expectRefused(grantId);
 }
 
@@ -140,8 +142,9 @@ describe('a stored secret', () => {
 
   it('is not usable through any grant after the secret itself is revoked', async () => {
     // A-VLT-7, A-VLT-13, A-VLT-15
-    const { referenceId } = await storeSecret();
+    const { referenceId, secret } = await storeSecret();
     const grantId = await grant(referenceId);
+    await expectUsable(grantId, secret);
     await administer('vault.server-mcp-secret-revoke', { referenceId });
     await expectUnusable(grantId);
     const reply = await core.call(
@@ -154,14 +157,18 @@ describe('a stored secret', () => {
 
   it('is not usable after its grant expires', async () => {
     // A-VLT-14
+    await core.stop();
+    core = await start(core.dataRoot, MOVABLE_CLOCK);
     const { referenceId, secret } = await storeSecret();
-    // Long enough for the first use on a machine under load.
-    const end = Date.now() + 15_000;
-    const grantId = await grant(referenceId, { expiresAt: new Date(end).toISOString() });
+    const lifetimeMs = 600_000;
+    const expiresAt = new Date(core.now() + lifetimeMs).toISOString();
+    const grantId = await grant(referenceId, { expiresAt });
     await expectUsable(grantId, secret);
-    await new Promise((resolve) => setTimeout(resolve, end - Date.now()));
-    await expectUnusable(grantId);
-  }, 60_000);
+    await core.passTime(lifetimeMs);
+    await expectUnusable(grantId, { daysLater: lifetimeMs / 86_400_000 });
+    await core.stop();
+    core = await start(core.dataRoot);
+  });
 
   it('is usable only for the purpose that a narrowed grant keeps', async () => {
     // A-VLT-3, A-VLT-8
@@ -589,8 +596,8 @@ describe('a stored secret', () => {
     const { workspaceId, owner, administrator } = team;
     const material = newSecret();
     await administer('vault.secret-create', { workspaceId, secretKind: 'api-key', material });
-    const { referenceId } = await storeSecret();
-    await useGrant(await grant(referenceId));
+    const { referenceId, secret: used } = await storeSecret();
+    await expectUsable(await grant(referenceId), used);
     const needles = secrets.flatMap((secret) => [
       secret,
       Buffer.from(secret).toString('base64').replace(/=+$/, ''),
@@ -602,12 +609,26 @@ describe('a stored secret', () => {
     expect(JSON.stringify(listed)).toContain(referenceId);
     const fixed = { workspaceId, referenceId, mcpId: tool.mcpId, limit: 50 };
     const callers: readonly Caller[] = [operator, administrator.session, owner.session];
+    const answered = new Set<string>();
     for (const operation of PUBLISHED_OPERATIONS)
       if (!operation.query.length && CATALOG[operation.id]?.mutating === false)
         for (const caller of callers) {
           const reply = await core.call(operation.id, publishedInput(operation, fixed), caller);
           expect(shows(reply.raw), operation.id).toBe(false);
+          if (reply.status === 200) answered.add(operation.id);
         }
+    // A refusal shows nothing of itself, so the reads about secrets must have answered.
+    expect([...answered]).toEqual(
+      expect.arrayContaining([
+        'vault.reference-list',
+        'vault.grant-list',
+        'vault.use-list',
+        'vault.server-mcp-reference-list',
+        'vault.server-mcp-grant-list',
+        'audit.workspace-list',
+        'audit.server-list',
+      ])
+    );
     expect(shows(core.output()), 'process output').toBe(false);
     await core.stop();
     for (const entry of await readdir(core.dataRoot, { recursive: true, withFileTypes: true })) {

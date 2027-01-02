@@ -16,6 +16,7 @@ import {
   registerLoadedServerPolicy,
 } from '../../policy/admitted-document.js';
 import { ensureInitialPolicyRevisionInTx } from '../../policy/policy-revision-kind.js';
+import { recordConfirmation, recordRestore } from '../../vault/restore-history.js';
 import { controlStoreFor } from '../control-store.js';
 import { shutdownCoreStorageClient } from '../core-write-entry.js';
 import {
@@ -176,6 +177,41 @@ export function initializeFixturePolicy(fixture: StorageFixture): void {
   } finally {
     workspace.close();
   }
+}
+
+/** Records a finished restore as the restore itself does. The answer confirms that record. */
+export function recordFixtureRestore(
+  fixture: StorageFixture,
+  restore: {
+    readonly restoreId: string;
+    readonly restoredAt: string;
+    /** Absent for a restore of the whole deployment. */
+    readonly workspaceId?: string;
+  }
+): (by: { readonly kind: 'user'; readonly id: string }, at: string) => void {
+  const write = (change: Parameters<ReturnType<typeof controlStoreFor>['write']>[0]) => {
+    const core = new Database(fixture.core.name, { fileMustExist: true });
+    try {
+      controlStoreFor(core).write(change);
+    } finally {
+      core.close();
+    }
+  };
+  const { restoreId, restoredAt, workspaceId = null } = restore;
+  write((tx) =>
+    recordRestore(tx, {
+      restore_id: restoreId,
+      kind: workspaceId === null ? 'whole' : 'workspace',
+      workspace_id: workspaceId,
+      backup_id: `backup-${restoreId}`,
+      backup_started_at: restoredAt,
+      restored_at: restoredAt,
+      unreadable_owners_json: '[]',
+      confirmed_by_json: null,
+      confirmed_at: null,
+    })
+  );
+  return (by, at) => write((tx) => recordConfirmation(tx, restoreId, JSON.stringify(by), at));
 }
 
 /** Gives one person the database that holds what only they read, such as their read receipts. */

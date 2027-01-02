@@ -33,6 +33,7 @@ import {
 } from '../runtime/worker-harness-broker.js';
 import { createWorkerLogin, planWorkerLogin } from '../runtime/worker-login.js';
 import { createWorkerTurnRunner } from '../runtime/worker-turn-runner.js';
+import { removeMember } from '../test-support/workspace-fixture.js';
 import {
   closeRevokedCredentialBindings,
   createVaultOperationImplementations,
@@ -84,7 +85,9 @@ async function runningWorker(
   } = {}
 ) {
   const ownerId = allocateEntityId('usr');
-  const fixture = createStorageFixture([ownerId]);
+  // Another person owns the Workspace, so that the owner of the login can leave it.
+  const workspaceOwnerId = allocateEntityId('usr');
+  const fixture = createStorageFixture([workspaceOwnerId, ownerId]);
   cleanups.push(() => fixture.close());
   const { dataRoot, workspaceId } = fixture;
   seedFixtureUsers(fixture);
@@ -516,10 +519,9 @@ const callers: Record<
     broker.unregisterWorkerSession(environment.snapshotId);
     return [requests.acquire];
   },
-  'a person who left the Workspace': ({ requests, fixture, ownerId }) => {
-    fixture.workspace
-      .prepare(`UPDATE workspace_members SET status = 'removed', removed_at = ? WHERE user_id = ?`)
-      .run(new Date().toISOString(), ownerId);
+  'a person who left the Workspace': async ({ requests, fixture, ownerId }) => {
+    const { dataRoot, workspaceId, memberIds } = fixture;
+    await removeMember({ dataRoot, workspaceId, ownerId: memberIds[0]!, memberId: ownerId });
     return [requests.acquire];
   },
   'a login that its owner no longer shares': async ({ requests, dataRoot, grantId }) => {
@@ -1398,10 +1400,11 @@ function renew(dataRoot: string, ownerId: string, referenceId: string): void {
   if (!path) throw new Error('The owner has no database.');
   const database = new Database(join(dataRoot, path));
   try {
-    const { changes } = database
-      .prepare('UPDATE vault_references SET current_version = 2 WHERE reference_id = ?')
-      .run(referenceId);
-    if (changes !== 1) throw new Error('The login has no record.');
+    expect(
+      database
+        .prepare('UPDATE vault_references SET current_version = 2 WHERE reference_id = ?')
+        .run(referenceId) // write-time-exception: Core refuses to advance a login
+    ).toHaveProperty('changes', 1);
   } finally {
     database.close();
   }

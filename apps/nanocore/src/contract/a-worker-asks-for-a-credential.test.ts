@@ -247,9 +247,11 @@ describe('a credential that a program of a Worker asks for', () => {
       expect(await ask(turn, 'git', REQUESTS.aws ?? {})).toEqual(REFUSED);
       const otherTurn = `tu_${randomUUID()}`;
       expect(await ask(turn, 'git', ASK_GIT, { turnId: otherTurn })).toEqual(REFUSED);
+      expect(await deliveredUsesOf(core)).toEqual([]);
+      expect((await ask(turn, 'git', ASK_GIT)).body.credential).toEqual(git(SECRET));
     });
     expect(await ask(ended as WorkerTurn, 'git', ASK_GIT)).toEqual(REFUSED);
-    expect(await deliveredUsesOf(core)).toEqual([]);
+    expect(await deliveredUsesOf(core)).toHaveLength(1);
   });
 
   it('is the rotated one after a rotation, and none after the grant ended, although the Worker goes on', async () => {

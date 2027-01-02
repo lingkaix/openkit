@@ -16,6 +16,8 @@ import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 import {
   createWorkspaceOffMain,
   deriveWorkspaceInvitationId,
+  readWorkspaceMemberStatusOffMain,
+  removeWorkspaceMemberOffMain,
 } from '../workspace/workspace-provisioning.js';
 import { workspaceStorageOperations } from '../workspace/workspace-storage-operations.js';
 
@@ -77,6 +79,58 @@ async function createHumanUser(dataRoot: string, userId: string, index: number):
   }
 }
 
+interface MemberOfWorkspace {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly ownerId: string;
+  readonly memberId: string;
+}
+
+/** The owner invites a person, and that person accepts. Also for a person who returns. */
+export async function admitMember(input: MemberOfWorkspace): Promise<void> {
+  const { dataRoot, workspaceId, ownerId, memberId } = input;
+  const client = getCoreStorageClient(dataRoot);
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+  const requestId = randomUUID();
+  const invitationId = deriveWorkspaceInvitationId(workspaceId, ownerId, requestId);
+  const invitation = await client.write(target, workspaceStorageOperations.ops.invitationCreate, {
+    caller: caller(ownerId),
+    create: {
+      workspaceId,
+      invitationId,
+      requestId,
+      inviteeUserId: memberId,
+      inviteeActive: true,
+      codeDigest: null,
+      expiresAt: null,
+    },
+  });
+  await client.write(target, workspaceStorageOperations.ops.invitationAccept, {
+    caller: caller(memberId),
+    transition: {
+      workspaceId,
+      invitationId,
+      requestId: randomUUID(),
+      expectedRevision: invitation.value.revision,
+    },
+  });
+}
+
+/** The owner removes an active member. */
+export async function removeMember(input: MemberOfWorkspace): Promise<void> {
+  const { dataRoot, workspaceId, ownerId, memberId } = input;
+  const member = await readWorkspaceMemberStatusOffMain(dataRoot, workspaceId, memberId);
+  if (member?.status !== 'active') throw new Error('The person is not an active member.');
+  await removeWorkspaceMemberOffMain(dataRoot, {
+    caller: caller(ownerId),
+    mode: 'remove',
+    workspaceId,
+    memberUserId: memberId,
+    requestId: randomUUID(),
+    expectedRevision: member.revision,
+  });
+}
+
 async function createWorkspaceWithMembers(
   dataRoot: string,
   memberIds: readonly string[]
@@ -88,37 +142,8 @@ async function createWorkspaceWithMembers(
     requestId: randomUUID(),
     name: 'Fixture Workspace',
   });
-  const client = getCoreStorageClient(dataRoot);
-  const target = await workspaceTarget(dataRoot, workspace.id, { access: 'write' });
-  for (const inviteeUserId of invitedIds) {
-    const invitationRequestId = randomUUID();
-    const invitationId = deriveWorkspaceInvitationId(
-      workspace.id,
-      ownerUserId,
-      invitationRequestId
-    );
-    const invitation = await client.write(target, workspaceStorageOperations.ops.invitationCreate, {
-      caller: caller(ownerUserId),
-      create: {
-        workspaceId: workspace.id,
-        invitationId,
-        requestId: invitationRequestId,
-        inviteeUserId,
-        inviteeActive: true,
-        codeDigest: null,
-        expiresAt: null,
-      },
-    });
-    await client.write(target, workspaceStorageOperations.ops.invitationAccept, {
-      caller: caller(inviteeUserId),
-      transition: {
-        workspaceId: workspace.id,
-        invitationId,
-        requestId: randomUUID(),
-        expectedRevision: invitation.value.revision,
-      },
-    });
-  }
+  for (const memberId of invitedIds)
+    await admitMember({ dataRoot, workspaceId: workspace.id, ownerId: ownerUserId, memberId });
   return workspace.id;
 }
 

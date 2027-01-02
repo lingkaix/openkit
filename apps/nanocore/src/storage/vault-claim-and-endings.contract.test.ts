@@ -86,6 +86,7 @@ import {
   addWorkspace,
   createStorageFixture,
   initializeFixturePolicy,
+  recordFixtureRestore,
   type StorageFixture,
   seedFixtureUsers,
 } from './test-support/storage-fixture.js';
@@ -507,7 +508,7 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
     const userOwner = { ownerScope: 'user' as const, userId: ADMIN_ACTOR.id };
     const wsOwner = { ownerScope: 'workspace' as const, workspaceId: fixture.workspaceId };
 
-    // Create User item and a share bound to the User's real membership_id in the Workspace.
+    // Create User item and a share for the User's own work in the Workspace.
     const refId = allocateEntityId('vault');
     await backend.store(
       { referenceId: refId, material: 'user-shared-secret', metadata: userOwner },
@@ -525,28 +526,17 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
         ).reference
     );
 
-    const memberRow = fixture.workspace
-      .prepare('SELECT membership_id FROM workspace_members WHERE workspace_id = ? AND user_id = ?')
-      .get(fixture.workspaceId, ADMIN_ACTOR.id) as { readonly membership_id: string };
-    const shareId = 'shr_00000000-0000-7000-8000-000000000001';
-    const uTarget = userTarget(fixture.dataRoot, ADMIN_ACTOR.id);
-    // Insert share row in User DB via raw sqlite after flushing open handle, then reopen through worker.
-    await getCoreStorageClient(fixture.dataRoot).closeDb(uTarget.dbKey);
-    const { default: Database } = await import('better-sqlite3');
-    const userDb = new Database(uTarget.dbPath);
-    userDb
-      .prepare(
-        `INSERT INTO vault_shares (share_id, vault_reference_id, workspace_id, audience, workers_may_hold, membership_id, created_at)
-         VALUES (?, ?, ?, 'own-work', 1, ?, ?)`
-      )
-      .run(
-        shareId,
-        refId,
-        fixture.workspaceId,
-        memberRow.membership_id,
-        '2026-12-26T00:00:00.000Z'
-      );
-    userDb.close();
+    const { shareId } = await createVaultShareOffMain(fixture.dataRoot, {
+      requestId: randomUUID(),
+      caller: { kind: 'user', userId: ADMIN_ACTOR.id, isDeploymentAdministrator: false },
+      actor: ADMIN_ACTOR,
+      userId: ADMIN_ACTOR.id,
+      workspaceId: fixture.workspaceId,
+      referenceId: refId,
+      shareId: randomUUID(),
+      audience: 'own-work',
+      workersMayHold: true,
+    });
 
     const grantId = allocateEntityId('grant');
     await createVaultGrantOffMain(fixture.dataRoot, {
@@ -984,13 +974,10 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
         ).reference
     );
 
-    // Insert an unconfirmed whole restore row in Core DB.
-    fixture.core
-      .prepare(
-        `INSERT INTO vault_restores (restore_id, kind, workspace_id, backup_id, backup_started_at, restored_at, unreadable_owners_json)
-         VALUES ('rst_whole_1', 'whole', NULL, 'bkp_1', '2026-12-26T00:00:00.000Z', '2026-12-26T00:05:00.000Z', '[]')`
-      )
-      .run();
+    const confirmRestore = recordFixtureRestore(fixture, {
+      restoreId: randomUUID(),
+      restoredAt: '2026-12-26T00:05:00.000Z',
+    });
 
     // Provider claim is refused until administrator confirms the whole restore.
     await expect(
@@ -1004,14 +991,7 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
       })
     ).rejects.toMatchObject({ refusalCode: 'restore-confirmation-required' });
 
-    // Confirm the restore -> provider claim succeeds!
-    fixture.core
-      .prepare(
-        `UPDATE vault_restores SET confirmed_by_json = ?, confirmed_at = '2026-12-26T00:06:00.000Z'
-         WHERE restore_id = 'rst_whole_1'`
-      )
-      .run(JSON.stringify(ADMIN_ACTOR));
-
+    confirmRestore(ADMIN_ACTOR, '2026-12-26T00:06:00.000Z');
     const claimed = await claimVaultValue({
       dataRoot: fixture.dataRoot,
       backend: unlock.backend(),
@@ -1445,23 +1425,16 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
     });
 
     // 5. Unconfirmed whole-deployment restore refuses with restore-confirmation-required until confirmed.
-    fixture.core
-      .prepare(
-        `INSERT INTO vault_restores (restore_id, kind, workspace_id, backup_id, backup_started_at, restored_at, unreadable_owners_json)
-         VALUES ('vrest_provider_meta_1', 'whole', NULL, 'bak_meta_1', '2026-12-26T00:00:00.000Z', '2026-12-26T00:05:00.000Z', '[]')`
-      )
-      .run();
+    const confirmRestore = recordFixtureRestore(fixture, {
+      restoreId: randomUUID(),
+      restoredAt: '2026-12-26T00:05:00.000Z',
+    });
     expect(await checker(validRef, { destination: 'https://api.allowed.example' })).toEqual({
       authorized: false,
       code: 'restore-confirmation-required',
     });
 
-    fixture.core
-      .prepare(
-        `UPDATE vault_restores SET confirmed_by_json = ?, confirmed_at = '2026-12-26T00:06:00.000Z'
-         WHERE restore_id = 'vrest_provider_meta_1'`
-      )
-      .run(JSON.stringify(ADMIN_ACTOR));
+    confirmRestore(ADMIN_ACTOR, '2026-12-26T00:06:00.000Z');
     expect(await checker(validRef, { destination: 'https://api.allowed.example' })).toEqual({
       authorized: true,
     });
@@ -2088,7 +2061,7 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
     );
     fixture.core
       .prepare('UPDATE vault_references SET fields_json = ? WHERE reference_id = ?')
-      .run(JSON.stringify([{ id: 'value', type: 'future-opaque-type' }]), unknownTypeRefId);
+      .run(JSON.stringify([{ id: 'value', type: 'future-opaque-type' }]), unknownTypeRefId); // write-time-exception: a later release stored a field type that this one does not know
     await expect(
       claimVaultValue({
         dataRoot: fixture.dataRoot,
