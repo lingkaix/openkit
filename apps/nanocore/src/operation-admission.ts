@@ -15,8 +15,10 @@ import {
 import { accessTokenActor, type OpenKitAccessTokenRecord } from './auth/access-token-store.js';
 import { auditAuthenticationFromActor, resolveDelegatedBy } from './auth/audit-attribution.js';
 import type { Actor } from './auth/identity.js';
-import { resolveWorkspaceAuthoritySnapshot } from './auth/identity-port.js';
-import { listLoadedWorkspaceMembershipSnapshots } from './auth/workspace-membership-context.js';
+import {
+  listLoadedWorkspaceMembershipSnapshots,
+  resolveWorkspaceAuthoritySnapshot,
+} from './auth/workspace-membership-context.js';
 import {
   authorityActorFromActor,
   type WorkspaceMembershipQuerySelector,

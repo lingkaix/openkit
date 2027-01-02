@@ -35,17 +35,19 @@ import {
 import { projectAgentCatalogEntries } from '../agents/catalog-projection.js';
 import { asOperationError } from '../api-errors.js';
 import { safeDisplayLabel } from '../auth/canonical-user-records.js';
-import type { Actor } from '../auth/identity.js';
+import {
+  type Actor,
+  lookupActiveDisplayNamesOffMain,
+  lookupCanonicalUserOffMain,
+} from '../auth/identity.js';
 import {
   invalidateWorkspaceMembershipSnapshot,
   listLoadedWorkspaceMembershipSnapshots,
-  lookupActiveDisplayNamesOffMain,
-  lookupCanonicalUserOffMain,
   projectWorkspaceInvitationRow,
   projectWorkspaceMemberRow,
   resolveWorkspaceAuthoritySnapshot,
   resolveWorkspaceMembershipSnapshot,
-} from '../auth/identity-port.js';
+} from '../auth/workspace-membership-context.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreModule, CoreServices } from '../composition/core-module.js';
 import { publishActiveWorkspaceConfigFromS2Storage } from '../config/config-operation-implementations.js';

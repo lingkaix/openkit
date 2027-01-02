@@ -38,8 +38,11 @@ import {
   readSubscriptionAccountObservationInTx,
   upsertSubscriptionAccountObservationInTx,
 } from '../llm/provider-subscription-observations.js';
+import {
+  type StoragePolicyActor,
+  StoragePolicyActorSchema,
+} from '../policy/permission-decisions.js';
 import { requireVaultReplacementAuthorityInTx } from '../policy/policy-revision-kind.js';
-import { type StoragePolicyActor, StoragePolicyActorSchema } from '../policy/policy-storage.js';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
 import {
   type ProvedWorkerHolderEnd,

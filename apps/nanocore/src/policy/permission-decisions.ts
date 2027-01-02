@@ -6,17 +6,27 @@ import {
   type PolicyEvaluatedRulesV1,
   type PolicyInvocationV1,
 } from '@openkit/protocol';
-import { policyDigest } from '@openkit/protocol/digest';
+import { policyDigest, sha256CanonicalJson } from '@openkit/protocol/digest';
+import type { z } from 'zod';
 import type { BootPolicyKernel } from '../bootstrap/policy.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 import type { CoreDb, UserDb, UserScope, WorkspaceDb } from '../storage/db.js';
 import type { PermissionDecisionResult } from '../storage/schema/index.js';
+import type { StorageCaller } from '../storage/storage-caller.js';
 import { coreTarget, userTarget, workspaceTarget } from '../storage/workspace-target.js';
 import type { AuthorityDataRoot } from './operation-authorizer.js';
 import {
+  type ConfigApplyFinishInput,
+  type ConfigApplyScopeSchema,
+  type ConfigApplySenderSchema,
   listServerPermissionDecisionsOffMain,
   listWorkspacePermissionDecisionsOffMain,
+  PERMISSION_DECISION_COLUMNS,
   type PermissionDecisionPage,
+  type PermissionDecisionRow,
   type PreparedControlPermissionDecision,
+  policyStorageOperations,
   readPolicyStatementUseCountOffMain,
   readServerPermissionDecisionsPageOffMain,
   readWorkspacePermissionDecisionOffMain,
@@ -27,6 +37,7 @@ import {
   recordProductPermissionDecisionInTx,
   type StoredPermissionDecisionRecord,
 } from './policy-storage.js';
+import { readPermissionDecisionRowV1 } from './retained-records-v1.js';
 
 export {
   admitPolicyWriteOffMain,
@@ -40,6 +51,9 @@ export {
   PreparedControlPermissionDecisionSchema,
   policyWritesInTx,
   readPolicyReviewedGenerationOffMain,
+  type StoragePolicyActor,
+  StoragePolicyActorSchema,
+  toRuntimeActor,
   toStoragePolicyActor,
 } from './policy-storage.js';
 
@@ -53,6 +67,7 @@ export {
   readWorkspacePermissionDecisionOffMain,
   readWorkspacePermissionDecisionsPageOffMain,
   recordBootPolicySelfCheckDecisionsInTx,
+  recordPermissionDecisionOffMain,
   recordProductPermissionDecisionInTx,
   type StoredPermissionDecisionRecord,
 };
@@ -288,4 +303,110 @@ export function recordBootPolicySelfCheckDecisions(
     decisions: [decisions[0]!, decisions[1]!],
     ...(input.now ? { now: input.now.toISOString() } : {}),
   });
+}
+
+/** The result of one decision about this Workspace, or null when no such decision is stored. */
+export function readPermissionDecisionResultInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  decisionId: string
+): PermissionDecisionResult | null {
+  const row = tx.get<PermissionDecisionRow>(
+    `SELECT ${PERMISSION_DECISION_COLUMNS} FROM permission_decisions
+     WHERE decision_id = ? AND owner_scope = 'workspace' AND workspace_id = ?`,
+    decisionId,
+    workspaceId
+  );
+  return row ? readPermissionDecisionRowV1(row).result : null;
+}
+
+/**
+ * Checks for an existing completed or interrupted configuration-apply command through the shared
+ * `findReplay` path on `policy.config-apply.finish`, distinguishing replay, conflict, interrupted
+ * start, and absent requests without duplicating receipt classification.
+ */
+export async function findConfigApplyReplayOffMain(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly sender: z.output<typeof ConfigApplySenderSchema>;
+    readonly requestId: string;
+    readonly scope: z.output<typeof ConfigApplyScopeSchema>;
+    readonly semanticInput: Record<string, unknown>;
+    readonly outcomeArtifactId: string;
+    readonly action: 'policy.write' | 'administration.configuration.apply';
+    readonly resource: string;
+    readonly signal?: AbortSignal | undefined;
+  }
+): Promise<{ readonly outcomeArtifactId: string } | null> {
+  const replay = await getCoreStorageClient(dataRoot).findReplay(
+    coreTarget(dataRoot),
+    policyStorageOperations.ops.configApplyFinish,
+    {
+      caller: input.caller,
+      sender: input.sender,
+      startAuditEventId: null,
+      requestId: input.requestId,
+      scope: input.scope,
+      semanticInput: input.semanticInput,
+      outcomeArtifactId: input.outcomeArtifactId,
+      action: input.action,
+      resource: input.resource,
+    },
+    { signal: input.signal }
+  );
+  return replay?.value ?? null;
+}
+
+/** Records the start fence audit for a configuration apply before mutating authored files. */
+export async function recordConfigApplyStartOffMain(
+  dataRoot: string,
+  input: {
+    readonly caller: StorageCaller;
+    readonly sender: z.output<typeof ConfigApplySenderSchema>;
+    readonly requestId: string;
+    readonly scope: z.output<typeof ConfigApplyScopeSchema>;
+    readonly semanticInput: Record<string, unknown>;
+    readonly resource: string;
+    readonly summary: string;
+    readonly signal?: AbortSignal | undefined;
+  }
+): Promise<{ readonly startAuditEventId: string }> {
+  const startAuditEventId = allocateEntityId('aud');
+  const { value } = await getCoreStorageClient(dataRoot).write(
+    coreTarget(dataRoot),
+    policyStorageOperations.ops.configApplyStart,
+    {
+      caller: input.caller,
+      sender: input.sender,
+      startAuditEventId,
+      requestId: input.requestId,
+      scope: input.scope,
+      inputHash: sha256CanonicalJson(input.semanticInput),
+      resource: input.resource,
+      summary: input.summary,
+    },
+    { signal: input.signal }
+  );
+  return value;
+}
+
+/** Records the completion audit and command receipt for a configuration apply atomically on Core. */
+export async function finishConfigApplyOffMain(
+  dataRoot: string,
+  input: Omit<ConfigApplyFinishInput, 'caller' | 'startAuditEventId' | 'outcome' | 'summary'> & {
+    readonly caller: StorageCaller;
+    readonly startAuditEventId: string;
+    readonly outcome: 'succeeded' | 'failed' | 'unknown';
+    readonly summary: string;
+    readonly signal?: AbortSignal | undefined;
+  }
+): Promise<{ readonly replayed: boolean; readonly value: { readonly outcomeArtifactId: string } }> {
+  const { signal, ...payload } = input;
+  return getCoreStorageClient(dataRoot).write(
+    coreTarget(dataRoot),
+    policyStorageOperations.ops.configApplyFinish,
+    payload,
+    { signal }
+  );
 }

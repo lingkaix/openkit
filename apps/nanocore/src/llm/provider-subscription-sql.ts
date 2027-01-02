@@ -22,13 +22,13 @@ import { policyDigest } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { subscriptionKindDescriptor } from '../config/config-kind-descriptors.js';
+import { readConfigRevisionWithGeneration } from '../config/config-revisions.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import {
   hasConfigHeadsTableInTx,
   publishConfigRevisionInTx,
   readConfigHeadInTx,
 } from '../config/config-spine-sql.js';
-import { configStorageOperations } from '../config/config-storage-operations.js';
 import { OperationError } from '../operation-error-core.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
@@ -793,9 +793,9 @@ export async function isSubscriptionRemovalCommitted(
   actor: ActorRef,
   review: ConfigReadSet
 ): Promise<boolean> {
-  const { selected, targetGeneration } = await getCoreStorageClient(dataRoot).read(
+  const { selected, targetGeneration } = await readConfigRevisionWithGeneration(
+    dataRoot,
     coreTarget(dataRoot),
-    configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
     { key: subscriptionConfigKey(pair) }
   );
   return (

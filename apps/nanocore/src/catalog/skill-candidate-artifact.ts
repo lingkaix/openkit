@@ -7,8 +7,8 @@ import {
   responsibleUserIdForActor,
   workspaceIdForOwner,
 } from '@openkit/protocol';
-import { type Actor, resolveWorkspaceAuthoritySnapshot } from '../auth/identity.js';
-import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
+import { type Actor, readCoreAuthorityOffMain } from '../auth/identity.js';
+import { resolveWorkspaceAuthoritySnapshot } from '../auth/workspace-membership-context.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { openArtifactContent, readArtifact } from '../files/artifacts.js';
 import type { ThreadAccessEntry } from '../history/thread-access.js';

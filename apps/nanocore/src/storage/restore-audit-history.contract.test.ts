@@ -7,14 +7,13 @@ import Database from 'better-sqlite3';
 import { afterAll, describe, expect, it } from 'vitest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { restoreGatewayHistoryInTx } from '../capability/gateway-storage.js';
-import { copyPermissionDecisionRowInTx } from '../policy/policy-storage.js';
+import { restorePolicyHistoryOnRestoreInTx } from '../policy/policy-copy.js';
 import {
   activateWorkPolicyStatementInTx,
   commitPolicyConsumptionEdgesInTx,
   inspectWorkPolicyStatementHistoryInTx,
   readApplicableWorkGrantsInTx,
   readVerifiedStatementUseCountInTx,
-  restorePolicyHistoryInTx,
 } from '../policy/work-policy-grants.js';
 import type { StorageWriteTx } from './control-store.js';
 import { applyNativeScopeMigrations } from './migrate.js';
@@ -309,9 +308,8 @@ describe('Restore positive-link selection for later Audit and Policy evidence (r
       });
 
       // Run restore owners in exact production order: Policy history -> Gateway history.
-      restorePolicyHistoryInTx(backup.tx, replaced.tx, {
+      restorePolicyHistoryOnRestoreInTx(backup.tx, replaced.tx, {
         mode: 'restore',
-        copyDecisionRow: copyPermissionDecisionRowInTx,
       });
       restoreGatewayHistoryInTx(backup.tx, replaced.tx, { server: true });
 
@@ -571,9 +569,8 @@ describe('Restore positive-link selection for later Audit and Policy evidence (r
         afterIso
       );
 
-      restorePolicyHistoryInTx(backup.tx, replaced.tx, {
+      restorePolicyHistoryOnRestoreInTx(backup.tx, replaced.tx, {
         mode: 'restore',
-        copyDecisionRow: copyPermissionDecisionRowInTx,
       });
 
       // Unrelated late audit is absent; captured audit stays.
@@ -661,9 +658,8 @@ describe('Restore positive-link selection for later Audit and Policy evidence (r
         auditEventId: missingAudId,
       });
       expect(() =>
-        restorePolicyHistoryInTx(missingAuditBackup.tx, missingAuditReplaced.tx, {
+        restorePolicyHistoryOnRestoreInTx(missingAuditBackup.tx, missingAuditReplaced.tx, {
           mode: 'restore',
-          copyDecisionRow: copyPermissionDecisionRowInTx,
         })
       ).toThrow();
     } finally {
@@ -729,9 +725,8 @@ describe('Restore positive-link selection for later Audit and Policy evidence (r
         auditEventId: userSpendAudit,
       });
 
-      restorePolicyHistoryInTx(userPositiveBackup.tx, userPositiveReplaced.tx, {
+      restorePolicyHistoryOnRestoreInTx(userPositiveBackup.tx, userPositiveReplaced.tx, {
         mode: 'restore',
-        copyDecisionRow: copyPermissionDecisionRowInTx,
       });
 
       expect(
@@ -788,9 +783,8 @@ describe('Restore positive-link selection for later Audit and Policy evidence (r
         occurredAt: '2026-12-28T04:00:00.000Z',
       });
       expect(() =>
-        restorePolicyHistoryInTx(conflictBackup.tx, conflictReplaced.tx, {
+        restorePolicyHistoryOnRestoreInTx(conflictBackup.tx, conflictReplaced.tx, {
           mode: 'restore',
-          copyDecisionRow: copyPermissionDecisionRowInTx,
         })
       ).toThrow();
     } finally {
@@ -863,9 +857,8 @@ describe('Restore positive-link selection for later Audit and Policy evidence (r
         });
 
         expect(() =>
-          restorePolicyHistoryInTx(backup.tx, replaced.tx, {
+          restorePolicyHistoryOnRestoreInTx(backup.tx, replaced.tx, {
             mode: 'restore',
-            copyDecisionRow: copyPermissionDecisionRowInTx,
           })
         ).toThrow();
         expect(
@@ -903,9 +896,8 @@ describe('Restore positive-link selection for later Audit and Policy evidence (r
           occurredAt: beforeIso,
         });
         expect(() =>
-          restorePolicyHistoryInTx(backup.tx, replaced.tx, {
+          restorePolicyHistoryOnRestoreInTx(backup.tx, replaced.tx, {
             mode: 'restore',
-            copyDecisionRow: copyPermissionDecisionRowInTx,
           })
         ).toThrow();
       } finally {
@@ -960,9 +952,8 @@ describe('Restore positive-link selection for later Audit and Policy evidence (r
           consumptionCount: 0,
         });
         expect(() =>
-          restorePolicyHistoryInTx(backup.tx, replaced.tx, {
+          restorePolicyHistoryOnRestoreInTx(backup.tx, replaced.tx, {
             mode: 'restore',
-            copyDecisionRow: copyPermissionDecisionRowInTx,
           })
         ).toThrow();
       } finally {
@@ -1011,9 +1002,8 @@ describe('Restore positive-link selection for later Audit and Policy evidence (r
           consumptionCount: 0,
         });
         expect(() =>
-          restorePolicyHistoryInTx(backup.tx, replaced.tx, {
+          restorePolicyHistoryOnRestoreInTx(backup.tx, replaced.tx, {
             mode: 'restore',
-            copyDecisionRow: copyPermissionDecisionRowInTx,
           })
         ).toThrow();
       } finally {
@@ -1075,9 +1065,8 @@ describe('Restore positive-link selection for later Audit and Policy evidence (r
           sharedDecisionId
         );
         expect(() =>
-          restorePolicyHistoryInTx(backup.tx, replaced.tx, {
+          restorePolicyHistoryOnRestoreInTx(backup.tx, replaced.tx, {
             mode: 'restore',
-            copyDecisionRow: copyPermissionDecisionRowInTx,
           })
         ).not.toThrow();
       } finally {
@@ -1113,9 +1102,8 @@ describe('Restore positive-link selection for later Audit and Policy evidence (r
           resources: [{ kind: 'mcp_tool', id: 'ext.delete' }],
         });
         expect(() =>
-          restorePolicyHistoryInTx(backup.tx, replaced.tx, {
+          restorePolicyHistoryOnRestoreInTx(backup.tx, replaced.tx, {
             mode: 'restore',
-            copyDecisionRow: copyPermissionDecisionRowInTx,
           })
         ).toThrow();
         expect(

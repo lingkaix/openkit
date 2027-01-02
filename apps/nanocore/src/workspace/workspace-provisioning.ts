@@ -12,7 +12,7 @@ import { z } from 'zod';
 import {
   invalidateWorkspaceMembershipSnapshot,
   type WorkspaceMemberRowData,
-} from '../auth/identity.js';
+} from '../auth/workspace-membership-context.js';
 import {
   assertScopeAdmitted,
   classifyUnrecordedScopeFailure,

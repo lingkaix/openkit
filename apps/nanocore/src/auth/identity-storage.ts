@@ -12,10 +12,6 @@ import {
 import type { WorkspaceRegistryStatus } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import type { RevisionOrigin } from '../config/configuration-revisions.js';
-import {
-  evaluateNanoHostTransportTokenUsability,
-  type NanoHostTransportTokenUsabilityInput,
-} from '../hosts/nanohost-transport-token.js';
 import { isServerUserProhibitionStatement } from '../policy/default-policy.js';
 import {
   countPublishedPolicyRevisionsInTx,
@@ -93,7 +89,6 @@ import {
   readBootstrapSettingInTx,
 } from './bootstrap-ensure-native.js';
 import {
-  activeUserDisplayName,
   isCanonicalUserActiveInTx,
   lookupCanonicalUserInTx,
   readSignInFactsInTx,
@@ -299,7 +294,7 @@ function readAuthorityRevisionInTx(
   }
 }
 
-function readCoreAuthorityInTx(
+export function readCoreAuthorityInTx(
   tx: StorageReadTx,
   input: CoreAuthorityReadInput
 ): CoreAuthorityReadResult {
@@ -577,7 +572,7 @@ export interface WorkspaceMembershipWithPolicy extends WorkspaceMembershipSnapsh
   readonly workspacePolicy?: PolicyDocumentV1 | undefined;
 }
 
-function readWorkspaceMembershipInTx(
+export function readWorkspaceMembershipInTx(
   tx: StorageReadTx,
   input: WorkspaceMembershipReadInput
 ): WorkspaceMembershipWithPolicy {
@@ -854,7 +849,7 @@ const BootstrapAuthorityReadInputSchema = z
   .strict();
 type BootstrapAuthorityReadInput = z.infer<typeof BootstrapAuthorityReadInputSchema>;
 
-const CoreAuthorityReadInputSchema = z
+export const CoreAuthorityReadInputSchema = z
   .object({
     dataRoot: z.string().min(1),
     mode: z.enum(['none', 'workspace', 'all']),
@@ -867,54 +862,6 @@ const CoreAuthorityReadInputSchema = z
   })
   .strict();
 type CoreAuthorityReadInput = z.infer<typeof CoreAuthorityReadInputSchema>;
-
-/** The identities selected by the admitted inbox read. No credential enters the request. */
-export const InboxAuthorityReadSchema = ChannelTokensQuerySchema.extend({
-  tokenId: AccessTokenIdSchema,
-  workspaceId: WorkspaceIdSchema,
-  extraUserIds: CoreAuthorityReadInputSchema.shape.extraUserIds,
-  includeAdminTokensForUserIds: CoreAuthorityReadInputSchema.shape.includeAdminTokensForUserIds,
-});
-
-/** Read the same facts as Workspace admission, together with the pending request in this worker turn. */
-export function readInboxAuthorityInTx(
-  ctx: StorageReadContext,
-  input: z.infer<typeof InboxAuthorityReadSchema>
-) {
-  const { dataRoot, coreTx, generation } = ctx;
-  if (!dataRoot || !coreTx || !generation)
-    throw new StorageOperationRefusalError('recovery_required');
-  const { owner, channel, tokenId, workspaceId, extraUserIds, includeAdminTokensForUserIds } =
-    input;
-  const { authority } = readCoreAuthorityInTx(coreTx, {
-    dataRoot,
-    mode: 'workspace',
-    targetWorkspaceId: workspaceId,
-    actor: { kind: 'token', userId: owner, tokenId },
-    extraUserIds,
-    includeAdminTokensForUserIds,
-  });
-  const current = authority.workspaces[workspaceId];
-  if (
-    current?.generation !== generation ||
-    current.status !== 'active' ||
-    current.lifecycleState !== 'active' ||
-    current.deleteAfter ||
-    !authority.users[owner]?.active
-  )
-    return null;
-  const membership = readWorkspaceMembershipInTx(ctx.tx, {
-    dataRoot,
-    workspaceId,
-    generation,
-    selection: { memberUserIds: Object.keys(authority.users) },
-  });
-  return {
-    authority,
-    snapshots: [membership],
-    tokens: listChannelTokensInTx(coreTx, { owner, channel }),
-  };
-}
 
 const WorkspaceMembershipSelectionSchema = z
   .object({
@@ -972,7 +919,7 @@ export interface NanoHostTokenPostureSummary {
   readonly longestLifetimeDays: number | null;
 }
 
-function summarizeUsableTokenLifetimes<
+export function summarizeUsableTokenLifetimes<
   T extends { readonly issuedAt: string; readonly expiresAt: string },
 >(
   tokens: readonly T[],
@@ -1017,20 +964,6 @@ function summarizeUsableTokenLifetimes<
     expiringSoonCount,
     longestLifetimeDays: longestMs === null ? null : Math.floor(longestMs / DAY_MS),
   };
-}
-
-/** Summarizes usable NanoHost transport tokens by total lifetime (>90d) and remaining expiry (<=14d). */
-export function summarizeNanoHostTokensPosture(
-  tokens: readonly (NanoHostTransportTokenUsabilityInput & { readonly issuedAt: string })[],
-  now = new Date()
-): NanoHostTokenPostureSummary {
-  const { usableCount, longLivedCount, expiringSoonCount, longestLifetimeDays } =
-    summarizeUsableTokenLifetimes(
-      tokens,
-      now,
-      (token) => evaluateNanoHostTransportTokenUsability(token, now).usable
-    );
-  return { usableCount, longLivedCount, expiringSoonCount, longestLifetimeDays };
 }
 
 function readAuthSecurityPostureInTx(
@@ -1938,22 +1871,6 @@ export async function readSignInFactsOffMain(
     identityStorageOps.signInFactsRead,
     { selector }
   );
-}
-
-/** Looks up safe display names for active canonical human users once per unique user ID. */
-export async function lookupActiveDisplayNamesOffMain(
-  dataRoot: string,
-  userIds: Iterable<string>
-): Promise<ReadonlyMap<string, string | null>> {
-  const unique = [...new Set(userIds)];
-  if (unique.length === 0) return new Map();
-  const entries = await Promise.all(
-    unique.map(async (userId) => {
-      const user = await lookupCanonicalUserOffMain(dataRoot, { targetUserId: userId });
-      return [userId, activeUserDisplayName(user, userId)] as const;
-    })
-  );
-  return new Map(entries);
 }
 
 export async function isServerBootstrapCompleteOffMain(dataRoot: string): Promise<boolean> {

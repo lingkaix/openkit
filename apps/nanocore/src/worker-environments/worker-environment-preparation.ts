@@ -33,7 +33,7 @@ import { DeploymentAdminRequiredError } from '../auth/access-token-store.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { agentKindDescriptor } from '../config/config-kind-descriptors.js';
-import { configStorageOperations } from '../config/config-storage-operations.js';
+import { readConfigRevisionWithGeneration } from '../config/config-revisions.js';
 import {
   NanoHostEffectNotEnqueuedError,
   workerEnvironmentEffectRequestId,
@@ -49,7 +49,6 @@ import {
 import { storageGaveNoAnswer } from '../storage/control-store-errors.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { coreTarget } from '../storage/workspace-target.js';
@@ -206,9 +205,9 @@ export async function readSelectedAgentConfigurationOffMain(
     kind: 'agent' as const,
     instanceId: agentId,
   };
-  const read = await getCoreStorageClient(dataRoot).read(
+  const read = await readConfigRevisionWithGeneration(
+    dataRoot,
     coreTarget(dataRoot),
-    configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
     { key },
     { signal }
   );

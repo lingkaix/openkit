@@ -7,7 +7,7 @@ import type {
   GoalUpstreamInputSchema,
 } from '@openkit/protocol/retained';
 import type { z } from 'zod';
-import { findCapabilityCallByIdInTx } from '../capability/gateway-storage.js';
+import { findCapabilityCallByIdInTx } from '../capability/usage-ledger.js';
 import { artifactOriginThread, artifactVersionInfo } from '../history/artifact-version-records.js';
 import {
   conversationHandoffItemId,

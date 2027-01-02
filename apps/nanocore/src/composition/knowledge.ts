@@ -1,4 +1,4 @@
-import { resolveWorkspaceAuthoritySnapshot } from '../auth/identity-port.js';
+import { resolveWorkspaceAuthoritySnapshot } from '../auth/workspace-membership-context.js';
 import type { AttentionSource } from '../entry/attention.js';
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
 import { createDailyKnowledgeMaintenance } from '../knowledge/daily-maintenance.js';

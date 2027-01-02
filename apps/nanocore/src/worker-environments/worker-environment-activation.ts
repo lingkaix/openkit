@@ -25,7 +25,11 @@ import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { assertS2ConfigWriteAdmitted } from '../config/boot-config.js';
 import { agentKindDescriptor } from '../config/config-kind-descriptors.js';
-import { configStorageOperations } from '../config/config-storage-operations.js';
+import {
+  applyCoreConfigText,
+  applyWorkerMaintenanceAgentConfig,
+  readConfigRevisionWithGeneration,
+} from '../config/config-revisions.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { PairedWorkerImage } from '../diagnostics/release-identity.js';
 import {
@@ -35,7 +39,7 @@ import {
 import { type OperationAdmissionOwner, workspaceAuthority } from '../operation-admission.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { isWorkspaceOperationAuthorized } from '../policy/operation-authorizer.js';
-import { toStoragePolicyActor } from '../policy/policy-storage.js';
+import { toStoragePolicyActor } from '../policy/permission-decisions.js';
 import type { WorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import {
   readWorkerEnvironmentGroupOffMain,
@@ -43,7 +47,6 @@ import {
 } from '../runtime/worker-storage-binding-storage-ops.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { coreTarget } from '../storage/workspace-target.js';
@@ -119,11 +122,10 @@ export async function publishSelectedAgentConfigurationOffMain(
     kind: 'agent' as const,
     instanceId: input.agentId,
   };
-  const client = getCoreStorageClient(dataRoot);
   const target = coreTarget(dataRoot);
-  const writeResult = await client.write(
+  const writeResult = await applyCoreConfigText(
+    dataRoot,
     target,
-    configStorageOperations.ops.applyTextCore,
     {
       actor: toStoragePolicyActor(input.actor),
       actorRef: input.actorRef,
@@ -153,9 +155,9 @@ export async function publishSelectedAgentConfigurationOffMain(
   let reconciled = false;
   let publishedRevisionActive = false;
   try {
-    const currentHead = await client.read(
+    const currentHead = await readConfigRevisionWithGeneration(
+      dataRoot,
       target,
-      configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
       { key },
       { signal: input.signal }
     );
@@ -1019,9 +1021,9 @@ export async function planWorkerImageSelection(input: {
   const requestId = input.requestId ?? randomUUID();
   return async () => {
     try {
-      const writeResult = await getCoreStorageClient(dataRoot).write(
+      const writeResult = await applyWorkerMaintenanceAgentConfig(
+        dataRoot,
         coreTarget(dataRoot),
-        configStorageOperations.ops.applyWorkerMaintenanceAgentCore,
         {
           requestId,
           agentId: agent.id,

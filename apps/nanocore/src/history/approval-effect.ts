@@ -4,7 +4,7 @@ import { boundedJsonText } from '../bounded-read-text.js';
 import {
   type McpToolDefinitionAdmission,
   readMcpToolSchemaSnapshotOffMain,
-} from '../capability/gateway-storage.js';
+} from '../capability/mcp-tool-definitions.js';
 import { previewActionApproval } from '../generative-kernel/action-calls.js';
 import { projectGoalGateForReader } from '../goals/index.js';
 import { OperationError } from '../operation-error.js';

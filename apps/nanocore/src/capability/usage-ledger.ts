@@ -1,7 +1,14 @@
-import type { CapabilityCall, GatewayRouteLineageEntry } from '@openkit/protocol';
+import type { TimelineRunEntry } from '@openkit/app-api-schemas';
+import {
+  type CapabilityCall,
+  type GatewayRouteLineageEntry,
+  UsageRecordSchema,
+} from '@openkit/protocol';
+import { z } from 'zod';
 import { OperationError } from '../operation-error.js';
 import type { PreparedControlPermissionDecision } from '../policy/permission-decisions.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 import {
   ADMINISTRATION_POLICY_PROPOSE_FAMILY,
   ADMINISTRATION_POLICY_PROPOSE_TOOL,
@@ -29,7 +36,6 @@ import {
   listCapabilityAdmissionProofsOffMain,
   listCapabilityCallsOffMain,
   listUsageRecordsOffMain,
-  mcpToolContactUsage,
   parseSourceIdsJson,
   readCapabilityAdmissionProofOffMain,
   readLatestCurrentLaunchLlmUsageOffMain,
@@ -50,9 +56,16 @@ import {
 export {
   ACTION_RECEIPT_RESULT_MAX_BYTES,
   type ActionReceiptExtension,
+  ActionReceiptTargetKeySchema,
+  type CapabilityCallRow,
+  capabilityAuditOutcome,
   findActionReceiptOffMain,
+  findCapabilityCallByIdInTx,
   finishCapabilityCallOffMain,
+  linkCapabilityCallInTx,
+  readCapabilityAdmissionProofInTx,
   startCapabilityCallOffMain,
+  storedActionReceipt,
 } from './gateway-storage.js';
 
 export type {
@@ -88,7 +101,6 @@ export {
   listCapabilityAdmissionProofsOffMain,
   listCapabilityCallsOffMain,
   listUsageRecordsOffMain,
-  mcpToolContactUsage,
   parseSourceIdsJson,
   readCapabilityAdmissionProofOffMain,
   readLatestCurrentLaunchLlmUsageOffMain,
@@ -96,6 +108,24 @@ export {
   sourceIdsJson,
   verifyBoundAdministrationToolCallInTx,
 };
+
+/** Builds contacted MCP tool call measurement batch. */
+export function mcpToolContactUsage(now: string): {
+  readonly records: UsageMeasurementInput[];
+  readonly now: string;
+} {
+  return {
+    records: [
+      {
+        category: 'tool',
+        unit: 'tool_calls',
+        quantity: 1,
+        source: 'mcp-gateway-request-dispatched',
+      },
+    ],
+    now,
+  };
+}
 
 /** Optional server-work ledger handle passed by Server LLM callers. */
 export interface ServerGatewayCallLedgerHandle {
@@ -402,4 +432,81 @@ export async function writeGatewayRouteLineage(
     entry: input.entry,
     entryIndex: input.entryIndex,
   });
+}
+
+/** What the recorded calls of one Turn used, and how many of them went on to another route member. */
+export type TurnUsage = Pick<TimelineRunEntry, 'usage' | 'fallback'>;
+
+const TURN_MEASUREMENTS = 8;
+const TurnMeasurementSchema = z.object({
+  category: UsageRecordSchema.shape.category,
+  unit: UsageRecordSchema.shape.unit,
+  source: z.string().min(1).max(96).nullable(),
+  quantity: UsageRecordSchema.shape.quantity,
+});
+
+/**
+ * Sums what is recorded for every call of one Turn. A number is complete only when the Turn has
+ * ended and nothing is unknown: a call that failed before the model answered has no record, and when
+ * a later attempt answered, nobody knows what the earlier one used.
+ */
+export function readTurnUsageInTx(
+  tx: StorageReadTx,
+  turn: { workspaceId: string; threadId: string; turnId: string; ended: boolean }
+): TurnUsage {
+  const ofTurn = [turn.workspaceId, turn.threadId, turn.turnId] as const;
+  const calls = tx.get<{ llm: number; unmeasured: number; unrouted: number; fallback: number }>(
+    `SELECT COUNT(*) AS llm,
+            TOTAL(NOT measured OR attempts > 1) AS unmeasured,
+            TOTAL(reached = 0 OR excluded > 0) AS unrouted,
+            TOTAL(reached > 1) AS fallback
+     FROM (
+       SELECT EXISTS (
+                SELECT 1 FROM usage_records u WHERE u.capability_call_id = c.call_id
+              ) AS measured,
+              COUNT(DISTINCT CASE WHEN e.value ->> '$.kind' = 'attempt'
+                                  THEN e.value ->> '$.routeMemberId' END) AS reached,
+              TOTAL(e.value ->> '$.kind' = 'attempt') AS attempts,
+              TOTAL(e.value ->> '$.kind' = 'unavailable') AS excluded
+       FROM capability_calls c INDEXED BY capability_calls_turn_family_idx
+       LEFT JOIN json_each(
+         CASE WHEN c.schema_version = 1 AND json_valid(c.extensions_json)
+              THEN c.extensions_json END,
+         '$."openkit.gateway/routeLineage".entries'
+       ) e
+       WHERE c.workspace_id = ? AND c.thread_id = ? AND c.turn_id = ? AND c.family = 'llm'
+       GROUP BY c.call_id
+     )`,
+    ...ofTurn
+  )!;
+  // Tokens and cost come first, so a limit never drops them by chance.
+  const groups = tx.all<Record<string, unknown>>(
+    `SELECT u.schema_version, u.category, u.unit, u.source, SUM(u.quantity) AS quantity
+     FROM capability_calls c INDEXED BY capability_calls_turn_family_idx
+     JOIN usage_records u INDEXED BY usage_records_capability_call_idx
+       ON u.capability_call_id = c.call_id
+     WHERE c.workspace_id = ? AND c.thread_id = ? AND c.turn_id = ?
+     GROUP BY u.schema_version, u.category, u.unit, u.source
+     ORDER BY u.unit NOT IN ('tokens', 'usd'), u.category, u.unit, u.source`,
+    ...ofTurn
+  );
+  const readable = groups.flatMap(({ schema_version, ...group }) => {
+    const parsed = TurnMeasurementSchema.safeParse(group);
+    return schema_version === 1 && parsed.success ? [parsed.data] : [];
+  });
+  const measurements = readable.slice(0, TURN_MEASUREMENTS);
+  const coverage = (complete: boolean) =>
+    turn.ended && complete ? ('complete' as const) : ('partial' as const);
+  return {
+    usage: measurements.length
+      ? {
+          measurements,
+          coverage: coverage(calls.unmeasured === 0 && measurements.length === groups.length),
+        }
+      : null,
+    fallback:
+      calls.llm > calls.unrouted || calls.fallback > 0
+        ? { callsWithFallback: calls.fallback, coverage: coverage(calls.unrouted === 0) }
+        : null,
+  };
 }

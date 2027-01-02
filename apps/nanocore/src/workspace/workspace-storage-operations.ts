@@ -74,6 +74,7 @@ import {
 } from '../auth/workspace-membership-context.js';
 import { gatewayCopy } from '../capability/gateway-copy.js';
 import { classifyDataRootConfigAuthority } from '../config/boot-config.js';
+import { currentConfigReadSet } from '../config/config-dependencies.js';
 import {
   workspaceDataSourcesKindDescriptor,
   workspaceSettingsKindDescriptor,
@@ -85,7 +86,6 @@ import {
   publishConfigRevisionInTx,
   readConfigHeadInTx,
 } from '../config/config-spine-sql.js';
-import { currentConfigReadSet } from '../config/config-storage-operations.js';
 import { creationManagedKnowledgeMount } from '../config/knowledge-base.js';
 import { BootConfigError } from '../config/mode.js';
 import { listCurrentArtifacts, readArtifactVersion } from '../history/artifact-version-records.js';
@@ -115,6 +115,11 @@ import {
   authorizeWorkspaceMutationInTx,
   type WorkspaceMutationAuthorityResult,
 } from '../policy/config-publication-authority.js';
+import {
+  recordProductPermissionDecisionInTx,
+  type StoragePolicyActor,
+  StoragePolicyActorSchema,
+} from '../policy/permission-decisions.js';
 import { decisions } from '../policy/policy-copy.js';
 import { evaluateThreadVisibility } from '../policy/policy-port.js';
 import {
@@ -131,11 +136,6 @@ import {
   verifyPolicyRestoreProofInTx,
   workspacePolicyRestoreRequestKey,
 } from '../policy/policy-revision-sql.js';
-import {
-  recordProductPermissionDecisionInTx,
-  type StoragePolicyActor,
-  StoragePolicyActorSchema,
-} from '../policy/policy-storage.js';
 import {
   countUnclosedWorkspaceAttemptsInTx,
   nanoHostStoreStatusInCoreTx,

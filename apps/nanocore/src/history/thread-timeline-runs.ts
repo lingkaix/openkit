@@ -2,7 +2,7 @@ import type { TimelineItem, TimelineRunEntry } from '@openkit/app-api-schemas';
 import type { ItemType } from '@openkit/protocol';
 import { readTurnInterruptAudit } from '../audit-events.js';
 import { boundedJsonText } from '../bounded-read-text.js';
-import { readTurnUsageInTx } from '../capability/gateway-storage.js';
+import { readTurnUsageInTx } from '../capability/usage-ledger.js';
 import { countTurnCollectedFilesInTx } from '../files/workspace-candidate-diff.js';
 import {
   projectTurnErrorPresentation,

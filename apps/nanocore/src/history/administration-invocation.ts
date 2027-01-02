@@ -22,6 +22,7 @@ import {
   inspectBoundAdministrationToolCallInTx,
   verifyBoundAdministrationToolCallInTx,
 } from '../capability/usage-ledger.js';
+import { StoragePolicyActorSchema, toRuntimeActor } from '../policy/permission-decisions.js';
 import {
   computePolicyProposalReviewInTx,
   extractReferencedWorkspaceIds,
@@ -29,7 +30,6 @@ import {
   type ProposalRef,
 } from '../policy/policy-proposal.js';
 import { readActiveCompiledPolicyInTx } from '../policy/policy-revision-kind.js';
-import { StoragePolicyActorSchema, toRuntimeActor } from '../policy/policy-storage.js';
 import { contentMount } from '../storage/content-body.js';
 import {
   compareWithEarlier,

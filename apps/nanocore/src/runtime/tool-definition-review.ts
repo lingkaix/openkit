@@ -6,7 +6,7 @@ import {
   type McpToolDefinitionAdmission,
   readLiveMcpSchemaByDigestInTx,
   readMcpToolDefinitionAdmissionInTx,
-} from '../capability/gateway-storage.js';
+} from '../capability/mcp-tool-definitions.js';
 import { SELECT_GATE_COLUMNS } from '../history/gate-records.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';

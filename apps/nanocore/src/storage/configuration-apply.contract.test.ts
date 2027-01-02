@@ -10,7 +10,7 @@ import { createTurn, endTurn } from '../history/work-history-writes.js';
 import {
   recordConfigApplyStartOffMain,
   recordPermissionDecisionOffMain,
-} from '../policy/policy-storage.js';
+} from '../policy/permission-decisions.js';
 import {
   applyStandingConfig,
   type Core,

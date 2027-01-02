@@ -31,13 +31,13 @@ import {
   DeploymentAdminRequiredError,
   requireAdministratorOperation,
 } from '../policy/operation-authorizer.js';
-import { policyRevisionKind } from '../policy/policy-revision-kind.js';
 import {
   findConfigApplyReplayOffMain,
   finishConfigApplyOffMain,
   recordConfigApplyStartOffMain,
   toStoragePolicyActor,
-} from '../policy/policy-storage.js';
+} from '../policy/permission-decisions.js';
+import { policyRevisionKind } from '../policy/policy-revision-kind.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';

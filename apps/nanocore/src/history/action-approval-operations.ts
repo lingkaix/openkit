@@ -22,7 +22,7 @@ import {
   capabilityAuditOutcome,
   findCapabilityCallByIdInTx,
   storedActionReceipt,
-} from '../capability/gateway-storage.js';
+} from '../capability/usage-ledger.js';
 import {
   ACTION_APPROVAL_NAMESPACES,
   actionApprovalIds,

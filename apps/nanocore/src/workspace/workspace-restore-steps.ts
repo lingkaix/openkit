@@ -5,7 +5,7 @@ import type {
   WorkspaceRestoreVault,
 } from '@openkit/protocol/retained';
 import type { Actor } from '../auth/identity.js';
-import { invalidateWorkspaceMembershipSnapshot } from '../auth/identity-port.js';
+import { invalidateWorkspaceMembershipSnapshot } from '../auth/workspace-membership-context.js';
 import {
   refuseScope,
   type ScopeAdmissionFailure,
@@ -13,8 +13,10 @@ import {
 } from '../bootstrap/readiness.js';
 import type { FileStorageAdmission } from '../files/file-admission.js';
 import { OperationError } from '../operation-error.js';
-import { resolveLoadedServerPolicy } from '../policy/admitted-document.js';
-import { readActiveServerPolicyOffMain } from '../policy/policy-storage.js';
+import {
+  readActiveServerPolicyOffMain,
+  resolveLoadedServerPolicy,
+} from '../policy/admitted-document.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   fileWorkerFindUnsupportedWorkspaceRecord,

@@ -29,7 +29,7 @@ import {
   type ResolvedConfigScopeAuthority,
   resolveConfigScopeAuthority,
 } from '../policy/config-scope-authority.js';
-import { toStoragePolicyActor } from '../policy/policy-storage.js';
+import { toStoragePolicyActor } from '../policy/permission-decisions.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import { coreDbPath, userDbPath } from '../storage/fs-layout.js';

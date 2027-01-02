@@ -1,6 +1,6 @@
 import type { TurnSandboxDrain, TurnStartWait } from '@openkit/app-api-schemas';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
-import { resolveWorkspaceAuthoritySnapshot } from '../auth/identity-port.js';
+import { resolveWorkspaceAuthoritySnapshot } from '../auth/workspace-membership-context.js';
 import type { AttentionSource } from '../entry/attention.js';
 import { configuredAgents } from '../history/actor-names.js';
 import { type CapturedCall, settleInterruptedCommands } from '../history/approved-commands.js';

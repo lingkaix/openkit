@@ -16,12 +16,12 @@ import {
 import { effectivePolicyStatementDigest, policyDigest } from '@openkit/protocol/digest';
 import type { z } from 'zod';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
-import type { Actor } from '../auth/identity.js';
 import {
+  type Actor,
   listUsableDeploymentAdminsOffMain,
   readCoreAuthorityOffMain,
-} from '../auth/identity-storage.js';
-import { readMcpToolSchemaSnapshotOffMain } from '../capability/gateway-storage.js';
+} from '../auth/identity.js';
+import { readMcpToolSchemaSnapshotOffMain } from '../capability/mcp-tool-definitions.js';
 import type { CoreMode } from '../config/mode.js';
 import { OperationError } from '../operation-error-core.js';
 import {

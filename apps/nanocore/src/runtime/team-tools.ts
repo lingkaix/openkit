@@ -12,12 +12,14 @@ import { z } from 'zod';
 import { agentToolServers } from '../agents/setup-resolver.js';
 import {
   canonicalMcpToolSchemas,
-  finishCapabilityCallOffMain,
   type McpToolDefinitionAdmission,
   readMcpToolSchemaSnapshotOffMain,
   recordMcpToolSchemaSnapshotOffMain,
+} from '../capability/mcp-tool-definitions.js';
+import {
+  finishCapabilityCallOffMain,
   startCapabilityCallOffMain,
-} from '../capability/gateway-storage.js';
+} from '../capability/usage-ledger.js';
 import {
   mcpDeliveryRecorder,
   type WorkerMcpGateway,

@@ -1,5 +1,5 @@
 import { WORKSPACE_RESOURCE_POLICY_FEATURE } from '@openkit/config-schema';
-import type { StorageReadTx } from '../storage/core-write-operation-table.js';
+import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 import type {
   WorkspaceCopy,
   WorkspaceExportWriter,
@@ -54,12 +54,23 @@ export type WorkspaceRestoreWithPolicyNarrowing = WorkspaceRestore & {
   workAllowClosureAuditEventId?: string | null | undefined;
 };
 
+/** Restores Workspace or Server Policy history in one transaction with Policy's decision-row copier bound. */
+export function restorePolicyHistoryOnRestoreInTx(
+  copyTx: StorageWriteTx,
+  replacedTx: StorageReadTx | null,
+  options: Omit<Parameters<typeof restorePolicyHistoryInTx>[2], 'copyDecisionRow'>
+) {
+  return restorePolicyHistoryInTx(copyTx, replacedTx, {
+    ...options,
+    copyDecisionRow: copyPermissionDecisionRowInTx,
+  });
+}
+
 function restoreDecisions(restore: WorkspaceRestore): void {
   const { copy, replaced } = restore;
   if (replaced && replaced.isReadable(decisions.name)) {
-    restorePolicyHistoryInTx(copy.tx, replaced.tx, {
+    restorePolicyHistoryOnRestoreInTx(copy.tx, replaced.tx, {
       mode: 'restore',
-      copyDecisionRow: copyPermissionDecisionRowInTx,
     });
     return;
   }
@@ -87,9 +98,8 @@ function restoreDecisions(restore: WorkspaceRestore): void {
     );
   }
 
-  const result = restorePolicyHistoryInTx(copy.tx, null, {
+  const result = restorePolicyHistoryOnRestoreInTx(copy.tx, null, {
     mode: 'restore',
-    copyDecisionRow: copyPermissionDecisionRowInTx,
     unknownContinuity: {
       cause: 'authority_lost',
       actor: {

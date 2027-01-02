@@ -5,7 +5,7 @@ import { recordServerAuditEvent } from './audit-events.js';
 import { createBetterAuth, resolveBetterAuthSecret } from './auth/better-auth.js';
 import { ensureServerBootstrapTokenForStartup } from './auth/bootstrap-ensure.js';
 import { writeServerBootstrapTokenEmission } from './auth/bootstrap-token.js';
-import { ensureLocalUserOffMain, readAuthSecurityPostureOffMain } from './auth/identity-storage.js';
+import { ensureLocalUserOffMain, readAuthSecurityPostureOffMain } from './auth/identity.js';
 import {
   recordBootAuditEvent,
   recordBootStartAuditEvent,

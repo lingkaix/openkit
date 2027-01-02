@@ -6,8 +6,8 @@ import { previewUtf8 } from '../bounded-read-text.js';
 import {
   findCapabilityCallByIdInTx,
   readCapabilityAdmissionProofInTx,
-} from '../capability/gateway-storage.js';
-import { readPermissionDecisionResultInTx } from '../policy/policy-storage.js';
+} from '../capability/usage-ledger.js';
+import { readPermissionDecisionResultInTx } from '../policy/permission-decisions.js';
 import { readAuditEventRowV1, readPermissionDecisionRowV1 } from '../policy/retained-records-v1.js';
 import { isBuiltInToolServer } from '../runtime/built-in-tool-servers.js';
 import { steerRefusalOf } from '../runtime/turn-execution.js';

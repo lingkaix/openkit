@@ -35,14 +35,16 @@ import type { ContentfulStatusCode } from 'hono/utils/http-status';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { boundedJsonText } from '../bounded-read-text.js';
 import {
-  finishCapabilityCallOffMain,
   type McpToolDefinitionAdmission,
+  readMcpToolSchemaSnapshotOffMain,
+} from '../capability/mcp-tool-definitions.js';
+import {
+  finishCapabilityCallOffMain,
   mcpToolContactUsage,
   readCapabilityAdmissionProofOffMain,
-  readMcpToolSchemaSnapshotOffMain,
   type StartedCapabilityCall,
   startCapabilityCallOffMain,
-} from '../capability/gateway-storage.js';
+} from '../capability/usage-ledger.js';
 import {
   MCP_RESULT_MAX_BYTES,
   MCP_RESULT_TOO_LARGE_MESSAGE,
@@ -86,7 +88,7 @@ import {
 import {
   type PreparedControlPermissionDecision,
   recordPermissionDecisionOffMain,
-} from '../policy/policy-storage.js';
+} from '../policy/permission-decisions.js';
 import {
   type PolicyProposal,
   selectExternalActionWriteExceptions,

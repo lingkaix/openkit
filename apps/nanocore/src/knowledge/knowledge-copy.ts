@@ -1,7 +1,8 @@
 import { join } from 'node:path';
 import { compareCodeUnits } from '@openkit/protocol';
-import { sha256Hex } from '@openkit/protocol/digest';
+import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import type { WorkspaceRestoreKnowledgeSchemaChange } from '@openkit/protocol/retained';
+import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 import type {
   WorkspaceCopy,
   WorkspaceExportWriter,
@@ -13,6 +14,7 @@ import {
   decodeNotebookHeadRow,
   decodeNotebookProposalVersionRow,
   decodeNotebookSuppressionRow,
+  readNotebookSuppressionsInTx,
 } from './knowledge-storage-operations.js';
 import { KnowledgeNotebook } from './notebook.js';
 import { NotebookError } from './notebook-error.js';
@@ -258,5 +260,33 @@ const knowledgeNotebook: WorkspaceRecords = {
     },
   },
 };
+
+/** Active Workspace Knowledge mask record projected for restore inventory after validating every mask row. */
+export interface WorkspaceRestoreMaskRecord {
+  readonly suppressionId: string;
+  readonly pageId: string;
+  readonly pageDigest: string;
+  readonly createdAt: string;
+  readonly recordDigest: string;
+}
+
+/** Decodes every Workspace Knowledge mask row in `tx` and returns active masks with canonical digests. */
+export function readWorkspaceRestoreMasksInTx(
+  tx: StorageReadTx
+): readonly WorkspaceRestoreMaskRecord[] {
+  const masks = readNotebookSuppressionsInTx(tx, 'workspace', { activeOnly: false });
+  const activeMasks: WorkspaceRestoreMaskRecord[] = [];
+  for (const row of masks) {
+    if (row.liftedAt !== null) continue;
+    activeMasks.push({
+      suppressionId: row.suppressionId,
+      pageId: row.pageId,
+      pageDigest: row.pageDigest,
+      createdAt: row.createdAt,
+      recordDigest: `sha256:${sha256CanonicalJson(row)}`,
+    });
+  }
+  return activeMasks;
+}
 
 export const knowledgeCopy: readonly WorkspaceRecords[] = [knowledgeMasks, knowledgeNotebook];

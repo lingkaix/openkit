@@ -13,7 +13,10 @@ import { createPrivateMetadataDirectory } from '@openkit/storage';
 import { asOperationError } from '../api-errors.js';
 import { prepareAuditEvent } from '../audit-events.js';
 import type { CoreModule, CoreServices } from '../composition/core-module.js';
-import { configStorageOperations } from '../config/config-storage-operations.js';
+import {
+  readConfigRevision,
+  readConfigRevisionWithGeneration,
+} from '../config/config-revisions.js';
 import {
   creationManagedKnowledgeMount,
   validateStandingKnowledgeMountsOffMain,
@@ -31,7 +34,7 @@ import {
   WORKSPACE_ACCESS_DENIED,
 } from '../operation-error.js';
 import { isCurrentDeploymentAdministrator, permitsEntry } from '../policy/operation-authorizer.js';
-import { type StoragePolicyActor, toStoragePolicyActor } from '../policy/policy-storage.js';
+import { type StoragePolicyActor, toStoragePolicyActor } from '../policy/permission-decisions.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   FileWorkerError,
@@ -137,9 +140,9 @@ async function readWorkspaceKnowledgeMountsOffMain(input: {
     access: 'read',
     signal: input.signal,
   });
-  const read = await getCoreStorageClient(input.dataRoot).read(
+  const read = await readConfigRevisionWithGeneration(
+    input.dataRoot,
     wsTarget,
-    configStorageOperations.ops.readHeadOrRevisionWithGenerationWorkspace,
     {
       key: {
         scopeKind: 'workspace',
@@ -926,9 +929,9 @@ export async function importKnowledgePackageOffMain(input: {
         // Distinguish an unknown/lost mount-write reply from a proved non-commit before touching
         // copied files or rolling back. Never roll back an intervening owner's revision.
         if (mountWriteSubmitted && publishedMountsRevisionId === null) {
-          const inspected = await getCoreStorageClient(dataRoot).read(
+          const inspected = await readConfigRevision(
+            dataRoot,
             writeTarget,
-            configStorageOperations.ops.readHeadOrRevision,
             { key: settingsKey },
             { signal: cleanupSignal }
           );

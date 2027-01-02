@@ -9,6 +9,8 @@ import type { AuthorityDataRoot } from './operation-authorizer.js';
 import { readActiveServerPolicyOffMain } from './policy-storage.js';
 import { EMPTY_POLICY_DOCUMENT, validatePolicyDocument } from './statements.js';
 
+export { readActiveServerPolicyOffMain };
+
 /** Server Policy parsed and digested once per active revision snapshot. */
 export interface CompiledServerPolicy {
   readonly document: PolicyDocumentV1;

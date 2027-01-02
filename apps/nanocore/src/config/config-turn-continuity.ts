@@ -2,7 +2,11 @@ import type { ConfigEntityKey } from '@openkit/config-schema';
 import { canonicalJsonText } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { OperationError } from '../operation-error-core.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import {
+  type CoreStorageWriteOptions,
+  getCoreStorageClient,
+  type StorageDbTarget,
+} from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import { coreTarget, userTarget, workspaceTarget } from '../storage/workspace-target.js';
 import type { CommittedConfigRevisionRef } from './config-spine-contract.js';
@@ -535,6 +539,29 @@ export function createOffMainPinnedTurnConfigReader(dataRoot: string): PinnedTur
       };
     },
   };
+}
+
+/** Persists the pinned configuration revision references for an admitted Turn in Workspace storage. */
+export async function recordTurnConfigRefs(
+  dataRoot: string,
+  target: StorageDbTarget<'workspace'>,
+  input: {
+    readonly workspaceId: string;
+    readonly turnId: string;
+    readonly refs: readonly CommittedConfigRevisionRef[];
+  },
+  options?: CoreStorageWriteOptions
+): Promise<{ readonly replayed: boolean; readonly value: { readonly count: number } }> {
+  return await getCoreStorageClient(dataRoot).write(
+    target,
+    configStorageOperations.ops.recordTurnConfigRefs,
+    {
+      workspaceId: input.workspaceId,
+      turnId: input.turnId,
+      refs: [...input.refs],
+    },
+    options
+  );
 }
 
 /**

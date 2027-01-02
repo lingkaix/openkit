@@ -13,10 +13,8 @@ import {
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { ArtifactMaterialProposalSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import {
-  linkCapabilityCallInTx,
-  readMcpToolDefinitionAdmissionInTx,
-} from '../capability/gateway-storage.js';
+import { readMcpToolDefinitionAdmissionInTx } from '../capability/mcp-tool-definitions.js';
+import { linkCapabilityCallInTx } from '../capability/usage-ledger.js';
 import { artifactReferenceItemId } from '../history/artifact-reference-id.js';
 import {
   artifactReference,

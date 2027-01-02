@@ -2,7 +2,7 @@ import type { PolicyDecision } from '@openkit/policy-kernel';
 import type { PolicyDocumentV1 } from '@openkit/protocol';
 import { responsibleUserIdForActor } from '@openkit/protocol';
 import type { ThreadPolicyActor } from '../auth/identity.js';
-import { resolveWorkspaceAuthoritySnapshot } from '../auth/identity-port.js';
+import { resolveWorkspaceAuthoritySnapshot } from '../auth/workspace-membership-context.js';
 import {
   type WorkspaceMembershipQuerySelector,
   withWorkerWorkspaceMembership,

@@ -3,7 +3,7 @@ import type { CascadeAffectedSummary } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
-import { invalidateWorkspaceMembershipSnapshot } from '../auth/identity-port.js';
+import { invalidateWorkspaceMembershipSnapshot } from '../auth/workspace-membership-context.js';
 import { assertScopeAdmitted, refuseScope } from '../bootstrap/readiness.js';
 import type { FileStorageAdmission } from '../files/file-admission.js';
 import { formatCascadeConfirmationRefusal, previewCascadeImpact } from '../history/work-lineage.js';

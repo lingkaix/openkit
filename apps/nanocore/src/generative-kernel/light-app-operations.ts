@@ -28,7 +28,10 @@ import {
   recheckSupplyPublication,
 } from '../policy/config-publication-authority.js';
 import type { SupplyPublicationOperation } from '../policy/config-scope-authority.js';
-import { type StoragePolicyActor, StoragePolicyActorSchema } from '../policy/policy-storage.js';
+import {
+  type StoragePolicyActor,
+  StoragePolicyActorSchema,
+} from '../policy/permission-decisions.js';
 import {
   defineOwnerStorageOperations,
   StorageOperationRefusalError,

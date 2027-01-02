@@ -15,7 +15,7 @@ import {
   currentAccessTokenActor,
   isWorkspaceOperationAuthorized,
 } from '../policy/operation-authorizer.js';
-import { toStoragePolicyActor } from '../policy/policy-storage.js';
+import { toStoragePolicyActor } from '../policy/permission-decisions.js';
 import { isPersonActionGrantEligible } from '../runtime/team-tool-credentials.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { isActionMcpCapabilityId } from '../vault/server-mcp-authority.js';

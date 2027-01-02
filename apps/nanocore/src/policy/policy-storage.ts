@@ -126,7 +126,7 @@ export type PreparedControlPermissionDecision = z.infer<
 
 type PermissionDecisionResult = PreparedControlPermissionDecision['result'];
 
-interface PermissionDecisionRow {
+export interface PermissionDecisionRow {
   readonly schema_version: number;
   readonly decision_id: string;
   readonly owner_scope: string;
@@ -148,7 +148,7 @@ interface PermissionDecisionRow {
   readonly created_at: string;
 }
 
-const PERMISSION_DECISION_COLUMNS = `
+export const PERMISSION_DECISION_COLUMNS = `
   decision_id,
   schema_version,
   owner_scope,
@@ -309,12 +309,12 @@ type PermissionDecisionReadInput = Omit<
   readonly caller: StorageCaller;
 };
 
-const ConfigApplyScopeSchema = z.strictObject({
+export const ConfigApplyScopeSchema = z.strictObject({
   actorId: UserIdSchema,
   workspaceId: WorkspaceIdSchema,
 });
 
-const ConfigApplySenderSchema = z.strictObject({
+export const ConfigApplySenderSchema = z.strictObject({
   actor: ActorRefSchema,
   authentication: AuditAuthenticationSchema.optional(),
 });
@@ -354,7 +354,10 @@ const ConfigApplyFinishInputSchema = z.strictObject({
   policyWriteOutcome: PolicyWriteOutcomeV1Schema.optional(),
 });
 
-type ConfigApplyFinishInput = Omit<z.output<typeof ConfigApplyFinishInputSchema>, 'caller'> & {
+export type ConfigApplyFinishInput = Omit<
+  z.output<typeof ConfigApplyFinishInputSchema>,
+  'caller'
+> & {
   readonly caller: StorageCaller;
 };
 
@@ -1450,21 +1453,6 @@ function permissionAuditOutcome(
 function permissionAuditSeverity(result: PermissionDecisionResult): 'info' | 'warning' | 'error' {
   if (result === 'allow' || result === 'not_applicable') return 'info';
   return result === 'error' ? 'error' : 'warning';
-}
-
-/** The result of one decision about this Workspace, or null when no such decision is stored. */
-export function readPermissionDecisionResultInTx(
-  tx: StorageReadTx,
-  workspaceId: string,
-  decisionId: string
-): PermissionDecisionResult | null {
-  const row = tx.get<PermissionDecisionRow>(
-    `SELECT ${PERMISSION_DECISION_COLUMNS} FROM permission_decisions
-     WHERE decision_id = ? AND owner_scope = 'workspace' AND workspace_id = ?`,
-    decisionId,
-    workspaceId
-  );
-  return row ? readPermissionDecisionRowV1(row).result : null;
 }
 
 /** Counts exact statement consumption from immutable final allows inside a read or write tx. */
@@ -2848,95 +2836,4 @@ export async function readWorkspacePermissionDecisionOffMain(
     decisionId,
     caller,
   });
-}
-
-/**
- * Checks for an existing completed or interrupted configuration-apply command through the shared
- * `findReplay` path on `policy.config-apply.finish`, distinguishing replay, conflict, interrupted
- * start, and absent requests without duplicating receipt classification.
- */
-export async function findConfigApplyReplayOffMain(
-  dataRoot: string,
-  input: {
-    readonly caller: StorageCaller;
-    readonly sender: z.output<typeof ConfigApplySenderSchema>;
-    readonly requestId: string;
-    readonly scope: z.output<typeof ConfigApplyScopeSchema>;
-    readonly semanticInput: Record<string, unknown>;
-    readonly outcomeArtifactId: string;
-    readonly action: 'policy.write' | 'administration.configuration.apply';
-    readonly resource: string;
-    readonly signal?: AbortSignal | undefined;
-  }
-): Promise<{ readonly outcomeArtifactId: string } | null> {
-  const replay = await getCoreStorageClient(dataRoot).findReplay(
-    coreTarget(dataRoot),
-    ops.configApplyFinish,
-    {
-      caller: input.caller,
-      sender: input.sender,
-      startAuditEventId: null,
-      requestId: input.requestId,
-      scope: input.scope,
-      semanticInput: input.semanticInput,
-      outcomeArtifactId: input.outcomeArtifactId,
-      action: input.action,
-      resource: input.resource,
-    },
-    { signal: input.signal }
-  );
-  return replay?.value ?? null;
-}
-
-/** Records the start fence audit for a configuration apply before mutating authored files. */
-export async function recordConfigApplyStartOffMain(
-  dataRoot: string,
-  input: {
-    readonly caller: StorageCaller;
-    readonly sender: z.output<typeof ConfigApplySenderSchema>;
-    readonly requestId: string;
-    readonly scope: z.output<typeof ConfigApplyScopeSchema>;
-    readonly semanticInput: Record<string, unknown>;
-    readonly resource: string;
-    readonly summary: string;
-    readonly signal?: AbortSignal | undefined;
-  }
-): Promise<{ readonly startAuditEventId: string }> {
-  const startAuditEventId = allocateEntityId('aud');
-  const { value } = await getCoreStorageClient(dataRoot).write(
-    coreTarget(dataRoot),
-    ops.configApplyStart,
-    {
-      caller: input.caller,
-      sender: input.sender,
-      startAuditEventId,
-      requestId: input.requestId,
-      scope: input.scope,
-      inputHash: sha256CanonicalJson(input.semanticInput),
-      resource: input.resource,
-      summary: input.summary,
-    },
-    { signal: input.signal }
-  );
-  return value;
-}
-
-/** Records the completion audit and command receipt for a configuration apply atomically on Core. */
-export async function finishConfigApplyOffMain(
-  dataRoot: string,
-  input: Omit<ConfigApplyFinishInput, 'caller' | 'startAuditEventId' | 'outcome' | 'summary'> & {
-    readonly caller: StorageCaller;
-    readonly startAuditEventId: string;
-    readonly outcome: 'succeeded' | 'failed' | 'unknown';
-    readonly summary: string;
-    readonly signal?: AbortSignal | undefined;
-  }
-): Promise<{ readonly replayed: boolean; readonly value: { readonly outcomeArtifactId: string } }> {
-  const { signal, ...payload } = input;
-  return getCoreStorageClient(dataRoot).write(
-    coreTarget(dataRoot),
-    ops.configApplyFinish,
-    payload,
-    { signal }
-  );
 }

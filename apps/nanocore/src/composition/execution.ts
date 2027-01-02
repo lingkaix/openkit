@@ -9,8 +9,7 @@ import { resolveAgentSetup } from '../agents/setup-resolver.js';
 import { evaluateOpenKitAccessTokenUsability } from '../auth/access-token.js';
 import { DeploymentAdminRequiredError } from '../auth/access-token-store.js';
 import { auditAuthenticationFromActor, resolveDelegatedBy } from '../auth/audit-attribution.js';
-import { type Actor, isDeploymentAdminActor } from '../auth/identity.js';
-import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
+import { type Actor, isDeploymentAdminActor, readCoreAuthorityOffMain } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { scopeAuthorityFailure } from '../bootstrap/readiness.js';
 import {

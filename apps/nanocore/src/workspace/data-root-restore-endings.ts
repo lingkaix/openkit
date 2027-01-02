@@ -19,7 +19,7 @@ import {
   readWorkspaceMembershipForRestoreInTx,
   reconcileWorkspaceMembershipOnRestoreInTx,
 } from '../auth/membership-copy.js';
-import { restoreGatewayHistoryInTx } from '../capability/gateway-storage.js';
+import { restoreGatewayHistoryInTx } from '../capability/gateway-copy.js';
 import { disableSupplyToolsOnRestoreInTx } from '../catalog/supply-copy.js';
 import { deleteAllChannelMessageSourcesInTx } from '../channels/channel-message-sources-sql.js';
 import type { RevisionScope } from '../config/configuration-revisions.js';
@@ -29,6 +29,7 @@ import {
   readNanoHostCredentialsForRestoreInTx,
   reconcileNanoHostCredentialsOnRestoreInTx,
 } from '../hosts/nanohost-transport-storage-ops.js';
+import { restorePolicyHistoryOnRestoreInTx } from '../policy/policy-copy.js';
 import {
   narrowPolicyOnRestoreInTx,
   type PolicyRestoreLoss,
@@ -37,14 +38,12 @@ import {
   readPolicyRevisionInTx,
   WORKSPACE_POLICY_REVISION_TABLES,
 } from '../policy/policy-revision-sql.js';
-import { copyPermissionDecisionRowInTx } from '../policy/policy-storage.js';
 import { readPermissionDecisionRowV1 } from '../policy/retained-records-v1.js';
 import {
   checkPolicyDocument,
   InvalidServerControlError,
   UnavailablePolicyFeature,
 } from '../policy/statements.js';
-import { restorePolicyHistoryInTx } from '../policy/work-policy-grants.js';
 import { pauseRestoredAutomations } from '../runtime/automation-storage-ops.js';
 import { nanoHostStoreStatusInCoreTx } from '../runtime/execution-barrier.js';
 import { settleRestoredSchedulerClaimsInTx } from '../runtime/execution-turn-storage-ops.js';
@@ -930,9 +929,8 @@ export async function reconcileStagedRestoreEndings(input: {
           replacedCore?.accessTokens ?? null,
           now
         );
-        restorePolicyHistoryInTx(tx, replacedCoreTx, {
+        restorePolicyHistoryOnRestoreInTx(tx, replacedCoreTx, {
           mode: 'restore',
-          copyDecisionRow: copyPermissionDecisionRowInTx,
           ...(replacedCoreTx === null ? { unknownContinuity: unknownContinuityFor(null) } : {}),
         });
         if (replacedCoreTx) {
@@ -990,9 +988,8 @@ export async function reconcileStagedRestoreEndings(input: {
               createRestoredUserDatabase(input.stagingRoot, userId);
             }
             withStagedDatabaseWrite(stagedUserDbPath, 'user', (tx) => {
-              restorePolicyHistoryInTx(tx, replacedUserTx, {
+              restorePolicyHistoryOnRestoreInTx(tx, replacedUserTx, {
                 mode: 'restore',
-                copyDecisionRow: copyPermissionDecisionRowInTx,
               });
             });
           },
@@ -1003,9 +1000,8 @@ export async function reconcileStagedRestoreEndings(input: {
         serverPolicyLossFinite.push({ kind: 'user', userId });
         if (hasStagedUserDb) {
           withStagedDatabaseWrite(stagedUserDbPath, 'user', (tx) => {
-            restorePolicyHistoryInTx(tx, null, {
+            restorePolicyHistoryOnRestoreInTx(tx, null, {
               mode: 'restore',
-              copyDecisionRow: copyPermissionDecisionRowInTx,
               unknownContinuity: unknownContinuityFor(null),
             });
           });
@@ -1105,9 +1101,8 @@ export async function reconcileStagedRestoreEndings(input: {
             now,
           });
           restoreWorkspaceVault(vault, tx, current, deleted);
-          const policyHistoryResult = restorePolicyHistoryInTx(tx, current, {
+          const policyHistoryResult = restorePolicyHistoryOnRestoreInTx(tx, current, {
             mode: 'restore',
-            copyDecisionRow: copyPermissionDecisionRowInTx,
             ...(current === null ? { unknownContinuity: unknownContinuityFor(wsId) } : {}),
           });
           if (current) {

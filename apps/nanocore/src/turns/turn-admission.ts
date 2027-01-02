@@ -16,7 +16,7 @@ import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
-import { configStorageOperations } from '../config/config-storage-operations.js';
+import { recordTurnConfigRefs } from '../config/config-turn-continuity.js';
 import {
   type CommittedConfigRevisionRef,
   captureCoverageOf,
@@ -81,10 +81,10 @@ export async function pinTurnConfigRefs(
 ): Promise<number> {
   if (refs.length === 0) return 0;
   const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal });
-  const result = await getCoreStorageClient(dataRoot).write(
+  const result = await recordTurnConfigRefs(
+    dataRoot,
     target,
-    configStorageOperations.ops.recordTurnConfigRefs,
-    { workspaceId, turnId, refs: [...refs] },
+    { workspaceId, turnId, refs },
     { signal }
   );
   return result.value.count;

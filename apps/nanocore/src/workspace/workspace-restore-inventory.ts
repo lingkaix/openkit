@@ -26,7 +26,7 @@ import { projectSupplyToolResetInTx } from '../catalog/supply-copy.js';
 import { workspaceDataSourcesKindDescriptor } from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { readConfigHeadInTx } from '../config/config-spine-sql.js';
-import { readNotebookSuppressionsInTx } from '../knowledge/knowledge-storage-operations.js';
+import { readWorkspaceRestoreMasksInTx } from '../knowledge/knowledge-copy.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { parseScopeKnowledgeSchema } from '../knowledge/okf.js';
 import { assertWorkspacePolicyOwnerInTx } from '../policy/policy-head-read.js';
@@ -515,16 +515,8 @@ function extractWorkspaceInventoryFromTx(
   }
   try {
     // Decode the complete family before projecting anything. A malformed row is not an empty set.
-    const masks = readNotebookSuppressionsInTx(tx, 'workspace', { activeOnly: false });
-    for (const row of masks) {
-      if (row.liftedAt !== null) continue;
-      activeMasks.push({
-        suppressionId: row.suppressionId,
-        pageId: row.pageId,
-        pageDigest: row.pageDigest,
-        createdAt: row.createdAt,
-        recordDigest: `sha256:${sha256CanonicalJson(row)}`,
-      });
+    for (const mask of readWorkspaceRestoreMasksInTx(tx)) {
+      activeMasks.push(mask);
     }
   } catch {
     unreadableFamilies.push('Knowledge masks');

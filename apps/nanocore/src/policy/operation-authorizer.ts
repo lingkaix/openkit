@@ -26,7 +26,7 @@ import {
   resolveWorkspaceMembershipSnapshot,
   type WorkspaceAuthorityCoreSnapshot,
   type WorkspaceAuthorityRegistryFact,
-} from '../auth/identity-port.js';
+} from '../auth/workspace-membership-context.js';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import { GOAL_COORDINATOR_AGENT_ID } from '../history/core-run-turns.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';

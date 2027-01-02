@@ -32,8 +32,8 @@ import {
   ToolOutcomeUnknown,
 } from '../internal-agents/internal-agent-loop.js';
 import { OperationError } from '../operation-error.js';
+import { toStoragePolicyActor } from '../policy/permission-decisions.js';
 import { policyRevisionKind } from '../policy/policy-revision-kind.js';
-import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { coreTarget } from '../storage/workspace-target.js';

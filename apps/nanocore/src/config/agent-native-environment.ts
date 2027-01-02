@@ -23,7 +23,7 @@ import {
   DeploymentAdminRequiredError,
   requireCurrentDeploymentAdmin,
 } from '../policy/operation-authorizer.js';
-import { toStoragePolicyActor } from '../policy/policy-storage.js';
+import { toStoragePolicyActor } from '../policy/permission-decisions.js';
 import { resolveNativeEnvironment } from '../runtime/native-environment.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';

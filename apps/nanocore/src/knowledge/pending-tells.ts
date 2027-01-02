@@ -17,8 +17,7 @@ import {
   recordWorkspaceAuditEvent,
 } from '../audit-events.js';
 import { evaluateOpenKitAccessTokenUsability } from '../auth/access-token.js';
-import type { Actor } from '../auth/identity.js';
-import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
+import { type Actor, readCoreAuthorityOffMain } from '../auth/identity.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { MAX_PENDING_TELL_SOURCES } from '../history/retained-work-metadata-v1.js';
 import { readSourcesOpenToEveryMember } from '../history/source-lineage-read.js';

@@ -12,7 +12,7 @@ import {
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
-import { InboxAuthorityReadSchema, readInboxAuthorityInTx } from '../auth/identity-storage.js';
+import { InboxAuthorityReadSchema, readInboxAuthorityInTx } from '../auth/inbox-authority.js';
 import { applyGoalDecision, goalDecisionEffects, goalIntentOf } from '../goals/goal-decisions.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { acceptReviewedDefinition, definitionReviewOf } from '../runtime/tool-definition-review.js';

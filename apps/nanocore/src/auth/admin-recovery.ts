@@ -15,11 +15,11 @@ import { deriveEntityId, isEntityId, isRecord } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { acquireDataRootLock, DataRootLockError } from '../bootstrap/lock.js';
 import { classifyDataRootConfigAuthority } from '../config/boot-config.js';
-import { configStorageOperations } from '../config/config-storage-operations.js';
+import { applyInitialBrowserOrigin } from '../config/config-revisions.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
 import { parseInitialBrowserOrigin } from '../policy/config-publication-authority.js';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
-import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
+import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { type CoreDb, openExistingCoreDbWithIntegrityCheck } from '../storage/db.js';
 import { coreTarget } from '../storage/workspace-target.js';
 import {
@@ -646,17 +646,12 @@ async function setInitialBrowserOriginOffMain(
       'This Data Root comes from an earlier release. This release supports a fresh install only. Nothing was changed. Install a fresh Data Root, or restore only a whole-Server backup made by this release.'
     );
   }
-  const client = getCoreStorageClient(dataRoot);
   const target = coreTarget(dataRoot);
   try {
-    const result = await client.write(
-      target,
-      configStorageOperations.ops.applyInitialBrowserOriginCore,
-      {
-        requestId: input.requestId,
-        origin: input.origin,
-      }
-    );
+    const result = await applyInitialBrowserOrigin(dataRoot, target, {
+      requestId: input.requestId,
+      origin: input.origin,
+    });
     const revision = result.value.revision;
     if (!revision.decisionId) {
       throw new AdminRecoveryError(

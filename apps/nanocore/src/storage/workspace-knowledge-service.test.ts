@@ -10,7 +10,7 @@ import {
 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { runWithWorkspaceMembershipContext } from '../auth/identity-port.js';
+import { runWithWorkspaceMembershipContext } from '../auth/workspace-membership-context.js';
 import { createAppSearchOperation } from '../entry/app-search.js';
 import { appendThreadMessage, openThread } from '../history/thread-commands.js';
 import { workspaceHistory } from '../history/work-history.js';

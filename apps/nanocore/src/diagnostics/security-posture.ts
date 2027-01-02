@@ -13,7 +13,7 @@ import {
   type NanoHostTokenPostureSummary,
   readAuthSecurityPostureOffMain,
   summarizeNanoHostTokensPosture,
-} from '../auth/identity-storage.js';
+} from '../auth/identity.js';
 import type { CoreListenerEndpointSnapshot, CoreListenerSnapshot } from '../bootstrap/listeners.js';
 import type { BootDriftReport, BootLaunchView } from '../config/boot-config.js';
 import type { CoreMode } from '../config/mode.js';

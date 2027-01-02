@@ -19,10 +19,10 @@ import { PolicyDocumentV1Schema, ValidatedPolicyEditSchema } from '@openkit/prot
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import { OperationError } from '../operation-error-core.js';
+import { readActiveServerPolicyOffMain } from '../policy/admitted-document.js';
 import { describeShippedDefaults, preparePolicyConfiguration } from '../policy/configuration.js';
 import type { ProposalOrigin } from '../policy/policy-proposal.js';
 import { policyRevisionKind } from '../policy/policy-revision-kind.js';
-import { readActiveServerPolicyOffMain } from '../policy/policy-storage.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { coreTarget } from '../storage/workspace-target.js';

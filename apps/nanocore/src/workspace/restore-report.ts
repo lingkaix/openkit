@@ -6,7 +6,7 @@ import type {
   WorkspaceRestorePreview,
   WorkspaceRestoreResult,
 } from '@openkit/app-api-schemas';
-import { type Actor, lookupCanonicalUserOffMain } from '../auth/identity-port.js';
+import { type Actor, lookupCanonicalUserOffMain } from '../auth/identity.js';
 import type { FileStorageAdmission } from '../files/file-admission.js';
 import { OperationError } from '../operation-error.js';
 import type { UserStorageCaller } from '../storage/storage-caller.js';

@@ -12,6 +12,8 @@ import {
   usageRecordFromRow,
 } from './gateway-storage.js';
 
+export { restoreGatewayHistoryInTx } from './gateway-storage.js';
+
 /**
  * Explicit Gateway narrowing proof supplied by the restore orchestrator when replaced Workspace
  * capability call / usage history (or the whole replaced Workspace database) is unreadable.

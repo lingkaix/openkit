@@ -12,9 +12,9 @@ import {
 } from '../capability/gateway-copy.js';
 import {
   decisions as policyDecisionsCopy,
+  restorePolicyHistoryOnRestoreInTx,
   type WorkspaceRestoreWithPolicyNarrowing,
 } from '../policy/policy-copy.js';
-import { copyPermissionDecisionRowInTx } from '../policy/policy-storage.js';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
 import {
   activateWorkPolicyStatementInTx,
@@ -24,7 +24,6 @@ import {
   listCapturedLiveWorkAllowGrantIdsInTx,
   readApplicableWorkGrantsInTx,
   readVerifiedStatementUseCountInTx,
-  restorePolicyHistoryInTx,
   type UnknownPolicyContinuityRestoreInput,
   type WorkAuthorityContinuityCheck,
 } from '../policy/work-policy-grants.js';
@@ -848,15 +847,13 @@ describe('Restore accepted-damage narrowing and work-grant closure (A-FLT-64, A-
 
       // Missing unknownContinuity fails closed on BOTH Core and User DBs.
       expect(() =>
-        restorePolicyHistoryInTx(core.tx, null, {
+        restorePolicyHistoryOnRestoreInTx(core.tx, null, {
           mode: 'restore',
-          copyDecisionRow: copyPermissionDecisionRowInTx,
         })
       ).toThrow();
       expect(() =>
-        restorePolicyHistoryInTx(user.tx, null, {
+        restorePolicyHistoryOnRestoreInTx(user.tx, null, {
           mode: 'restore',
-          copyDecisionRow: copyPermissionDecisionRowInTx,
         })
       ).toThrow();
 
@@ -870,17 +867,15 @@ describe('Restore accepted-damage narrowing and work-grant closure (A-FLT-64, A-
         standingFiniteNarrowing: { planned: true, blockedCount: 1 },
       } as unknown as UnknownPolicyContinuityRestoreInput;
       expect(() =>
-        restorePolicyHistoryInTx(user.tx, null, {
+        restorePolicyHistoryOnRestoreInTx(user.tx, null, {
           mode: 'restore',
-          copyDecisionRow: copyPermissionDecisionRowInTx,
           unknownContinuity: badBlocked,
         })
       ).toThrow();
 
       // Valid unknownContinuity on Core verifies standing consumption and emits no spurious work Audit.
-      const coreResult = restorePolicyHistoryInTx(core.tx, null, {
+      const coreResult = restorePolicyHistoryOnRestoreInTx(core.tx, null, {
         mode: 'restore',
-        copyDecisionRow: copyPermissionDecisionRowInTx,
         unknownContinuity: {
           cause: 'authority_lost',
           actor: { kind: 'system', id: 'openkit-restore', responsibleUserId: null },
@@ -905,9 +900,8 @@ describe('Restore accepted-damage narrowing and work-grant closure (A-FLT-64, A-
 
       // Valid unknownContinuity on User DB closes live allows, writes system Audit, keeps restrictions.
       const userPreview = listCapturedLiveWorkAllowGrantIdsInTx(user.tx);
-      const userResult = restorePolicyHistoryInTx(user.tx, null, {
+      const userResult = restorePolicyHistoryOnRestoreInTx(user.tx, null, {
         mode: 'restore',
-        copyDecisionRow: copyPermissionDecisionRowInTx,
         unknownContinuity: {
           cause: 'authority_lost',
           actor: { kind: 'system', id: 'openkit-restore', responsibleUserId: null },
@@ -941,9 +935,8 @@ describe('Restore accepted-damage narrowing and work-grant closure (A-FLT-64, A-
       }
 
       // mode: 'move' continues to drop live allows from scoped_policy_grants without unknownContinuity.
-      const moveResult = restorePolicyHistoryInTx(movedUser.tx, null, {
+      const moveResult = restorePolicyHistoryOnRestoreInTx(movedUser.tx, null, {
         mode: 'move',
-        copyDecisionRow: copyPermissionDecisionRowInTx,
       });
       expect(moveResult).toEqual({
         unknownContinuity: false,

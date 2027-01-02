@@ -12,7 +12,7 @@ import type { z } from 'zod';
 import { selectAgent } from '../agents/selector.js';
 import { resolveAgentSandboxNetwork } from '../agents/setup-resolver.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
-import { configStorageOperations } from '../config/config-storage-operations.js';
+import { readConfigRevisionWithGeneration } from '../config/config-revisions.js';
 import {
   projectWorkspaceDataSourcesV2ToCatalog,
   type RuntimeConfigManager,
@@ -33,7 +33,7 @@ import {
 } from '../operation-error.js';
 import { requireScopedPolicy } from '../policy/admitted-document.js';
 import { isWorkspaceOperationAuthorized } from '../policy/operation-authorizer.js';
-import { toStoragePolicyActor } from '../policy/policy-storage.js';
+import { toStoragePolicyActor } from '../policy/permission-decisions.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
@@ -77,9 +77,9 @@ async function readWorkspaceDataSourcesHeadOffMain(
   signal?: AbortSignal
 ): Promise<WorkspaceDataSourcesHeadState> {
   const wsTarget = await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal });
-  const read = await getCoreStorageClient(dataRoot).read(
+  const read = await readConfigRevisionWithGeneration(
+    dataRoot,
     wsTarget,
-    configStorageOperations.ops.readHeadOrRevisionWithGenerationWorkspace,
     {
       key: {
         scopeKind: 'workspace',

@@ -1,7 +1,17 @@
 import { isEntityId } from '@openkit/protocol';
 import type { CoreMode } from '../config/mode.js';
+import {
+  evaluateNanoHostTransportTokenUsability,
+  type NanoHostTransportTokenUsabilityInput,
+} from '../hosts/nanohost-transport-token.js';
 import type { CoreDb } from '../storage/db.js';
 import type { OpenKitAccessTokenScope } from './access-token.js';
+import { activeUserDisplayName } from './canonical-user-records.js';
+import {
+  lookupCanonicalUserOffMain,
+  type NanoHostTokenPostureSummary,
+  summarizeUsableTokenLifetimes,
+} from './identity-storage.js';
 
 /**
  * Request actor used by the NanoCore auth facade.
@@ -85,4 +95,44 @@ export function getLocalUserId(coreDb: CoreDb): string {
   return rows[0]!.id;
 }
 
-export * from './identity-port.js';
+/** Looks up safe display names for active canonical human users once per unique user ID. */
+export async function lookupActiveDisplayNamesOffMain(
+  dataRoot: string,
+  userIds: Iterable<string>
+): Promise<ReadonlyMap<string, string | null>> {
+  const unique = [...new Set(userIds)];
+  if (unique.length === 0) return new Map();
+  const entries = await Promise.all(
+    unique.map(async (userId) => {
+      const user = await lookupCanonicalUserOffMain(dataRoot, { targetUserId: userId });
+      return [userId, activeUserDisplayName(user, userId)] as const;
+    })
+  );
+  return new Map(entries);
+}
+
+/** Summarizes usable NanoHost transport tokens by total lifetime (>90d) and remaining expiry (<=14d). */
+export function summarizeNanoHostTokensPosture(
+  tokens: readonly (NanoHostTransportTokenUsabilityInput & { readonly issuedAt: string })[],
+  now = new Date()
+): NanoHostTokenPostureSummary {
+  const { usableCount, longLivedCount, expiringSoonCount, longestLifetimeDays } =
+    summarizeUsableTokenLifetimes(
+      tokens,
+      now,
+      (token) => evaluateNanoHostTransportTokenUsability(token, now).usable
+    );
+  return { usableCount, longLivedCount, expiringSoonCount, longestLifetimeDays };
+}
+
+export {
+  type AuthSecurityPostureSummary,
+  disableCanonicalUserOffMain,
+  ensureLocalUserOffMain,
+  isCanonicalUserActiveOffMain,
+  listUsableDeploymentAdminsOffMain,
+  lookupCanonicalUserOffMain,
+  type NanoHostTokenPostureSummary,
+  readAuthSecurityPostureOffMain,
+  readCoreAuthorityOffMain,
+} from './identity-storage.js';
