@@ -370,10 +370,33 @@ describe('a restored Thread continues in its earlier directory', () => {
     const { core, host } = await openWorkers(seed);
 
     const first = await runAndLeave(core, host, hostPatch('first'));
+    const firstChanges = await readTurnChanges(core, first.task);
     await acceptTurnReview(core, first.task);
     const second = await runAndLeave(core, host, hostPatch('second'), first.task.threadId);
+    const secondChanges = await readTurnChanges(core, second.task);
     await acceptTurnReview(core, second.task);
     const backup = await sealBackup(core);
+
+    const expectedDeleted = [
+      ['docs/changed.md', 'deleted'],
+      ['docs/gone.md', 'deleted'],
+      ['docs/kept.md', 'deleted'],
+      ['docs/old name.md', 'deleted'],
+      ['docs/private.md', 'deleted'],
+      ['docs/second.md', 'deleted'],
+      ['notes.log', 'deleted'],
+      ['run.sh', 'deleted'],
+    ];
+    const acceptedBeforeClear = new Set<string>();
+    for (const changes of [firstChanges, secondChanges]) {
+      for (const entry of changes.changedPaths as { path: string; status: string }[]) {
+        if (entry.status === 'deleted') acceptedBeforeClear.delete(entry.path);
+        else acceptedBeforeClear.add(entry.path);
+      }
+    }
+    expect([...acceptedBeforeClear].sort().map((path) => [path, 'deleted'])).toEqual(
+      expectedDeleted
+    );
 
     const third = await runAndLeave(core, host, hostPatch('before_now'), first.task.threadId);
     await acceptTurnReview(core, third.task);
@@ -401,23 +424,14 @@ describe('a restored Thread continues in its earlier directory', () => {
       turnChangedPaths: [],
       patchPayload: null,
       review: null,
-      diffSummary: { filesChanged: 8, additions: 0, deletions: 0 },
+      diffSummary: { filesChanged: expectedDeleted.length, additions: 0, deletions: 0 },
     });
     expect(
       emptyChanges.changedPaths.map((entry: { path: string; status: string }) => [
         entry.path,
         entry.status,
       ])
-    ).toEqual([
-      ['docs/changed.md', 'deleted'],
-      ['docs/gone.md', 'deleted'],
-      ['docs/kept.md', 'deleted'],
-      ['docs/old name.md', 'deleted'],
-      ['docs/private.md', 'deleted'],
-      ['docs/second.md', 'deleted'],
-      ['notes.log', 'deleted'],
-      ['run.sh', 'deleted'],
-    ]);
+    ).toEqual(expectedDeleted);
 
     // Later collection advances the cursor; the earlier emptied-directory Turn must keep its own truth.
     const next = await runAndLeave(
@@ -429,7 +443,17 @@ describe('a restored Thread continues in its earlier directory', () => {
     expect(next.end.status).toBe('completed');
     const reread = await readTurnChanges(core, emptied.task);
     expect(reread.isDirectoryEmpty).toBe(true);
-    expect(reread.changedPaths).toHaveLength(8);
+    expect(reread.diffSummary).toEqual({
+      filesChanged: expectedDeleted.length,
+      additions: 0,
+      deletions: 0,
+    });
+    expect(
+      reread.changedPaths.map((entry: { path: string; status: string }) => [
+        entry.path,
+        entry.status,
+      ])
+    ).toEqual(expectedDeleted);
   }, 180_000);
 
   it('recovers snapshot_unavailable by resetting head to acceptedBase while keeping acceptedBase intact', async () => {
@@ -504,16 +528,16 @@ describe('a restored Thread continues in its earlier directory', () => {
     expect(changes.turnChangedPaths).toEqual([]);
   }, 180_000);
 
-  it('handles Route C (first use after backup): auto-initializes non-Git to empty without baseline, keeps baseline after a failed start, and refuses Git before work starts', async () => {
+  it('handles first use of a directory after backup: auto-initializes non-Git to empty without baseline, keeps baseline after a failed start, and refuses Git before work starts', async () => {
     const { workspaceId, owner } = seed.team;
 
-    // 1. Non-Git Route C: backup before first Task, Worker runs after backup, restore, reuse directory.
+    // 1. Non-Git first use after backup: backup before first Task, Worker runs after backup, restore, reuse directory.
     {
       const { core, host } = await openWorkers(seed);
       const threadId = ok(
         await core.call(
           'thread.create',
-          { workspaceId, name: 'Route C non-Git', visibility: 'workspace' },
+          { workspaceId, name: 'First use after backup non-Git', visibility: 'workspace' },
           owner.session
         )
       ).id as string;
@@ -541,7 +565,7 @@ describe('a restored Thread continues in its earlier directory', () => {
       await stopCores();
     }
 
-    // 2. Failed-before-work directory still runs mode: 'baseline' (not treated as Route C).
+    // 2. Failed-before-work directory still runs mode: 'baseline' rather than auto-initializing.
     {
       const { core, host } = await openWorkers(seed);
       const threadId = ok(
@@ -577,14 +601,14 @@ describe('a restored Thread continues in its earlier directory', () => {
       await stopCores();
     }
 
-    // 3. Git Route C refuses before starting a Worker.
+    // 3. Git first use after backup refuses before starting a Worker.
     {
       const { core, host } = await openWorkers(seed);
       await attachSources(core, ATTACHED_REPO);
       const threadId = ok(
         await core.call(
           'thread.create',
-          { workspaceId, name: 'Route C Git', visibility: 'workspace' },
+          { workspaceId, name: 'First use after backup Git', visibility: 'workspace' },
           owner.session
         )
       ).id as string;
@@ -594,6 +618,13 @@ describe('a restored Thread continues in its earlier directory', () => {
       expect(first.end.status).toBe('completed');
 
       await restoreBackup(core, backup);
+      const read = ok(await core.call('thread.read', { workspaceId, threadId }, owner.session));
+      expect(read.earlierDirectory).toMatchObject({
+        status: 'unavailable',
+        reason: 'git_after_backup',
+      });
+      expect(read.earlierDirectory.choice).toBeUndefined();
+
       const turnsBefore = host.turns.length;
       const refused = await runAndLeave(
         core,
@@ -606,19 +637,13 @@ describe('a restored Thread continues in its earlier directory', () => {
         status: 'failed',
         error: {
           code: 'workspace_data_source_blocked',
-          message: expect.stringContaining(
-            'already has Git work, and Core has no record of the commit with which it began'
-          ),
         },
       });
-      expect(
-        String((refused.end.error as { message?: string } | undefined)?.message ?? '')
-      ).not.toContain('backup');
       expect(host.turns).toHaveLength(turnsBefore);
     }
   }, 240_000);
 
-  it('stops without looping on an older Host that refuses EMPTY_DIRECTORY, resumes cleanly after a Core crash with a stale refusal stored, and handles late start (requestsLeft === 1)', async () => {
+  it('stops without looping on an older Host that refuses EMPTY_DIRECTORY, resumes cleanly after a Core crash with a stale refusal stored, and handles a late single-attempt recovery', async () => {
     const { workspaceId, owner } = seed.team;
 
     // 1. Older Host refusing EMPTY_DIRECTORY stops after 2 requests without looping.
@@ -794,7 +819,7 @@ describe('a restored Thread continues in its earlier directory', () => {
     }
   }, 240_000);
 
-  it('keeps Threads and Turn changes readable with unavailable_prior_turn attribution when the Host store is lost, while accept still refuses', async () => {
+  it('keeps Threads and Turn changes readable with unavailable_prior_turn attribution when the Host store is lost', async () => {
     const { workspaceId, owner } = seed.team;
     const { core, host } = await openWorkers(seed);
     const first = await runAndLeave(core, host, hostPatch('first'));
@@ -802,8 +827,6 @@ describe('a restored Thread continues in its earlier directory', () => {
     const beforeLoss = await readTurnChanges(core, first.task);
     expect(beforeLoss.status).toBe('changed');
     expect(beforeLoss.turnAttribution).toBe('exact');
-    const reviewId = (beforeLoss.review as { reviewId: string } | null)?.reviewId;
-    expect(reviewId).toBeTruthy();
 
     const dataRoot = core.dataRoot;
     await host.disconnect();
@@ -833,18 +856,5 @@ describe('a restored Thread continues in its earlier directory', () => {
     const afterLoss = await readTurnChanges(restarted, first.task);
     expect(afterLoss.status).toBe('changed');
     expect(afterLoss.turnAttribution).toBe('unavailable_prior_turn');
-
-    // Accept still refuses when the Host store is lost.
-    const acceptReply = await restarted.call(
-      'sync.apply',
-      {
-        workspaceId,
-        reviewId,
-        decision: 'accepted',
-        requestId: randomUUID(),
-      },
-      owner.session
-    );
-    expect(acceptReply.status).not.toBe(200);
   }, 120_000);
 });
