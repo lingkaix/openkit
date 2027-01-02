@@ -10,12 +10,15 @@ import { nanohostTarget } from '../workspace-target.js';
 
 const { ops } = hostFenceStorageOperations;
 
-/** Stores the request of one person to fence a Host as Core does, without the checks before it. */
-export async function requestHostFence(
+/**
+ * Prepares the request of one person to fence a Host as Core does, without the checks before it. The
+ * returned function stores it at once, for a case that needs it at an exact moment.
+ */
+export async function prepareHostFence(
   dataRoot: string,
   hostId: string,
   userId: string = allocateEntityId('usr')
-): Promise<string> {
+): Promise<() => string> {
   const target = nanohostTarget(dataRoot);
   const host = await getCoreStorageClient(dataRoot).read(target, ops.facts, {
     ...{ caller: CORE_CALLER, hostId },
@@ -43,15 +46,24 @@ export async function requestHostFence(
       },
     }),
   });
-  const core = new Database(coreDbPath(dataRoot));
-  core.pragma('busy_timeout = 5000');
-  try {
-    const run = (sql: string, ...values: unknown[]) => core.prepare(sql).run(...values);
-    appendAuditEvent({ run } as never, request);
-  } finally {
-    core.close();
-  }
-  return request.id;
+  return () => {
+    const core = new Database(coreDbPath(dataRoot));
+    core.pragma('busy_timeout = 5000');
+    try {
+      const run = (sql: string, ...values: unknown[]) => core.prepare(sql).run(...values);
+      appendAuditEvent({ run } as never, request);
+    } finally {
+      core.close();
+    }
+    return request.id;
+  };
+}
+
+/** Stores the request of one person to fence a Host. */
+export async function requestHostFence(
+  ...request: Parameters<typeof prepareHostFence>
+): Promise<string> {
+  return (await prepareHostFence(...request))();
 }
 
 /** Fences a Host by the decision of one person. Its outcome is not written yet, as after a loss of Core. */

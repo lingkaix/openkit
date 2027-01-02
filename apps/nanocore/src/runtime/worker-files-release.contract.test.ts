@@ -16,7 +16,6 @@ import {
   type WorkerScript,
   type WorkerSeed,
   type WorkerTask,
-  workerTurn,
 } from '../test-support/outside-host.js';
 import * as files from '../test-support/worker-files.js';
 import { crash, killWithConversationOnRecord, PATIENCE } from '../test-support/worker-files.js';
@@ -59,6 +58,10 @@ const taken = ({ turnId }: WorkerTask) => ({
   hasChanges: true,
 });
 const fileRecords = (core: Core) => files.fileRecords(core, seed);
+/** The requests to read the directory of a Worker after its work, as the Host carried them out. */
+const captures = (host: OutsideHost) => host.collections.filter(({ mode }) => mode === 'capture');
+const isStarted = (host: OutsideHost) =>
+  host.commands.some(({ operation }) => operation === 'turn.start');
 
 it('records at the stored deadline that a ready Host did not prove the end of a Sandbox, and takes the proof later', async () => {
   const work = await files.filesWithoutStop(seed);
@@ -133,21 +136,21 @@ it('ends a Turn whose Worker never got its start without a collection, although 
   await expect
     .poll(async () => (await readTask(core, task, owner)).status, PATIENCE)
     .toBe('running');
+  // The session is open, and Core never sent the start.
+  const opened = host.commands.find(({ operation }) => operation === 'session.open');
+  expect(host.settled).toContain(opened?.operationId);
+  expect(isStarted(host)).toBe(false);
   await host.disconnect();
   const { threadId, turnId } = task;
   ok(await core.call('turn.interrupt', { workspaceId, threadId, turnId }, owner.session));
-  const modes: string[] = [];
-  host.collected = (mode) => {
-    modes.push(mode);
-    return undefined;
-  };
+  host.collected = () => undefined;
   await host.connect();
   expect(await endOfTask(core, host, task, owner)).toMatchObject({
     status: 'interrupted',
     error: { code: 'turn_interrupted' },
   });
   await released(core);
-  expect([host.turns, modes, await fileRecords(core)]).toEqual([[], [], []]);
+  expect([isStarted(host), captures(host), await fileRecords(core)]).toEqual([false, [], []]);
 
   host.harnessAsks = true;
   const next = await startTask(core, workspaceId, owner, threadId);
@@ -158,32 +161,51 @@ it('holds only the directory while the Host gives no answer, until another proce
   const { core, host, task, begin } = await taskWithFiles();
   const { workspaceId, owner } = seed.team;
   host.reads = false;
+  const isAskedForFiles = () =>
+    host.desiredObjects.some(
+      ({ kind, spec }) =>
+        kind === 'transfer' && spec.operation === 'collect' && spec.mode === 'capture'
+    );
   begin();
-  await expect
-    .poll(async () => (await heldSandboxes(core))[0]?.state.lifecycleState, PATIENCE)
-    .toBe('open');
-  await core.kill();
+  await expect.poll(isAskedForFiles, PATIENCE).toBe(true);
+  const held = (await heldSandboxes(core)).map(({ target }) => target);
+  expect(held).toEqual([
+    expect.objectContaining({ sandboxRuntimeId: expect.stringMatching(/\S/) }),
+  ]);
+  await crash({ core, host });
+  const lastNamed = host.desiredObjects;
   const again = await restart(core);
-  // The request to read the directory is still open, and nobody proved that its reader ended.
-  await new Promise((resolve) => setTimeout(resolve, 3_000));
-  expect(await heldSandboxes(again)).toHaveLength(1);
+  await host.connect();
+  // The new Core asks the same process again, and nobody proved that its reader ended.
+  await expect
+    .poll(() => host.desiredObjects !== lastNamed && isAskedForFiles(), PATIENCE)
+    .toBe(true);
+  expect((await heldSandboxes(again)).map(({ target }) => target)).toEqual(held);
   expect(await fileRecords(again)).toEqual([]);
 
+  // The next Core meets another process of the Host.
+  await crash({ core: again, host });
+  const last = await restart(core);
   await host.restart();
-  await released(again);
-  expect(await fileRecords(again)).toEqual([notTaken(task)]);
+  await released(last);
+  expect(await fileRecords(last)).toEqual([notTaken(task)]);
   host.reads = true;
   host.worker = completeTurn;
-  const next = await startTask(again, workspaceId, owner, task.threadId);
-  expect((await endOfTask(again, host, next, owner)).status).toBe('completed');
-  expect(await timesTaken(again)).toBe(1);
+  const next = await startTask(last, workspaceId, owner, task.threadId);
+  expect((await endOfTask(last, host, next, owner)).status).toBe('completed');
+  expect(await timesTaken(last)).toBe(1);
 }, 120_000);
 
 it('ends the Turn of a Worker whose Host started again, and brings its files with the next Worker of the Thread', async () => {
-  const { core, host, task, begin } = await taskWithFiles((turn) => turn.start());
+  let isAtWork = false;
+  const { core, host, task, begin } = await taskWithFiles(async (turn) => {
+    await turn.start();
+    isAtWork = true;
+  });
   const { workspaceId, owner } = seed.team;
   begin();
-  await eventually('the changed file', async () => host.turns[0], host);
+  // The Worker left its changed file before this.
+  await eventually('a Worker at work', async () => isAtWork || undefined, host);
   await host.restart();
   expect(await endOfTask(core, host, task, owner)).toMatchObject({
     status: 'interrupted',
@@ -225,13 +247,10 @@ it.each([
         ? { outcome: 'recovery_required', cause: 'snapshot_unavailable' }
         : undefined;
     begin();
-    expect(await endOfTask(core, host, task, seed.team.owner)).toMatchObject({
-      status: expected.status,
-      error: {
-        code: expected.code,
-        message: expect.stringMatching(new RegExp(`${expected.reason}.*snapshot_unavailable`)),
-      },
-    });
+    const ended = await endOfTask(core, host, task, seed.team.owner);
+    expect(ended).toMatchObject({ status: expected.status, error: { code: expected.code } });
+    for (const reason of [expected.reason, 'snapshot_unavailable'])
+      expect(ended.error?.message).toContain(reason);
     await released(core);
     expect(await fileRecords(core)).toEqual([notTaken(task)]);
   }
@@ -253,17 +272,15 @@ it('gives the capacity of a Sandbox to a waiting Turn of another Thread when its
   expect(await heldSandboxes(core)).toHaveLength(1);
 
   // The Host still fails, so only the waiting Turn can end the repeats this early.
-  let sandboxesAtWork = 0;
+  let atWork: object | undefined;
   host.worker = async (turn) => {
-    sandboxesAtWork = (await heldSandboxes(core)).length;
+    atWork = { sandboxes: (await heldSandboxes(core)).length, records: await fileRecords(core) };
+    host.collected = () => undefined;
     await completeTurn(turn);
   };
   const other = await startTask(core, workspaceId, owner);
-  await workerTurn(host, other);
-  await expect.poll(() => sandboxesAtWork, PATIENCE).toBe(1);
-  expect(await fileRecords(core)).toEqual([notTaken(task)]);
-  host.collected = () => undefined;
-  await endOfTask(core, host, other, owner);
+  expect((await endOfTask(core, host, other, owner)).status).toBe('completed');
+  expect(atWork).toEqual({ sandboxes: 1, records: [notTaken(task)] });
   await released(core);
   expect(await timesTaken(core)).toBe(0);
 
@@ -275,6 +292,7 @@ it('gives the capacity of a Sandbox to a waiting Turn of another Thread when its
   const next = await startTask(again, workspaceId, owner, task.threadId);
   expect((await endOfTask(again, host, next, owner)).status).toBe('completed');
   expect(await timesTaken(again)).toBe(1);
+  expect(await fileRecords(again)).toContainEqual(taken(next));
 }, 120_000);
 
 it('starts the next Task of the same Thread when the files of the one before cannot be collected, and brings them with its Worker', async () => {
@@ -285,7 +303,9 @@ it('starts the next Task of the same Thread when the files of the one before can
   await endOfTask(core, host, task, owner);
   expect(await heldSandboxes(core)).toHaveLength(1);
 
+  let recordsAtWork: object | undefined;
   host.worker = async (turn) => {
+    recordsAtWork = await fileRecords(core);
     host.collected = () => undefined;
     await completeTurn(turn);
   };
@@ -293,14 +313,15 @@ it('starts the next Task of the same Thread when the files of the one before can
   expect((await endOfTask(core, host, next, owner)).status).toBe('completed');
   await released(core);
   expect(await timesTaken(core)).toBe(1);
-  // Core has the record that it gave the first files up before the next Worker can end with its own. The
-  // Host lets go of an answer that a later request does not name, so no request may name another state.
+  // Core gave the first files up before the next Worker could end with its own.
+  expect(recordsAtWork).toEqual([notTaken(task)]);
   expect(await fileRecords(core)).toEqual([notTaken(task), taken(next)]);
-  const captures = host.collections.filter(({ mode }) => mode === 'capture');
-  const [first] = captures;
+  // The Host lets go of an answer that a later request does not name, so no request may name another state.
+  const requests = captures(host);
+  const [first] = requests;
   expect(first?.acceptedBase).toBeDefined();
-  expect(new Set(captures.map(({ collectionId }) => collectionId)).size).toBe(2);
-  for (const { acceptedBase, lastCaptured } of captures)
+  expect(new Set(requests.map(({ collectionId }) => collectionId)).size).toBe(2);
+  for (const { acceptedBase, lastCaptured } of requests)
     expect({ acceptedBase, lastCaptured }).toEqual({
       acceptedBase: first?.acceptedBase,
       lastCaptured: first?.acceptedBase,
@@ -312,50 +333,46 @@ it('asks the Host for the files only once more when Core starts again after the 
   failsToSend(host);
   begin();
   await endOfTask(core, host, task, seed.team.owner);
-  await core.kill();
-  await host.disconnect();
+  // Core asked and got nothing, and still holds the Sandbox to ask again.
+  expect(captures(host).length).toBeGreaterThan(0);
+  expect(await heldSandboxes(core)).toHaveLength(1);
+  await crash({ core, host });
+  const before = captures(host).length;
   // Core repeats a collection for five minutes after the end of the Worker.
   const again = await restart(core, { daysLater: MINUTES * 6 });
   expect(await fileRecords(again)).toEqual([]);
-  let requests = 0;
-  host.collected = (mode) => {
-    if (mode !== 'capture') return undefined;
-    requests += 1;
-    return { outcome: 'effect_failed' };
-  };
   await host.connect();
   await released(again);
-  expect(requests).toBe(1);
+  expect(captures(host).length - before).toBe(1);
   expect(await fileRecords(again)).toEqual([notTaken(task)]);
 }, 120_000);
 
 it('stops after one request when the Host reports candidate_too_large and keeps the truthful 256 MiB reason after restart', async () => {
   const { core, host, task, begin } = await taskWithFiles();
-  let requests = 0;
-  host.collected = (mode) => {
-    if (mode !== 'capture') return undefined;
-    requests += 1;
-    return { outcome: 'recovery_required', cause: 'candidate_too_large' };
-  };
+  host.collected = (mode) =>
+    mode === 'capture' ? { outcome: 'recovery_required', cause: 'candidate_too_large' } : undefined;
   begin();
   const ended = await endOfTask(core, host, task, seed.team.owner);
   expect(ended).toMatchObject({
     status: 'failed',
-    error: {
-      code: 'workspace_collection_failed',
-      message:
-        'The directory of the Worker is too large: its files, or its changes, are more than 256 MiB. Core did not take the changes. They stay in the directory of the Thread. Remove large files or make them smaller. A new large file can also go into .gitignore; files that the Workspace already has count in any case.',
-    },
+    error: { code: 'workspace_collection_failed' },
   });
+  // The limit, where the changes are now, what helps, and where .gitignore does not help.
+  for (const fact of [
+    /256 MiB/,
+    /stay in the directory/,
+    /Remove large files/,
+    /\.gitignore/,
+    /already has count/,
+  ])
+    expect(ended.error?.message).toMatch(fact);
   expect(ended.error?.message).not.toMatch(/next Task/i);
   expect(ended.error?.message).not.toContain('candidate_too_large');
   await released(core);
-  expect(requests).toBe(1);
+  expect(captures(host)).toHaveLength(1);
   expect(await fileRecords(core)).toEqual([notTaken(task)]);
 
-  // The truthful reason stays persisted on the Turn across a Core restart without changing the stored collection cause enum.
-  await core.kill();
-  await host.disconnect();
+  await crash({ core, host });
   const again = await restart(core);
   const reread = await readTask(again, task, seed.team.owner);
   expect(reread).toMatchObject({
@@ -369,11 +386,6 @@ it('stops after one request when the Host reports candidate_too_large and keeps 
 
 it('refuses to start a Worker with the repository 256 MiB message when baseline reports candidate_too_large', async () => {
   const { core, host } = await openWorkers(seed);
-  let started = false;
-  host.worker = async (turn) => {
-    started = true;
-    await completeTurn(turn);
-  };
   host.collected = (mode) =>
     mode === 'baseline'
       ? { outcome: 'recovery_required', cause: 'candidate_too_large' }
@@ -384,13 +396,14 @@ it('refuses to start a Worker with the repository 256 MiB message when baseline 
     status: 'failed',
     error: {
       code: 'workspace_collection_failed',
-      message:
-        'The files of the repository are more than 256 MiB together, so the Worker did not start. Use a repository with less content, or remove large files from it.',
     },
   });
+  for (const fact of [/repository/, /256 MiB/, /did not start/, /remove large files/])
+    expect(ended.error?.message).toMatch(fact);
   expect(ended.error?.message).not.toContain('.gitignore');
   expect(ended.error?.message).not.toMatch(/next Task/i);
   expect(ended.error?.message).not.toContain('candidate_too_large');
-  expect(started).toBe(false);
+  expect(host.collections.map(({ mode }) => mode)).toContain('baseline');
+  expect(isStarted(host)).toBe(false);
   await released(core);
 }, 120_000);

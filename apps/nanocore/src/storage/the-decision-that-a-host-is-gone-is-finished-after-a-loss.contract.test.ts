@@ -2,7 +2,6 @@
 import { randomUUID } from 'node:crypto';
 import { cp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
-import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import { createHostFenceOperations } from '../hosts/host-fence.js';
@@ -37,7 +36,7 @@ import * as files from '../test-support/worker-files.js';
 import { crash, PATIENCE } from '../test-support/worker-files.js';
 import { shutdownAllCoreStorageClients, shutdownCoreStorageClient } from './core-write-entry.js';
 import { coreDbPath, serverStoragePath, workspaceGenerationPath } from './fs-layout.js';
-import { fenceHost, requestHostFence } from './test-support/fenced-host.js';
+import { fenceHost, prepareHostFence, requestHostFence } from './test-support/fenced-host.js';
 import { withReadOnlySqliteCopy } from './test-support/read-sqlite-copy.js';
 
 /*
@@ -165,12 +164,11 @@ it('names the person who fenced the Host, when another one sends a request befor
   const { owner, administrator } = seed.team;
   const { core: before, host } = await openWorkers(seed);
   await crash({ core: before, host });
-  await fenceHost(before.dataRoot, HOST, owner.userId);
-  await closeAfterCrash(before.dataRoot);
   const core = await start(before);
-  // The start of Core adds the outcome. Here it is as if the store had refused that.
-  await expect.poll(async () => (await records(core)).length, PATIENCE).toBe(2);
-  change(coreDbPath(core.dataRoot), `DELETE FROM audit_events WHERE action = 'nanohost.fence'`);
+  // The decision is made while Core runs, and nothing wrote its outcome yet.
+  await fenceHost(core.dataRoot, HOST, owner.userId);
+  await closeAfterCrash(core.dataRoot);
+  expect(await records(core)).toEqual([requested(owner)]);
   const reply = await core.call(
     'nanohost.fence',
     { hostId: HOST, expectedRevision: 1, machineCannotRunAgain: true },
@@ -326,15 +324,8 @@ it('records why nothing came of a request when the Host calls before the decisio
       (database) =>
         database.prepare('SELECT 1 FROM audit_events WHERE action = ?').all(action).length
     );
-  /** Another person sends the same request at that moment. */
-  const alsoAsks = () =>
-    change(
-      coreDbPath(dataRoot),
-      `CREATE TEMP TABLE other AS SELECT * FROM audit_events WHERE action = 'nanohost.fence-request';
-       UPDATE other SET audit_event_id = '${allocateEntityId('aud')}', request_id = '${randomUUID()}',
-         actor_json = json_object('kind', 'user', 'id', '${owner.userId}');
-       INSERT INTO audit_events SELECT * FROM other;`
-    );
+  // Two open requests are an arranged state, because an ordinary request ends the one before it.
+  const alsoAsks = await prepareHostFence(dataRoot, HOST, owner.userId);
   // The Host calls as soon as the request is stored. No test can hit that moment from outside.
   const operations = createHostFenceOperations({
     ...{ dataRoot, mode: 'server', releaseSandboxes() {} },
@@ -366,9 +357,10 @@ it('records why nothing came of a request when the Host calls before the decisio
   await expect(operations['nanohost.fence'](input, context)).rejects.toMatchObject({
     code: 'nanohost_not_silent',
   });
+  // The request of the other person has no outcome before Core starts again, and that start ends it.
+  expect([count('nanohost.fence-request'), count('nanohost.fence')]).toEqual([2, 1]);
   await closeAfterCrash(dataRoot);
   const core = await start(before);
-  // Only the start of Core ended the request of the other person.
   const told = await records(core);
   expect(told).toHaveLength(4);
   expect(told).toEqual(
