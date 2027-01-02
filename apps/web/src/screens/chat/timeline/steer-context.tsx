@@ -85,33 +85,34 @@ export function SteerProvider({ mode, children }: { mode: 'chat' | 'task'; child
   const receipt = useCallback((itemId: string) => receipts.get(itemId) ?? null, [receipts]);
   const changes = useSentChanges(client);
   const draftKey = composerDraftKey(ownerId ?? '', threadId);
+  const draft = changes.drafts.at(draftKey);
   const sent = changes.get(draftKey);
   const home = threadHome(ownerId ?? '', threadId);
   const snapshots = changes.read();
   useEffect(() => {
-    for (const sent of snapshots) {
-      if (sent.operation !== 'task.steer' || sent.home !== home || !held(sent)) continue;
-      for (const receipt of receipts.values()) {
-        if (receipt.requestId === sent.requestId)
-          changes.receipt(
-            sent.key,
-            receipt.requestId,
-            receipt.state,
-            receipt.turnId,
-            receipt.reason ?? undefined
-          );
-      }
+    for (const receipt of receipts.values()) {
+      const row = snapshots.find((s) => s.home === home && s.requestId === receipt.requestId);
+      changes.receipt(
+        row?.key ?? draftKey,
+        receipt.requestId,
+        receipt.state,
+        receipt.turnId,
+        receipt.reason ?? undefined
+      );
     }
-  }, [receipts, changes, home, snapshots]);
-  async function submit(note: SteerNote, key = draftKey) {
+  }, [receipts, changes, home, snapshots, draftKey]);
+  async function submit(note: SteerNote, original?: string) {
     if (!ownerId || live?.mode !== 'steer' || live.turnId !== note.turnId) return false;
+    const key = original ? changeKey('steer-retry', home, original) : draftKey;
+    const current = !original || draft.requests.has(original);
     const result = await changes.send({
       key,
       home,
       operation: 'task.steer',
       result: timelineResult(ownerId, threadId),
       words: 'the Worker received your note',
-      context: key === draftKey ? { draft: { input: note.text } } : undefined,
+      draft: current ? draft : undefined,
+      targets: original && current ? [draftKey] : [],
       input: { workspaceId: ownerId, threadId, turnId: note.turnId, input: note.text },
       related: conversationViews(ownerId, threadId),
     });
@@ -126,7 +127,7 @@ export function SteerProvider({ mode, children }: { mode: 'chat' | 'task'; child
       return {
         send:
           active && !held(state) && state?.phase !== 'confirmed'
-            ? (note) => void submit(note, key)
+            ? (note) => void submit(note, original.requestId)
             : undefined,
         status: state && <ChangeStatus changes={changes} state={state} allowRepeat={active} />,
       };

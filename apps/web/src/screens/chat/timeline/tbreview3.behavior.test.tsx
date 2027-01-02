@@ -14,6 +14,7 @@ import type { ReactNode } from 'react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../../app/core-client';
+import { Draft } from '../../../app/drafts';
 import { Composer } from '../../../primitives/Composer';
 import { useWorkspaceStore } from '../../workspace-store';
 import { useConversationTargets, useThreadDashboard } from '../data';
@@ -506,13 +507,7 @@ describe('TB-REVIEW-3 independent behavior regressions', () => {
       queryOwner(),
       <SteerProvider mode="task">
         <SteerReads f={f} />
-        <Composer
-          initialDraft={{
-            input: draft,
-            targetRef: '',
-          }}
-          onSubmit={vi.fn()}
-        />
+        <Composer draft={new Draft({ input: draft })} onSubmit={vi.fn()} />
       </SteerProvider>
     );
     expect(await screen.findByRole('button', { name: 'Steer' })).toBeVisible();

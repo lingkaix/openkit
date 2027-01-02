@@ -1,0 +1,14 @@
+[
+  { "scope": "apps/web/src/", "symbol": "draftOwner", "allowedModules": [] },
+  { "scope": "apps/web/src/", "symbol": "initialDraft", "allowedModules": [] },
+  { "scope": "apps/web/src/", "symbol": "conversationDraft", "allowedModules": [] },
+  { "scope": "apps/web/src/", "symbol": "observeDraft", "allowedModules": [] },
+  { "scope": "apps/web/src/", "symbol": "draftChanged", "allowedModules": [] },
+  { "scope": "apps/web/src/", "symbol": "draftIdentity", "allowedModules": [] },
+  { "scope": "apps/web/src/", "symbol": "identifyDraft", "allowedModules": [] },
+  { "scope": "apps/web/src/app/sent-change.ts", "symbol": "generations", "allowedModules": [] },
+  { "scope": "apps/web/src/", "symbol": "consumeDraft", "allowedModules": [] },
+  { "scope": "apps/web/src/", "symbol": "clearDraft", "allowedModules": [] },
+  { "scope": "apps/web/src/", "symbol": "sameFileConsent", "allowedModules": [] },
+  { "scope": "apps/web/src/", "symbol": "sameFileHandoff", "allowedModules": [] }
+]

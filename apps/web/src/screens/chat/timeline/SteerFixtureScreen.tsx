@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
+import { Draft } from '../../../app/drafts';
 import { Composer, type ComposerDraft } from '../../../primitives/Composer';
 import { timelineCopy } from './copy';
 import { SteerOutcome } from './SteerOutcome';
@@ -17,6 +18,9 @@ export function SteerFixtureScreen() {
   const text = params.get('text') ?? 'Bring the note into this run.';
   const requestId = params.get('requestId') ?? 'req_fixture';
   const [stopped, setStopped] = useState(false);
+  const [draft] = useState(
+    () => new Draft({ input: scene === 'not-delivered' || scene === 'unknown' ? text : '' })
+  );
   const receipt = receiptFor(scene, requestId, text);
 
   function accept(draft: ComposerDraft) {
@@ -72,11 +76,7 @@ export function SteerFixtureScreen() {
         <Composer
           key={`${scene}:${requestId}`}
           frozen={scene === 'unknown'}
-          initialDraft={
-            scene === 'not-delivered' || scene === 'unknown'
-              ? { input: text, targetRef: '' }
-              : undefined
-          }
+          draft={draft}
           liveInput={{
             mode: 'steer',
             turnId: TURN_ID,

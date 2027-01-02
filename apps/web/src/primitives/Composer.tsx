@@ -1,9 +1,5 @@
 import type { ConversationTargetCatalog } from '@openkit/app-api-schemas';
-import {
-  MAX_ARTIFACT_FILE_BYTES,
-  REASONING_EFFORT_LEVELS,
-  type ReasoningEffort,
-} from '@openkit/protocol';
+import { MAX_ARTIFACT_FILE_BYTES, type ReasoningEffort } from '@openkit/protocol';
 import {
   type FormEvent,
   type KeyboardEvent,
@@ -26,8 +22,8 @@ import {
   SelectValue,
   Text,
 } from 'react-aria-components';
-import { setUnsentDraft } from '../pwa/unsent-draft';
-import { discardedDraftUndo, restoreDiscardedDraft } from '../screens/chat/timeline/draft-undo';
+import { useStore } from 'zustand';
+import { Draft, storageChoice, useHandoff } from '../app/drafts';
 import { steerCopy } from '../screens/chat/timeline/steer';
 import { ActionButton } from './ActionButton';
 import { Button } from './Button';
@@ -49,36 +45,8 @@ export function submitCurrentComposerDraft(): void {
 
 type ConversationTarget = ConversationTargetCatalog['targets'][number];
 
-/** Captures the exact destination, original selections and submission callback displayed for disclosure. */
-interface FileHandoffProposal {
-  readonly draft: ComposerDraft;
-  readonly workspaceId: string;
-  readonly workspaceLabel: string;
-  readonly artifacts: readonly ComposerArtifactOption[];
-  readonly submit: (draft: ComposerDraft) => unknown;
-}
-
-/** Consent is reusable only for the same Workspace, canonical draft and immutable File objects. */
-function sameFileHandoff(
-  left: Pick<FileHandoffProposal, 'draft' | 'workspaceId'> | null,
-  right: Pick<FileHandoffProposal, 'draft' | 'workspaceId'>
-): boolean {
-  if (!left || left.workspaceId !== right.workspaceId) return false;
-  const { files: leftFiles = [], fileHandoffConfirmed: _leftConsent, ...leftInput } = left.draft;
-  const {
-    files: rightFiles = [],
-    fileHandoffConfirmed: _rightConsent,
-    ...rightInput
-  } = right.draft;
-  return (
-    JSON.stringify(leftInput) === JSON.stringify(rightInput) &&
-    leftFiles.length === rightFiles.length &&
-    leftFiles.every((file, index) => file === rightFiles[index])
-  );
-}
-
 /** A restored request keeps its exact choice even when inventory details are unavailable. */
-type SelectedEnvironment =
+export type SelectedEnvironment =
   | ComposerWorkerEnvironmentOption
   | NonNullable<ComposerDraft['workerStorageChoice']>;
 
@@ -138,31 +106,10 @@ export interface ComposerWorkerEnvironments {
   threadId?: string | null;
 }
 
-/** Undo restores an unsent draft. A request starts at the next press. */
-interface DraftUndoSnapshot {
-  draftKey: string;
-  value: string;
-  targetRef: string;
-  logicalModelId: string;
-  effortChoice: { logicalModelId: string; value?: ReasoningEffort } | null;
-  effortSubmitted: boolean;
-  selectedArtifacts: ComposerArtifactOption[];
-  selectedEnvironment: SelectedEnvironment | null;
-  files: File[];
-}
-
 export interface ComposerProps {
-  /** Workspace-and-surface key. It keeps undo and a refused-draft discard inside that draft. */
-  draftKey?: string;
-  /** Restores a pending request or seeds only agent/model preferences after acceptance. */
-  initialDraft?: Partial<ComposerDraft>;
+  draft?: Draft;
   /** Pending state from the existing submission mutation, including another screen's observer. */
   isSubmitting?: boolean;
-  draftOwner?: {
-    draftIdentity(draft?: object): symbol | undefined;
-    observeDraft(key: string, clear: () => void, identity?: symbol): () => void;
-    draftChanged(key: string): void;
-  };
   frozen?: boolean;
   onDiscard?: () => void;
   placeholder?: string;
@@ -204,10 +151,8 @@ const removeSelection =
 
 /** Shared target-aware Composer used by starter and active Thread surfaces. */
 export function Composer({
-  draftKey = '',
-  initialDraft,
+  draft: provided,
   isSubmitting = false,
-  draftOwner,
   frozen: frozenRequest = false,
   onDiscard,
   placeholder = 'Describe what you need — from a quick question to a whole project',
@@ -225,76 +170,47 @@ export function Composer({
   phoneRun,
   liveInput,
 }: ComposerProps) {
+  const [local] = useState(() => provided ?? new Draft());
+  const draft = provided ?? local;
+  const fields = useStore(draft.store);
+  const { input: value, files = [], artifactRefs } = fields;
+  const sent = draft.version;
+  const selectedArtifacts = artifactRefs.map(
+    ({ artifactId: id, artifactVersion: version }) =>
+      artifacts.find((item) => item.id === id && item.version === version) ?? {
+        id,
+        version,
+        label: id,
+      }
+  );
+  const initial = targetCatalog?.targets.find((target) =>
+    variant === 'assistant'
+      ? target.kind === 'assistant' && target.availability === 'available'
+      : target.targetRef === targetCatalog.defaultTargetRef
+  );
+  const {
+    target: selectedTarget,
+    selection,
+    recipients,
+    sandboxes,
+    models,
+    model: selectedModel,
+    effortLevels,
+    problem,
+  } = draft.choices(
+    targetCatalog?.targets ?? [],
+    initial,
+    workerEnvironments?.items,
+    lastAdmittedEffort
+  );
+  const { targetRef, logicalModelId = '', reasoningEffort } = selection;
+  const selectedEnvironment = selection.environment ?? selection.workerStorageChoice ?? null;
+  const workspaceId = targetCatalog?.workspaceId ?? '';
+  const handoff = useHandoff(draft, workspaceId, selection);
   const undoDescriptionId = useId();
-  const [initialIdentity] = useState(() => draftOwner?.draftIdentity(initialDraft));
-  const [value, setValue] = useState(initialDraft?.input ?? '');
-  const [targetRef, setTargetRef] = useState(initialDraft?.targetRef ?? '');
-  const [logicalModelId, setLogicalModelId] = useState(initialDraft?.logicalModelId ?? '');
-  const [effortChoice, setEffortChoice] = useState<{
-    logicalModelId: string;
-    value?: ReasoningEffort;
-  } | null>(() =>
-    initialDraft?.input || initialDraft?.reasoningEffort
-      ? { logicalModelId: initialDraft.logicalModelId ?? '', value: initialDraft.reasoningEffort }
-      : null
-  );
-  // Freeze both explicit effort and omission after dispatch, including restored uncertain requests.
-  const [effortSubmitted, setEffortSubmitted] = useState(Boolean(initialDraft?.input));
-  const [selectedArtifacts, setSelectedArtifacts] = useState<ComposerArtifactOption[]>(() =>
-    (initialDraft?.artifactRefs ?? []).map(
-      (ref) =>
-        artifacts.find(
-          (artifact) => artifact.id === ref.artifactId && artifact.version === ref.artifactVersion
-        ) ?? { id: ref.artifactId, version: ref.artifactVersion, label: ref.artifactId }
-    )
-  );
-  const [selectedEnvironment, setSelectedEnvironment] = useState<SelectedEnvironment | null>(() => {
-    const choice = initialDraft?.workerStorageChoice;
-    return choice
-      ? (workerEnvironments?.items.find(
-          (item) =>
-            item.storageRef === choice.storageRef &&
-            item.expectedRevision === choice.expectedRevision
-        ) ?? choice)
-      : null;
-  });
   const [attachmentsOpen, setAttachmentsOpen] = useState(false);
-  const [files, setFiles] = useState<File[]>(initialDraft?.files ?? []);
   const [pending, setPending] = useState(false);
-  const [fileHandoff, setFileHandoff] = useState<FileHandoffProposal | null>(null);
-  const confirmedFileHandoff = useRef<Pick<FileHandoffProposal, 'draft' | 'workspaceId'> | null>(
-    initialDraft?.fileHandoffConfirmed &&
-      initialDraft.targetRef &&
-      initialDraft.input !== undefined &&
-      initialDraft.artifactRefs &&
-      targetCatalog
-      ? { draft: initialDraft as ComposerDraft, workspaceId: targetCatalog.workspaceId }
-      : null
-  );
   const [importFailed, setImportFailed] = useState(false);
-  const valueRef = useRef(value);
-  valueRef.current = value;
-  const [draftUndo, setDraftUndo] = useState<ReturnType<
-    typeof discardedDraftUndo<DraftUndoSnapshot>
-  > | null>(null);
-  useEffect(() => {
-    setDraftUndo((current) => (current && current.draft.draftKey !== draftKey ? null : current));
-  }, [draftKey]);
-  useEffect(() => {
-    if (!draftUndo) return;
-    const delay = draftUndo.expiresAt - Date.now();
-    if (delay <= 0) {
-      setDraftUndo(null);
-      return;
-    }
-    const timer = setTimeout(() => setDraftUndo(null), delay);
-    return () => clearTimeout(timer);
-  }, [draftUndo]);
-  useEffect(() => {
-    const draft = value.trim().length > 0 || files.length > 0 || selectedArtifacts.length > 0;
-    setUnsentDraft(draft);
-    return () => setUnsentDraft(false);
-  }, [files.length, selectedArtifacts.length, value]);
   const [voiceBusy, setVoiceBusy] = useState(false);
   const onVoiceBusy = useCallback((busy: boolean) => setVoiceBusy(busy), []);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -313,7 +229,7 @@ export function Composer({
   const confirmingFileHandoff = useRef(false);
 
   const disabled =
-    frozenRequest || Boolean(disabledReason) || isSubmitting || pending || fileHandoff !== null;
+    frozenRequest || Boolean(disabledReason) || isSubmitting || pending || handoff.open;
 
   function dismissFileHandoff() {
     if (confirmingFileHandoff.current) {
@@ -321,33 +237,14 @@ export function Composer({
       return;
     }
     restoreMessageFocus.current = true;
-    setFileHandoff(null);
+    handoff.dismiss();
   }
 
   useEffect(() => {
-    if (fileHandoff !== null || !restoreMessageFocus.current) return;
+    if (handoff.open || !restoreMessageFocus.current) return;
     restoreMessageFocus.current = false;
     textareaRef.current?.focus();
-  }, [fileHandoff]);
-  const selectedTarget = targetCatalog?.targets.find((target) => target.targetRef === targetRef);
-  const selectedModel = selectedTarget?.logicalModels.find((model) => model.id === logicalModelId);
-  const effortLevels = selectedModel?.capabilities.includes('reasoning')
-    ? REASONING_EFFORT_LEVELS.filter((level) =>
-        selectedModel.reasoningEffortLevels?.includes(level)
-      )
-    : [];
-  const advertisedChoice =
-    effortChoice?.logicalModelId === logicalModelId &&
-    effortChoice.value &&
-    effortLevels.includes(effortChoice.value)
-      ? effortChoice.value
-      : undefined;
-  const reasoningEffort = effortSubmitted
-    ? effortChoice?.value
-    : (advertisedChoice ??
-      (lastAdmittedEffort && effortLevels.includes(lastAdmittedEffort)
-        ? lastAdmittedEffort
-        : undefined));
+  }, [handoff.open]);
   const environmentApplicable = isWorkerEnvironmentTarget(selectedTarget?.kind);
   const environmentReady = selectedEnvironment === null || environmentApplicable;
   const assistantMissing =
@@ -356,179 +253,60 @@ export function Composer({
     !targetCatalog.targets.some(
       (target) => target.kind === 'assistant' && target.availability === 'available'
     );
-  const submitHold = disabledReason
-    ? undefined
-    : (holdSubmit ??
-      (assistantMissing && !assistantNotice ? 'The Assistant is not available.' : undefined));
+  const repeat = draft.undo ? undefined : draft.takenBack;
+  const submitHold =
+    problem ??
+    (disabledReason || draft.pending
+      ? undefined
+      : (holdSubmit ??
+        (assistantMissing && !assistantNotice ? 'The Assistant is not available.' : undefined)));
   const assistantAdmitted = variant !== 'assistant' || selectedTarget?.kind === 'assistant';
   const hasDraft = Boolean(value.trim() || selectedArtifacts.length || files.length);
+  const ready = !disabled && !(voice && voiceBusy) && !problem && hasDraft;
   const canSubmit =
-    !disabled &&
-    !(voice && voiceBusy) &&
-    !submitHold &&
-    !pending &&
-    environmentReady &&
-    assistantAdmitted &&
-    hasDraft &&
-    selectedTarget?.availability === 'available' &&
-    (!logicalModelId || selectedTarget.logicalModels.some((model) => model.id === logicalModelId));
+    ready &&
+    (repeat
+      ? repeat.repeatable
+      : !submitHold &&
+        environmentReady &&
+        assistantAdmitted &&
+        selectedTarget?.availability === 'available' &&
+        (!logicalModelId || !!selectedModel));
   const steerApi = useSteerController();
-  const live = liveInput ?? steerApi?.live ?? null;
+  const live = repeat?.repeatable ? null : (liveInput ?? steerApi?.live);
   const steerExtras =
     files.length > 0 ||
     selectedArtifacts.length > 0 ||
     selectedEnvironment !== null ||
-    Boolean(effortChoice?.value);
+    Boolean(fields.reasoningEffort);
   const steerPending = Boolean(steerApi?.pending) && live?.mode === 'steer';
-  const canSteer =
-    live?.mode === 'steer' &&
-    !disabledReason &&
-    !(voice && voiceBusy) &&
-    !fileHandoff &&
-    !pending &&
-    !isSubmitting &&
-    !steerPending &&
-    !frozenRequest &&
-    !steerExtras &&
-    Boolean(value.trim());
+  const canSteer = ready && live?.mode === 'steer' && !repeat && !steerPending && !steerExtras;
 
-  /** A keystroke, selection, or model change after discard is a newer draft. Undo must leave it. */
-  function noteReplacementDraft() {
-    if (draftKey) draftOwner?.draftChanged(draftKey);
-    setDraftUndo(null);
+  function selectTarget(next: string) {
+    const target = targetCatalog?.targets.find((item) => item.targetRef === next);
+    draft.edit({
+      targetRef: next,
+      logicalModelId: target?.logicalModels.some((model) => model.id === logicalModelId)
+        ? logicalModelId
+        : (target?.defaultLogicalModelId ?? undefined),
+      reasoningEffort: undefined,
+    });
   }
-
-  function discardCurrentDraft() {
-    if (draftKey) draftOwner?.draftChanged(draftKey);
-    onDiscard?.();
-    setDraftUndo(
-      discardedDraftUndo(
-        {
-          draftKey,
-          value,
-          targetRef,
-          logicalModelId,
-          effortChoice,
-          effortSubmitted,
-          selectedArtifacts,
-          selectedEnvironment,
-          files,
-        },
-        Date.now()
-      )
-    );
-    setValue('');
-    setFiles([]);
-    setSelectedArtifacts([]);
-    setSelectedEnvironment(null);
-    setEffortChoice(null);
-    setEffortSubmitted(false);
-    setImportFailed(false);
+  function toggleArtifact(artifact: ComposerArtifactOption) {
+    draft.edit({
+      artifactRefs: artifactRefs.some((item) => item.artifactId === artifact.id)
+        ? artifactRefs.filter((item) => item.artifactId !== artifact.id)
+        : [...artifactRefs, { artifactId: artifact.id, artifactVersion: artifact.version }],
+    });
   }
-
-  function undoDiscard() {
-    if (draftKey) draftOwner?.draftChanged(draftKey);
-    if (!draftUndo) return;
-    const draft = restoreDiscardedDraft(draftUndo, Date.now());
-    setDraftUndo(null);
-    if (!draft || draft.draftKey !== draftKey) return;
-    setValue(draft.value);
-    setTargetRef(draft.targetRef);
-    setLogicalModelId(draft.logicalModelId);
-    setEffortChoice(draft.effortChoice);
-    setEffortSubmitted(draft.effortSubmitted);
-    setSelectedArtifacts(draft.selectedArtifacts);
-    setSelectedEnvironment(draft.selectedEnvironment);
-    setFiles(draft.files);
-  }
-
-  function clearSteerExtras() {
-    setFiles([]);
-    setSelectedArtifacts([]);
-    setSelectedEnvironment(null);
-    setEffortChoice(null);
-    setEffortSubmitted(false);
-  }
-
-  useEffect(() => {
-    if (!targetCatalog || frozenRequest) return;
-    if (variant === 'assistant') {
-      const assistant = targetCatalog.targets.find(
-        (target) => target.kind === 'assistant' && target.availability === 'available'
-      );
-      const current = targetCatalog.targets.find((target) => target.targetRef === targetRef);
-      if (!assistant) {
-        if (current && current.kind !== 'assistant') setTargetRef('');
-        return;
-      }
-      if (targetRef === assistant.targetRef) return;
-      if (current?.kind === 'assistant' && current.availability === 'available') return;
-      setTargetRef(assistant.targetRef);
-      setLogicalModelId(assistant.defaultLogicalModelId ?? '');
-      return;
-    }
-    if (targetRef) return;
-    const initial = targetCatalog.targets.find(
-      (target) => target.targetRef === targetCatalog.defaultTargetRef
-    );
-    if (!initial) return;
-    setTargetRef(initial.targetRef);
-    setLogicalModelId(initial.defaultLogicalModelId ?? '');
-  }, [targetCatalog, targetRef, variant, frozenRequest]);
-
-  function selectTarget(nextTargetRef: string) {
-    if (frozenRequest) return;
-    noteReplacementDraft();
-    const nextTarget = targetCatalog?.targets.find((target) => target.targetRef === nextTargetRef);
-    setTargetRef(nextTargetRef);
-    setLogicalModelId((current) =>
-      nextTarget?.logicalModels.some((model) => model.id === current)
-        ? current
-        : (nextTarget?.defaultLogicalModelId ?? '')
-    );
-    setEffortChoice(null);
-    setEffortSubmitted(false);
-  }
-
-  /** Reprojects the Thread preference for an explicitly selected logical model. */
-  function selectModel(nextModelId: string) {
-    if (frozenRequest) return;
-    noteReplacementDraft();
-    setLogicalModelId(nextModelId);
-    setEffortChoice(null);
-    setEffortSubmitted(false);
-  }
-
-  const clearDraft = useCallback((submitted?: string) => {
-    const live = valueRef.current;
-    const retained =
-      submitted && live !== submitted
-        ? live.startsWith(submitted)
-          ? live.slice(submitted.length).trimStart()
-          : live
-        : '';
-    valueRef.current = retained;
-    setValue(retained);
-    confirmedFileHandoff.current = null;
-    setFileHandoff(null);
-    setSelectedArtifacts([]);
-    setFiles([]);
-    setImportFailed(false);
-    setSelectedEnvironment(null);
-    setEffortChoice(null);
-    setEffortSubmitted(false);
-    setDraftUndo(null);
-  }, []);
-  useLayoutEffect(() => {
-    if (draftKey) return draftOwner?.observeDraft(draftKey, clearDraft, initialIdentity);
-  }, [draftKey, draftOwner, clearDraft, initialIdentity]);
-  async function dispatchDraft(draft: ComposerDraft, dispatch: (draft: ComposerDraft) => unknown) {
-    setEffortChoice({ logicalModelId: draft.logicalModelId ?? '', value: draft.reasoningEffort });
-    setEffortSubmitted(true);
+  async function dispatchDraft(
+    message: ComposerDraft,
+    dispatch: (draft: ComposerDraft) => unknown
+  ) {
+    if (sent !== draft.version) return;
     setPending(true);
     try {
-      const accepted = await dispatch(draft);
-      if (!draftOwner && accepted !== false) clearDraft(draft.input);
+      if ((await dispatch(message)) !== false) draft.arrived(sent);
     } catch {
       // The originating surface reports the result. An unanswered draft stays here.
     } finally {
@@ -539,56 +317,22 @@ export function Composer({
     event?.preventDefault();
     if (live?.mode !== 'steer') return submitNewTurn();
     if (!canSteer) return;
-    const submit = steerApi
-      ? () => steerApi.submit({ turnId: live.turnId, text: value })
-      : onSubmit;
+    const steer = steerApi?.submit;
+    const submit = steer ? () => steer({ turnId: live.turnId, text: value }) : onSubmit;
     if (submit) await dispatchDraft({ input: value, targetRef, artifactRefs: [] }, submit);
   }
   /** New-Turn admission only. Steer stays on the explicit Steer control above. */
   async function submitNewTurn() {
     if (live?.mode === 'keep-draft' || live?.mode === 'steer') return;
     if (!canSubmit || !onSubmit) return;
-    const draft: ComposerDraft = {
-      ...(files.length ? { files: [...files] } : {}),
-      input: value,
-      targetRef,
-      ...(logicalModelId ? { logicalModelId } : {}),
-      ...(reasoningEffort ? { reasoningEffort } : {}),
-      artifactRefs: selectedArtifacts.map((artifact) => ({
-        artifactId: artifact.id,
-        artifactVersion: artifact.version,
-      })),
-
-      ...(selectedEnvironment
-        ? {
-            workerStorageChoice: {
-              expectedRevision: selectedEnvironment.expectedRevision,
-              kind: 'selected' as const,
-              purpose: selectedEnvironment.purpose,
-              storageRef: selectedEnvironment.storageRef,
-            },
-          }
-        : {}),
-    };
-    const workspaceId = targetCatalog?.workspaceId ?? '';
-    const previouslyConfirmed = sameFileHandoff(confirmedFileHandoff.current, {
-      draft,
-      workspaceId,
-    });
-    if (selectedTarget?.requiresFileHandoffConfirmation && !previouslyConfirmed) {
-      setFileHandoff({
-        draft,
-        workspaceId,
-        workspaceLabel: fileWorkspaceLabel ?? workspaceId,
-        artifacts: [...selectedArtifacts],
-        submit: onSubmit,
-      });
-      return;
-    }
-    await dispatchDraft(
-      previouslyConfirmed ? { ...draft, fileHandoffConfirmed: true } : draft,
-      onSubmit
-    );
+    share();
+  }
+  function share() {
+    if (onSubmit && !problem)
+      handoff.press(
+        !!selectedTarget?.requiresFileHandoffConfirmation,
+        (message) => void dispatchDraft(message, onSubmit)
+      );
   }
   submitNewTurnRef.current = () => {
     void submitNewTurn();
@@ -596,13 +340,9 @@ export function Composer({
 
   /** One existing work handoff confirmation admits only the exact displayed brief and selected files. */
   function confirmFileHandoff() {
-    if (!fileHandoff) return;
+    if (!handoff.open) return;
     confirmingFileHandoff.current = true;
-    const accepted = fileHandoff;
-    const draft: ComposerDraft = { ...accepted.draft, fileHandoffConfirmed: true };
-    confirmedFileHandoff.current = { draft, workspaceId: accepted.workspaceId };
-    setFileHandoff(null);
-    void dispatchDraft(draft, accepted.submit);
+    share();
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
@@ -613,7 +353,6 @@ export function Composer({
 
   /** Retains ordered unsent selections locally, with no read or server publication. */
   function selectFiles(selected: File[]) {
-    noteReplacementDraft();
     const next = [...files, ...selected];
     if (
       next.length > 10_000 ||
@@ -621,7 +360,7 @@ export function Composer({
     ) {
       setImportFailed(true);
     } else {
-      setFiles(next);
+      draft.edit({ files: next });
       setImportFailed(false);
       setAttachmentsOpen(false);
     }
@@ -648,25 +387,23 @@ export function Composer({
         value={value}
         // A submission in flight only locks the text. Disabling the focused field would drop focus
         // to the page (and on a phone close the keyboard) on every Send.
-        disabled={Boolean(disabledReason) || fileHandoff !== null || frozenRequest}
+        disabled={Boolean(disabledReason) || handoff.open || frozenRequest}
         readOnly={isSubmitting || pending || steerPending}
-        onChange={(event) => {
-          noteReplacementDraft();
-          setValue(event.target.value);
-        }}
+        onChange={(event) => draft.edit({ input: event.target.value })}
         onKeyDown={handleKeyDown}
         placeholder={disabledReason ?? placeholder}
         aria-label="Message"
         rows={1}
         className="field-sizing-content max-h-[min(15rem,35dvh)] min-h-control-md w-full resize-none overflow-y-auto bg-transparent px-1 text-base text-fg outline-none placeholder:text-fg-muted disabled:cursor-not-allowed disabled:text-fg-muted"
       />
-      {draftUndo ? (
+      {draft.undo ? (
         <p className="flex flex-wrap items-center gap-2 text-base leading-normal">
           <span id={undoDescriptionId}>Draft discarded. Undo within 10 s.</span>
           <button
             type="button"
             aria-describedby={undoDescriptionId}
-            onClick={undoDiscard}
+            disabled={disabled}
+            onClick={() => draft.restore()}
             className="min-h-11 font-bold underline"
           >
             Undo
@@ -685,12 +422,7 @@ export function Composer({
                 key={`${artifact.id}:${artifact.version}`}
                 type="button"
                 disabled={disabled}
-                onClick={() => {
-                  noteReplacementDraft();
-                  setSelectedArtifacts((current) =>
-                    current.filter((candidate) => candidate.id !== artifact.id)
-                  );
-                }}
+                onClick={() => toggleArtifact(artifact)}
                 className={removeSelection}
                 aria-label={`Remove ${artifact.label}`}
               >
@@ -718,10 +450,7 @@ export function Composer({
                 key={ordinal}
                 type="button"
                 isDisabled={disabled || frozenRequest}
-                onPress={() => {
-                  noteReplacementDraft();
-                  setFiles((current) => current.filter((_, index) => index !== ordinal));
-                }}
+                onPress={() => draft.edit({ files: files.filter((_, index) => index !== ordinal) })}
                 className={removeSelection}
                 aria-label={`Remove file ${file.name}`}
               >
@@ -733,7 +462,7 @@ export function Composer({
       ) : null}
       <div className="mt-1 flex items-center gap-1" data-composer-chips>
         <div className={frozenRequest ? 'hidden' : 'contents'}>
-          <DialogTrigger isOpen={attachmentsOpen} onOpenChange={setAttachmentsOpen}>
+          <DialogTrigger isOpen={attachmentsOpen && !disabled} onOpenChange={setAttachmentsOpen}>
             <AriaButton
               type="button"
               aria-label="Add artifact or upload attachment"
@@ -753,14 +482,7 @@ export function Composer({
                       aria-pressed={selectedArtifacts.some(
                         (candidate) => candidate.id === artifact.id
                       )}
-                      onClick={() => {
-                        noteReplacementDraft();
-                        setSelectedArtifacts((current) =>
-                          current.some((candidate) => candidate.id === artifact.id)
-                            ? current.filter((candidate) => candidate.id !== artifact.id)
-                            : [...current, artifact]
-                        );
-                      }}
+                      onClick={() => toggleArtifact(artifact)}
                       className="block w-full rounded-ok px-2 py-1.5 text-left text-sm text-fg outline-none hover:bg-overlay focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
                     >
                       {artifact.label}
@@ -800,24 +522,30 @@ export function Composer({
                 {variant !== 'assistant' && (environmentApplicable || selectedEnvironment) ? (
                   <WorkerEnvironmentPicker
                     environments={workerEnvironments}
+                    options={sandboxes}
                     selected={selectedEnvironment}
-                    onSelect={(environment) => {
-                      noteReplacementDraft();
-                      setSelectedEnvironment(environment);
-                    }}
+                    onSelect={(environment) =>
+                      draft.edit({
+                        environment:
+                          environment && 'layoutDigest' in environment ? environment : undefined,
+                        workerStorageChoice: storageChoice(environment),
+                      })
+                    }
                   />
                 ) : null}
                 {!isSubmitting &&
                 !pending &&
                 !steerPending &&
                 !frozenRequest &&
-                fileHandoff === null &&
+                !handoff.open &&
                 (value.trim() || files.length || selectedArtifacts.length) ? (
                   <ActionButton
                     isQuiet
                     onPress={() => {
                       setAttachmentsOpen(false);
-                      discardCurrentDraft();
+                      onDiscard?.();
+                      setImportFailed(false);
+                      draft.discard();
                     }}
                   >
                     Discard draft
@@ -833,8 +561,8 @@ export function Composer({
                 isDisabled={disabled}
                 ariaLabel="Conversation agent"
                 selectedKey={targetRef}
-                placeholder="Agent"
-                items={targetCatalog?.targets ?? []}
+                placeholder={selection.targetLabel || 'Agent'}
+                items={recipients}
                 onChange={selectTarget}
               />
             )}
@@ -844,13 +572,15 @@ export function Composer({
               ariaLabel="Model"
               selectedKey={logicalModelId}
               placeholder="Model"
-              items={(selectedTarget?.logicalModels ?? []).map((model) => ({
+              items={models.map((model) => ({
                 targetRef: model.id,
                 label: model.label,
                 availability: 'available' as const,
                 unavailableReason: null,
               }))}
-              onChange={selectModel}
+              onChange={(logicalModelId) =>
+                draft.edit({ logicalModelId, reasoningEffort: undefined })
+              }
             />
             {effortLevels.length ? (
               <InlineSelect
@@ -867,9 +597,7 @@ export function Composer({
                 }))}
                 onChange={(level) => {
                   if (!effortLevels.length || frozenRequest) return;
-                  noteReplacementDraft();
-                  setEffortChoice({ logicalModelId, value: level as ReasoningEffort });
-                  setEffortSubmitted(false);
+                  draft.edit({ reasoningEffort: level as ReasoningEffort });
                 }}
               />
             ) : null}
@@ -880,14 +608,17 @@ export function Composer({
               unavailableReason={voice.unavailableReason}
               onBusyChange={onVoiceBusy}
               onText={(text) => {
-                noteReplacementDraft();
-                setValue((current) => appendTranscript(current, text));
+                draft.edit({ input: appendTranscript(draft.value.input, text) });
               }}
             />
           ) : null}
         </div>
         {phoneRun?.stop ? <StopRunButton {...phoneRun.stop} /> : null}
-        {live ? null : (
+        {live ? null : repeat ? (
+          <Button type="submit" isDisabled={!canSubmit}>
+            Send the same again
+          </Button>
+        ) : (
           <AriaButton
             type="submit"
             isDisabled={!canSubmit}
@@ -919,7 +650,15 @@ export function Composer({
                 type="button"
                 className="min-h-11 underline"
                 disabled={disabled}
-                onClick={clearSteerExtras}
+                onClick={() =>
+                  draft.edit({
+                    files: [],
+                    artifactRefs: [],
+                    environment: undefined,
+                    workerStorageChoice: undefined,
+                    reasoningEffort: undefined,
+                  })
+                }
               >
                 {steerCopy.clearExtras}
               </button>
@@ -942,73 +681,27 @@ export function Composer({
           </button>
         </div>
       ) : null}
-      <Modal
-        isOpen={fileHandoff !== null}
-        onOpenChange={(open) => {
-          if (!open) dismissFileHandoff();
-        }}
-      >
-        <ConfirmationDialog
-          title={
-            (fileHandoff?.draft.files?.length ?? 0) > 0 || (fileHandoff?.artifacts.length ?? 0) > 0
-              ? 'Share selected files with Worker'
-              : 'Confirm this message for Worker'
-          }
-        >
-          <p>
-            {(fileHandoff?.draft.files?.length ?? 0) > 0 || (fileHandoff?.artifacts.length ?? 0) > 0
-              ? 'This work brief and the selected inputs will enter shared Worker work in:'
-              : 'The whole Workspace can see a Task. This message will enter shared Worker work in:'}
-          </p>
-          <p className="font-bold">{fileHandoff?.workspaceLabel}</p>
-          <section aria-label="Work brief">
-            <pre className="whitespace-pre-wrap break-words rounded-ok bg-overlay p-3">
-              {fileHandoff?.draft.input}
-            </pre>
-          </section>
-          {(fileHandoff?.draft.files?.length ?? 0) > 0 ||
-          (fileHandoff?.artifacts.length ?? 0) > 0 ? (
-            <ul aria-label="Files to share">
-              {fileHandoff?.draft.files?.map((file, ordinal) => (
-                // biome-ignore lint/suspicious/noArrayIndexKey: this read-only list displays the immutable draft order.
-                <li key={ordinal}>{file.name}</li>
-              ))}
-              {fileHandoff?.artifacts.map((artifact) => (
-                <li key={`${artifact.id}:${artifact.version}`}>
-                  {artifact.label} · Version {artifact.version}
-                </li>
-              ))}
-            </ul>
-          ) : null}
-          <DialogFooter>
-            <Button variant="secondary" onPress={dismissFileHandoff}>
-              Cancel
-            </Button>
-            <Button onPress={confirmFileHandoff}>
-              {(fileHandoff?.draft.files?.length ?? 0) > 0 ||
-              (fileHandoff?.artifacts.length ?? 0) > 0
-                ? 'Share files and send'
-                : 'Confirm and send'}
-            </Button>
-          </DialogFooter>
-        </ConfirmationDialog>
-      </Modal>
+      <FileHandoffDialog
+        open={handoff.open}
+        dismiss={dismissFileHandoff}
+        confirm={confirmFileHandoff}
+        workspaceLabel={fileWorkspaceLabel ?? workspaceId}
+        input={value}
+        files={files}
+        artifacts={selectedArtifacts}
+      />
       {reasoningEffort && !effortLevels.includes(reasoningEffort) ? (
-        <p className="mt-2 text-xs text-fg-muted">
-          Retained thinking level: {effortLabel(reasoningEffort)}. This model no longer offers it.
-        </p>
+        <p className="mt-2 text-xs text-fg-muted">{retainedEffort(reasoningEffort)}</p>
       ) : null}
-      {selectedEnvironment && !environmentApplicable ? (
+      {selectedEnvironment && !environmentApplicable && !draft.takenBack ? (
         <div className="mt-2 flex flex-col items-start gap-1">
           <p className="text-xs text-fg-muted">
             Reset this Sandbox to new, or choose a Task target.
           </p>
           <button
             type="button"
-            onClick={() => {
-              noteReplacementDraft();
-              setSelectedEnvironment(null);
-            }}
+            disabled={disabled}
+            onClick={() => draft.edit({ environment: undefined, workerStorageChoice: undefined })}
             className="text-xs font-bold text-accent outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
           >
             Use a fresh Sandbox
@@ -1025,8 +718,12 @@ export function Composer({
 }
 
 /** Sentence-case label for the canonical effort vocabulary. */
-function effortLabel(effort: ReasoningEffort): string {
+export function effortLabel(effort: ReasoningEffort): string {
   return effort.charAt(0).toUpperCase() + effort.slice(1);
+}
+
+export function retainedEffort(effort: ReasoningEffort) {
+  return `Retained thinking level: ${effortLabel(effort)}. This model no longer offers it.`;
 }
 
 /** Identifies targets that start new Task work and accept a storage choice. */
@@ -1034,18 +731,81 @@ function isWorkerEnvironmentTarget(kind: ConversationTarget['kind'] | undefined)
   return kind === 'warm-worker' || kind === 'new-task-worker';
 }
 
+export function FileHandoffDialog({
+  open,
+  dismiss,
+  confirm,
+  workspaceLabel,
+  input,
+  files,
+  artifacts = [],
+}: {
+  open: boolean;
+  dismiss(): void;
+  confirm(): void;
+  workspaceLabel: string;
+  input: string;
+  files: File[];
+  artifacts?: ComposerArtifactOption[];
+}) {
+  const attachments = files.length + artifacts.length > 0;
+  return (
+    <Modal
+      isOpen={open}
+      onOpenChange={(next) => {
+        if (!next) dismiss();
+      }}
+    >
+      <ConfirmationDialog
+        title={attachments ? 'Share selected files with Worker' : 'Confirm this message for Worker'}
+      >
+        <p>
+          {attachments
+            ? 'This work brief and the selected inputs will enter shared Worker work in:'
+            : 'The whole Workspace can see a Task. This message will enter shared Worker work in:'}
+        </p>
+        <p className="font-bold">{workspaceLabel}</p>
+        <section aria-label="Work brief">
+          <pre className="whitespace-pre-wrap break-words rounded-ok bg-overlay p-3">{input}</pre>
+        </section>
+        {attachments ? (
+          <ul aria-label="Files to share">
+            {files.map((file, ordinal) => (
+              // biome-ignore lint/suspicious/noArrayIndexKey: read-only list in draft order.
+              <li key={ordinal}>{file.name}</li>
+            ))}
+            {artifacts.map((artifact) => (
+              <li key={`${artifact.id}:${artifact.version}`}>
+                {artifact.label} · Version {artifact.version}
+              </li>
+            ))}
+          </ul>
+        ) : null}
+        <DialogFooter>
+          <Button variant="secondary" onPress={dismiss}>
+            Cancel
+          </Button>
+          <Button onPress={confirm}>
+            {attachments ? 'Share files and send' : 'Confirm and send'}
+          </Button>
+        </DialogFooter>
+      </ConfirmationDialog>
+    </Modal>
+  );
+}
+
 /** Advanced settings for an explicit retained Sandbox choice. */
 function WorkerEnvironmentPicker({
   environments,
   onSelect,
   selected,
+  options,
 }: {
+  options: SelectedEnvironment[];
   environments?: ComposerWorkerEnvironments;
   onSelect: (environment: SelectedEnvironment | null) => void;
   selected: SelectedEnvironment | null;
 }) {
-  const options = retainedEnvironmentOptions(environments?.items ?? [], selected);
-  const selectedItem = options.find((item) => item.storageRef === selected?.storageRef) ?? selected;
   const check =
     selected && environments?.selectionCheck?.storageRef === selected.storageRef
       ? environments.selectionCheck
@@ -1076,7 +836,7 @@ function WorkerEnvironmentPicker({
               label:
                 'sourceLabel' in item
                   ? `${item.sourceLabel} · ${item.occupancy} · Created ${formatRecordedTime(item.createdAt)}`
-                  : 'Selected Sandbox',
+                  : item.storageRef,
             })),
           ]}
           selectedKey={selected?.storageRef ?? 'new'}
@@ -1100,15 +860,13 @@ function WorkerEnvironmentPicker({
           <p role="status" className="text-xs text-fg-muted">
             Couldn't load Sandboxes.
           </p>
-        ) : selectedItem && 'createdAt' in selectedItem ? (
+        ) : selected && 'createdAt' in selected ? (
           <>
-            <p className="text-xs text-fg-muted">{selectedItem.lineage}</p>
-            <p className="text-xs text-fg-muted">{selectedItem.occupancy}</p>
+            <p className="text-xs text-fg-muted">{selected.lineage}</p>
+            <p className="text-xs text-fg-muted">{selected.occupancy}</p>
             <p className="text-xs text-fg-muted">
               Created{' '}
-              <time dateTime={selectedItem.createdAt}>
-                {formatRecordedTime(selectedItem.createdAt)}
-              </time>
+              <time dateTime={selected.createdAt}>{formatRecordedTime(selected.createdAt)}</time>
             </p>
             {check ? (
               <p role="status" className="text-xs text-fg-muted">
@@ -1120,17 +878,6 @@ function WorkerEnvironmentPicker({
       </div>
     </details>
   );
-}
-
-/** Keeps the exact selected environment available when a later inventory omits it. */
-function retainedEnvironmentOptions(
-  items: ComposerWorkerEnvironmentOption[],
-  selected: SelectedEnvironment | null
-): SelectedEnvironment[] {
-  if (!selected || items.some((item) => item.storageRef === selected.storageRef)) {
-    return items;
-  }
-  return [...items, selected];
 }
 
 /** Formats recorded environment time with the shared locale date-time projection. */

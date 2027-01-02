@@ -10,12 +10,7 @@ import {
   type SseEventEnvelope,
   type Thread,
 } from '@openkit/core-client';
-import {
-  ItemSchema,
-  isSealedTurnTerminal,
-  type ReasoningEffort,
-  UserInputQuestionsSchema,
-} from '@openkit/protocol';
+import { ItemSchema, isSealedTurnTerminal, UserInputQuestionsSchema } from '@openkit/protocol';
 import {
   hashKey,
   type QueryClient,
@@ -27,7 +22,7 @@ import {
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   useConnectionFailure,
@@ -35,6 +30,7 @@ import {
   useOptionalCoreClient,
   useWorkspaceCheck,
 } from '../../app/core-client';
+import { firstDraftKey } from '../../app/drafts';
 import {
   type ChangeSnapshot,
   changeKey,
@@ -44,6 +40,7 @@ import {
   useSentChanges,
 } from '../../app/sent-change';
 import {
+  type ComposerDraft,
   type ComposerWorkerEnvironmentOption,
   type ComposerWorkerEnvironments,
   toastQueue,
@@ -108,23 +105,7 @@ export const chatKeys = {
     ['turn-changes', workspaceId, threadId, turnId] as const,
 };
 
-export interface ConversationDraft {
-  files?: File[];
-  /** Payload-bound consent from the existing Worker handoff confirmation. */
-  fileHandoffConfirmed?: true;
-  input: string;
-  targetRef: string;
-  logicalModelId?: string;
-  /** Optional explicit effort retained with the command's exact retry identity. */
-  reasoningEffort?: ReasoningEffort;
-  artifactRefs: Array<{ artifactId: string; artifactVersion: number }>;
-  workerStorageChoice?: {
-    expectedRevision: number;
-    kind: 'selected';
-    purpose: 'work';
-    storageRef: string;
-  };
-}
+export type ConversationDraft = ComposerDraft;
 
 /** Maps one retained-environment list page onto Composer Advanced options. */
 export function projectWorkerEnvironmentOptions(
@@ -1420,7 +1401,7 @@ export function useLiveThreadItems(
  * A same-thread send stays on the open composer and queues nothing.
  */
 function handoffToast(
-  input: ConversationSubmission,
+  input: Address,
   response: {
     outcome: string;
     receivingWorkspaceId: string;
@@ -1458,10 +1439,6 @@ type Destination = Pick<
   OperationOutput<'conversation.submit'>,
   'receivingWorkspaceId' | 'receivingThreadId'
 >;
-
-export function conversationDraft(state?: ChangeSnapshot) {
-  return (state?.context as { draft?: ConversationDraft } | undefined)?.draft;
-}
 
 export function threadListResult(workspaceId: string) {
   return {
@@ -1513,7 +1490,7 @@ export function useSendTurn() {
     }
   ) {
     const { workspaceId, threadId, draft } = input;
-    const key = composerDraftKey(workspaceId, threadId);
+    const key = options?.source ?? composerDraftKey(workspaceId, threadId);
     const open = options?.open;
     const result = timelineResult(workspaceId, threadId);
     const state = await changes.send({
@@ -1521,18 +1498,17 @@ export function useSendTurn() {
       result,
       related: conversationViews(workspaceId, threadId),
       home: threadHome(workspaceId, threadId),
-      key: options?.source ?? key,
-      targets: options?.source ? [key] : [],
+      key,
+      draft: changes.drafts.at(key),
       words: 'your message arrived',
       input: { workspaceId, threadId, ...draft },
-      context: input,
       followUp: open
         ? ({ receivingWorkspaceId, receivingThreadId }) =>
             () =>
               open({ receivingWorkspaceId, receivingThreadId })
         : undefined,
       confirmed: (response) => {
-        const toast = handoffToast(input, response);
+        const toast = handoffToast({ workspaceId, threadId }, response);
         if (toast) {
           const { path, activity } = toast;
           toastQueue.add(
@@ -1575,23 +1551,23 @@ export function useCreateThread() {
   const [status, setStatus] = useState('idle');
   function mutate(
     input: { workspaceId: string; draft: ConversationDraft; visibility?: 'workspace' },
-    creation?: string
+    source?: string
   ) {
     const { workspaceId, draft, visibility } = input;
     const name = draft.input.trim().split('\n', 1)[0]?.trim().slice(0, 60) || 'Task';
     setStatus('pending');
     void changes.send({
-      key: creation ?? composerDraftKey(workspaceId, 'starter'),
+      key: source ? changeKey('create-thread', source) : firstDraftKey(workspaceId, false),
+      draft: source ? changes.drafts.at(source) : undefined,
       words: visibility ? 'the Task was created' : 'the chat was created',
       refusal: visibility ? "Couldn't create this Task." : "Couldn't start this conversation.",
       operation: 'thread.create',
       risk: 'duplicate',
       result: threadListResult(workspaceId),
       input: { workspaceId, name, ...(visibility ? { visibility } : {}) },
-      context: input,
       confirmed: setData,
       settled: (answer) => setStatus(answer.phase),
-      continuation: creation
+      continuation: source
         ? { skipped: 'The conversation was created. Your message was not sent.' }
         : undefined,
     });
@@ -1600,7 +1576,7 @@ export function useCreateThread() {
 }
 
 export function firstMessageSources(workspaceId: string, task: boolean) {
-  const source = composerDraftKey(workspaceId, task ? 'new-task' : 'starter');
+  const source = firstDraftKey(workspaceId, task);
   return [changeKey('create-thread', source), source] as const;
 }
 
@@ -1619,14 +1595,9 @@ export function useFirstMessage(
   const [creation, source] = sources;
   const send = useSendTurn();
   const { changes } = send;
+  const draft = changes.drafts.at(source);
   const state = changes.read().findLast((s) => sources.includes(s.key));
   const active = !surface.task || surface.open;
-  const origin = useRef<{ source: string; threadId: string } | null>(null);
-  useLayoutEffect(() => {
-    if (state?.operation !== 'conversation.submit') return;
-    const submission = state.context as ConversationSubmission | undefined;
-    origin.current = submission ? { source, threadId: submission.threadId } : null;
-  }, [source, state]);
   useChangeResult(
     changes,
     active ? source : undefined,
@@ -1639,10 +1610,10 @@ export function useFirstMessage(
       });
     }
   );
-  function first(threadId: string, draft: ConversationDraft) {
+  function first(threadId: string) {
     const immediate = !surface.task && !surface.listed?.some((row) => row.thread.id === threadId);
     const pending = send.mutateAsync(
-      { workspaceId, threadId, draft },
+      { workspaceId, threadId, draft: draft.message() },
       {
         source,
         open: immediate
@@ -1660,26 +1631,23 @@ export function useFirstMessage(
     if (immediate)
       navigate(threadPath(workspaceId, threadId), {
         state: {
-          submissionRequestId: changes.get(composerDraftKey(workspaceId, threadId))?.requestId,
+          submissionRequestId: changes.get(source)?.requestId,
           threadActivity: 'chat',
         },
       });
     void pending.catch(() => {});
   }
   useChangeResult(changes, active ? creation : undefined, 'thread.create', (answer) => {
-    const draft = conversationDraft(answer);
-    if (answer.destination && draft) first(answer.destination.receivingThreadId, draft);
+    if (answer.draftVersion === draft.version && draft.threadId) first(draft.threadId);
   });
-  function start(draft: ConversationDraft) {
-    if (!task) changes.identifyDraft(source, draft);
-    const id = origin.current?.source === source ? origin.current.threadId : undefined;
-    if (id) return first(id, draft);
+  function start(message: ConversationDraft) {
+    if (draft.threadId) return first(draft.threadId);
     create.mutate(
-      { workspaceId, draft, ...(task ? { visibility: 'workspace' as const } : {}) },
-      creation
+      { workspaceId, draft: message, ...(task ? { visibility: 'workspace' as const } : {}) },
+      source
     );
   }
-  return { state, changes, start, source, sources };
+  return { state, changes, start, source, sources, draft };
 }
 
 function useThreadAction(action: 'rename' | 'restore' | 'archive') {

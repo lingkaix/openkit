@@ -6,12 +6,13 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ChangeStatus } from '../../../app/ChangeStatus';
 import { CoreClientProvider } from '../../../app/core-client';
+import { Draft } from '../../../app/drafts';
 import { held } from '../../../app/sent-change';
 import { Composer } from '../../../primitives/Composer';
 import { deferred } from '../../../test/deferred';
 import { coreFailure } from '../../../test/operation-failure';
-import { backToDraft, unknownOutcome } from '../../../test/sent-change';
-import { conversationDraft, useSendTurn } from '../data';
+import { backToDraft, repeatChange, unknownOutcome } from '../../../test/sent-change';
+import { useSendTurn } from '../data';
 import { composerDraftKey, discardedDraftUndo, restoreDiscardedDraft } from './draft-undo';
 
 afterEach(() => {
@@ -45,7 +46,7 @@ const targetCatalog = {
     },
   ],
 };
-function Draft() {
+function DraftOfAConversation() {
   const { workspaceId, threadId } = targetCatalog;
   const key = composerDraftKey(workspaceId, threadId);
   const send = useSendTurn();
@@ -53,9 +54,8 @@ function Draft() {
   return (
     <>
       <Composer
-        draftKey={key}
+        draft={send.changes.drafts.at(key)}
         targetCatalog={targetCatalog}
-        initialDraft={conversationDraft(state)}
         frozen={held(state)}
         onDiscard={() => {
           if (state) send.changes.dismiss(state);
@@ -77,7 +77,7 @@ function openDraft(submit: ReturnType<typeof vi.fn>) {
     <MemoryRouter>
       <QueryClientProvider client={queries}>
         <CoreClientProvider client={client}>
-          <Draft key={key} />
+          <DraftOfAConversation key={key} />
         </CoreClientProvider>
       </QueryClientProvider>
     </MemoryRouter>
@@ -108,7 +108,7 @@ describe('discarded draft undo', () => {
 
   it('puts the discarded draft back and drops undo when 10 s expire', () => {
     vi.useFakeTimers();
-    render(<Composer initialDraft={{ input: 'Keep the exact draft' }} />);
+    render(<Composer draft={new Draft({ input: 'Keep the exact draft' })} />);
     const input = screen.getByRole('textbox', { name: 'Message' });
     expect(input).toHaveValue('Keep the exact draft');
     discardDraft();
@@ -133,7 +133,7 @@ describe('discarded draft undo', () => {
     const onSubmit = vi.fn().mockResolvedValue(undefined);
     render(
       <Composer
-        initialDraft={{ input: 'Old draft', targetRef: '' }}
+        draft={new Draft({ input: 'Old draft' })}
         liveInput={{
           mode: 'steer',
           turnId: 'tu_00000000-0000-7000-8000-000000000001',
@@ -153,7 +153,7 @@ describe('discarded draft undo', () => {
     expect(onSubmit.mock.calls[0]?.[0].input).toBe('New draft');
   });
 
-  it('keeps a discarded refusal out of the composer after remount, also after replacement text', async () => {
+  it('keeps a discarded refusal out of the composer after remount, and keeps the replacement text', async () => {
     const remount = openDraft(
       vi.fn().mockRejectedValue(await coreFailure(409, 'agent_work_paused', 'Work is paused.'))
     );
@@ -165,28 +165,20 @@ describe('discarded draft undo', () => {
       discardDraft();
       if (replacement) fireEvent.change(message(), { target: { value: replacement } });
       remount();
-      expect(message()).toHaveValue('');
+      expect(message()).toHaveValue(replacement);
     }
   });
 
   it('does not undo a discarded draft into a different workspace', () => {
-    const { rerender } = render(
-      <Composer
-        draftKey={composerDraftKey('ws-market', 'starter')}
-        initialDraft={{ input: 'Market research' }}
-      />
-    );
+    const { rerender } = render(<Composer draft={new Draft({ input: 'Market research' })} />);
     discardDraft();
     expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('');
-    rerender(
-      <Composer draftKey={composerDraftKey('ws-second', 'starter')} initialDraft={{ input: '' }} />
-    );
-    const undo = screen.queryByRole('button', { name: 'Undo' });
-    if (undo) fireEvent.click(undo);
-    expect(screen.getByRole('textbox', { name: 'Message' })).not.toHaveValue('Market research');
+    rerender(<Composer draft={new Draft()} />);
+    expect(screen.queryByRole('button', { name: 'Undo' })).toBeNull();
+    expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('');
   });
 
-  it('restores the unanswered message and file for a fresh send or discard only after Back to draft', async () => {
+  it('gives the unanswered message and file back only after Back to draft, and repeats it when sent unchanged', async () => {
     const pending = deferred<never>();
     const submit = vi
       .fn()
@@ -215,11 +207,10 @@ describe('discarded draft undo', () => {
     expect(message()).toHaveValue('In-flight draft');
     expect(screen.getByRole('button', remove)).toBeEnabled();
     expect(submit).toHaveBeenCalledOnce();
-    await userEvent.click(screen.getByRole('button', { name: 'Send message' }));
+    await repeatChange(userEvent);
     await screen.findByText(unknownOutcome.message);
     expect(submit).toHaveBeenCalledTimes(2);
-    expect(submit.mock.calls[1]).toEqual([{ ...first[0], requestId: expect.any(String) }]);
-    expect(submit.mock.calls[1]?.[0].requestId).not.toBe(first[0].requestId);
+    expect(submit.mock.calls[1]).toEqual(first);
     await backToDraft(userEvent);
     await waitFor(() => expect(addMenu()).toBeEnabled());
     discardDraft();
@@ -264,14 +255,16 @@ describe('discarded draft undo', () => {
         targetCatalog={targetCatalog}
         artifacts={[{ id: 'ar_exact', version: 2, label: 'Brief' }]}
         workerEnvironments={{ items: [environment], onBrowse: vi.fn(), status: 'ready' }}
-        initialDraft={{
-          input: 'Draft with attachments',
-          targetRef: 'new-task-worker',
-          logicalModelId: 'default',
-          artifactRefs: [{ artifactId: 'ar_exact', artifactVersion: 2 }],
-          files: [file],
-          workerStorageChoice,
-        }}
+        draft={
+          new Draft({
+            input: 'Draft with attachments',
+            targetRef: 'new-task-worker',
+            logicalModelId: 'default',
+            artifactRefs: [{ artifactId: 'ar_exact', artifactVersion: 2 }],
+            files: [file],
+            workerStorageChoice,
+          })
+        }
         onSubmit={onSubmit}
       />
     );

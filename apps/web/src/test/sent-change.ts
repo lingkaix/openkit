@@ -127,6 +127,14 @@ export const unknownOutcome = {
   grant: "We don't know if permission for people and their agents was saved.",
   select: "We don't know if the system was turned on.",
 };
+/** What a notice says about a draft. The cases check the meaning, not the whole sentence. */
+export const draftNotice = {
+  cleared: /arrived\. This draft was cleared/,
+  kept: /earlier version arrived/,
+  sameAgain: /unchanged repeats the same/,
+  changedCanDouble: /change it and send again/,
+  changeForNew: /Change it to send a new one/,
+};
 export const repeatLabel = 'Send the same again';
 export const lookLabel = 'Look again';
 export const leaveLabel = 'Leave it';

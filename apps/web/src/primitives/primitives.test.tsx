@@ -5,6 +5,7 @@ import type { ComponentType, Key, ReactElement, ReactNode } from 'react';
 import { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
+import { Draft } from '../app/drafts';
 import { Gallery } from './Gallery';
 import * as P from './index';
 import {
@@ -672,12 +673,13 @@ describe('primitive tier — behavior', () => {
   it('waits for the delayed target catalog before click or Enter can submit the retained draft', async () => {
     const user = userEvent.setup();
     const onSubmit = vi.fn().mockRejectedValue(new Error('Uncertain result'));
-    const initialDraft = {
+    const kept = {
       input: 'Keep this draft',
       targetRef: '',
     };
+    const draft = new Draft(kept);
     const { rerender } = render(
-      <Composer targetCatalog={null} initialDraft={initialDraft} onSubmit={onSubmit} />
+      <Composer targetCatalog={null} draft={draft} onSubmit={onSubmit} />
     );
     const input = screen.getByRole('textbox', { name: 'Message' });
     const send = screen.getByRole('button', { name: 'Send message' });
@@ -686,25 +688,21 @@ describe('primitive tier — behavior', () => {
     await user.click(input);
     await user.keyboard('{Enter}');
     expect(onSubmit).not.toHaveBeenCalled();
-    expect(input).toHaveValue(initialDraft.input);
+    expect(input).toHaveValue(kept.input);
 
     rerender(
-      <Composer
-        targetCatalog={availableComposerCatalog}
-        initialDraft={initialDraft}
-        onSubmit={onSubmit}
-      />
+      <Composer targetCatalog={availableComposerCatalog} draft={draft} onSubmit={onSubmit} />
     );
     await waitFor(() => expect(send).toBeEnabled());
     await user.click(send);
     const acceptedDraft = {
-      ...initialDraft,
+      ...kept,
       targetRef: 'internal-role:assistant',
       logicalModelId: 'reasoning',
       artifactRefs: [],
     };
     expect(onSubmit).toHaveBeenCalledWith(acceptedDraft);
-    expect(input).toHaveValue(initialDraft.input);
+    expect(input).toHaveValue(kept.input);
 
     for (const targetCatalog of [
       null,
@@ -724,21 +722,15 @@ describe('primitive tier — behavior', () => {
         targets: [{ ...availableComposerCatalog.targets[0]!, logicalModels: [] }],
       },
     ]) {
-      rerender(
-        <Composer targetCatalog={targetCatalog} initialDraft={initialDraft} onSubmit={onSubmit} />
-      );
+      rerender(<Composer targetCatalog={targetCatalog} draft={draft} onSubmit={onSubmit} />);
       expect(send).toBeDisabled();
       await user.click(input);
       await user.keyboard('{Enter}');
       expect(onSubmit).toHaveBeenCalledTimes(1);
-      expect(input).toHaveValue(initialDraft.input);
+      expect(input).toHaveValue(kept.input);
     }
     rerender(
-      <Composer
-        targetCatalog={availableComposerCatalog}
-        initialDraft={initialDraft}
-        onSubmit={onSubmit}
-      />
+      <Composer targetCatalog={availableComposerCatalog} draft={draft} onSubmit={onSubmit} />
     );
     await user.click(send);
     expect(onSubmit).toHaveBeenCalledTimes(2);
@@ -800,11 +792,13 @@ describe('primitive tier — behavior', () => {
       <Composer
         targetCatalog={availableComposerCatalog}
         artifacts={[{ id: artifactId, version: 1, label: 'Comparison report' }]}
-        initialDraft={{
-          input: 'Continue from the selected exact version.',
-          targetRef: 'internal-role:assistant',
-          artifactRefs: [{ artifactId, artifactVersion: 1 }],
-        }}
+        draft={
+          new Draft({
+            input: 'Continue from the selected exact version.',
+            targetRef: 'internal-role:assistant',
+            artifactRefs: [{ artifactId, artifactVersion: 1 }],
+          })
+        }
         onSubmit={onSubmit}
       />
     );

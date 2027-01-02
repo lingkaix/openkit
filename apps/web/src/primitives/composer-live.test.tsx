@@ -2,6 +2,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { expect, it, vi } from 'vitest';
+import { Draft } from '../app/drafts';
 import { Composer, type ComposerWorkerEnvironmentOption } from './Composer';
 
 const catalog = {
@@ -72,17 +73,19 @@ it('announces a sandbox admission check', async () => {
   render(
     <Composer
       targetCatalog={catalog}
-      initialDraft={{
-        input: '',
-        targetRef: 'new-task-worker',
-        artifactRefs: [],
-        workerStorageChoice: {
-          expectedRevision: 1,
-          kind: 'selected',
-          purpose: 'work',
-          storageRef: 'st_1',
-        },
-      }}
+      draft={
+        new Draft({
+          input: '',
+          targetRef: 'new-task-worker',
+          artifactRefs: [],
+          workerStorageChoice: {
+            expectedRevision: 1,
+            kind: 'selected',
+            purpose: 'work',
+            storageRef: 'st_1',
+          },
+        })
+      }
       workerEnvironments={{
         items: [sandbox],
         onBrowse: vi.fn(),

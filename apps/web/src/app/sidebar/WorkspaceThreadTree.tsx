@@ -95,8 +95,7 @@ export function WorkspaceThreadTree({
   const waiting = new Set(
     submissions.flatMap((entry) => {
       if (entry.operation !== 'conversation.submit' || entry.phase !== 'sending') return [];
-      const sent = entry.context as { workspaceId: string; threadId: string };
-      return sent.workspaceId === workspaceId ? [sent.threadId] : [];
+      return entry.address?.workspaceId === workspaceId ? [entry.address.threadId] : [];
     })
   );
   const rows = (navigation.data ?? []).toSorted(

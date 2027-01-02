@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { usePersistentNavigation } from '../../app/AppShell';
-import { ChangeStatus, DialogHolds, EarlierChanges } from '../../app/ChangeStatus';
+import { ChangeStatus, DialogHolds, DraftNotice, EarlierChanges } from '../../app/ChangeStatus';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { held, threadHome } from '../../app/sent-change';
 import {
@@ -31,7 +31,6 @@ import {
 } from './CascadeImpactList';
 import { MissingModel } from './ChatStarter';
 import {
-  conversationDraft,
   threadPath,
   threadRouteState,
   useArchiveThread,
@@ -244,7 +243,10 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
   const workspaceArtifacts = useArtifacts(workspaceId);
   const send = useSendTurn();
   const submission = send.changes.get(draftKey);
-  const draft = conversationDraft(submission);
+  const draft = send.changes.drafts.at(draftKey);
+  useLayoutEffect(() => {
+    if (workspaceId) send.changes.openDraft(workspaceId, threadId);
+  }, [send.changes, workspaceId, threadId]);
   const rename = useRenameThread();
   const archive = useArchiveThread();
   const interrupt = useInterruptTurn();
@@ -314,17 +316,28 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
       candidate.data?.status !== 'ready' ||
       candidate.data?.version !== candidateInput.artifactVersion ||
       candidate.data?.contentDigest !== candidateInput.contentDigest);
-  const candidateDraft =
-    hasCandidateInput && candidateContextMatches && !unfinishedSubmission
-      ? {
-          artifactRefs: [
-            {
-              artifactId: candidateInput.artifactId,
-              artifactVersion: candidateInput.artifactVersion,
-            },
-          ],
-        }
-      : undefined;
+  useLayoutEffect(() => {
+    if (
+      !candidateContextMatches ||
+      unfinishedSubmission ||
+      candidateLoading ||
+      candidateUnavailable ||
+      draft.occupied
+    )
+      return;
+    draft.edit({
+      artifactRefs: [
+        { artifactId: candidateInput.artifactId, artifactVersion: candidateInput.artifactVersion },
+      ],
+    });
+  }, [
+    draft,
+    candidateInput,
+    candidateContextMatches,
+    unfinishedSubmission,
+    candidateLoading,
+    candidateUnavailable,
+  ]);
   const supportsCascadePreview = hasCascadePreviewSupport(client);
   const [archiveConfirmOpen, setArchiveConfirmOpen] = useState(false);
   const { failed: disconnected } = useConnection();
@@ -386,6 +399,11 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
           (target) => target.kind === 'goal-coordinator' && target.availability === 'available'
         );
 
+  const catalog = targets.isSuccess
+    ? taskDefaultTarget
+      ? { ...targets.data, defaultTargetRef: taskDefaultTarget.targetRef }
+      : targets.data
+    : undefined;
   const composerDisabledReason = !acceptsChanges
     ? 'This Workspace is archived, read only.'
     : disconnected
@@ -393,7 +411,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
       : submission?.code === 'thread_busy' &&
           (latestTurn?.status === 'running' || latestTurn?.status === 'pending')
         ? timelineCopy.keepDraft
-        : targets.isError && !targets.data
+        : targets.isError && !targets.data && !draft.pending
           ? "Couldn't load conversation agents."
           : candidateUnavailable
             ? 'The selected candidate is unavailable or has changed.'
@@ -681,6 +699,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                 state={send.changes.get(voiceKey(workspaceId, threadId))}
                 refused={null}
               />
+              <DraftNotice draft={draft} />
               <SendFailure
                 conversationVisible
                 changes={send.changes}
@@ -720,14 +739,8 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                     workspaces.data?.find((workspace) => workspace.id === workspaceId)?.name
                   }
                   key={JSON.stringify([workspaceId, threadId])}
+                  draft={draft}
                   placeholder={mode === 'task' ? 'Message the worker…' : 'Message the Assistant…'}
-                  draftKey={draftKey}
-                  initialDraft={
-                    draft ??
-                    (submission?.selection
-                      ? { ...submission.selection, ...candidateDraft }
-                      : candidateDraft)
-                  }
                   frozen={held(submission)}
                   isSubmitting={submission?.phase === 'sending'}
                   onDiscard={() => submission && send.changes.dismiss(submission)}
@@ -735,12 +748,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                     dashboard.data?.turns.findLast((turn) => turn.reasoningEffort !== undefined)
                       ?.reasoningEffort
                   }
-                  draftOwner={send.changes}
-                  targetCatalog={
-                    taskDefaultTarget && targets.data
-                      ? { ...targets.data, defaultTargetRef: taskDefaultTarget.targetRef }
-                      : (targets.data ?? null)
-                  }
+                  targetCatalog={catalog ?? null}
                   artifacts={(hasCandidateInput && !unfinishedSubmission
                     ? candidateUnavailable
                       ? []
@@ -763,10 +771,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                     client,
                     workspaceId,
                     threadId,
-                    catalog:
-                      taskDefaultTarget && targets.data
-                        ? { ...targets.data, defaultTargetRef: taskDefaultTarget.targetRef }
-                        : targets.data,
+                    catalog,
                   })}
                   onSubmit={submitConversation}
                   phoneRun={phone && stop ? { stop } : undefined}

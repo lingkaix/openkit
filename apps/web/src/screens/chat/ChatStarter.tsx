@@ -1,6 +1,6 @@
 import type { ConversationTargetCatalog } from '@openkit/app-api-schemas';
 import { Link, useNavigate } from 'react-router-dom';
-import { ChangeStatus } from '../../app/ChangeStatus';
+import { ChangeStatus, DraftNotice } from '../../app/ChangeStatus';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { ConversationLoadMore } from '../../app/Sidebar';
 import { held } from '../../app/sent-change';
@@ -8,7 +8,6 @@ import { Composer, EmptyState, InlineAlert, ListRow, Skeleton } from '../../prim
 import { useAccountCredentials, useAccountIdentity } from '../account/session';
 import { useArtifacts } from '../artifacts/data';
 import {
-  conversationDraft,
   threadPath,
   threadRouteState,
   useComposerWorkerEnvironments,
@@ -47,11 +46,10 @@ export function ChatStarter() {
   // Retry the read that prevented authorized Workspace resolution, never navigation with a null ID.
   const recentRead = workspaces.isError ? workspaces : navigation;
   const workspaceUnavailable = !workspaceId && workspaces.isSuccess;
-  const { state, changes, start, source, sources } = useFirstMessage(workspaceId ?? '', {
+  const { state, changes, start, source, sources, draft } = useFirstMessage(workspaceId ?? '', {
     task: false,
     listed: navigation.data,
   });
-  const draft = conversationDraft(state);
   return (
     <div className="mx-auto flex w-full max-w-[760px] flex-col gap-6 px-6 py-10">
       <div>
@@ -62,6 +60,7 @@ export function ChatStarter() {
       </div>
 
       <ChangeStatus changes={changes} state={changes.get(voiceKey(workspaceId))} refused={null} />
+      <DraftNotice draft={draft} />
       <SendFailure
         sources={sources}
         state={state}
@@ -77,7 +76,7 @@ export function ChatStarter() {
       ) : (
         <Composer
           key={source}
-          draftKey={source}
+          draft={draft}
           variant="assistant"
           holdSubmit={
             !acceptsChanges || !workspaceId || disconnected || targets.isError
@@ -91,7 +90,7 @@ export function ChatStarter() {
           fileWorkspaceLabel={
             workspaces.data?.find((workspace) => workspace.id === workspaceId)?.name
           }
-          targetCatalog={targets.data ?? null}
+          targetCatalog={targets.isSuccess ? targets.data : null}
           artifacts={(artifacts.data ?? []).map((artifact) => ({
             id: artifact.id,
             version: artifact.version,
@@ -103,21 +102,19 @@ export function ChatStarter() {
               ? 'This Workspace is archived, read only.'
               : disconnected
                 ? 'OpenKit needs a connection.'
-                : targets.isError
+                : targets.isError && !draft.pending
                   ? "Couldn't load conversation agents."
                   : undefined
           }
-          initialDraft={draft}
           frozen={held(state) || !!state?.opening}
-          draftOwner={changes}
           onDiscard={() => state && changes.dismiss(state)}
           voice={composerVoice({
             client,
             workspaceId,
             catalog: targets.data,
           })}
-          onSubmit={(draft) => {
-            if (workspaceId && navigation.isSuccess) start(draft);
+          onSubmit={(message) => {
+            if (workspaceId && (navigation.isSuccess || draft.takenBack)) start(message);
             return false;
           }}
         />

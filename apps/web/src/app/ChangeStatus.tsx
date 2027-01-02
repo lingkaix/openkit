@@ -1,9 +1,38 @@
 import { type ReactNode, useContext, useLayoutEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { useStore } from 'zustand';
 import { Button, InlineAlert } from '../primitives';
 import { DialogDepth } from '../primitives/Dialog';
-import { conversationDraft, threadPath } from '../screens/chat/data';
+import { useSteerController } from '../primitives/steer-context';
+import { threadPath } from '../screens/chat/data';
+import type { Draft } from './drafts';
 import { type ChangeSnapshot, held, needsNotice, type sentChanges } from './sent-change';
+
+export function DraftNotice({ draft }: { draft: Draft }) {
+  const steer = useSteerController();
+  const state = useStore(draft.store, () => (draft.undo ? undefined : draft.takenBack));
+  if (!state) return null;
+  if (!state.repeatable && steer)
+    return (
+      <div role="status">
+        Your note may still arrive. Change it to send a new one, or look again.{' '}
+        <Button size="sm" variant="secondary" onPress={steer.look}>
+          Look again
+        </Button>
+      </div>
+    );
+  const what =
+    state.brief || state.operation === 'thread.create'
+      ? 'request'
+      : state.operation === 'task.steer'
+        ? 'note'
+        : 'message';
+  return (
+    <p role="status">
+      Sending this unchanged repeats the same {what}. Any change makes it a new one.
+    </p>
+  );
+}
 
 /** Only a read may be labelled Look again. An exact repeat is a separate, explicit choice. */
 export function ChangeStatus(
@@ -76,9 +105,11 @@ function Status({
   )
     return null;
   const { words, phase, reason } = state;
-  // Only the editor shows the unsent brief and files that leaving or dismissing would release.
   const outsideBrief =
-    fallback && state.operation === 'thread.create' && !!conversationDraft(state);
+    fallback &&
+    !allowCheck &&
+    state.operation === 'thread.create' &&
+    state.draftVersion !== undefined;
   if (phase === 'confirmed') {
     const message = state.denied
       ? (deniedReadError ?? "Saved. Couldn't read the latest state. Check your access.")
@@ -133,7 +164,9 @@ function Status({
   const checking = phase === 'checking';
   const repeat = state.repeatable && allowRepeat;
   const message = state.operation === 'conversation.submit';
-  const back = !fallback && (message || (state.operation === 'task.steer' && !!state.context));
+  const back =
+    !fallback &&
+    (message || (state.operation === 'task.steer' && state.draftVersion !== undefined));
   return (
     <div
       role="alert"
@@ -153,7 +186,13 @@ function Status({
       {message && allowCheck && state.canCheck && state.looked && !checking && repeat ? (
         <p>Check the conversation above. If your message isn't there, send the same again.</p>
       ) : null}
-      {state.risk === 'duplicate' ? (
+      {state.draftVersion !== undefined ? (
+        <p>
+          {state.operation === 'thread.create' && state.brief
+            ? 'If you change it and send again, you can get two tasks.'
+            : 'If you change it and send again, both can arrive.'}
+        </p>
+      ) : state.risk === 'duplicate' ? (
         <p>If the first request arrives, another press could create two.</p>
       ) : state.risk === 'replace' ? (
         <p>The earlier change could still replace a newer one.</p>

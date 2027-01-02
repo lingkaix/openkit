@@ -136,6 +136,8 @@ export async function expectOpenerExplains(
     notice: string;
     left: boolean;
     save(): void;
+    /** What the place says once the change is saved. */
+    saved?: RegExp;
     drawer?: string;
   }
 ) {
@@ -154,9 +156,10 @@ export async function expectOpenerExplains(
     await waitFor(() => expect(screen.queryByText(change.notice)).toBeNull());
   }
   await act(async () => change.save());
-  reachable(await screen.findAllByText(lateSave));
+  const saved = change.saved ?? lateSave;
+  reachable(await screen.findAllByText(saved));
   await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
-  reachable(screen.getAllByText(lateSave));
+  reachable(screen.getAllByText(saved));
   expect(screen.queryByText(change.notice)).toBeNull();
 }
 

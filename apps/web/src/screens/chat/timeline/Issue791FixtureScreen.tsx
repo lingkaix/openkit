@@ -1,7 +1,9 @@
 import type { CoreClient } from '@openkit/core-client';
 import { ArtifactSchema, ItemSchema } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { useState } from 'react';
 import { CoreClientProvider } from '../../../app/core-client';
+import { Draft } from '../../../app/drafts';
 import { Composer } from '../../../primitives';
 import { ArtifactVersionHistory } from '../../artifacts/ArtifactVersionHistory';
 import { ItemView } from '../ItemView';
@@ -92,11 +94,12 @@ const LARGE_OUTPUT = ItemSchema.parse({
  * The composer draft is ordinary unsent input; the message exercises the shared inline-output cap.
  */
 export function Issue791FixtureScreen() {
+  const [draft] = useState(() => new Draft({ input: 'Keep this exact draft' }));
   return (
     <main className="mx-auto flex w-full max-w-[760px] flex-col gap-6 px-6 py-8">
       <h1 className="text-title font-heading text-fg-strong">Issue 791 evidence fixture</h1>
       <section aria-label="Draft discard undo evidence">
-        <Composer draftKey="issue-791-fixture" initialDraft={{ input: 'Keep this exact draft' }} />
+        <Composer draft={draft} />
       </section>
       <section aria-label="Inline output cap evidence">
         <ItemView item={LARGE_OUTPUT} />

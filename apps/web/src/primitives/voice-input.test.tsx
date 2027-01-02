@@ -1,6 +1,7 @@
 import type { ConversationTargetCatalog } from '@openkit/app-api-schemas';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Draft } from '../app/drafts';
 import { Composer } from './Composer';
 import { VOICE_INPUT_LIMIT_MS } from './voice-input';
 
@@ -98,7 +99,7 @@ describe.each([1024, 360])('composer voice input at width %i', (width) => {
       <Composer
         variant="assistant"
         targetCatalog={catalog}
-        initialDraft={{ input: 'Keep this', targetRef: 'internal-role:assistant' }}
+        draft={new Draft({ input: 'Keep this', targetRef: 'internal-role:assistant' })}
         voice={{ transcribe }}
         onSubmit={onSubmit}
       />
@@ -117,7 +118,7 @@ describe.each([1024, 360])('composer voice input at width %i', (width) => {
       <Composer
         variant="assistant"
         targetCatalog={catalog}
-        initialDraft={{ input: 'Keep this', targetRef: 'internal-role:assistant' }}
+        draft={new Draft({ input: 'Keep this', targetRef: 'internal-role:assistant' })}
         voice={{ transcribe }}
         onSubmit={onSubmit}
       />
@@ -155,7 +156,7 @@ describe.each([1024, 360])('composer voice input at width %i', (width) => {
       <Composer
         variant="assistant"
         targetCatalog={catalog}
-        initialDraft={{ input: 'Hello', targetRef: 'internal-role:assistant' }}
+        draft={new Draft({ input: 'Hello', targetRef: 'internal-role:assistant' })}
         voice={{ transcribe }}
         onSubmit={onSubmit}
       />
@@ -208,7 +209,7 @@ describe.each([1024, 360])('composer voice input at width %i', (width) => {
       <Composer
         variant="assistant"
         targetCatalog={catalog}
-        initialDraft={{ input: 'Hello', targetRef: 'internal-role:assistant' }}
+        draft={new Draft({ input: 'Hello', targetRef: 'internal-role:assistant' })}
         voice={{ transcribe }}
         onSubmit={vi.fn()}
       />

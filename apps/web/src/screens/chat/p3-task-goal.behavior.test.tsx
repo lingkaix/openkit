@@ -12,6 +12,7 @@ import { boardDefaults } from '../../test/goal-fixtures';
 import { coreFailure } from '../../test/operation-failure';
 import {
   backToDraft,
+  draftNotice,
   leaveChange,
   leaveLabel,
   lookLabel,
@@ -1723,7 +1724,7 @@ describe('P3 New Task dialog', () => {
     await act(async () =>
       late.resolve(chatResponse(DRAFT_THREAD_ID, RECEIVING_THREAD_ID, NEW_TASK_TARGET.targetRef))
     );
-    expect(await dialog.findByText(/The earlier change was saved/)).toBeVisible();
+    expect(await dialog.findByText(draftNotice.kept)).toBeVisible();
     expect(brief()).toHaveValue('Second task');
     expect(screen.getByLabelText('Location').textContent).toBe('/needs-you');
     expect(submitConversation).toHaveBeenCalledOnce();
@@ -1754,7 +1755,8 @@ describe('P3 New Task dialog', () => {
 
     expect(await within(dialog).findByRole('alert')).toHaveTextContent(unknownOutcome.message);
     expect(within(dialog).queryByRole('button', { name: 'Look again' })).toBeNull();
-    expect(brief).toBeDisabled();
+    expect(brief).toBeEnabled();
+    expect(brief).toHaveAttribute('readonly');
     expect(within(dialog).getByRole('button', { name: 'Start Task' })).toBeDisabled();
 
     const original = structuredClone(submitConversation.mock.calls[0]!);
@@ -2621,6 +2623,7 @@ const startedWork = [
     field: 'Goal intent',
     press: 'Create Goal',
     notice: unknownOutcome.goal,
+    saved: undefined,
   },
   {
     what: 'the brief of a Task',
@@ -2628,6 +2631,7 @@ const startedWork = [
     field: 'Brief',
     press: 'Start Task',
     notice: unknownOutcome.message,
+    saved: draftNotice.cleared,
   },
 ];
 
@@ -2755,6 +2759,7 @@ describe.each(startPlaces)('Work started from $place, after its dialog was close
 
     await expectOpenerExplains(user, {
       notice: work.notice,
+      saved: work.saved,
       left: work.left,
       drawer: from.drawer,
       save: () => late.resolve(core.answer),

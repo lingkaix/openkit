@@ -24,6 +24,7 @@ import {
   revisionRefusal,
   type Warning,
 } from './change-form';
+import { type Draft, Drafts, firstDraftKey } from './drafts';
 import { overlap, type Path } from './form-transition';
 import { ambiguous, operationFailure, savedError } from './operation-failure';
 import { ResultReads } from './result-reads';
@@ -97,10 +98,12 @@ export interface ChangeSnapshot {
   readonly code?: string;
   readonly stopped?: boolean;
   readonly context?: unknown;
+  readonly draftVersion?: number;
+  readonly address?: { workspaceId: string; threadId: string };
+  readonly brief?: boolean;
   readonly reference?: string;
   readonly verb?: string;
   readonly revisions?: readonly { key: Output<'config.apply'>['key']; revisionId: string | null }[];
-  readonly selection?: { targetRef: string; logicalModelId?: string };
   readonly destination?: Destination;
   readonly link?: Pick<
     Output<'workspace.invitation-create'>['invitation'],
@@ -170,6 +173,7 @@ export type Press<K extends Operation> = {
   /** Shown only for a definite refusal with no public reason. */
   refusal?: string;
   operation: K;
+  draft?: Draft;
   /** View data needed when the person returns to an unfinished action. */
   context?: unknown;
   reference?: string;
@@ -265,11 +269,11 @@ type Dispatch = {
 };
 
 interface Entry {
+  draft?: Draft;
   detail: Detail;
   keys: readonly string[];
   state: ChangeSnapshot;
   sends: Dispatch[];
-  draft?: symbol;
   saved?: number;
   hidden?: number;
   dismissed?: number;
@@ -305,6 +309,7 @@ function visible(e: Entry) {
 
 export class SentChanges {
   readonly forms = new ChangeForms(this);
+  readonly drafts = new Drafts();
   private entries = new Map<number, Entry>();
   private clock = 0;
   private tick = () => ++this.clock;
@@ -320,8 +325,6 @@ export class SentChanges {
   private listeners = new Set<() => void>();
   private snapshots: readonly ChangeSnapshot[] = [];
   private visible = new Map<number, Map<symbol, NoticePlace>>();
-  private drafts = new Map<string | symbol, { clear(): void; identity: symbol }>();
-  private generations = new WeakMap<object, symbol>();
   private commits = new Map<string, number>();
   private warning = false;
   readonly client: CoreClient;
@@ -337,8 +340,8 @@ export class SentChanges {
         this.reads.clear();
         this.entries.clear();
         this.results.clear();
-        this.drafts.clear();
         this.forms.clear();
+        this.drafts.clear();
         this.commits.clear();
         this.visible.clear();
         this.listeners.clear();
@@ -405,6 +408,10 @@ export class SentChanges {
       )
     )
       e.state = Object.freeze(next);
+    if (e.draft && e.detail.draftVersion === e.draft.version) {
+      if (held(e.state)) e.draft.pending = e;
+      else if (e.draft.pending === e) e.draft.pending = undefined;
+    }
     return e.state;
   }
   publish(readOnly = false) {
@@ -459,6 +466,24 @@ export class SentChanges {
       candidates.at(-1)
     )?.state;
   }
+  openDraft(workspaceId: string, threadId: string) {
+    const moved = this.drafts.open(workspaceId, threadId);
+    if (!moved) return;
+    const { key, draft } = moved;
+    for (const entry of this.entries.values()) {
+      const address = entry.detail.address;
+      if (
+        entry.draft !== draft ||
+        address?.workspaceId !== workspaceId ||
+        address.threadId !== threadId
+      )
+        continue;
+      entry.keys = [key];
+      entry.detail = { ...entry.detail, key };
+      entry.followUp = undefined;
+    }
+    this.publish();
+  }
   edited(key: string) {
     for (const e of this.entries.values())
       if (e.detail.key === key && e.state.phase === 'refused') e.dismissed = this.tick();
@@ -469,37 +494,6 @@ export class SentChanges {
     if (e && !held(e.state) && !e.state.awaitingRead && !e.open) {
       e.dismissed = this.tick();
       this.publish();
-    }
-  }
-  // A message can move from a starter to a Thread, and two New Task dialogs
-  // can share a command key without sharing an editor. Never compare the text.
-  draftIdentity(draft?: object) {
-    return draft && this.generations.get(draft);
-  }
-  observeDraft(key: string | symbol, clear: () => void, identity = Symbol()) {
-    const editor = { clear, identity };
-    this.drafts.set(key, editor);
-    return () => {
-      if (this.drafts.get(key) === editor) this.drafts.delete(key);
-    };
-  }
-  draftChanged(key: string | symbol) {
-    const editor = this.drafts.get(key);
-    if (editor) editor.identity = Symbol();
-  }
-  identifyDraft(key: string | symbol, draft: object) {
-    const editor = this.drafts.get(key);
-    if (editor) this.generations.set(draft, editor.identity);
-  }
-  private consumeDraft(identity: symbol) {
-    for (const entry of this.entries.values()) {
-      if (entry.draft === identity && !held(entry.state))
-        entry.detail = { ...entry.detail, context: undefined };
-    }
-    for (const editor of this.drafts.values()) {
-      if (editor.identity !== identity) continue;
-      editor.identity = Symbol();
-      editor.clear();
     }
   }
   onResult<K extends Operation>(
@@ -759,24 +753,33 @@ export class SentChanges {
     form?: FormPress,
     direct?: DirectReply<K>
   ) {
-    const { key, operation, words, targets = [], input } = press;
+    const { key, operation, words, targets = [], input, draft } = press;
     const keys = [key, ...targets];
-    if (this.ended || keys.some((k) => this.reservation(k) || this.get(k)?.opening)) return;
+    if (
+      this.ended ||
+      draft?.locked ||
+      keys.some((k) => this.reservation(k) || this.get(k)?.opening)
+    )
+      return;
+    const repeat = draft?.takenBack;
+    if (repeat) {
+      const entry = this.entries.get(repeat.id);
+      if (!entry?.run) return;
+      entry.hidden = undefined;
+      return this.attempt(entry, entry.run);
+    }
+    const message =
+      operation === 'conversation.submit' ? (input as Input<'conversation.submit'>) : undefined;
     const requiresKey = operation === 'config.apply' && secret !== undefined;
     const sensitive =
       operation === 'composer.transcribe' ||
       secret !== undefined ||
       operation === 'vault.provider-api-key-set';
-    const selection =
-      operation === 'conversation.submit' && input && 'targetRef' in input
-        ? Object.freeze({ targetRef: input.targetRef, logicalModelId: input.logicalModelId })
-        : undefined;
     const detail: Detail = {
       id: this.tick(),
       key,
       operation,
       words,
-      selection,
       requiresKey,
       requestId: press.fixedId ? '' : createRequestId(),
       risk: press.risk,
@@ -784,6 +787,15 @@ export class SentChanges {
       reference: press.reference,
       verb: press.verb,
       context: operation === 'composer.transcribe' ? undefined : freeze(press.context),
+      draftVersion: draft?.version,
+      brief:
+        draft &&
+        ((!!message && key === firstDraftKey(message.workspaceId, true)) ||
+          (operation === 'thread.create' &&
+            !!input &&
+            'visibility' in input &&
+            input.visibility === 'workspace')),
+      address: message && { workspaceId: message.workspaceId, threadId: message.threadId },
       turnId: operation === 'task.steer' && input && 'turnId' in input ? input.turnId : undefined,
     };
     const entry: Entry = {
@@ -794,28 +806,15 @@ export class SentChanges {
       projection: press.result,
       related: press.related,
       sends: [],
+      draft,
       refusal: press.refusal,
-      assistant: selection?.targetRef === 'internal-role:assistant',
+      assistant: message?.targetRef === 'internal-role:assistant',
       state: undefined as unknown as ChangeSnapshot,
       confirmed: sensitive ? undefined : press.confirmed,
       settled: sensitive ? undefined : press.settled,
       followUp: sensitive ? undefined : press.followUp,
       continuation: press.continuation,
     };
-    if (
-      operation === 'conversation.submit' ||
-      operation === 'thread.create' ||
-      operation === 'task.steer'
-    ) {
-      const draft = (detail.context as { draft?: object } | undefined)?.draft;
-      if (draft) {
-        entry.draft =
-          this.draftIdentity((press.context as { draft: object }).draft) ??
-          this.drafts.get(key)?.identity ??
-          Symbol();
-        this.generations.set(draft, entry.draft);
-      }
-    }
     const run = this.command(
       entry,
       operation,
@@ -836,6 +835,7 @@ export class SentChanges {
         previous.dismissed = this.tick();
     }
     this.entries.set(detail.id, entry);
+    draft?.requests.add(detail.requestId);
     return this.attempt(
       entry,
       run,
@@ -870,7 +870,7 @@ export class SentChanges {
     const e = this.exact(state);
     if (!e || state.phase !== 'unknown') return false;
     e.hidden = this.tick();
-    e.run = e.confirmed = e.followUp = e.settled = undefined;
+    if (!e.draft) e.run = e.confirmed = e.followUp = e.settled = undefined;
     this.publish();
     return true;
   }
@@ -1112,8 +1112,27 @@ export class SentChanges {
       void this.reads.run(e.projection ? this.resolve(e.projection) : e.result, this.tick());
       return;
     }
-    const deliver = this.waiting(e) && !consequence;
+    const { draftVersion } = e.detail;
+    const deliver =
+      this.waiting(e) && !consequence && (!e.draft || e.draft.version === draftVersion);
     const step = e.continuation;
+    if (e.draft && draftVersion !== undefined) {
+      if (e.detail.operation === 'thread.create') {
+        if (e.draft.version === draftVersion)
+          e.draft.threadId = (value as Output<'thread.create'>).id;
+      } else {
+        const cleared = e.draft.arrived(draftVersion);
+        const what = e.detail.brief
+          ? 'task brief'
+          : e.detail.operation === 'task.steer'
+            ? 'note'
+            : 'message';
+        if (!deliver)
+          consequence = cleared
+            ? `Your ${what} arrived. This draft was cleared.`
+            : 'Your earlier version arrived. What you changed since is still here.';
+      }
+    }
     if (!deliver && step) consequence = step.skipped;
     e.saved = this.tick();
     e.checking = undefined;
@@ -1122,14 +1141,13 @@ export class SentChanges {
       ...e.detail,
       reason: undefined,
       code: undefined,
-      context: e.form || (step && !step.afterRead) ? e.detail.context : undefined,
+      context: e.form ? e.detail.context : undefined,
       consequence: consequence ?? e.detail.consequence,
       resurfaced: !deliver && !consequence,
       completionId: deliver ? e.detail.requestId : undefined,
     };
     if (e.form) e.projection = e.form.saved(value, e.detail.requestId);
     if (e.projection) e.result = this.resolve(e.projection);
-    if (e.draft && e.detail.operation !== 'thread.create') this.consumeDraft(e.draft);
     const { operation, reference } = e.detail;
     if (reference && operation === 'workspace.leave') {
       completeWorkspaceLeave(reference);
@@ -1162,11 +1180,6 @@ export class SentChanges {
     else {
       for (const s of e.sends) s.finish?.();
       if (deliver) this.deliver(e, value);
-      if (step && !step.afterRead && deliver) {
-        // The first message now owns its draft, including files.
-        e.detail = { ...e.detail, context: undefined };
-        this.publish();
-      }
     }
     this.afterAnswer(e, related);
   }
@@ -1320,7 +1333,7 @@ export class SentChanges {
       const d = e.detail;
       if (
         d.operation !== 'task.steer' ||
-        d.key !== key ||
+        !e.keys.includes(key) ||
         d.turnId !== turnId ||
         d.requestId !== requestId
       )

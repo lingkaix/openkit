@@ -5,6 +5,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../../app/core-client';
+import { Draft } from '../../../app/drafts';
 import { Composer, type ComposerDraft } from '../../../primitives/Composer';
 import { coreFailure } from '../../../test/operation-failure';
 import { lookAgain, repeatLabel } from '../../../test/sent-change';
@@ -232,10 +233,10 @@ describe('composer steer', () => {
   ])(
     'says that a draft with %s stays, and says when to send when there is none',
     (_what, draft) => {
-      const composer = (initialDraft?: ComposerDraft) => (
+      const composer = (draft?: Draft) => (
         <Composer
           artifacts={[{ id: 'ar_a', version: 1, label: 'Brief' }]}
-          initialDraft={initialDraft}
+          draft={draft}
           liveInput={{ mode: 'keep-draft', turnId: TURN, consequence: timelineCopy.keepDraft }}
         />
       );
@@ -243,7 +244,7 @@ describe('composer steer', () => {
       expect(screen.getByText('You can send when this run ends.')).toBeTruthy();
       expect(screen.queryByText(timelineCopy.keepDraft)).toBeNull();
       empty.unmount();
-      render(composer({ input: '', targetRef: '', artifactRefs: [], ...draft }));
+      render(composer(new Draft(draft)));
       expect(
         screen.getByText('Your message stays here. You can send it when this run ends.')
       ).toBeTruthy();
@@ -343,11 +344,7 @@ describe('composer steer', () => {
     const onSubmit = vi.fn().mockResolvedValue(undefined);
     render(
       <Composer
-        initialDraft={{
-          input: NOTE,
-          targetRef: '',
-          reasoningEffort: 'high',
-        }}
+        draft={new Draft({ input: NOTE, reasoningEffort: 'high' })}
         liveInput={{
           mode: 'steer',
           turnId: TURN,
