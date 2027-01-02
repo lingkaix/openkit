@@ -99208,6 +99208,86 @@
             ],
             "additionalProperties": false
           },
+          "participants": {
+            "type": "array",
+            "items": {
+              "anyOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "const": "user"
+                    },
+                    "id": {
+                      "type": "string",
+                      "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    },
+                    "displayName": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "id",
+                    "displayName"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "enum": [
+                        "agent",
+                        "integration",
+                        "system"
+                      ]
+                    },
+                    "id": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "displayName": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "id",
+                    "displayName"
+                  ],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "type": "string",
+                      "const": "automation"
+                    },
+                    "id": {
+                      "type": "string",
+                      "pattern": "^auto_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                    },
+                    "displayName": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "id",
+                    "displayName"
+                  ],
+                  "additionalProperties": false
+                }
+              ]
+            }
+          },
           "restrictedReferences": {
             "type": "boolean"
           }
@@ -297754,5 +297834,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:56dc38c3d98b85b2c0121f69fdc5c9bd9c33100d0873db52f9b29563a6f72b47"
+  "x-openkit-source-digest": "sha256:b9977206c259b76b7553627133c9d89b763ffe4a0111f9e8a79d4e8192dce150"
 }

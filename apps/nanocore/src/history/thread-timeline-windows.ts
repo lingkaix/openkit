@@ -1,5 +1,6 @@
 import { type Item, type ItemType, ItemTypeSchema } from '@openkit/protocol';
 import type { StorageReadTx } from '../storage/core-write-operation-table.js';
+import type { ActorNames } from './actor-names.js';
 import {
   decodeStoredItem,
   type HistoryReader,
@@ -45,6 +46,8 @@ export interface TimelineReader extends HistoryReader {
   readonly shape: TimelineShape;
   /** Items already decoded in this read. Unread counting and the run page ask for the same ones. */
   readonly placedItems: Map<string, Item>;
+  /** Everybody whom the answer names so far. */
+  readonly names: ActorNames;
 }
 
 /**

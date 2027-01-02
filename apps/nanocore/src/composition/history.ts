@@ -2,6 +2,7 @@ import type { TurnSandboxDrain, TurnStartWait } from '@openkit/app-api-schemas';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { resolveWorkspaceAuthoritySnapshot } from '../auth/identity-port.js';
 import type { AttentionSource } from '../entry/attention.js';
+import { configuredAgents } from '../history/actor-names.js';
 import { type CapturedCall, settleInterruptedCommands } from '../history/approved-commands.js';
 import { registerArtifactFileRoutes } from '../history/artifact-file-routes.js';
 import { createArtifactOperations } from '../history/artifact-operations.js';
@@ -138,6 +139,7 @@ export function createHistoryModule(
         readWorkspaceConnectedChannels,
         mayRead: (context, workspaceId, policyOperation) =>
           permits(context, workspaceId, policyOperation, false),
+        configuredAgents: () => configuredAgents(services.runtimeConfig.current()),
         readEarlierDirectory: async (context, workspaceId, thread) => {
           if (context.caller.kind !== 'user' || thread.status !== 'active') return undefined;
           const workspace = resolveWorkspaceAuthoritySnapshot(dataRoot)?.workspaces[workspaceId];

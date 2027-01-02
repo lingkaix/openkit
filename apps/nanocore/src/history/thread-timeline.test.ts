@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { type ThreadTimelineInput, ThreadTimelineResponseSchema } from '@openkit/app-api-schemas';
-import { allocateEntityId, type Item } from '@openkit/protocol';
+import { type ActorRef, allocateEntityId, type Item } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import { disableCanonicalUserOffMain, identityStorageOps } from '../auth/identity-storage.js';
 import { startCapabilityCallOffMain } from '../capability/gateway-storage.js';
 import {
   finishCapabilityCall,
@@ -12,12 +13,16 @@ import {
 import { importArtifact, withUploadedFile } from '../files/artifacts.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { recordPermissionDecisionOffMain } from '../policy/policy-storage.js';
+import { AutomationStore } from '../runtime/automation-store.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import type { CoreDb } from '../storage/db.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
+import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 import {
   createWorkspaceFixture,
   type WorkspaceFixture,
 } from '../test-support/workspace-fixture.js';
+import { recordTurnInterruption } from '../turns/turn-commands.js';
 import { createGate } from './gate.js';
 import { pendingRequestAttention } from './history-attention.js';
 import { readReadableCounts } from './readable-counts.js';
@@ -35,6 +40,7 @@ let fixture: WorkspaceFixture;
 let threadId: string;
 let artifactsOpen: boolean;
 let auditOpen: boolean;
+let workspaceOpen: boolean;
 let itemsOnTheirWay: string[];
 
 const caller = (userId: string) => ({
@@ -51,6 +57,7 @@ beforeEach(async () => {
   fixture = await createWorkspaceFixture([OWNER, MEMBER]);
   artifactsOpen = true;
   auditOpen = true;
+  workspaceOpen = true;
   itemsOnTheirWay = [];
   threadId = await startThread('workspace');
 });
@@ -85,8 +92,13 @@ function operationsOf(userId: string) {
         async () => true
       ),
     mayRead: (_context, _workspaceId, operation) =>
-      operation === 'artifact.read' ? artifactsOpen : operation !== 'audit.read' || auditOpen,
+      ({
+        'artifact.read': artifactsOpen,
+        'audit.read': auditOpen,
+        'workspace.read': workspaceOpen,
+      })[operation],
     itemsOnTheirWay: () => itemsOnTheirWay,
+    configuredAgents: () => [{ id: 'writer', displayName: 'Ship Writer' }],
   });
   const context = {
     caller: caller(userId),
@@ -142,7 +154,10 @@ const command = (turnId: string, exitCode: number, output = '') =>
     ...(exitCode === 0 ? {} : { status: 'failed' }),
   });
 
-async function startTurn(items: (turnId: string) => Item[] = () => []): Promise<string> {
+async function startTurn(
+  items: (turnId: string) => Item[] = () => [],
+  run: { readonly triggerActor?: ActorRef; readonly agentId?: string } = {}
+): Promise<string> {
   const turnId = allocateEntityId('tu');
   await createTurn(core(), {
     turn: {
@@ -155,6 +170,7 @@ async function startTurn(items: (turnId: string) => Item[] = () => []): Promise<
       startedAt: null,
       completedAt: null,
       durationMs: null,
+      ...run,
     },
     preview: 'Do it',
     start: true,
@@ -783,4 +799,225 @@ it('answers for a Thread, a run or an Item that the reader may not see as if it 
     timeline({ cursor: cursor!, threadId: await startThread('workspace') })
   ).rejects.toMatchObject({ status: 400 });
   await expect(timeline({ cursor: 'nonsense' })).rejects.toMatchObject({ status: 400 });
+});
+
+/** The names of one answer by who they belong to. An actor that is listed twice fails here. */
+function namesOf({ participants }: Awaited<ReturnType<typeof timeline>>) {
+  const names = (participants ?? []).map(
+    ({ kind, id, displayName }) => [`${kind}:${id}`, displayName] as const
+  );
+  expect(new Set(names.map(([actor]) => actor)).size).toBe(names.length);
+  return Object.fromEntries(names);
+}
+const tokenOf = (responsibleUserId: string | null) =>
+  ({ kind: 'integration', id: allocateEntityId('tok'), responsibleUserId }) as const;
+const goalEntry = (turnId: string, author: ActorRef, body: string) =>
+  item(turnId, {
+    type: 'status',
+    level: 'info',
+    title: 'Decision',
+    summary: null,
+    goalEntry: {
+      kind: 'decision',
+      author,
+      goalId: 'goal_1',
+      cardId: null,
+      cardRevision: null,
+      scope: 'goal',
+      body,
+      rationale: 'It is safer.',
+      replacesItemId: null,
+    },
+  });
+
+it('names who started each run and its Agent, on a page of earlier runs too, and never by a token ID', async () => {
+  const [mine, hers, nobodys] = [tokenOf(OWNER), tokenOf(MEMBER), tokenOf(null)];
+  for (const [triggerActor, agentId] of [
+    [mine, 'writer'],
+    [hers, 'goal-coordinator'],
+    [nobodys, 'goal-coordinator'],
+    [{ kind: 'user', id: MEMBER }, 'goal-coordinator'],
+  ] as const) {
+    const turnId = await startTurn(undefined, { triggerActor, agentId });
+    await endTurn(core(), turnId, { outcome: 'completed' });
+  }
+  const last = await timeline({ limit: 2 }, MEMBER);
+  expect(namesOf(last)).toEqual({
+    [`integration:${nobodys.id}`]: 'Outside agent',
+    [`user:${MEMBER}`]: 'Fixture User 2',
+    'agent:goal-coordinator': 'Coordinator',
+  });
+  const earlier = await timeline({ cursor: last.beforeCursor! }, MEMBER);
+  expect(namesOf(earlier)).toEqual({
+    [`integration:${mine.id}`]: "Fixture User 1's agent",
+    'agent:writer': 'Ship Writer',
+    [`integration:${hers.id}`]: "Fixture User 2's agent",
+    'agent:goal-coordinator': 'Coordinator',
+  });
+});
+
+it('tells a person from the agent of that person, also when the name is as long as it may be', async () => {
+  const { dataRoot } = fixture;
+  await getCoreStorageClient(dataRoot).write(
+    coreTarget(dataRoot),
+    identityStorageOps.betterAuthWrite,
+    {
+      kind: 'profile-update',
+      userId: MEMBER,
+      displayName: 'x'.repeat(256),
+      updatedAt: new Date(),
+    }
+  );
+  const agent = tokenOf(MEMBER);
+  for (const triggerActor of [agent, { kind: 'user', id: MEMBER } as const])
+    await endTurn(core(), await startTurn(undefined, { triggerActor }), { outcome: 'completed' });
+  const names = namesOf(await timeline());
+  expect(names[`user:${MEMBER}`]).toMatch(/^x+$/);
+  expect(names[`integration:${agent.id}`]).toMatch(/^x+'s agent$/);
+});
+
+it('gives a person whose account is disabled or unknown a word, and the agent of that person too', async () => {
+  const [disabled, unknown] = [tokenOf(MEMBER), allocateEntityId('usr')];
+  await startTurn((id) => [question(id, 'Mine', MEMBER), question(id, 'Imported', unknown)], {
+    triggerActor: disabled,
+  });
+  await disableCanonicalUserOffMain(fixture.dataRoot, {
+    actor: { kind: 'local', userId: OWNER },
+    targetUserId: MEMBER,
+    requestId: randomUUID(),
+  });
+  expect(namesOf(await timeline())).toEqual({
+    [`integration:${disabled.id}`]: "Former member's agent",
+    [`user:${MEMBER}`]: 'Former member',
+    [`user:${unknown}`]: 'Former member',
+  });
+});
+
+it('names nobody else to a person who may read the Thread but not its Workspace', async () => {
+  workspaceOpen = false;
+  const token = tokenOf(OWNER);
+  await startTurn((id) => [question(id, 'Mine', OWNER), question(id, 'Yours', MEMBER)], {
+    triggerActor: token,
+    agentId: 'writer',
+  });
+  expect(namesOf(await timeline({}, MEMBER))).toEqual({
+    [`integration:${token.id}`]: "Member's agent",
+    'agent:writer': 'writer',
+    [`user:${OWNER}`]: 'Member',
+    [`user:${MEMBER}`]: 'Fixture User 2',
+  });
+});
+
+it('names who decided in the run of another person, and who stopped one only from the audit', async () => {
+  const turnId = await startTurn((id) => [
+    item(id, {
+      type: 'approval-decision',
+      actor: { kind: 'user', id: MEMBER },
+      causationId: 'request_1',
+      approvalRequestId: 'approval_1',
+      decision: 'granted',
+      decidedAt: TIME,
+    }),
+  ]);
+  const starter = { [`user:${OWNER}`]: 'Fixture User 1' };
+  const both = { ...starter, [`user:${MEMBER}`]: 'Fixture User 2' };
+  expect(namesOf(await timeline())).toEqual(both);
+  await endTurn(core(), turnId, { outcome: 'completed' });
+
+  const stopped = await startTurn();
+  await recordTurnInterruption(as(MEMBER), {
+    actor: { kind: 'user', id: MEMBER },
+    authentication: null,
+    requestId: randomUUID(),
+    threadId,
+    turnId: stopped,
+  });
+  await endTurn(core(), stopped, { outcome: 'interrupted' });
+  const page = { limit: 1 };
+  expect(namesOf(await timeline(page))).toEqual(both);
+  auditOpen = false;
+  expect(namesOf(await timeline(page))).toEqual(starter);
+});
+
+it('names who wrote a Goal entry or changed the board, also when the answer shows no run', async () => {
+  const author = { kind: 'user', id: MEMBER } as const;
+  const turnId = await startTurn((id) => [
+    goalEntry(id, author, 'Local walks only'),
+    item(id, {
+      type: 'status',
+      level: 'info',
+      title: 'Goal board change',
+      summary: 'One card',
+      goalBoardChange: {
+        goalId: 'goal_1',
+        intentRevision: 1,
+        changeRevision: 1,
+        summary: 'One card',
+        actorId: MEMBER,
+        operations: [{ op: 'card.archive', cardId: 'card_1', expectedRevision: 1 }],
+        affectedCardRevisions: [],
+        assignedCardIds: {},
+      },
+    }),
+    goalEntry(id, author, 'long '.repeat(2000)),
+  ]);
+  const colleague = { [`user:${MEMBER}`]: 'Fixture User 2' };
+  const names = [];
+  let page = await timeline({ view: 'items', turnId, limit: 1 });
+  for (;;) {
+    names.push([page.items[0]!.detail.kind, namesOf(page)]);
+    if (!page.afterCursor) break;
+    page = await timeline({ cursor: page.afterCursor });
+  }
+  // A preview leaves the author out, so the list must not add one.
+  expect(names).toEqual([
+    ['complete', colleague],
+    ['complete', colleague],
+    ['preview', {}],
+  ]);
+});
+
+it('names an automation while its schedule belongs to this Thread', async () => {
+  const schedules = new AutomationStore({ dataRoot: fixture.dataRoot } as CoreDb);
+  const { workspaceId } = fixture;
+  const auth = { caller: caller(OWNER) };
+  const { id, revision } = await schedules.createAutomation(auth, {
+    workspaceId,
+    name: 'Morning brief',
+    threadId,
+    intervalSeconds: 300,
+    prompt: 'Summarize.',
+  });
+  const actor = { kind: 'automation', id, responsibleUserId: OWNER } as const;
+  const turnId = await startTurn((turn) => [question(turn, 'Summarize.', OWNER, { actor })]);
+  const shown = async () =>
+    namesOf(await timeline({ view: 'items', turnId }, MEMBER))[`automation:${id}`];
+  expect(await shown()).toBe('Morning brief');
+  workspaceOpen = false;
+  expect(await shown()).toBe('Automation');
+  workspaceOpen = true;
+  await schedules.updateAutomation(auth, workspaceId, id, {
+    expectedRevision: revision,
+    threadId: await startThread('private'),
+  });
+  expect(await shown()).toBe('Automation');
+});
+
+it('names every writer of a full page within the limit of the answer', async () => {
+  const writers = Array.from({ length: 50 }, () => tokenOf(OWNER));
+  const long = 'x'.repeat(3_500);
+  const turnId = await startTurn((id) =>
+    writers.map((actor) => question(id, long, OWNER, { actor }))
+  );
+  const page = await timeline({ view: 'items', turnId });
+  expect(page.items).toHaveLength(50);
+  expect(new Set(Object.keys(namesOf(page)))).toEqual(
+    new Set(writers.map(({ id }) => `integration:${id}`))
+  );
+  const { runs, ...rest } = await timeline();
+  const shown = runs[0]!.narrative.map(({ actor }) => `${actor!.kind}:${actor!.id}`);
+  expect(shown.length).toBeGreaterThan(0);
+  expect(new Set(Object.keys(namesOf({ runs, ...rest })))).toEqual(
+    new Set([`user:${OWNER}`, ...shown])
+  );
 });

@@ -94,3 +94,36 @@ it('starts a Task, gives the running Worker one more instruction, continues it, 
   expect(end.status).toBe('completed');
   expect(end.items.at(-1)).toMatchObject({ text: 'The deck is clean.' });
 });
+
+it('shows the other members whose agent started a Task, and never the ID of its Token', async () => {
+  const { core } = await openWorkers(seed);
+  const { administrator, member, owner, workspaceId } = seed.team;
+  const { token, tokenId } = await issueToken(core, administrator, owner, {
+    scope: 'workspace',
+    workspaceIds: [workspaceId],
+    forMcpClient: true,
+  });
+  const agent = await connectAgent(core, token);
+  const place = { workspaceId, name: 'Paint the ship', visibility: 'workspace' };
+  const { id: threadId } = ok(await core.call('thread.create', place, owner.session));
+  const started = await agent.use('task_start', {
+    workspaceId,
+    threadId,
+    input: 'Paint the ship.',
+    requestId: randomUUID(),
+  });
+  expect(started.refused, started.texts[0]).toBe(false);
+
+  const { items: members } = ok(
+    await core.call('workspace.member-list', { workspaceId }, member.session)
+  );
+  const { displayName } = members.find(({ userId }: Person) => userId === owner.userId);
+  for (const operation of ['thread.dashboard', 'thread.timeline']) {
+    const seen = ok(await core.call(operation, { workspaceId, threadId }, member.session));
+    expect(seen.participants, operation).toContainEqual({
+      kind: 'integration',
+      id: tokenId,
+      displayName: `${displayName}'s agent`,
+    });
+  }
+});

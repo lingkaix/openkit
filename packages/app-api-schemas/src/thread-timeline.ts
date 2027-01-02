@@ -54,6 +54,19 @@ export const THREAD_TIMELINE_LIMITS = {
 const cursor = z.string().min(1).max(4096);
 const position = z.object({ turnId: TurnIdSchema, itemId: ItemIdSchema.optional() });
 
+/** An actor that an answer about a Thread refers to, with the name that Core gives it to be shown. */
+export const ThreadParticipantSchema = z.union(
+  ActorRefSchema.options.map((schema) =>
+    z
+      .object({
+        kind: schema.shape.kind,
+        id: schema.shape.id,
+        displayName: z.string().min(1),
+      })
+      .strict()
+  )
+);
+
 /** Logical anchors do not grant source access; NanoCore resolves each through its owner. */
 export const ThreadTimelineAnchorSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('latest') }).strict(),
@@ -333,6 +346,11 @@ export const ThreadTimelineResponseSchema = z
     catchUpAnchor: position.nullable(),
     earlierUnread: TimelineEarlierUnreadSchema.nullable().optional(),
     digest: TimelineDigestSchema,
+    /**
+     * Everybody whom this answer names as an actor, each once: who started a run, its Agent, who
+     * wrote an Item and who stopped a run. NanoCore always sends it.
+     */
+    participants: z.array(ThreadParticipantSchema).optional(),
     restrictedReferences: z.boolean(),
   })
   .refine(
@@ -344,6 +362,8 @@ export const ThreadTimelineResponseSchema = z
 export type ThreadTimelineInput = z.infer<typeof ThreadTimelineInputSchema>;
 /** Release-coupled bounded timeline response. */
 export type ThreadTimelineResponse = z.infer<typeof ThreadTimelineResponseSchema>;
+/** One named actor of a Thread answer. */
+export type ThreadParticipant = z.infer<typeof ThreadParticipantSchema>;
 /** One bounded addressed Item projection. */
 export type TimelineItem = z.infer<typeof TimelineItemSchema>;
 /** One admission-ordered run entry. */

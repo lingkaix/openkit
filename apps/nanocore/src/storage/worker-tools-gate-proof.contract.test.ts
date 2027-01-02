@@ -508,6 +508,7 @@ async function setupGatedHarness(options: {
         ),
       mayRead: (_context, _workspaceId, operation) => operation !== 'audit.read' || auditOpen,
       itemsOnTheirWay: () => [],
+      configuredAgents: () => [],
     });
     const context = {
       caller: userCaller,

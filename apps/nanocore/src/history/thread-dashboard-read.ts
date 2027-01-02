@@ -1,4 +1,4 @@
-import type { ThreadTaskInput, TimelineItem } from '@openkit/app-api-schemas';
+import type { ThreadParticipant, ThreadTaskInput, TimelineItem } from '@openkit/app-api-schemas';
 import { type Item, type Thread, ThreadIdSchema } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { readGoalThreadSummaryInTx } from '../goals/goal-task-state.js';
@@ -11,6 +11,7 @@ import {
 } from '../storage/core-write-operation-table.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import { mayReadThreadRecord, type StorageCaller } from '../storage/storage-caller.js';
+import { type ActorNameFacts, actorsOfRun, readActorNames } from './actor-names.js';
 import { isReviewBackingArtifact } from './artifact-storage-operations.js';
 import { currentArtifactVersion } from './artifact-version-records.js';
 
@@ -52,11 +53,14 @@ interface DashboardRequest extends HistoryRequest {
   readonly owner: { readonly kind: 'workspace'; readonly workspaceId: string };
   readonly threadId: string;
   readonly shape: TimelineShape;
+  readonly actorNames: ActorNameFacts;
 }
 
 /** What History knows about a Thread now. Everything comes from one read transaction. */
 export interface StoredDashboard {
   readonly thread: Thread;
+  /** Who started the current run, and its Agent. */
+  readonly participants: ThreadParticipant[];
   /** The run that is active, or the newest one. */
   readonly run: {
     readonly turn: TurnMetadata;
@@ -89,9 +93,9 @@ export interface StoredDashboard {
 
 function parseRequest(payload: unknown): DashboardRequest {
   const { owner, caller } = parseHistoryRequest(payload);
-  const { threadId, shape } = payload as DashboardRequest;
+  const { threadId, shape, actorNames } = payload as DashboardRequest;
   if (owner.kind !== 'workspace') throw new StorageOperationRefusalError('invalid_request');
-  return { owner, caller, shape, threadId: ThreadIdSchema.parse(threadId) };
+  return { owner, caller, shape, actorNames, threadId: ThreadIdSchema.parse(threadId) };
 }
 
 export const threadDashboardOperations = defineOwnerStorageOperations('History', {
@@ -99,6 +103,7 @@ export const threadDashboardOperations = defineOwnerStorageOperations('History',
     kind: 'read',
     op: 'history.thread.dashboard',
     families: ['workspace'] as const,
+    readsCore: true,
     validateInput: parseRequest,
     bindSubject: ({ owner }: DashboardRequest) => `workspace:${owner.workspaceId}`,
     authorize: authorizeHistoryCaller,
@@ -109,7 +114,7 @@ export const threadDashboardOperations = defineOwnerStorageOperations('History',
 
 function readDashboard(ctx: StorageReadContext, request: DashboardRequest): StoredDashboard {
   const { tx } = ctx;
-  const { owner, caller, threadId, shape } = request;
+  const { owner, caller, threadId, shape, actorNames } = request;
   const row = readThreadRow(tx, owner, threadId);
   if (!row || !mayReadThreadRecord(row.thread, caller))
     throw new StorageOperationRefusalError('not_found');
@@ -118,6 +123,8 @@ function readDashboard(ctx: StorageReadContext, request: DashboardRequest): Stor
     owner,
     contentRoot: ctx.dataRoot ? contentMount(ctx.dataRoot, owner).root : null,
   };
+  const place = { workspaceId: owner.workspaceId, threadId };
+  const names = readActorNames(ctx, place, caller, actorNames);
   const reader: TimelineReader = {
     ...history,
     threadId,
@@ -133,12 +140,15 @@ function readDashboard(ctx: StorageReadContext, request: DashboardRequest): Stor
     mayReadAudit: false,
     itemsOnTheirWay: { itemIds: [], asOf: new Date().toISOString() },
     placedItems: new Map(),
+    names,
   };
   const activeRow = readActiveTurnRow(tx, owner, threadId);
   const work = readGoalThreadSummaryInTx(tx, owner.workspaceId, threadId, caller);
   const current = activeRow ?? listTurnRowsBefore(tx, owner, threadId, END, 1)[0];
+  if (current) names.add(names.missing(actorsOfRun(current.turn)));
   return {
     thread: row.thread,
+    participants: names.participants,
     run: current
       ? {
           turn: current.turn,

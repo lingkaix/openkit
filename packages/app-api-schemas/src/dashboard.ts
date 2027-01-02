@@ -1,5 +1,4 @@
 import {
-  ActorRefSchema,
   AgentHealthSchema,
   AgentIdSchema,
   ArtifactIdSchema,
@@ -25,7 +24,11 @@ import { type HumanAttentionRow, HumanAttentionRowSchema } from './action-center
 import { ApprovalEffectPreviewSchema } from './pending-request.js';
 import { TaskModeContextRefSchema } from './task-mode.js';
 import { ProductThreadSchema } from './thread-projection.js';
-import { type TimelineItem, TimelineItemSchema } from './thread-timeline.js';
+import {
+  ThreadParticipantSchema,
+  type TimelineItem,
+  TimelineItemSchema,
+} from './thread-timeline.js';
 import { TurnSandboxDrainSchema, TurnStartWaitSchema } from './turn-operations.js';
 
 /** Current status for a thread workbench, including the idle no-turn state. */
@@ -316,19 +319,7 @@ export const ThreadDashboardResponseSchema = z
       })
       .optional(),
     viewerUserId: UserIdSchema.nullable(),
-    participants: z.array(
-      z.union(
-        ActorRefSchema.options.map((schema) =>
-          z
-            .object({
-              kind: schema.shape.kind,
-              id: schema.shape.id,
-              displayName: z.string().min(1),
-            })
-            .strict()
-        )
-      )
-    ),
+    participants: z.array(ThreadParticipantSchema),
     thread: ProductThreadSchema,
     turns: z.array(ProductTurnSchema),
     artifacts: z.array(DashboardArtifactSummarySchema),

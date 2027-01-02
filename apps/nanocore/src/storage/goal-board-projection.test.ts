@@ -750,6 +750,7 @@ describe('Uniform Goal board, Workspace-wide write boundary, and unavailable att
         mayReadArtifacts: true,
         mayReadAudit: true,
         itemsOnTheirWay: { asOf: new Date().toISOString(), itemIds: [] },
+        actorNames: { agents: [], seesWorkspace: true },
       }
     );
     expect(JSON.stringify(rereadTimeline)).not.toContain('legacy-page-ref');

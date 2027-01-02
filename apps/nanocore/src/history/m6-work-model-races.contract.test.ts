@@ -413,6 +413,7 @@ it('#1017: a structured request without a verified Context Package stays verbati
       caller: MEMBER,
       threadId: taskThreadId,
       shape: { placement: THREAD_TIMELINE_PLACEMENT, limits: THREAD_TIMELINE_LIMITS },
+      actorNames: { agents: [], seesWorkspace: true },
     }
   );
   expect.soft(stored.taskInputCandidates).toEqual([]);
@@ -462,11 +463,13 @@ it('#1017 & #900: omits unverified input from taskInputs and preserves closed pr
   const target = await workspaceTarget(fixture.dataRoot, fixture.workspaceId, { access: 'read' });
   const client = getCoreStorageClient(fixture.dataRoot);
   const shape = { placement: THREAD_TIMELINE_PLACEMENT, limits: THREAD_TIMELINE_LIMITS };
+  const actorNames = { agents: [], seesWorkspace: true };
   const stored = await client.read(target, threadDashboardOperations.ops.read, {
     owner,
     caller: MEMBER,
     threadId: thread.id,
     shape,
+    actorNames,
   });
   expect.soft(stored.taskInputCandidates).toEqual([]);
   expect((await getTurn(as(MEMBER), turn.id)).items).toContainEqual(
@@ -483,6 +486,7 @@ it('#1017 & #900: omits unverified input from taskInputs and preserves closed pr
       caller: OTHER_MEMBER,
       threadId: thread.id,
       shape,
+      actorNames,
     })
   ).rejects.toMatchObject({ code: 'not_found' });
 

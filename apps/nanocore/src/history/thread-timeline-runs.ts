@@ -12,7 +12,7 @@ import { gateItemId } from './gate-records.js';
 import type { TurnRow } from './history-records.js';
 import { isThreadItemSourceType } from './thread-item-body.js';
 import { encodeCursor } from './thread-timeline-cursor.js';
-import { jsonBytes, presentItem } from './thread-timeline-items.js';
+import { jsonBytes, presentNamedItem } from './thread-timeline-items.js';
 import {
   countItems,
   countSteps,
@@ -90,7 +90,11 @@ export function presentRun(reader: TimelineReader, row: TurnRow, budget: number)
 
   // The answer, the notes and the plan come first; the rest of the story takes what is left.
   const chosen = [...(final ? [final] : []), ...notes];
-  let left = Math.max(512, budget - jsonBytes(entry) - 128);
+  const { interruptedBy } = entry;
+  const stopper = interruptedBy.visibility === 'available' ? interruptedBy.actor : null;
+  const stopperName = reader.names.missing(stopper ? [stopper] : []);
+  reader.names.add(stopperName);
+  let left = Math.max(512, budget - jsonBytes(entry) - jsonBytes(stopperName) - 128);
   const share = left / Math.max(1, chosen.length + (plan ? 1 : 0) + Math.min(3, recent.length));
   const allowance = clamp(share, 384, 4608);
   const present = (place: ItemPlace): TimelineItem | null => {
@@ -99,10 +103,11 @@ export function presentRun(reader: TimelineReader, row: TurnRow, budget: number)
       entry.restrictedReferences = true;
       return null;
     }
-    const shown = presentItem(reader, item, Math.min(allowance, left), place);
-    const size = jsonBytes(shown) + 1;
-    if (size > left) return null;
-    left -= size;
+    const itemBudget = Math.min(allowance, left);
+    const { shown, newNames, bytes } = presentNamedItem(reader, item, itemBudget, left, place);
+    if (bytes > left) return null;
+    left -= bytes;
+    reader.names.add(newNames);
     return shown;
   };
 

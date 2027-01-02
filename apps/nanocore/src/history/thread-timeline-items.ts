@@ -11,6 +11,7 @@ import { readPermissionDecisionResultInTx } from '../policy/policy-storage.js';
 import { readAuditEventRowV1, readPermissionDecisionRowV1 } from '../policy/retained-records-v1.js';
 import { isBuiltInToolServer } from '../runtime/built-in-tool-servers.js';
 import { steerRefusalOf } from '../runtime/turn-execution.js';
+import { writersOf } from './actor-names.js';
 import { readSteerMembers } from './history-items.js';
 import {
   StoredTaskSteerDispositionV1ReaderSchema,
@@ -23,6 +24,27 @@ import { type ItemPlace, readItemPlace, type TimelineReader } from './thread-tim
 /** Size of a value in the JSON of the response. */
 export function jsonBytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value));
+}
+
+/**
+ * Presents one Item with the names that the answer still needs for it. The Item gets smaller when both
+ * together do not fit into the room. The caller adds the names if it shows the Item.
+ */
+export function presentNamedItem(
+  reader: TimelineReader,
+  item: Item,
+  budget: number,
+  room: number,
+  place: Pick<ItemPlace, 'sequence'>
+) {
+  const present = (bytes: number) => {
+    const shown = presentItem(reader, item, bytes, place);
+    const newNames = reader.names.missing(writersOf(shown));
+    const nameBytes = newNames.reduce((total, name) => total + jsonBytes(name) + 1, 0);
+    return { shown, newNames, nameBytes, bytes: jsonBytes(shown) + 1 + nameBytes };
+  };
+  const first = present(budget);
+  return first.bytes > room ? present(room - first.nameBytes) : first;
 }
 
 /** Presents one Item: complete when it is small, otherwise the head or tail of its text. */

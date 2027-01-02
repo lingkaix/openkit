@@ -10,6 +10,7 @@ import type { AttentionSource } from '../entry/attention.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import type { AdmittedOperationContext, FamilyImplementations } from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
+import type { ActorNameFacts } from './actor-names.js';
 import { appendThreadMessage, changeThread, openThread } from './thread-commands.js';
 import { isThreadItemSourceType } from './thread-item-body.js';
 import {
@@ -54,8 +55,10 @@ export interface ThreadOperationPorts {
   readonly mayRead: (
     context: AdmittedOperationContext,
     workspaceId: string,
-    policyOperation: 'artifact.read' | 'audit.read'
+    policyOperation: 'artifact.read' | 'audit.read' | 'workspace.read'
   ) => boolean;
+  /** The Agents of the current configuration, for their names. */
+  readonly configuredAgents: () => ActorNameFacts['agents'];
   /** Derives the optional post-restore earlier-directory offer for `thread.read`. */
   readonly readEarlierDirectory?: (
     context: AdmittedOperationContext,
@@ -187,7 +190,7 @@ export function createThreadOperations(dataRoot: string, ports: ThreadOperationP
         ports.attention({ workspaceId, threadIds: [threadId], context }),
         caller.kind === 'user' ? readAllSeenItemIds(dataRoot, caller, threadOf(input)) : [],
       ]);
-      const mayRead = (policyOperation: 'artifact.read' | 'audit.read') =>
+      const mayRead = (policyOperation: Parameters<typeof ports.mayRead>[2]) =>
         ports.mayRead(context, workspaceId, policyOperation);
       return readThreadTimeline(historyOf(workspaceId, context), input, {
         seenItemIds,
@@ -195,6 +198,7 @@ export function createThreadOperations(dataRoot: string, ports: ThreadOperationP
         mayReadArtifacts: mayRead('artifact.read'),
         mayReadAudit: mayRead('audit.read'),
         itemsOnTheirWay,
+        actorNames: { agents: ports.configuredAgents(), seesWorkspace: mayRead('workspace.read') },
       });
     },
     'thread.read-state': async (input, context) => {

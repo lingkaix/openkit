@@ -7,8 +7,6 @@ import {
   type TurnStartWait,
   threadDashboardBytes,
 } from '@openkit/app-api-schemas';
-import type { ActorRef } from '@openkit/protocol';
-import { identityStorageOperations } from '../auth/identity-storage.js';
 import { boundedJsonText } from '../bounded-read-text.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { resolveDefaultAgentId } from '../config/runtime-config.js';
@@ -24,10 +22,10 @@ import type { AdmittedOperationContext } from '../operation-contract.js';
 import type { LiveTurnSandboxDrainInput } from '../runtime/execution-turn-storage-ops.js';
 import { readVerifiedWorkerRequest } from '../runtime/worker-context-record.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
+import { workspaceTarget } from '../storage/workspace-target.js';
 import { projectProductTurn } from '../turns/turn-error-presentation.js';
+import { configuredAgents } from './actor-names.js';
 import { approvalEffect } from './approval-effect.js';
-import { coreAgentDisplayName } from './core-agent-ids.js';
 import type { GateRecord } from './gate.js';
 import { type StoredDashboard, threadDashboardOperations } from './thread-dashboard-read.js';
 import { type WorkspaceHistoryScope, workspaceHistory } from './work-history.js';
@@ -81,7 +79,13 @@ export function createThreadDashboard(ports: ThreadDashboardPorts) {
     const stored = await getCoreStorageClient(dataRoot).read(
       await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal }),
       threadDashboardOperations.ops.read,
-      { owner: scope.owner, caller, threadId, shape: SHAPE },
+      {
+        owner: scope.owner,
+        caller,
+        threadId,
+        shape: SHAPE,
+        actorNames: { agents: configuredAgents(runtimeConfig.current()), seesWorkspace },
+      },
       { signal }
     );
     const taskInputs: Dashboard['taskInputs'] = [];
@@ -96,9 +100,8 @@ export function createThreadDashboard(ports: ThreadDashboardPorts) {
     const defaultAgentId = seesWorkspace
       ? resolveDefaultAgentId(runtimeConfig.current(), workspaceId, viewerUserId ?? undefined)
       : null;
-    const [artifacts, participants, pendingRequests] = await Promise.all([
+    const [artifacts, pendingRequests] = await Promise.all([
       allowed('artifact.read') ? presentArtifacts(scope, stored) : [],
-      turn ? nameParticipants(turn, seesWorkspace, viewerUserId) : [],
       Promise.all(
         stored.requests.map(async (gate) => {
           const inspect =
@@ -148,7 +151,7 @@ export function createThreadDashboard(ports: ThreadDashboardPorts) {
     return withinLimit({
       serverTime: new Date().toISOString(),
       viewerUserId,
-      participants,
+      participants: stored.participants,
       thread: {
         ...thread,
         name: thread.name ? boundedJsonText(thread.name, 512) : null,
@@ -219,44 +222,6 @@ export function createThreadDashboard(ports: ThreadDashboardPorts) {
     return rows.filter(
       (row) => row.threadId === thread.id || goal?.open || row.kind !== 'artifact_review'
     );
-  }
-
-  /** The people and agents of the current run. A person sees other names only inside the Workspace. */
-  async function nameParticipants(
-    { triggerActor, agentId }: { triggerActor: ActorRef; agentId?: string | null | undefined },
-    seesWorkspace: boolean,
-    viewerUserId: string | null
-  ): Promise<Dashboard['participants']> {
-    const nameOf = async ({ kind, id }: ActorRef) => {
-      if (kind === 'agent') {
-        const coreName = coreAgentDisplayName(id);
-        if (coreName) return coreName;
-        return seesWorkspace
-          ? runtimeConfig.current().agentManifests.find((agent) => agent.id === id)?.displayName
-          : id;
-      }
-      if (!seesWorkspace && id !== viewerUserId) return id;
-      if (kind !== 'user') return id;
-      const user = await getCoreStorageClient(dataRoot).read(
-        coreTarget(dataRoot),
-        identityStorageOperations.ops.userLookupRead,
-        { selector: { targetUserId: id } }
-      );
-      return user?.displayName;
-    };
-    const actors: ActorRef[] = [
-      triggerActor,
-      ...(agentId && !(triggerActor.kind === 'agent' && triggerActor.id === agentId)
-        ? [{ kind: 'agent' as const, id: agentId } as ActorRef]
-        : []),
-    ];
-    return Promise.all(
-      actors.map(async (actor) => ({
-        kind: actor.kind,
-        id: actor.id,
-        displayName: boundedJsonText((await nameOf(actor)) || actor.id, 256),
-      }))
-    ) as Promise<Dashboard['participants']>;
   }
 }
 

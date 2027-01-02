@@ -6,6 +6,7 @@ import {
   type StorageReadContext,
 } from '../storage/core-write-operation-table.js';
 import { mayReadThreadRecord } from '../storage/storage-caller.js';
+import { type ActorNameFacts, actorsOfRun, readActorNames } from './actor-names.js';
 import {
   authorizeHistoryCaller,
   type HistoryRequest,
@@ -20,7 +21,7 @@ import {
 } from './history-records.js';
 import { mayReadThreadItem } from './reference-audience.js';
 import { decodeCursor, encodeCursor, type TimelineCursor } from './thread-timeline-cursor.js';
-import { jsonBytes, presentItem } from './thread-timeline-items.js';
+import { jsonBytes, presentNamedItem } from './thread-timeline-items.js';
 import { readDigest, readEarlierUnread, type WaitingDecision } from './thread-timeline-news.js';
 import { presentRun } from './thread-timeline-runs.js';
 import {
@@ -45,6 +46,7 @@ export interface TimelineFacts {
   readonly mayReadArtifacts: boolean;
   readonly mayReadAudit: boolean;
   readonly itemsOnTheirWay: ItemsOnTheirWay;
+  readonly actorNames: ActorNameFacts;
 }
 
 interface TimelineRequest extends HistoryRequest {
@@ -60,6 +62,8 @@ const AROUND = { before: 21, after: 10 } as const;
 const PAGE = { runs: 31, items: 50 } as const;
 /** Bytes of the answer that stay free for cursors. */
 const RESERVED_BYTES = 8192;
+/** Bytes that an Item of an Item window has for the name of its writer, beside its own. */
+const NAME_BYTES = 384;
 
 function refuse(code: 'invalid_request' | 'not_found', check: string): never {
   throw new StorageOperationRefusalError(code, { owner: 'History', check, stage: 'load' });
@@ -121,6 +125,12 @@ function openThread(
     itemsOnTheirWay: facts.itemsOnTheirWay,
     shape,
     placedItems: new Map(),
+    names: readActorNames(
+      ctx,
+      { workspaceId: owner.workspaceId, threadId: input.threadId },
+      caller,
+      facts.actorNames
+    ),
   };
 }
 
@@ -157,6 +167,7 @@ function readTimeline(ctx: StorageReadContext, request: TimelineRequest): Thread
     earlierUnread:
       readerId && catchUp ? readEarlierUnread(reader, readerId, catchUp, facts.seenItemIds) : null,
     digest: readDigest(reader, readerId, catchUp, facts.decisions),
+    participants: reader.names.participants,
     restrictedReferences: false,
   };
 
@@ -191,6 +202,7 @@ function readTimeline(ctx: StorageReadContext, request: TimelineRequest): Thread
   const runs = readRunPage(reader, cursor, anchor?.run, cursor?.limit ?? input.limit ?? PAGE.runs);
   response.beforeCursor = runs.beforeCursor;
   response.afterCursor = runs.afterCursor;
+  for (const { turn } of runs.rows) reader.names.add(reader.names.missing(actorsOfRun(turn)));
   const budget = Math.floor(
     (request.shape.limits.bytes - jsonBytes(response) - RESERVED_BYTES) /
       Math.max(1, runs.rows.length)
@@ -301,7 +313,12 @@ function readItemPage(
           boundary: around[toward],
         });
   return {
-    items: visible.map(({ place, item }) => presentItem(reader, item, itemBudget, place)),
+    items: visible.map(({ place, item }) => {
+      const room = itemBudget + NAME_BYTES;
+      const { shown, newNames } = presentNamedItem(reader, item, itemBudget, room, place);
+      reader.names.add(newNames);
+      return shown;
+    }),
     restricted: visible.length < stored.length,
     beforeCursor: cursorAt('before'),
     afterCursor: cursorAt('after'),
