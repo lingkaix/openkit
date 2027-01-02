@@ -10,7 +10,7 @@ Small originals were specified as literal byte patterns. Their SHA-256 values we
 
 ## Consume
 
-Import `cases`, `originalBytes`, `archiveBytes`, `streamChunks`, and `archiveEntryDescriptions` from `corpus.mjs`. Byte-returning helpers return fresh buffers. All data is invented and contains no credentials or real private source data. Keep hostile archive bytes inert until a later test passes them to the real isolated archive owner. Never extract them with a generic host command or into a source directory.
+Consumers read `cases.json` directly. All data is invented and contains no credentials or real private source data. Keep hostile archive bytes inert until a later test passes them to the real isolated archive owner. Never extract them with a generic host command or into a source directory.
 
 The small originals cover empty content, NUL and invalid UTF-8, a 54,000-byte CJK single line, a 120,000-byte ASCII line, and 2,001 short lines. Identity is over original bytes. The base64 round trip in the integrity check is only a byte round trip; it is not an upload/download or durable replay proof.
 
