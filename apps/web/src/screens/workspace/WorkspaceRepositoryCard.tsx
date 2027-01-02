@@ -1,7 +1,7 @@
 import type { OperationOutput } from '@openkit/app-api-schemas';
 import { useQueryClient } from '@tanstack/react-query';
 import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm, readProjection } from '../../app/change-form';
+import { defineForm } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import { DraftConflictNotice } from '../../app/DraftConflictNotice';
 import { held, useSentChanges } from '../../app/sent-change';
@@ -21,6 +21,7 @@ const supply = defineForm<
   { url: string; branch: string },
   Exclude<RepositorySupply, { state: 'unavailable' }>['readSet']
 >()({
+  result: (id) => settingsKeys.workspace(id),
   id: 'workspace.repository-supply',
   operation: 'workspace.repository-supply',
   labels: { url: 'Repository URL', branch: 'Branch' },
@@ -34,7 +35,6 @@ const supply = defineForm<
     url: url.trim(),
     ...(branch.trim() ? { branch: branch.trim() } : {}),
   }),
-  refresh: (cache, id) => readProjection(cache, settingsKeys.workspace(id)),
 });
 
 /** Edits the one Workspace repository using the loaded catalog revision. */
@@ -44,7 +44,6 @@ export function WorkspaceRepositoryCard({
   knownCommandState,
   repository,
   disconnected,
-  refresh,
 }: {
   workspaceId: string;
   directWorkspace?: WorkspaceChangeStateProjection | null;
@@ -87,7 +86,6 @@ export function WorkspaceRepositoryCard({
         <ChangeStatus
           state={form.state}
           changes={changes}
-          refresh={refresh}
           refused={<InlineAlert message={repositorySupplyError(form.state?.code)} />}
           current={
             form.state?.looked &&

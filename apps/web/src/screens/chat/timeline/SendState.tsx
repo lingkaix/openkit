@@ -16,13 +16,15 @@ import { messageFailure } from './degraded';
 export function SendFailure({
   changes,
   state,
-  refresh,
+  sources,
+  conversationVisible = false,
   onEdit,
   openingError,
 }: {
   changes: ReturnType<typeof sentChanges>;
   state?: ChangeSnapshot;
-  refresh?: () => unknown;
+  sources?: readonly string[];
+  conversationVisible?: boolean;
   onEdit?: () => void;
   openingError?: string;
 }) {
@@ -35,8 +37,9 @@ export function SendFailure({
   return (
     <ChangeStatus
       changes={changes}
+      sources={sources}
+      allowCheck={conversationVisible}
       state={state}
-      refresh={refresh}
       openingError={openingError}
       refused={
         <div

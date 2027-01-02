@@ -3,7 +3,7 @@ import type { QueryClient } from '@tanstack/react-query';
 import { hashKey, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm, readProjection } from '../../app/change-form';
+import { defineForm } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import { changeKey, currentList, held, useSentChanges } from '../../app/sent-change';
 import { Button, InlineAlert } from '../../primitives';
@@ -16,7 +16,6 @@ export const skillPath = ({ workspaceId, skillId }: Skill) => ['skill', workspac
 export const versionPath = (s: Version) => [...skillPath(s), 'version', s.digest];
 function refreshHistory(cache: QueryClient, t: Skill) {
   return Promise.all([
-    readProjection(cache, ['skill-history', t.workspaceId, t.skillId]),
     cache.invalidateQueries(
       { queryKey: workspaceKeys.catalog(t.workspaceId), exact: true },
       { throwOnError: true }
@@ -28,6 +27,8 @@ function refreshHistory(cache: QueryClient, t: Skill) {
   ]);
 }
 const removeSkill = defineForm<Skill, Record<string, never>, ConfigReadSet>()({
+  result: (t) => ['skill-history', t.workspaceId, t.skillId],
+  related: refreshHistory,
   id: 'catalog.skill-remove',
   operation: 'catalog.skill-remove',
   labels: {},
@@ -36,11 +37,17 @@ const removeSkill = defineForm<Skill, Record<string, never>, ConfigReadSet>()({
   home: (t) => historyHome(t.workspaceId),
   words: (t) => t.skillId + ' was removed from future selection',
   input: (t, _, base) => ({ ...t, expectedReadSet: base.revision }),
-  refresh: refreshHistory,
+
   refusal: 'Core refused Skill removal. Inspect current state before another change.',
 });
 const purgeVersion = defineForm<Version, Record<string, never>, ConfigReadSet>()({
+  result: (t) => ['skill-history', t.workspaceId, t.skillId],
+  related: refreshHistory,
   id: 'catalog.skill-purge',
+  forget: ({ workspaceId, skillId, digest }) => [
+    ['skill-content', workspaceId, skillId, digest],
+    ['skill-diff', workspaceId, skillId],
+  ],
   operation: 'catalog.skill-purge',
   labels: {},
   identity: versionPath,
@@ -48,11 +55,7 @@ const purgeVersion = defineForm<Version, Record<string, never>, ConfigReadSet>()
   home: (t) => historyHome(t.workspaceId),
   words: (t) => 'the selected version of ' + t.skillId + ' was purged',
   input: (t, _, base) => ({ ...t, expectedReadSet: base.revision }),
-  refresh: refreshHistory,
-  install(cache, { workspaceId, skillId, digest }) {
-    cache.removeQueries({ queryKey: ['skill-content', workspaceId, skillId, digest] });
-    cache.removeQueries({ queryKey: ['skill-diff', workspaceId, skillId] });
-  },
+
   refusal: 'Core refused Skill deletion. Inspect current state before another change.',
 });
 
@@ -132,7 +135,6 @@ export function SkillHistory({
       <ChangeStatus
         changes={changes}
         state={remove.state}
-        refresh={remove.refresh}
         current={remove.state?.looked && currentList}
       />
       {remove.state?.phase === 'confirmed' ? (
@@ -376,7 +378,6 @@ function SkillVersionDetails({
           <ChangeStatus
             changes={changes}
             state={purge.state}
-            refresh={purge.refresh}
             current={purge.state?.looked && currentList}
           />
           {purged ? <p role="status">Version bytes permanently deleted.</p> : null}

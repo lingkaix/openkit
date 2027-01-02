@@ -59,6 +59,7 @@ export function composerVoice(input: {
     let text: string | undefined;
     await changes.send({
       operation: 'composer.transcribe',
+      result: 'none',
       key,
       words: 'the recording was transcribed',
       input: {

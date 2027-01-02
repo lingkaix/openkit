@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { Button } from './Button';
 import { Dialog, DialogFooter, Modal } from './Dialog';
 
@@ -5,6 +6,7 @@ export interface StopRunProps {
   turnId?: string;
   label: string;
   pending: boolean;
+  notice?: ReactNode;
   offline?: boolean;
   consequence: string;
   waitReason: string;
@@ -16,6 +18,7 @@ export function StopRunButton({
   turnId,
   label,
   pending,
+  notice,
   offline,
   consequence,
   waitReason,
@@ -40,6 +43,7 @@ export function StopRunButton({
       >
         <Dialog title="Stop this run?">
           <p>{consequence}</p>
+          {notice}
           {offline ? <p role="status">OpenKit needs a connection.</p> : null}
           <DialogFooter>
             <Button slot="close" variant="secondary">

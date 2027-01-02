@@ -13,7 +13,9 @@ import {
   failedResultRead,
   leaveChange,
   lookAgain,
+  pressPastDeadline,
   repeatLabel,
+  retryResultRead,
   unknownOutcome,
 } from '../../test/sent-change';
 
@@ -308,22 +310,55 @@ describe('Vault administration', () => {
 
   it('rechecks status after a failed lock without repeating it', async () => {
     const client = makeClient();
-    vi.mocked(client.operations['vault.status']).mockResolvedValueOnce({
-      ...STATUS,
-      state: 'available',
-    });
+    vi.mocked(client.operations['vault.status'])
+      .mockResolvedValueOnce({ ...STATUS, state: 'available' })
+      .mockResolvedValueOnce({ ...STATUS, state: 'available' });
     vi.mocked(client.operations['vault.lock']).mockRejectedValueOnce(new Error(POISON));
     const { queryClient } = renderScreen(client);
     await userEvent.click(await screen.findByRole('button', { name: 'Lock' }));
     await screen.findByRole('alert');
     await screen.findByText(unknownOutcome.lockVault);
-    expect(screen.getByLabelText('Shared MCP secret value')).toBeEnabled();
+    expect(await screen.findByLabelText('Shared MCP secret value')).toBeEnabled();
     expectSafeCaches(queryClient);
     await lookAgain(userEvent.setup());
     await screen.findByText('locked', { exact: true });
     expect(screen.queryByLabelText('Shared MCP secret value')).not.toBeInTheDocument();
     expect(client.operations['vault.lock']).toHaveBeenCalledTimes(1);
     expect(client.operations['vault.unlock']).not.toHaveBeenCalled();
+  });
+
+  // A-web-late-answer-D4
+  it('shows a late lock with its own Try again beside the refusal of the next one', async () => {
+    const user = userEvent.setup();
+    const client = makeClient();
+    const available = { ...STATUS, state: 'available' as const, diagnostic: 'Vault is available.' };
+    const status = vi.mocked(client.operations['vault.status']).mockResolvedValue(available);
+    const late = deferred<typeof STATUS>();
+    const lock = vi
+      .mocked(client.operations['vault.lock'])
+      .mockReturnValueOnce(late.promise)
+      .mockRejectedValue(await coreFailure(400, 'invalid_request', 'Invalid request.'));
+    renderScreen(client);
+    const press = () => screen.getByRole('button', { name: 'Lock' });
+    await screen.findByText('Vault is available.');
+    await waitFor(() => expect(press()).toBeEnabled());
+    await pressPastDeadline(press());
+    await leaveChange(user);
+    await waitFor(() => expect(press()).toBeEnabled());
+    await user.click(press());
+    await waitFor(() => expect(lock).toHaveBeenCalledTimes(2));
+    const refusal = await screen.findByRole('alert');
+    await waitFor(() => expect(press()).toBeEnabled());
+
+    status.mockRejectedValue(new TypeError('Failed to fetch'));
+    await act(async () => late.resolve(STATUS));
+    await screen.findByText(failedResultRead);
+    expect(refusal).toBeVisible();
+    status.mockResolvedValue(STATUS);
+    await retryResultRead(user);
+    await screen.findByText('Vault is locked.');
+    expect(screen.queryByText(failedResultRead)).toBeNull();
+    expect(lock).toHaveBeenCalledTimes(2);
   });
 
   it('waits for the post-unlock status read and handles its failure without replay', async () => {
@@ -339,7 +374,9 @@ describe('Vault administration', () => {
     );
     await unlock();
     await waitFor(() => expect(client.operations['vault.status']).toHaveBeenCalledTimes(2));
-    for (const button of screen.getAllByRole('button')) expect(button).toBeDisabled();
+    const readAgain = screen.queryByRole('button', { name: 'Read again' });
+    for (const button of screen.getAllByRole('button'))
+      if (button !== readAgain) expect(button).toBeDisabled();
     await act(async () => fail());
     await screen.findByRole('alert');
     expect(screen.getByText('Vault is locked.')).toBeInTheDocument();

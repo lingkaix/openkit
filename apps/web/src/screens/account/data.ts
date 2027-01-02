@@ -5,16 +5,9 @@ import { defineForm, type FormDefinition } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { type ChangeSnapshot, held, useSentChanges } from '../../app/sent-change';
 import { chatKeys, useCurrentWorkspaceId } from '../chat/data';
-import { useWorkspaceStore } from '../workspace-store';
 import { useAccountVisit } from './AccountScope';
 import { RequestNotSentError } from './account-visit';
-import {
-  beginWorkspaceLeave,
-  completeWorkspaceLeave,
-  resumeWorkspaceReads,
-  watchWorkspaceLeave,
-  workspaceQueryFilter,
-} from './leave-scope';
+import { watchWorkspaceLeave, workspaceQueryFilter } from './leave-scope';
 import {
   accountAdmissionKey,
   myInvitationsKey,
@@ -105,61 +98,6 @@ function sharingStatus(state: ChangeSnapshot): ChangeSnapshot {
   return state;
 }
 
-/** Preserves projected labels across pending/accepted mutation replies while clearing terminal ones. */
-function mergeProjectedInvitation(
-  previous: AccountWorkspaceInvitation,
-  incoming: AccountWorkspaceInvitation
-): AccountWorkspaceInvitation {
-  if (incoming.effectiveStatus === 'pending' || incoming.effectiveStatus === 'accepted') {
-    return {
-      ...incoming,
-      workspaceName:
-        incoming.workspaceName !== undefined ? incoming.workspaceName : previous.workspaceName,
-      inviterName: incoming.inviterName !== undefined ? incoming.inviterName : previous.inviterName,
-      inviteeName: incoming.inviteeName !== undefined ? incoming.inviteeName : previous.inviteeName,
-    };
-  }
-  return {
-    ...incoming,
-    workspaceName: null,
-    inviterName: null,
-    inviteeName: null,
-  };
-}
-
-/** Preserves projected active member displayName across raw mutation replies while clearing removed ones. */
-function mergeProjectedMember(
-  previous: AccountWorkspaceMember,
-  incoming: AccountWorkspaceMember
-): AccountWorkspaceMember {
-  if (incoming.status === 'active') {
-    return {
-      ...incoming,
-      displayName: incoming.displayName !== undefined ? incoming.displayName : previous.displayName,
-    };
-  }
-  return {
-    ...incoming,
-    displayName: null,
-  };
-}
-
-/** Replaces one exact invitation row while preserving collection order and siblings. */
-function replaceInvitation(
-  current: MyInvitationCollection | undefined,
-  invitation: AccountWorkspaceInvitation
-): MyInvitationCollection | undefined {
-  return current
-    ? {
-        items: current.items.map((item) =>
-          item.invitationId === invitation.invitationId && item.revision <= invitation.revision
-            ? mergeProjectedInvitation(item, invitation)
-            : item
-        ),
-      }
-    : current;
-}
-
 /** Resolves the exact selected authorized Workspace without scanning another collection. */
 function useSelectedAccountWorkspace() {
   const selectedWorkspaceId = useCurrentWorkspaceId();
@@ -189,52 +127,11 @@ export function shareableWorkspace(row: AccountWorkspaceSummary) {
   );
 }
 
-// The registry write changes ownership, not the membership revisions.
-function settleOwnership(queryClient: QueryClient, workspace: AccountWorkspaceSummary) {
-  const id = workspace.workspace.id;
-  const latest = queryClient
-    .getQueryData<{ items: AccountWorkspaceSummary[] }>(accountAdmissionKey)
-    ?.items.find((row) => row.workspace.id === id);
-  if (latest && latest.registryRevision > workspace.registryRevision) return;
-  queryClient.setQueryData<Awaited<ReturnType<CoreClient['operations']['workspace.list']>>>(
-    accountAdmissionKey,
-    (current) =>
-      current && {
-        items: current.items.map((item) => (item.workspace.id === id ? workspace : item)),
-      }
-  );
-  queryClient.setQueryData<Awaited<ReturnType<CoreClient['operations']['workspace.member-list']>>>(
-    memberManagementKeys.members(id),
-    (current) =>
-      current && {
-        items: current.items.map((item) =>
-          item.status === 'active'
-            ? { ...item, isOwner: item.userId === workspace.ownerUserId }
-            : item
-        ),
-      }
-  );
-}
-
-type Invitations = Awaited<ReturnType<CoreClient['operations']['workspace.invitation-list']>>;
 const memberHome = (id: string) => JSON.stringify(['sharing', id]);
 const ready = { revision: null, values: {} };
-function installInvitation(
-  cache: QueryClient,
-  workspaceId: string,
-  invitation: AccountWorkspaceInvitation
-) {
-  cache.setQueryData<Invitations>(memberManagementKeys.invitations(workspaceId), (current) => ({
-    items: current?.items.some((item) => item.invitationId === invitation.invitationId)
-      ? current.items.map((item) =>
-          item.invitationId === invitation.invitationId && item.revision <= invitation.revision
-            ? mergeProjectedInvitation(item, invitation)
-            : item
-        )
-      : [invitation, ...(current?.items ?? [])],
-  }));
-}
 const addressInvitation = defineForm<string, Record<never, never>, null>()({
+  result: (id) => memberManagementKeys.invitations(id),
+  risk: 'duplicate',
   id: 'addressed-invitation',
   operation: 'workspace.invitation-create',
   words: 'the invitation was created',
@@ -244,13 +141,11 @@ const addressInvitation = defineForm<string, Record<never, never>, null>()({
   labels: {},
   home: memberHome,
   input: (workspaceId) => ({ workspaceId }),
-  install: (cache, id, { invitation }) => installInvitation(cache, id, invitation),
-  answerIsRead: true,
-  refresh: async () => {},
 });
 
 export const revokeInvitation = defineForm<RevokeInvitationVariables, Record<never, never>, null>()(
   {
+    result: (t) => memberManagementKeys.invitations(t.workspaceId),
     id: 'withdraw-invitation',
     operation: 'workspace.invitation-revoke',
     words: 'the invitation was withdrawn',
@@ -261,13 +156,11 @@ export const revokeInvitation = defineForm<RevokeInvitationVariables, Record<nev
     labels: {},
     home: (t) => memberHome(t.workspaceId),
     input: (t) => t,
-    install: (cache, t, { invitation }) => installInvitation(cache, t.workspaceId, invitation),
-    answerIsRead: true,
-    refresh: async () => {},
   }
 );
 
 const removeMember = defineForm<RemoveMemberVariables, Record<never, never>, null>()({
+  result: (t) => memberManagementKeys.members(t.workspaceId),
   id: 'remove-member',
   operation: 'workspace.member-remove',
   words: 'the member was removed',
@@ -283,26 +176,12 @@ const removeMember = defineForm<RemoveMemberVariables, Record<never, never>, nul
     targetUserId: userId,
     expectedRevision,
   }),
-  install(cache, { workspaceId }, { member }) {
-    const queryKey = memberManagementKeys.members(workspaceId);
-    void cache.cancelQueries({ queryKey, exact: true });
-    cache.setQueryData<Awaited<ReturnType<CoreClient['operations']['workspace.member-list']>>>(
-      queryKey,
-      (current) =>
-        current && {
-          items: current.items.map((item) =>
-            item.userId === member.userId && item.revision <= member.revision
-              ? mergeProjectedMember(item, member)
-              : item
-          ),
-        }
-    );
-  },
-  answerIsRead: true,
-  refresh: async () => {},
 });
 
 const transferOwnership = defineForm<TransferOwnershipVariables, Record<never, never>, null>()({
+  result: (t) => ({
+    all: [memberManagementKeys.members(t.workspaceId), accountAdmissionKey] as const,
+  }),
   id: 'transfer-ownership',
   operation: 'workspace.ownership-transfer',
   words: 'ownership was transferred',
@@ -316,9 +195,6 @@ const transferOwnership = defineForm<TransferOwnershipVariables, Record<never, n
   labels: {},
   home: (t) => memberHome(t.workspaceId),
   input: (t) => t,
-  install: (cache, _, { workspace }) => settleOwnership(cache, workspace),
-  answerIsRead: true,
-  refresh: async () => {},
 });
 /** Owns the selected-Workspace member reads and four exact member mutations. */
 export function useWorkspaceMemberManagement() {
@@ -370,22 +246,6 @@ export function useWorkspaceMemberManagement() {
     target.current = controller;
     return () => controller.abort();
   }, [id]);
-  function refresh(change: ChangeSnapshot) {
-    const queryKey =
-      change.operation === 'workspace.member-remove' ||
-      change.operation === 'workspace.ownership-transfer'
-        ? memberManagementKeys.members(id)
-        : memberManagementKeys.invitations(id);
-    return Promise.all([
-      queryClient.invalidateQueries({ queryKey }, { throwOnError: true }),
-      change.operation === 'workspace.ownership-transfer'
-        ? queryClient.invalidateQueries(
-            { queryKey: accountAdmissionKey, exact: true },
-            { throwOnError: true }
-          )
-        : undefined,
-    ]);
-  }
   function callbacks(key: string, onSuccess?: () => void) {
     setActionRefusal(null);
     return {
@@ -404,17 +264,6 @@ export function useWorkspaceMemberManagement() {
       },
     };
   }
-  async function check(result: Promise<ChangeSnapshot | undefined> | undefined) {
-    const state = await result;
-    if (
-      !changes.ended &&
-      state &&
-      (state.phase === 'unknown' ||
-        state.code === 'revision_conflict' ||
-        state.code === 'invitation_not_pending')
-    )
-      void refresh(state).catch(() => {});
-  }
   function action<
     T extends RevokeInvitationVariables | TransferOwnershipVariables | RemoveMemberVariables,
     K extends
@@ -423,19 +272,17 @@ export function useWorkspaceMemberManagement() {
       | 'workspace.member-remove',
   >(definition: FormDefinition<T, Record<never, never>, null, K>, variables: T) {
     const form = changes.forms.bind(definition, variables, ready, queryClient);
-    if (!form.send || !canManage || connection.failed) return;
-    const send = form.send;
-    return () => void check(send(undefined, callbacks(form.key)));
+    const send = canManage && !connection.failed ? form.send : undefined;
+    return { form, confirm: send && (() => void send(undefined, callbacks(form.key))) };
   }
   return {
     actionRefusal,
     createInvitation,
     changes,
     attempts,
-    refresh,
     sendInvitation(inviteeEmail: string, onSuccess: () => void) {
       if (!canManage || !id || connection.failed || !inviteeEmail || !createInvitation.send) return;
-      void check(createInvitation.send(inviteeEmail, callbacks(createInvitation.key, onSuccess)));
+      void createInvitation.send(inviteeEmail, callbacks(createInvitation.key, onSuccess));
     },
     writesPaused: connection.failed,
     effectiveWorkspace,
@@ -460,6 +307,10 @@ function decisionDefinition(
   return decide({
     id: 'my-invitation',
     operation,
+    result:
+      operation === 'workspace.my-invitation-accept'
+        ? { all: [myInvitationsKey, accountAdmissionKey] as const }
+        : myInvitationsKey,
     identity: invitationDecisionPath,
     things: (t) => [invitationDecisionPath(t)],
     words:
@@ -478,13 +329,6 @@ function decisionDefinition(
       )
         throw new Error();
     },
-    install(cache, _, { invitation }) {
-      cache.setQueryData<MyInvitationCollection>(myInvitationsKey, (current) =>
-        replaceInvitation(current, invitation)
-      );
-    },
-    answerIsRead: true,
-    refresh: async () => {},
   });
 }
 
@@ -494,7 +338,6 @@ const acceptInvitation = decisionDefinition('workspace.my-invitation-accept');
 export function refreshMyInvitations(cache: QueryClient) {
   return Promise.all([
     cache.invalidateQueries({ exact: true, queryKey: myInvitationsKey }, { throwOnError: true }),
-    cache.invalidateQueries({ exact: true, queryKey: accountAdmissionKey }, { throwOnError: true }),
   ]);
 }
 /** Owns the account-level current-user invitation read and exact pending-row decisions. */
@@ -523,7 +366,8 @@ export function useMyWorkspaceInvitations() {
     .read()
     .filter(
       (s) =>
-        s.home === 'my-invitations' && (s.operation !== 'workspace.invitation-redeem' || held(s))
+        s.home === 'my-invitations' &&
+        (s.operation !== 'workspace.invitation-redeem' || held(s) || s.awaitingRead || s.resurfaced)
     )
     .map(sharingStatus);
   const state = attempts.at(-1);
@@ -539,9 +383,8 @@ export function useMyWorkspaceInvitations() {
           : state
             ? 'error'
             : 'idle',
-    refresh: () => refreshMyInvitations(queryClient),
     blocked(invitationId: string) {
-      return attempts.some((s) => s.reference === invitationId && held(s));
+      return attempts.some((s) => s.reference === invitationId && (held(s) || s.awaitingRead));
     },
     async mutate({ operation, ...target }: MyInvitationDecisionVariables) {
       const form = changes.forms.bind(
@@ -554,13 +397,6 @@ export function useMyWorkspaceInvitations() {
       if (!answer || answer.phase === 'confirmed' || changes.ended) return;
       if (answer.status === 401 || answer.status === 403)
         void queryClient.invalidateQueries({ exact: true, queryKey: accountAdmissionKey });
-      if (
-        answer.phase === 'unknown' ||
-        answer.status === 409 ||
-        answer.status === 401 ||
-        answer.status === 403
-      )
-        void queryClient.invalidateQueries({ exact: true, queryKey: myInvitationsKey });
     },
   };
   return { decision, invitations };
@@ -573,45 +409,10 @@ export function useSelfLeave() {
   const queryClient = useQueryClient();
   const { selectedWorkspace, selectedWorkspaceId } = useSelectedAccountWorkspace();
 
-  /** Settles one exact membership into account admission and removes departed discovery projections. */
-  function settleMembership(member: AccountWorkspaceMember) {
-    const departed = member.status === 'removed';
-    queryClient.setQueryData<Awaited<ReturnType<CoreClient['operations']['workspace.list']>>>(
-      accountAdmissionKey,
-      (current) =>
-        current
-          ? {
-              items: departed
-                ? current.items.filter((item) => item.workspace.id !== member.workspaceId)
-                : current.items.map((item) =>
-                    item.workspace.id === member.workspaceId
-                      ? {
-                          ...item,
-                          isOwner: member.isOwner,
-                          membershipStatus: member.status,
-                          membershipRevision: member.revision,
-                        }
-                      : item
-                  ),
-            }
-          : current
-    );
-    if (!departed) return;
-    if (useWorkspaceStore.getState().currentWorkspaceId === member.workspaceId) {
-      useWorkspaceStore.getState().setCurrentWorkspaceId(null);
-    }
-    queryClient.setQueryData<Array<{ id: string }>>(chatKeys.workspaces, (current) =>
-      current?.filter((item) => item.id !== member.workspaceId)
-    );
-    // Confirmed removal must reach sidebar choices before rediscovery can settle or fail.
-    queryClient.setQueryData<AccountWorkspaceSummary[]>(chatKeys.workspaceSummaries, (current) =>
-      current?.filter((item) => item.workspace.id !== member.workspaceId)
-    );
-    void queryClient.refetchQueries({ exact: true, queryKey: chatKeys.workspaces });
-  }
-
   const changes = useSentChanges(client);
   const leaveWorkspace = defineForm<LeaveWorkspaceVariables, Record<never, never>, null>()({
+    result: accountAdmissionKey,
+    related: (cache) => cache.invalidateQueries({ queryKey: chatKeys.workspaces, exact: true }),
     id: 'workspace.leave',
     operation: 'workspace.leave',
     identity: (v) => [v.workspaceId],
@@ -625,22 +426,12 @@ export function useSelfLeave() {
       if (visit.ended) throw new RequestNotSentError();
       watchWorkspaceLeave(queryClient);
       const cancelled = queryClient.cancelQueries(workspaceQueryFilter(workspaceId));
-      beginWorkspaceLeave(workspaceId);
       await cancelled;
       await queryClient.cancelQueries({ queryKey: accountAdmissionKey, exact: true });
       await queryClient.cancelQueries({ queryKey: chatKeys.workspaces, exact: true });
       if (visit.ended) throw new RequestNotSentError();
       return { workspaceId, expectedRevision };
     },
-    install(cache, { workspaceId }, { member }) {
-      completeWorkspaceLeave(workspaceId);
-      void cache.cancelQueries({ queryKey: accountAdmissionKey, exact: true });
-      void cache.cancelQueries({ queryKey: chatKeys.workspaces, exact: true });
-      cache.removeQueries(workspaceQueryFilter(workspaceId));
-      settleMembership(member);
-    },
-    answerIsRead: true,
-    refresh: async () => {},
   });
   const attempts = changes.read().filter((change) => change.operation === 'workspace.leave');
   const state = attempts.findLast((change) => change.reference === selectedWorkspaceId);
@@ -648,13 +439,6 @@ export function useSelfLeave() {
     changes,
     state,
     attempts,
-    async refresh() {
-      await queryClient.invalidateQueries(
-        { queryKey: accountAdmissionKey, exact: true },
-        { throwOnError: true }
-      );
-      await queryClient.invalidateQueries({ queryKey: chatKeys.workspaces, exact: true });
-    },
     async mutate(variables: LeaveWorkspaceVariables) {
       const { workspaceId } = variables;
       const form = changes.forms.bind(
@@ -667,13 +451,10 @@ export function useSelfLeave() {
       if (!answer || visit.ended || answer.phase === 'confirmed') return;
       const scoped = workspaceQueryFilter(workspaceId);
       if (answer.code === 'revision_conflict') {
-        completeWorkspaceLeave(workspaceId);
         queryClient.removeQueries(scoped);
       } else {
-        resumeWorkspaceReads(workspaceId);
         void queryClient.invalidateQueries(scoped);
       }
-      void leave.refresh().catch(() => {});
     },
   };
   const canLeave = selectedWorkspace?.membershipStatus === 'active' && !selectedWorkspace.isOwner;

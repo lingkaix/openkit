@@ -384,7 +384,6 @@ function TurnChangesPanelConnected({
         <ChangeStatus
           changes={decision.changes}
           state={action}
-          refresh={query.refetch}
           current={review && <p>Current review: {workspaceSyncStatusLabel(review.status)}</p>}
           refused={
             <InlineAlert message={decisionErrorCopy(action)} onRetry={() => void query.refetch()} />

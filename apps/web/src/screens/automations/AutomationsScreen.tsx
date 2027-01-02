@@ -2,8 +2,8 @@ import type { QueryClient } from '@tanstack/react-query';
 import { useQueryClient } from '@tanstack/react-query';
 import { type Ref, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm, readProjection } from '../../app/change-form';
+import { ChangeStatus, DialogHolds } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { DraftConflictNotice } from '../../app/DraftConflictNotice';
 import { changeKey, currentList, held, missingItem, useSentChanges } from '../../app/sent-change';
@@ -87,12 +87,12 @@ const dependsOn = {
   interval: ['cadence'],
 } as const;
 const home = (w: string) => changeKey('automations', w);
-const list = (cache: QueryClient, workspaceId: string) =>
-  readProjection(cache, automationKeys.list(workspaceId));
 const newSchedule = (w: string) => ['new-automation', w];
 const createAutomation = defineForm<string, Fields, null>()({
+  result: automationKeys.list,
+  risk: 'duplicate' as const,
   id: 'automation.create',
-  creates: true,
+
   operation: 'automation.create',
   labels,
   dependsOn,
@@ -101,45 +101,19 @@ const createAutomation = defineForm<string, Fields, null>()({
   things: (w) => [newSchedule(w)],
   home,
   input: (workspaceId, v) => ({ workspaceId, ...authoredFields(v) }),
-  refresh: list,
 });
 const schedule = (s: Schedule) => ['automation', s.workspaceId, s.id];
 const scheduleAction = {
+  result: (s: Schedule) => automationKeys.list(s.workspaceId),
+  related: (cache: QueryClient, s: Schedule) =>
+    cache.invalidateQueries({ queryKey: automationKeys.history(s.workspaceId, s.id) }),
   identity: schedule,
   home: (s: Schedule) => home(s.workspaceId),
   reference: (s: Schedule) => s.id,
   things: (s: Schedule) => [schedule(s)],
-  refresh: (cache: QueryClient, s: Schedule) => {
-    void cache.invalidateQueries({ queryKey: automationKeys.history(s.workspaceId, s.id) });
-    return list(cache, s.workspaceId);
-  },
-};
-// A reply can precede the next list read. Apply it only to a still visible row,
-// without reversing a newer revision, a removal or a loss of access.
-const updateSchedule = {
-  ...scheduleAction,
-  observes: schedule,
-  install(cache: QueryClient, target: Schedule, result: Automation) {
-    if (result.id !== target.id || result.workspaceId !== target.workspaceId) return;
-    const queryKey = automationKeys.list(target.workspaceId);
-    const list = cache.getQueryState<Automation[]>(queryKey);
-    if (list?.status !== 'success') return;
-    const row = list.data?.find((item) => item.id === result.id);
-    if (
-      !row ||
-      row.status === 'deleted' ||
-      row.revision >= result.revision ||
-      (row.detailsHidden && !result.detailsHidden)
-    )
-      return;
-    void cache.cancelQueries({ queryKey, exact: true }, { revert: false });
-    cache.setQueryData<Automation[]>(queryKey, (rows) =>
-      rows?.map((item) => (item.id === result.id ? result : item))
-    );
-  },
 };
 const editAutomation = defineForm<Schedule & { hidden: boolean }, Fields, number>()({
-  ...updateSchedule,
+  ...scheduleAction,
   id: 'automation.edit',
   operation: 'automation.update',
   labels,
@@ -160,7 +134,7 @@ const editAutomation = defineForm<Schedule & { hidden: boolean }, Fields, number
   }),
 });
 const resumeAutomation = defineForm<Schedule, { scheduledAt: string }, number>()({
-  ...updateSchedule,
+  ...scheduleAction,
   id: 'automation.resume',
   operation: 'automation.update',
   labels: { scheduledAt: 'Next nominal instant' },
@@ -175,7 +149,7 @@ const resumeAutomation = defineForm<Schedule, { scheduledAt: string }, number>()
 const stopAction = { ...scheduleAction, labels: {}, alsoBlocks: scheduleAction.things };
 const pauseAutomation = defineForm<Schedule, Record<string, never>, number>()({
   ...stopAction,
-  ...updateSchedule,
+  ...scheduleAction,
   id: 'automation.pause',
   operation: 'automation.update',
   things: (s) => [['pause', ...schedule(s)]],
@@ -328,10 +302,9 @@ function WorkspaceAutomations({ workspaceId }: { workspaceId: string }) {
           )
           .map((state) => (
             <ChangeStatus
-              key={state.requestId}
+              key={state.id}
               state={state}
               changes={changes}
-              refresh={listed.refetch}
               refused={
                 <InlineAlert
                   message={
@@ -604,6 +577,7 @@ function AutomationRow({
             }
           >
             <Dialog title="Delete automation">
+              <DialogHolds changes={changes} form={remove} />
               {deleteRevision !== revision ? (
                 <p role="alert">
                   This automation changed. Cancel and review it again before deleting it.
@@ -886,13 +860,7 @@ function History({ workspaceId, automationId }: { workspaceId: string; automatio
           ) : (
             query.data.pages
               .flatMap((page) => page.items)
-              .map((item) => (
-                <HistoryRow
-                  key={item.record.id}
-                  item={item}
-                  onRefresh={async () => !(await query.refetch()).error}
-                />
-              ))
+              .map((item) => <HistoryRow key={item.record.id} item={item} />)
           )}
           {query.hasNextPage ? (
             <Button
@@ -910,7 +878,7 @@ function History({ workspaceId, automationId }: { workspaceId: string; automatio
 }
 
 /** Shows exact nominal bounds and typed outcomes, with a Turn link only when Core retained one. */
-function HistoryRow({ item, onRefresh }: { item: HistoryItem; onRefresh: () => Promise<boolean> }) {
+function HistoryRow({ item }: { item: HistoryItem }) {
   const record = item.record;
   if (item.kind === 'expired-range')
     return (
@@ -924,16 +892,14 @@ function HistoryRow({ item, onRefresh }: { item: HistoryItem; onRefresh: () => P
         <p>Reason: deadline_elapsed · definition revision {record.definitionRevision}</p>
       </div>
     );
-  return <OccurrenceHistoryRow record={item.record} onRefresh={onRefresh} />;
+  return <OccurrenceHistoryRow record={item.record} />;
 }
 
 /** Cancels only the existing damaged queued admission; the occurrence never reopens. */
 function OccurrenceHistoryRow({
   record,
-  onRefresh,
 }: {
   record: Extract<HistoryItem, { kind: 'occurrence' }>['record'];
-  onRefresh: () => Promise<boolean>;
 }) {
   const changes = useSentChanges(useCoreClient());
   const cache = useQueryClient();
@@ -950,9 +916,7 @@ function OccurrenceHistoryRow({
       )
     : null;
   const state = press?.state;
-  const refresh = async () => {
-    if (!(await onRefresh())) throw new Error();
-  };
+
   const connection = useConnection();
   return (
     <div className="flex flex-col gap-1 border-t border-border pt-3 text-xs text-fg-muted">
@@ -1006,7 +970,6 @@ function OccurrenceHistoryRow({
       <ChangeStatus
         changes={changes}
         state={state?.phase === 'confirmed' ? undefined : state}
-        refresh={refresh}
         current={
           state?.looked &&
           (record.schedulerStatus ? scheduledState(record.schedulerStatus) : missingItem)

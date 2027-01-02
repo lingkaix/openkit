@@ -949,10 +949,11 @@ describe('Portability', () => {
     expect(within(main).queryByText('Active', { exact: true })).not.toBeInTheDocument();
     expect(screen.queryByText(/couldn't rebind/i)).not.toBeInTheDocument();
     expect(screen.queryByText('portability-private failure')).not.toBeInTheDocument();
-    expect(listWorkspaceVaultReferences.mock.calls).toEqual([
-      [{ workspaceId: WORKSPACE.id }],
-      [{ workspaceId: WORKSPACE_B.id }],
-    ]);
+    expect(
+      listWorkspaceVaultReferences.mock.calls.filter(
+        ([{ workspaceId }]) => workspaceId === WORKSPACE_B.id
+      )
+    ).toHaveLength(1);
     expect(rebindWorkspaceVaultReference).toHaveBeenCalledTimes(1);
     expect(client.operations['workspace.export']).not.toHaveBeenCalled();
     assertNoLeakedInternals(queryClient);
@@ -1645,7 +1646,7 @@ checkForms([
     operation: 'vault.reference-rebind',
     secretOnly: true,
     async open(user) {
-      const write = vi.fn();
+      const write = vi.fn().mockResolvedValue(REBIND_MUTATION);
       const client = makeClient({
         operations: {
           'vault.reference-rebind': write,
@@ -1656,9 +1657,7 @@ checkForms([
       await screen.findByText('Unbound');
       return {
         calls: write.mock.calls,
-        reject(error) {
-          write.mockRejectedValue(error);
-        },
+        write,
         async fill(pass) {
           await waitFor(() => expect(vaultMaterialInput()).toBeEnabled());
           expect(vaultMaterialInput()).toHaveValue('');

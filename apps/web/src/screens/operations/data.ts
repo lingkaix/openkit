@@ -1,6 +1,6 @@
 import { ApiCallError } from '@openkit/core-client';
-import { type QueryClient, useQuery } from '@tanstack/react-query';
-import { defineForm, readProjection } from '../../app/change-form';
+import { useQuery } from '@tanstack/react-query';
+import { defineForm } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import { changeKey } from '../../app/sent-change';
 import { useObservedQuery } from '../../primitives';
@@ -275,31 +275,31 @@ export function useAppSearch(query: string) {
 /** A queue entry is the same cancellation target in Recovery, history and Workspace blockers. */
 const queueEntry = (t: SchedulerAdmissionTarget) => ['scheduler', t.workspaceId, t.queueEntryId];
 export const cancelScheduledWork = defineForm<
-  SchedulerAdmissionTarget & { scheduleId?: string },
+  SchedulerAdmissionTarget & { scheduleId?: string; status?: RecoveryAdmissionRow['status'] },
   Record<string, never>,
   null
 >()({
+  result: ({ workspaceId, scheduleId }) =>
+    scheduleId
+      ? automationKeys.history(workspaceId, scheduleId)
+      : operationsKeys.admissions(workspaceId),
+  related: (cache, { workspaceId, scheduleId }) =>
+    cache.invalidateQueries({
+      queryKey: scheduleId
+        ? operationsKeys.admissions(workspaceId)
+        : [...automationKeys.list(workspaceId), 'history'],
+    }),
   id: 'cancel-admission',
   labels: {},
   operation: 'scheduler.cancel',
   identity: queueEntry,
+  context: (t) => t.status,
   things: (t) => [queueEntry(t)],
   home: (t) => changeKey('scheduler', t.workspaceId),
   reference: (t) => t.queueEntryId,
   words: 'the scheduled work was cancelled',
   refusal: "Couldn't cancel the scheduled work.",
   input: ({ workspaceId, queueEntryId }) => ({ workspaceId, queueEntryId }),
-  refresh: async (cache, { workspaceId, scheduleId }) => {
-    const admissions = operationsKeys.admissions(workspaceId);
-    // Only the view that supplied the entry can establish the result. The other
-    // view may never have been visited and must not stand in for that read.
-    if (scheduleId) {
-      void cache.invalidateQueries({ queryKey: admissions, exact: true });
-      return readProjection(cache, automationKeys.history(workspaceId, scheduleId));
-    }
-    void cache.invalidateQueries({ queryKey: [...automationKeys.list(workspaceId), 'history'] });
-    return readProjection(cache, admissions, 'manual');
-  },
 });
 export const cancelledWithoutListAccess =
   'The scheduled work was cancelled. Check your access to the scheduler list.';
@@ -317,6 +317,7 @@ const checkpoint = (r: Release) => [
   r.checkpointId,
 ];
 export const releaseCheckpoint = defineForm<Release, Record<string, never>, null>()({
+  result: (t) => operationsKeys.workers(t.workspaceId),
   id: 'release-checkpoint',
   operation: 'recovery.checkpoint-retry',
   labels: {},
@@ -327,12 +328,4 @@ export const releaseCheckpoint = defineForm<Release, Record<string, never>, null
   words: (r) => `checkpoint ${r.checkpointId} was released`,
   refusal: "Couldn't release the checkpoint.",
   input: ({ workspaceId, threadId, turnId }) => ({ workspaceId, threadId, turnId }),
-  refresh: (cache, t) => readProjection(cache, operationsKeys.workers(t.workspaceId), 'manual'),
 });
-
-export async function refetchExact(queryClient: QueryClient, queryKey: readonly unknown[]) {
-  return readProjection(queryClient, queryKey, 'manual').then(
-    () => true,
-    () => false
-  );
-}

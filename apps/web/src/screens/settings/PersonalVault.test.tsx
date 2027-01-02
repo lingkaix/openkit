@@ -1,6 +1,9 @@
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { expect, it } from 'vitest';
+import { deferred } from '../../test/deferred';
+import { expectOpenerExplains } from '../../test/form-check';
+import { pressPastDeadline } from '../../test/sent-change';
 
 import { setup } from './personal-vault-test-support';
 
@@ -26,6 +29,44 @@ it('requires confirmation and drops shown fields on dismissal without caching th
     ])
   ).not.toContain('only-in-dialog');
 });
+
+// A-web-late-answer-P2
+it.each([
+  { owner: 'personal', left: false },
+  { owner: 'personal', left: true },
+  { owner: 'Workspace', left: false },
+  { owner: 'Workspace', left: true },
+])(
+  'explains a lost request to show a $owner value on the page after its dialogs were closed (left: $left)',
+  async ({ owner, left }) => {
+    const user = userEvent.setup();
+    const workspace = owner === 'Workspace';
+    const { operations } = setup(workspace ? { visible: false, workspace } : {});
+    const late = deferred<unknown>();
+    const reveal = operations[workspace ? 'vault.secret-reveal' : 'vault.user-secret-reveal'];
+    reveal.mockReturnValueOnce(late.promise);
+    await screen.findByText('Publishing', { exact: false });
+    if (workspace) {
+      const references = await screen.findByRole('region', { name: 'References' });
+      await user.click(within(references).getByRole('button', { name: 'Records' }));
+    }
+    await user.click(await screen.findByRole('button', { name: 'Show value' }));
+    await pressPastDeadline(screen.getByRole('button', { name: 'Show once' }));
+    const notice = "We don't know if the value was shown.";
+    expect(await screen.findByText(notice)).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Close' }));
+    if (workspace) await user.keyboard('{Escape}');
+
+    await expectOpenerExplains(user, {
+      notice,
+      left,
+      save: () =>
+        late.resolve({ fields: [{ id: 'value', type: 'concealed', value: 'late-value' }] }),
+    });
+    expect(document.body).not.toHaveTextContent('late-value');
+    expect(reveal).toHaveBeenCalledOnce();
+  }
+);
 
 it('shares only the selected item for my work by default', async () => {
   const { operations, referenceId, workspaceId } = setup();

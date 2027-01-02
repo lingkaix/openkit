@@ -9,11 +9,13 @@ import {
   ReopenWorkspaceDialog,
   useCanManageWorkspaceLifecycle,
 } from '../screens/settings/GeneralSettingsScreen';
-import { useConnection } from './core-client';
+import { EarlierChanges } from './ChangeStatus';
+import { useConnection, useCoreClient } from './core-client';
 import { DisconnectedBanner } from './DisconnectedBanner';
 import { usePersistentNavigation } from './persistent-nav';
 import { Sidebar } from './Sidebar';
 import { SearchPaletteProvider } from './search/SearchPalette';
+import { useSentChanges } from './sent-change';
 import { useThreadActivityAt } from './thread-activity';
 
 export { usePersistentNavigation } from './persistent-nav';
@@ -58,7 +60,17 @@ function ArchivedWorkspaceBanner() {
     : null;
   const archived = summary?.workspace.status === 'archived';
   const canManage = useCanManageWorkspaceLifecycle(archived ? summary : null);
-  if (!summary || !archived) return null;
+  const changes = useSentChanges(useCoreClient());
+  const reopening =
+    activeWorkspaceId && pathname !== '/settings/general' && pathname !== '/workspace' ? (
+      <EarlierChanges
+        changes={changes}
+        home={(state) =>
+          state.operation === 'workspace.unarchive' && state.reference === activeWorkspaceId
+        }
+      />
+    ) : null;
+  if (!summary || !archived) return reopening;
   const deletionPending = Boolean(
     (summary.workspace as typeof summary.workspace & { deletionPending?: boolean }).deletionPending
   );
@@ -79,6 +91,7 @@ function ArchivedWorkspaceBanner() {
           workspace={summary.workspace}
         />
       ) : null}
+      {reopening}
     </section>
   );
 }

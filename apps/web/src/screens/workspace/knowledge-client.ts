@@ -2,7 +2,7 @@ import type { CoreClient } from '@openkit/core-client';
 import type { KnowledgeClient, KnowledgeNode } from '@openkit/knowledge-ui';
 import { QueryClient, useQueryClient } from '@tanstack/react-query';
 import { createElement, useMemo } from 'react';
-import { defineForm, fetchProjection } from '../../app/change-form';
+import { defineForm } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import { held, sentChanges, useSentChanges } from '../../app/sent-change';
 import {
@@ -11,7 +11,6 @@ import {
   notebookPage,
   pageFields,
   pageHome,
-  refreshNotebook,
   saveBrowserPage,
   useKnowledge,
   workspaceKeys,
@@ -64,9 +63,11 @@ const fileImport = defineForm<
   Record<never, never>,
   string
 >()({
+  result: (t) => workspaceKeys.knowledge(t.workspaceId),
+  risk: 'duplicate' as const,
   id: 'notebook-import',
   operation: 'knowledge.notebook.create',
-  creates: true,
+
   identity: (t) => [t.workspaceId],
   things: (t) => [notebookPage(t.workspaceId, t.path)],
   home: (t) => pageHome(t.workspaceId),
@@ -84,7 +85,6 @@ const fileImport = defineForm<
     });
     return { workspaceId, path, content, baseRevision: base.revision, summary: 'Create ' + path };
   },
-  refresh: (cache, t) => refreshNotebook(cache, t.workspaceId),
 });
 /**
  * OpenKit adapter over the notebook the screen already loaded.
@@ -124,7 +124,7 @@ export function useOpenKitKnowledgeClient(
             ? createElement(PageStatus, {
                 state: status,
                 changes: owner,
-                refresh: () => refreshNotebook(queries, workspaceId!),
+
                 blocked: disabled,
               })
             : null,
@@ -154,9 +154,12 @@ export function createOpenKitKnowledgeClient(input: {
   async function refreshRange(id: string, more = 0) {
     const limit =
       Math.max(KNOWLEDGE_NOTEBOOK_PAGE_LIMIT, pages.length, current()?.pages?.length ?? 0) + more;
-    return fetchProjection(cache, key, () =>
-      core.operations['knowledge.notebook.list']({ workspaceId: id, limit })
-    );
+    await cache.cancelQueries({ queryKey: key, exact: true });
+    return cache.fetchQuery({
+      queryKey: key,
+      staleTime: 0,
+      queryFn: () => core.operations['knowledge.notebook.list']({ workspaceId: id, limit }),
+    });
   }
 
   return {
@@ -259,7 +262,6 @@ export function createOpenKitKnowledgeClient(input: {
         opened,
         saved,
         disabled: !!input.disabled,
-        refresh: () => refreshRange(workspaceId),
       });
     },
     async saveText(id, body, expectedVersion) {
@@ -267,17 +269,16 @@ export function createOpenKitKnowledgeClient(input: {
       if (!page || !workspaceId || input.disabled) throw new Error('That page is not loaded.');
       const head = current()?.notebookRevision ?? revision;
       if (head !== expectedVersion) throw { kind: 'version-conflict', currentVersion: head };
-      let refreshed: ReturnType<typeof refreshRange> | undefined;
+
       const bind = () =>
         sentChanges(core).forms.bind(
+          saveBrowserPage,
           {
-            ...saveBrowserPage,
-            refresh: () => {
-              refreshed = refreshRange(workspaceId);
-              return refreshed;
-            },
+            workspaceId,
+            path: page.path,
+            original: page.content,
+            loaded: Math.max(pages.length, current()?.pages?.length ?? 0),
           },
-          { workspaceId, path: page.path, original: page.content },
           { revision: expectedVersion, values: pageFields(page.path, page.content) },
           cache
         );
@@ -292,7 +293,7 @@ export function createOpenKitKnowledgeClient(input: {
         },
       });
       if (!version || answer?.phase !== 'confirmed') throw new Error('Could not save this page.');
-      await refreshed?.catch(() => {});
+      if (answer.awaitingRead) await sentChanges(core).readAgain(answer);
       return { version };
     },
     async importFile(_parentId, file) {

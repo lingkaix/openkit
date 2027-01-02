@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ChangeStatus } from '../../app/ChangeStatus';
+import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
 import { useConnection } from '../../app/core-client';
 import { DraftConflictNotice } from '../../app/DraftConflictNotice';
 import { useSurfaceParams } from '../../app/route-params';
@@ -22,6 +22,7 @@ import { capInlineOutput, utf8ByteLength } from '../../primitives/inline-output'
 import { MaterialEditorField } from '../../primitives/MaterialEditor';
 import { useCurrentWorkspaceId, useWorkspaces } from '../chat/data';
 import {
+  materialHome,
   useCreateWorkspaceMaterial,
   useSaveWorkspaceMaterialRevision,
   useWorkspaceMaterial,
@@ -76,7 +77,6 @@ function NewMaterialForm({
         <ChangeStatus
           changes={changes}
           state={form.state}
-          refresh={form.refresh}
           current={form.state?.looked ? currentList : undefined}
           refused={
             <InlineAlert
@@ -269,9 +269,7 @@ function MaterialDetail({
           ) : currentRevision.isError ? null : (
             <Skeleton lines={4} />
           )}
-          {form.phase !== 'check' ? (
-            <ChangeStatus changes={changes} state={form.state} refresh={() => material.refetch()} />
-          ) : null}
+          {form.phase !== 'check' ? <ChangeStatus changes={changes} state={form.state} /> : null}
           {(form.behind || form.by?.phase === 'confirmed') &&
           !material.isFetching &&
           !currentRevision.isFetching &&
@@ -282,12 +280,7 @@ function MaterialDetail({
             </Button>
           ) : null}
           {correctionBusy && !revision.data ? (
-            <ChangeStatus
-              changes={changes}
-              state={form.by}
-              allowRepeat={false}
-              refresh={() => material.refetch()}
-            />
+            <ChangeStatus changes={changes} state={form.by} allowRepeat={false} />
           ) : null}
         </div>
       </Card>
@@ -499,6 +492,9 @@ export function MaterialScreen() {
           ) : undefined
         }
       />
+      {workspaceId && (
+        <EarlierChanges changes={create.changes} home={materialHome({ workspaceId })} />
+      )}
       <MaterialSurfaceBody
         workspaceId={workspaceId}
         materials={materials.data}

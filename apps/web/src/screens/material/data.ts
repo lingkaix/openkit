@@ -1,9 +1,9 @@
 import type { CoreClient, GetArtifactResponse } from '@openkit/core-client';
-import { type QueryClient, useQuery, useQueryClient } from '@tanstack/react-query';
-import { type Baseline, defineForm, type ReadSource, readProjection } from '../../app/change-form';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { type Baseline, defineForm } from '../../app/change-form';
 import { createContentDigest, sha256DigestOfUtf8 } from '../../app/content-digest';
 import { useCoreClient } from '../../app/core-client';
-import { useSentChanges } from '../../app/sent-change';
+import { changeKey, useSentChanges } from '../../app/sent-change';
 import { workspaceReadSignal } from '../account/leave-scope';
 import { useCurrentWorkspaceId } from '../chat/data';
 
@@ -189,21 +189,20 @@ export function useThreadMaterial(workspaceId: string | null, threadId: string |
 }
 
 type NewMaterial = { title: string; kind: MaterialKind; sensitivity: MaterialSensitivity };
+export const materialHome = (t: { workspaceId: string }) => changeKey('materials', t.workspaceId);
 const createMaterial = defineForm<{ workspaceId: string }, NewMaterial, null>()({
+  result: (t) => materialKeys.list(t.workspaceId),
+  risk: 'duplicate' as const,
+  home: materialHome,
   id: 'new-material',
   operation: 'material.create',
-  creates: true,
+
   words: 'the Material was created',
   refusal: "Couldn't create this Material.",
   identity: (t) => ['new-material', t.workspaceId],
   things: (t) => [['new-material', t.workspaceId]],
   labels: { title: 'Title', kind: 'Kind', sensitivity: 'Sensitivity' },
   input: (t, v) => ({ ...t, ...v, title: v.title.trim() }),
-  refresh: (cache, t) =>
-    cache.invalidateQueries(
-      { queryKey: materialKeys.list(t.workspaceId), exact: true },
-      { throwOnError: true }
-    ),
 });
 export function useCreateWorkspaceMaterial(workspaceId: string | null) {
   const changes = useSentChanges(useCoreClient());
@@ -221,9 +220,10 @@ export function useCreateWorkspaceMaterial(workspaceId: string | null) {
 type BindingTarget = { workspaceId: string; threadId: string; materialId: string };
 const bindingPath = (t: BindingTarget) => ['thread-material', t.workspaceId, t.threadId];
 const binding = {
+  result: (t: BindingTarget) => materialKeys.thread(t.workspaceId, t.threadId),
   identity: bindingPath,
-  refresh: (cache: QueryClient, t: BindingTarget) =>
-    readProjection(cache, materialKeys.thread(t.workspaceId, t.threadId)),
+  home: (t: BindingTarget) => JSON.stringify(bindingPath(t)),
+
   things: (t: BindingTarget) => [bindingPath(t)],
   labels: {},
   refusal: "Couldn't update Thread Material.",
@@ -280,13 +280,8 @@ export function useMaterialBinding(
   );
   const restore = changes.forms.bind(restoreMaterial, target, current, cache);
   const keys = new Set([bind.key, unbind.key, exclude.key, restore.key]);
-  const state =
-    [bind, unbind, exclude, restore].find((form) => form.behind)?.state ??
-    changes
-      .read()
-      .filter((s) => keys.has(s.key))
-      .at(-1);
-  return { changes, bind, unbind, exclude, restore, state };
+  const states = changes.read().filter((s) => keys.has(s.key));
+  return { changes, bind, unbind, exclude, restore, states };
 }
 
 type MaterialTarget = { workspaceId: string; materialId: string };
@@ -299,61 +294,26 @@ export const materialContent = (t: MaterialTarget) => [
   t.materialId,
   'content',
 ];
-function heads(cache: QueryClient, key: readonly unknown[]): readonly WorkspaceMaterial[] {
-  const [kind, workspaceId, id] = key;
-  if (typeof workspaceId !== 'string') return [];
-  if (kind === 'materials') return cache.getQueryData<WorkspaceMaterial[]>(key) ?? [];
-  if (kind === 'thread-material') {
-    const view =
-      cache.getQueryData<Awaited<ReturnType<CoreClient['operations']['material.thread-read']>>>(
-        key
-      )?.material;
-    return view && view.threadId === id && view.workspaceId === workspaceId ? [view.resource] : [];
-  }
-  if (kind !== 'material') return [];
-  const head =
-    cache.getQueryData<Awaited<ReturnType<CoreClient['operations']['material.read']>>>(
-      key
-    )?.material;
-  return head && head.materialId === id ? [head] : [];
-}
-export const materialRead: ReadSource = (cache, key) => {
-  const [kind, workspaceId, id, selected] = key;
-  if (typeof workspaceId !== 'string') return [];
-  // Reading immutable history can complete an observed head, never establish it.
-  const textOnly = kind === 'material-revision';
-  const projections =
-    textOnly && typeof id === 'string' && typeof selected === 'string'
-      ? [{ workspaceId, materialId: id, currentRevisionId: selected }]
-      : heads(cache, key);
-  return projections.flatMap((head) => {
-    const { materialId, currentRevisionId: revision } = head;
-    if (head.workspaceId !== workspaceId || !revision) return [];
-    const detail = cache.getQueryData<
-      Awaited<ReturnType<CoreClient['operations']['material.revision-read']>>
-    >(materialKeys.revision(workspaceId, materialId, revision))?.revision;
-    const values =
-      detail?.workspaceId === workspaceId &&
-      detail.materialId === materialId &&
-      detail.revisionId === revision
-        ? { content: detail.content }
-        : undefined;
-    return textOnly && !values
-      ? []
-      : [{ thing: materialContent(head), revision, values, textOnly }];
-  });
-};
 export const materialSave = defineForm<EditorTarget, Content, Head>()({
+  result: (t) => materialKeys.material(t.workspaceId, t.materialId),
+  related: async (cache, { workspaceId, materialId, threadId }) => {
+    return Promise.all([
+      cache.invalidateQueries({ queryKey: materialKeys.list(workspaceId) }),
+
+      cache.invalidateQueries({ queryKey: materialKeys.revisions(workspaceId, materialId) }),
+      cache.refetchQueries({ queryKey: materialKeys.thread(workspaceId, threadId), exact: true }),
+    ]);
+  },
+  home: materialHome,
   id: 'material-save',
   overwrites: true,
   operation: 'material.revision-save',
   words: 'the revision was saved',
   duringSave: 'editable',
-  resultRevision: (result) => result.revisionId,
+
   labels: { content: 'Text' },
   identity: materialContent,
-  observes: materialContent,
-  reads: materialRead,
+
   things: (t) => [materialContent(t)],
   input: async ({ workspaceId, materialId }, { content }, base) => ({
     workspaceId,
@@ -365,15 +325,6 @@ export const materialSave = defineForm<EditorTarget, Content, Head>()({
   validate(result, _id, t) {
     if (!result.revisionId || result.materialId !== t.materialId)
       throw new Error('The saved revision could not be identified.');
-  },
-  async refresh(cache, { workspaceId, materialId, threadId }) {
-    return Promise.all([
-      readProjection(cache, materialKeys.material(workspaceId, materialId)),
-      cache.invalidateQueries({ queryKey: materialKeys.list(workspaceId) }),
-
-      cache.invalidateQueries({ queryKey: materialKeys.revisions(workspaceId, materialId) }),
-      cache.refetchQueries({ queryKey: materialKeys.thread(workspaceId, threadId), exact: true }),
-    ]);
   },
 });
 

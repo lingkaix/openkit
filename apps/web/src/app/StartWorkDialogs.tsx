@@ -1,6 +1,6 @@
 import type { ConversationTargetCatalog } from '@openkit/app-api-schemas';
 import { REASONING_EFFORT_LEVELS, type ReasoningEffort } from '@openkit/protocol';
-import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ActionButton,
   Button,
@@ -17,17 +17,41 @@ import { setUnsentDraft } from '../pwa/unsent-draft';
 import {
   type ConversationDraft,
   conversationDraft,
+  firstMessageSources,
   useComposerWorkerEnvironments,
   useConversationTargets,
   useFirstMessage,
 } from '../screens/chat/data';
 import { SendFailure } from '../screens/chat/timeline/SendState';
-import { useCreateGoal, useGoalWorkspaceAgents } from '../screens/goal/data';
+import { newGoalHome, useCreateGoal, useGoalWorkspaceAgents } from '../screens/goal/data';
 import { GoalCreatePermissionPicker } from '../screens/goal/GoalPermissionPanel';
-import { ChangeStatus } from './ChangeStatus';
-import { held } from './sent-change';
+import { ChangeStatus, EarlierChanges } from './ChangeStatus';
+import { useCoreClient } from './core-client';
+import { held, useSentChanges } from './sent-change';
 
 type ConversationTarget = ConversationTargetCatalog['targets'][number];
+
+/** The opener remains reachable when the dialog closes, even with the Thread list collapsed. */
+export function StartWorkNotices({
+  workspaceId,
+  kind,
+}: {
+  workspaceId: string;
+  kind?: 'task' | 'goal';
+}) {
+  const changes = useSentChanges(useCoreClient());
+  const task = firstMessageSources(workspaceId, true);
+  const goal = newGoalHome(workspaceId);
+  return (
+    <EarlierChanges
+      changes={changes}
+      home={(state) =>
+        (kind !== 'task' && state.home === goal) || (kind !== 'goal' && task.includes(state.key))
+      }
+      allowCheck={false}
+    />
+  );
+}
 
 /**
  * Phone sheet and desktop dialog shared by New Task and New Goal.
@@ -130,8 +154,11 @@ export function NewTaskDialog({
     state,
     changes,
     start: submit,
+    sources,
   } = useFirstMessage(workspaceId, { task: true, open, close: () => setOpen(false) });
   const retained = conversationDraft(state);
+  const [editor] = useState(() => Symbol());
+  const [initialIdentity] = useState(() => changes.draftIdentity(retained));
   const draftLocked = held(state) || !!state?.opening;
   const targets = useConversationTargets(workspaceId);
   const environments = useComposerWorkerEnvironments(workspaceId, null);
@@ -212,7 +239,21 @@ export function NewTaskDialog({
     setLogicalModelId(fallback.defaultLogicalModelId ?? '');
   }, [fallback, picked, targetRef]);
 
+  useLayoutEffect(
+    () =>
+      changes.observeDraft(
+        editor,
+        () => {
+          setBrief('');
+          setFiles([]);
+          confirmed.current = null;
+        },
+        initialIdentity
+      ),
+    [changes, editor, initialIdentity]
+  );
   function chooseTarget(target: ConversationTarget) {
+    changes.draftChanged(editor);
     setPicked(true);
     setTargetRef(target.targetRef);
     setPickedLabel(target.kind === 'new-task-worker' ? 'New Task worker' : target.label);
@@ -222,14 +263,9 @@ export function NewTaskDialog({
 
   function submitAdmitted(draft: ConversationDraft) {
     setError(null);
+    changes.identifyDraft(editor, draft);
     submit(draft);
   }
-  useEffect(() => {
-    if (state?.operation !== 'conversation.submit' || state.phase !== 'confirmed') return;
-    setBrief('');
-    setFiles([]);
-    confirmed.current = null;
-  }, [state]);
   function start() {
     if (draftLocked || handoff) return;
     if (!selected) return;
@@ -283,7 +319,15 @@ export function NewTaskDialog({
         open={open}
         onOpenChange={setOpen}
       >
-        <TextAreaField label="Brief" value={brief} onChange={setBrief} isDisabled={draftLocked} />
+        <TextAreaField
+          label="Brief"
+          value={brief}
+          onChange={(text) => {
+            changes.draftChanged(editor);
+            setBrief(text);
+          }}
+          isDisabled={draftLocked}
+        />
         <Picker
           label="Model"
           items={(selected?.logicalModels ?? []).map((item) => ({
@@ -292,6 +336,7 @@ export function NewTaskDialog({
           }))}
           selectedKey={logicalModelId || null}
           onSelectionChange={(key) => {
+            changes.draftChanged(editor);
             setLogicalModelId(key == null ? '' : String(key));
             setEffort('');
           }}
@@ -302,9 +347,10 @@ export function NewTaskDialog({
             label="Thinking"
             items={effortLevels.map((level) => ({ id: level, label: effortLabel(level) }))}
             selectedKey={effort || null}
-            onSelectionChange={(key) =>
-              setEffort(key == null ? '' : (String(key) as ReasoningEffort))
-            }
+            onSelectionChange={(key) => {
+              changes.draftChanged(editor);
+              setEffort(key == null ? '' : (String(key) as ReasoningEffort));
+            }}
             isDisabled={draftLocked}
           />
         ) : null}
@@ -312,7 +358,10 @@ export function NewTaskDialog({
           label="Sandbox"
           items={sandboxItems}
           selectedKey={sandboxKey}
-          onSelectionChange={(key) => setSandboxKey(key == null ? 'fresh' : String(key))}
+          onSelectionChange={(key) => {
+            changes.draftChanged(editor);
+            setSandboxKey(key == null ? 'fresh' : String(key));
+          }}
           isDisabled={draftLocked}
         />
         {shared ? (
@@ -328,11 +377,17 @@ export function NewTaskDialog({
           className="sr-only"
           aria-label="Task files"
           disabled={draftLocked}
-          onChange={(event) => setFiles(Array.from(event.target.files ?? []))}
+          onChange={(event) => {
+            changes.draftChanged(editor);
+            setFiles(Array.from(event.target.files ?? []));
+          }}
         />
         <ActionButton isQuiet isDisabled={draftLocked} onPress={() => fileInput.current?.click()}>
           Attach files
         </ActionButton>
+        {files.length ? (
+          <p className="break-words">{files.map((file) => file.name).join(', ')}</p>
+        ) : null}
         <details>
           <summary className="cursor-pointer text-sm font-bold">Someone already available</summary>
           <div className="mt-2 flex flex-col gap-1">
@@ -362,6 +417,7 @@ export function NewTaskDialog({
         {unavailableNotice ? <InlineAlert variant="notice" message={unavailableNotice} /> : null}
         {error ? <InlineAlert message={error} /> : null}
         <SendFailure
+          sources={sources}
           changes={changes}
           state={state}
           openingError="The task started, but OpenKit couldn't open it. Try again."
@@ -470,9 +526,6 @@ export function NewGoalDialog({
         onChange={create.setPermission}
       />
       <ChangeStatus changes={create.changes} state={create.state} />
-      {create.state?.phase === 'confirmed' && !create.state.opening && !create.state.destination ? (
-        <InlineAlert message="Couldn't create that Goal. Try again." />
-      ) : null}
       <DialogFooter>
         <Button onPress={create.mutate} isDisabled={pending || !create.canCreate}>
           Create Goal

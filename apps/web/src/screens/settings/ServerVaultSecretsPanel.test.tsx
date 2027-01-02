@@ -76,10 +76,10 @@ it('clears submitted material after an uncertain failure and refreshes without r
         .map((entry) => entry.state)
     )
   ).not.toContain(CANARY);
+  const list = operations['vault.server-mcp-reference-list'];
+  const before = list.mock.calls.length;
   await userEvent.click(screen.getByRole('button', { name: 'Refresh shared MCP secrets' }));
-  await waitFor(() =>
-    expect(operations['vault.server-mcp-reference-list']).toHaveBeenCalledTimes(2)
-  );
+  await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(before));
   expect(operations['vault.server-mcp-secret-create']).toHaveBeenCalledTimes(1);
   expect(document.body.textContent).not.toContain(CANARY);
 });

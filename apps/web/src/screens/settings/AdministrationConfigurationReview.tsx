@@ -9,8 +9,8 @@ import {
 } from '@openkit/protocol';
 import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
-import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm, readProjection } from '../../app/change-form';
+import { ChangeStatus, DialogHolds } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { sha256DigestOfUtf8 } from '../../app/content-digest';
 import { useCoreClient } from '../../app/core-client';
 import { useChangeResult, useSentChanges } from '../../app/sent-change';
@@ -72,6 +72,7 @@ const applyCandidate = defineForm<
   Record<never, never>,
   null
 >()({
+  result: (t) => chatKeys.items(t.workspaceId, t.threadId),
   id: 'administration.configuration-apply',
   operation: 'administration.configuration-apply',
   home: () => 'administration',
@@ -87,7 +88,6 @@ const applyCandidate = defineForm<
       contentDigest: candidate.contentDigest,
     },
   }),
-  refresh: (cache, t) => readProjection(cache, chatKeys.items(t.workspaceId, t.threadId)),
 });
 
 /** Human review and one-shot apply for an exact catalog candidate Artifact. */
@@ -172,6 +172,7 @@ export function AdministrationConfigurationReview({
         {preparedBeforeUpdate ? null : (
           <Modal trigger={<Button isDisabled={blocked}>Review configuration</Button>}>
             <Dialog title="Apply configuration?">
+              <DialogHolds changes={changes} form={form} />
               {hidden ? (
                 <p>{timelineCopy.hiddenCandidate}</p>
               ) : (
@@ -212,7 +213,6 @@ export function AdministrationConfigurationReview({
         <ChangeStatus
           changes={changes}
           state={state}
-          refresh={refresh}
           allowRepeat={!hidden && !confirmationBlocked && !preparedBeforeUpdate}
         />
       )}

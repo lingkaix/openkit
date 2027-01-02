@@ -180,7 +180,7 @@ function MyChannels({
     [generation, user]
   );
 
-  const { session, held, changes, change, closingChanges, pairChanges, failedReads } =
+  const { session, held, changes, change, closingChanges, pairChanges, saved } =
     useMyChannelsSession(generation, user, listKey, credentialsKey);
   const { dialog, secrets, notice } = held;
   const page = useRef<HTMLDivElement>(null);
@@ -237,10 +237,13 @@ function MyChannels({
     }),
     [credentialsQuery]
   );
-  const invalid = useSyncExternalStore(
+  const waitingReads = saved.filter((s) => s.awaitingRead);
+  const failedReads = waitingReads.filter((s) => s.checkFailed);
+  const invalidated = useSyncExternalStore(
     (changed) => queryClient.getQueryCache().subscribe(changed),
     () => queryClient.getQueryState(listKey)?.isInvalidated === true
   );
+  const invalid = invalidated || waitingReads.length > 0;
   const newestList = list.kind === 'observed' ? list.data : null;
   const view = useMemo(
     () => newestList && viewOf(newestList, workspaces, user, desktopGrants),
@@ -266,19 +269,21 @@ function MyChannels({
     ? ' Your new key or code is shown after that.'
     : '';
   const failure = `Couldn't load the current list. Until it loads, you can only close channels.${unseen}`;
-  const readFailures = failedReads.map((state) => (
+  const savedNotice = (state: ChangeSnapshot) => (
     <ChangeStatus
-      key={state.requestId}
+      key={state.id}
       changes={changes}
       state={state}
-      readError={changes.forms.readDenied(state) ? undefined : `Saved. ${failure}`}
+      readError={state.denied ? undefined : `Saved. ${failure}`}
     />
-  ));
-  if (failedReads.length && list.kind !== 'observed') return <Frame>{readFailures}</Frame>;
+  );
+  const savedNotices = saved.map(savedNotice);
+  if (waitingReads.length && list.kind !== 'observed') return <Frame>{savedNotices}</Frame>;
   if (list.kind === 'denied') return <Refused error={list.error} />;
   if (!session || !view || list.kind !== 'observed') {
     return (
       <Frame>
+        {savedNotices}
         {list.kind === 'failed' ? (
           <InlineAlert message="Couldn't load your channels." onRetry={() => void list.refetch()} />
         ) : (
@@ -301,7 +306,7 @@ function MyChannels({
   const closingDraft = draft?.target.kind === 'close' && closing(draft.target.channel);
   const locked = offline || changing || closingChanges.length > 0 || invalid || list.retained;
   const reload = () => {
-    if (failedReads.length) void changes.forms.retryRead(failedReads[0]!)?.();
+    if (failedReads.length) void changes.readAgain(failedReads[0]!);
     else void list.refetch();
     void credentialsQuery.refetch();
   };
@@ -348,27 +353,22 @@ function MyChannels({
   const pendingPair = (id: string, closing = false) =>
     pairChanges.some((state) => pairBlocked(state, id, closing));
   const dialogPair = draft ? pairId(draft.target) : undefined;
+  // Ordinary changes require the current list. Closing waits only for its own resource.
+  const dialogReads =
+    draft && isCloseAction(draft.target.kind)
+      ? waitingReads.filter((s) => s.key === form?.key || s.id === form?.by?.id)
+      : waitingReads;
   const pairKeys = new Set([...pairs, ...offers].map((item) => item.id));
   const status = (state?: ChangeSnapshot) => {
     if (!state || !isHeld(state)) return null;
     const pair = pairs.find((item) => item.id === state.context);
     return (
       <ChangeStatus
-        key={state.requestId}
+        key={state.id}
         changes={changes}
         state={state}
-        refresh={() =>
-          queryClient.refetchQueries({ queryKey: listKey, exact: true }, { throwOnError: true })
-        }
         current={
-          <>
-            {state.code === 'channel_text_removal_unknown' ? (
-              <p>The pair is closed. Some of its message text may still be stored.</p>
-            ) : null}
-            {state.looked ? (
-              <p>{pair ? `Pair status: ${pairStatus(pair)}.` : currentList}</p>
-            ) : null}
-          </>
+          state.looked ? <p>{pair ? `Pair status: ${pairStatus(pair)}.` : currentList}</p> : null
         }
       />
     );
@@ -415,7 +415,7 @@ function MyChannels({
             retained={list.retained}
           />
           {blocked}
-          {!list.isFetching && readFailures}
+          {savedNotices}
           {status(change)}
           {closingChanges.map(status)}
           {pairChanges.filter((state) => !pairKeys.has(state.context as string)).map(status)}
@@ -570,7 +570,9 @@ function MyChannels({
                   : changing
             }
             offline={offline}
-            blocked={isCloseAction(draft.target.kind) && !offline ? null : blocked}
+            blocked={
+              !offline && (dialogReads.length || isCloseAction(draft.target.kind)) ? null : blocked
+            }
             comparison={
               form.phase === 'check' ? (
                 <DraftConflictNotice
@@ -591,7 +593,13 @@ function MyChannels({
                 />
               ) : null
             }
-            blocker={form.by ? <BlockedBy change={form.by} /> : null}
+            blocker={
+              dialogReads.length ? (
+                dialogReads.map(savedNotice)
+              ) : form.by ? (
+                <BlockedBy change={form.by} />
+              ) : null
+            }
             onEnter={({ code, ...fields }) => {
               if (Object.keys(fields).length) form.edit(fields);
               session.update(({ dialog: open }) => ({

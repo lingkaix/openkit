@@ -21,19 +21,18 @@ export function ThreadMaterialPanel({
   const queuedRevisionId = material?.latestQueuedRevisionId;
   const canExclude = material?.inclusionState === 'included' && Boolean(queuedRevisionId);
 
-  const { changes, bind, unbind, exclude, restore, state } = useMaterialBinding(
+  const { changes, bind, unbind, exclude, restore, states } = useMaterialBinding(
     workspaceId,
     threadId,
     material?.resource.materialId ?? materialId,
     queuedRevisionId
   );
-  const retrying = state && changes.forms.retryRead(state);
-  const conflict = state?.code === 'conflict' && state.status === 409;
-  const notice = (
+  const retrying = states.some((state) => state.awaitingRead && state.checkFailed);
+  const notice = states.map((state) => (
     <ChangeStatus
+      key={state.id}
       changes={changes}
       state={state}
-      refresh={() => projection.refetch({ throwOnError: true })}
       current={
         state?.looked && projection.isSuccess
           ? material
@@ -42,18 +41,18 @@ export function ThreadMaterialPanel({
           : undefined
       }
       refused={
-        conflict ? (
+        state.code === 'conflict' && state.status === 409 ? (
           <InlineAlert
             message="This Thread Material changed since it was opened."
             onRetry={() => {
-              if (changes.get(state.key) === state) changes.dismiss(state.key);
+              if (changes.get(state.key) === state) changes.dismiss(state);
               void projection.refetch();
             }}
           />
         ) : undefined
       }
     />
-  );
+  ));
   if (projection.isLoading && !projection.data) {
     return (
       <Card>

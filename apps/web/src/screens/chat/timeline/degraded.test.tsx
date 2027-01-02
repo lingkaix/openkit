@@ -580,9 +580,9 @@ function SendHarness({ targetRef }: { targetRef: string }) {
         Send
       </button>
       <SendFailure
+        conversationVisible
         changes={send.changes}
         state={send.changes.get(composerDraftKey('ws', 'th'))}
-        refresh={() => {}}
         onEdit={() => {}}
       />
     </>

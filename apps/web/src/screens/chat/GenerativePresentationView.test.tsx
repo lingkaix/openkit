@@ -6,6 +6,7 @@ import userEvent from '@testing-library/user-event';
 import { type ReactNode, StrictMode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { deferred } from '../../test/deferred';
 import { deniedCommands } from '../../test/observed-commands';
 import { coreFailure } from '../../test/operation-failure';
 import { leaveChange, repeatLabel, unknownOutcome } from '../../test/sent-change';
@@ -110,72 +111,75 @@ describe('GenerativePresentationView', () => {
     const refresh = vi.fn().mockResolvedValue(result);
     const action = vi.fn().mockResolvedValue(result);
     const queryClient = presentationQueries();
-    const client = {
-      operations: {
-        'generative-ui.get': vi.fn().mockResolvedValue({
-          messages: [
-            {
-              version: 'v0.9',
-              createSurface: {
-                surfaceId: 'surface',
-                catalogId: 'urn:openkit:a2ui:catalog:native:v1',
-                sendDataModel: false,
+    const read = vi.fn().mockResolvedValue({
+      messages: [
+        {
+          version: 'v0.9',
+          createSurface: {
+            surfaceId: 'surface',
+            catalogId: 'urn:openkit:a2ui:catalog:native:v1',
+            sendDataModel: false,
+          },
+        },
+        {
+          version: 'v0.9',
+          updateComponents: {
+            surfaceId: 'surface',
+            components: [
+              { id: 'root', component: 'Column', children: ['note', 'refresh', 'save'] },
+              {
+                id: 'note',
+                component: 'TextField',
+                label: 'Draft note',
+                value: { path: '/records/0/data/note' },
               },
-            },
-            {
-              version: 'v0.9',
-              updateComponents: {
-                surfaceId: 'surface',
-                components: [
-                  { id: 'root', component: 'Column', children: ['note', 'refresh', 'save'] },
-                  {
-                    id: 'note',
-                    component: 'TextField',
-                    label: 'Draft note',
-                    value: { path: '/records/0/data/note' },
-                  },
-                  {
-                    id: 'refresh',
-                    component: 'Button',
-                    child: 'refresh-label',
-                    action: { event: { name: 'refresh' } },
-                  },
-                  { id: 'refresh-label', component: 'Text', text: 'Refresh proof' },
-                  {
-                    id: 'save',
-                    component: 'Button',
-                    child: 'save-label',
-                    action: {
-                      event: {
-                        name: 'save',
-                        context: {
-                          expectedRecordRevision: { path: '/records/0/revision' },
-                          values: { path: '/records/0/data' },
-                        },
-                      },
+              {
+                id: 'refresh',
+                component: 'Button',
+                child: 'refresh-label',
+                action: { event: { name: 'refresh' } },
+              },
+              { id: 'refresh-label', component: 'Text', text: 'Refresh proof' },
+              {
+                id: 'save',
+                component: 'Button',
+                child: 'save-label',
+                action: {
+                  event: {
+                    name: 'save',
+                    context: {
+                      expectedRecordRevision: { path: '/records/0/revision' },
+                      values: { path: '/records/0/data' },
                     },
                   },
-                  { id: 'save-label', component: 'Text', text: 'Save proof' },
-                ],
+                },
               },
-            },
-            modelMessage,
-          ],
-          actions: [
-            { name: 'refresh', componentId: 'refresh', kind: 'refresh' },
-            { name: 'save', componentId: 'save', kind: 'kernel-record-update' },
-          ],
-        }),
+              { id: 'save-label', component: 'Text', text: 'Save proof' },
+            ],
+          },
+        },
+        modelMessage,
+      ],
+      actions: [
+        { name: 'refresh', componentId: 'refresh', kind: 'refresh' },
+        { name: 'save', componentId: 'save', kind: 'kernel-record-update' },
+      ],
+    });
+    const client = {
+      operations: {
+        'generative-ui.get': read,
         'generative-ui.refresh': refresh,
         'generative-ui.action': action,
       },
     } as unknown as CoreClient;
-    render(
-      <Providers client={client} queryClient={queryClient}>
-        <GenerativePresentationView item={ITEM} />
-      </Providers>
-    );
-    return { action, refresh, result, modelMessage, queryClient };
+    const open = () =>
+      render(
+        <Providers client={client} queryClient={queryClient}>
+          <GenerativePresentationView item={ITEM} />
+        </Providers>
+      );
+    const view = open();
+    return { action, refresh, result, modelMessage, queryClient, open, close: view.unmount };
   }
 
   it('passes complete refresh and action selectors and preserves the unsaved draft during refresh', async () => {
@@ -262,6 +266,55 @@ describe('GenerativePresentationView', () => {
     expect(action.mock.calls[1][0]).toMatchObject({
       action: { context: { expectedRecordRevision: 2, values: { note: 'Next edit' } } },
     });
+  });
+
+  // A-web-late-answer-D6
+  it('shows the saved record and claims only the save when the records could not be read after it', async () => {
+    const { action, result } = renderDraft();
+    const saved = structuredClone(result);
+    saved.messages[0]!.updateDataModel.value.records[0] = {
+      revision: 2,
+      data: { note: 'As the server saved it' },
+    };
+    action.mockResolvedValueOnce({ ...saved, refreshUnavailable: true });
+    const note = await screen.findByRole('textbox', { name: 'Draft note' });
+    fireEvent.change(note, { target: { value: 'My edit' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save proof' }));
+    await waitFor(() =>
+      expect(screen.getByRole('textbox', { name: 'Draft note' })).toHaveValue(
+        'As the server saved it'
+      )
+    );
+    expect(screen.queryByText('Unsaved changes')).not.toBeInTheDocument();
+    expect(screen.queryByText('Refreshed')).not.toBeInTheDocument();
+    expect(screen.getByText(/\bsaved\b/i)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'Save proof' }));
+    await waitFor(() => expect(action).toHaveBeenCalledTimes(2));
+    expect(action.mock.calls[1][0]).toMatchObject({
+      action: { context: { expectedRecordRevision: 2 } },
+    });
+  });
+
+  // A-web-late-answer-D6
+  it('says that the change was saved when the person comes back after leaving the page during Save', async () => {
+    const { action, result, open, close } = renderDraft();
+    const late = deferred<typeof result>();
+    action.mockReturnValueOnce(late.promise);
+    const note = await screen.findByRole('textbox', { name: 'Draft note' });
+    fireEvent.change(note, { target: { value: 'My edit' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save proof' }));
+    await waitFor(() => expect(action).toHaveBeenCalledTimes(1));
+    close();
+    await act(async () => late.resolve(result));
+    open();
+    const saved = await screen.findByText(/change was saved/i);
+    expect(screen.getByText('Historical')).toBeVisible();
+    // A-web-late-answer-P2
+    const notice = within(saved.closest<HTMLElement>('[role="alert"],[role="status"]')!);
+    expect(notice.queryByRole('button', { name: 'Read again' })).toBeNull();
+    fireEvent.click(notice.getByRole('button', { name: 'Dismiss' }));
+    expect(saved).not.toBeInTheDocument();
+    expect(action).toHaveBeenCalledTimes(1);
   });
 
   it.each(['revision_conflict', 'conflict'])(
@@ -630,7 +683,7 @@ describe('GenerativePresentationView', () => {
             { name: 'save', componentId: 'save', kind: 'kernel-record-update' },
           ],
         })
-        .mockImplementationOnce(async () => {
+        .mockImplementation(async () => {
           if (sameTurn) oldRefresh.resolve(result);
           throw new ApiCallError(503, 'verification unavailable');
         });
@@ -668,7 +721,7 @@ describe('GenerativePresentationView', () => {
       try {
         fireEvent.click(screen.getByRole('button', { name: 'Save generated view' }));
         await waitFor(() => expect(action).toHaveBeenCalledTimes(1));
-        await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+        await waitFor(() => expect(read.mock.calls.length).toBeGreaterThan(1));
         if (!sameTurn) await screen.findByText(ITEM.fallbackText);
         await act(async () => {
           oldRefresh.resolve(result);

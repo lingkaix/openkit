@@ -1,10 +1,11 @@
+import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { ChangeStatus } from '../../app/ChangeStatus';
 import { useConnection } from '../../app/core-client';
 import { useChangeResult } from '../../app/sent-change';
 import { Button, Card, EmptyState, Page, PageHeader, TextField } from '../../primitives';
 import { useWorkspaceStore } from '../workspace-store';
-import { useCreateWorkspace } from './data';
+import { useCreateWorkspace, useWorkspaces } from './data';
 
 /** Creates through `workspace.create`, selects the new Workspace and opens its overview. */
 export function NewWorkspaceScreen() {
@@ -13,11 +14,18 @@ export function NewWorkspaceScreen() {
   const setCurrentWorkspaceId = useWorkspaceStore((s) => s.setCurrentWorkspaceId);
   const { failed: disconnected } = useConnection();
   const { name } = form.values;
-  useChangeResult(changes, form.key, 'workspace.create', (_, workspace) => {
-    if (!workspace) return;
-    setCurrentWorkspaceId(workspace.id);
-    navigate('/needs-you', { state: { createdWorkspaceId: workspace.id } });
+  const workspaces = useWorkspaces();
+  const [created, setCreated] = useState<{ change: number; workspaceId: string }>();
+  useChangeResult(changes, form.key, 'workspace.create', (state, workspace) => {
+    if (workspace) setCreated({ change: state.id, workspaceId: workspace.id });
   });
+  // The switcher drops any selection missing from discovery. Only the live creation can open it.
+  useEffect(() => {
+    if (!created || form.state?.id !== created.change || form.state.awaitingRead) return;
+    if (!workspaces.data?.some((row) => row.id === created.workspaceId)) return;
+    setCurrentWorkspaceId(created.workspaceId);
+    navigate('/needs-you', { state: { createdWorkspaceId: created.workspaceId } });
+  }, [created, form.state, navigate, setCurrentWorkspaceId, workspaces.data]);
   if (disconnected && !form.locked) {
     return (
       <Page>
@@ -50,7 +58,10 @@ export function NewWorkspaceScreen() {
           label="Name"
           value={name}
           isReadOnly={form.locked}
-          onChange={(name) => form.edit({ name })}
+          onChange={(name) => {
+            setCreated(undefined);
+            form.edit({ name });
+          }}
           placeholder="e.g. Market research"
         />
         <ChangeStatus changes={changes} state={form.state} />

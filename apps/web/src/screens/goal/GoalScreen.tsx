@@ -1,7 +1,7 @@
 import { GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE } from '@openkit/protocol/retained';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
-import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
+import { ChangeStatus, DialogHolds, EarlierChanges } from '../../app/ChangeStatus';
 import { useConnection, useOptionalCoreClient } from '../../app/core-client';
 import { BlockedBy, DraftConflictNotice } from '../../app/DraftConflictNotice';
 import { useSurfaceParams } from '../../app/route-params';
@@ -597,6 +597,7 @@ function CardEditor({
                   }
                 >
                   <Dialog title="Cancel card">
+                    <DialogHolds changes={command.changes} form={cancellation} />
                     <p>{timelineCopy.cancelCardConsequence}</p>
                     <CascadeImpactList
                       action="goal.card.cancel"
@@ -804,7 +805,12 @@ function GoalScreenContent({
       </div>
     );
   if (view.isError && !matchedData)
-    return <InlineAlert message="Couldn't load this Goal." onRetry={() => void view.refetch()} />;
+    return (
+      <InlineAlert
+        message="Couldn't load this Goal."
+        onRetry={() => void view.refetch({ cancelRefetch: false })}
+      />
+    );
   const data = matchedData!;
   const goal = data.goal;
   const intent = goal ? intentForm.values.intent : initialIntent;
@@ -846,18 +852,16 @@ function GoalScreenContent({
   const refreshError = view.isError ? (
     <InlineAlert
       message="Couldn't refresh this Goal. Your unsaved changes are still kept below."
-      onRetry={disabled ? undefined : () => void view.refetch()}
+      onRetry={disabled ? undefined : () => void view.refetch({ cancelRefetch: false })}
     />
   ) : null;
   const renderNotice = (state: ChangeSnapshot) => {
-    if (state.phase === 'confirmed' || (handledConflict && isRevisionConflictError(state)))
-      return null;
+    if (handledConflict && isRevisionConflictError(state)) return null;
     return (
       <ChangeStatus
-        key={state.key}
+        key={state.id}
         changes={command.changes}
         state={state}
-        refresh={view.refetch}
         allowRepeat={
           !disabled &&
           !view.isError &&
@@ -873,7 +877,7 @@ function GoalScreenContent({
               disabled
                 ? undefined
                 : isRevisionConflictError(state) || goalClosedError
-                  ? () => void view.refetch()
+                  ? () => void view.refetch({ cancelRefetch: false })
                   : cannotSubmit || !goal
                     ? undefined
                     : state.operation === 'goal.conversation.link'
@@ -891,9 +895,7 @@ function GoalScreenContent({
   };
   if (!goal) {
     const createLocked = disabled || createGoal.state?.phase === 'confirmed';
-    const createError = (
-      <ChangeStatus changes={createGoal.changes} state={createGoal.state} refresh={view.refetch} />
-    );
+    const createError = <ChangeStatus changes={createGoal.changes} state={createGoal.state} />;
     return (
       <main data-held={held(createGoal.state)} className="mx-auto max-w-3xl space-y-4 px-6 py-8">
         <h1>Create Goal</h1>
@@ -1107,6 +1109,7 @@ function GoalScreenContent({
       className="mx-auto max-w-3xl space-y-6 px-6 py-8 pb-24"
       data-agent-profile={profile.state === 'ready' ? profile.profile.id : 'error'}
     >
+      <EarlierChanges changes={command.changes} home={command.home} />
       <EarlierChanges changes={revision.changes} home={threadHome(workspaceId, threadId)} />
       <header className="space-y-2">
         <h1>{goal.intent}</h1>
@@ -1280,11 +1283,10 @@ function GoalScreenContent({
               revisionClosed ? (
                 <InlineAlert
                   message={formatGoalCommandError(undefined, true)}
-                  onRetry={() => void view.refetch()}
+                  onRetry={() => void view.refetch({ cancelRefetch: false })}
                 />
               ) : undefined
             }
-            refresh={view.refetch}
             current={<p>Current intent: {goal.intent}</p>}
           />
 
@@ -1449,7 +1451,7 @@ function GoalScreenContent({
             }}
             onRefresh={() => {
               setPermissionConflict(null);
-              void view.refetch();
+              void view.refetch({ cancelRefetch: false });
             }}
             onSubmitDelegation={(mode) => {
               setPermissionFeedback(null);
@@ -1469,7 +1471,7 @@ function GoalScreenContent({
                   setPermissionConflict(
                     'This Goal changed meanwhile. The page was refreshed — review the current state before trying again.'
                   );
-                  void view.refetch();
+                  void view.refetch({ cancelRefetch: false });
                 }
               );
             }}
@@ -1694,7 +1696,6 @@ function GoalScreenContent({
                   <ChangeStatus
                     changes={revision.changes}
                     state={isBoardChange ? board.state : undefined}
-                    refresh={view.refetch}
                     allowRepeat={
                       isResponsible &&
                       request.state === 'pending' &&
@@ -1803,6 +1804,7 @@ function GoalScreenContent({
               }
             >
               <Dialog title="Cancel Goal">
+                <DialogHolds changes={command.changes} form={cancel} />
                 <p>{timelineCopy.cancelGoalConsequence}</p>
                 <CascadeImpactList
                   action="goal.cancel"

@@ -9,7 +9,7 @@ import { type QueryClient, useMutation, useQueryClient } from '@tanstack/react-q
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
-import { defineForm, readProjection } from '../../app/change-form';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { BlockedBy, DraftConflictNotice } from '../../app/DraftConflictNotice';
 import { operationFailure } from '../../app/operation-failure';
@@ -255,12 +255,18 @@ export function AiInterfaceScreen() {
     void queryClient.invalidateQueries({
       queryKey: [...settingsKeys.aiInterface, 'diagnostics'],
     });
-    void queryClient.invalidateQueries({
-      queryKey: [...settingsKeys.aiInterface, 'source'],
-    });
-    void queryClient.invalidateQueries({
-      queryKey: [...settingsKeys.aiInterface, 'provider-source'],
-    });
+    void queryClient.invalidateQueries(
+      {
+        queryKey: [...settingsKeys.aiInterface, 'source'],
+      },
+      { cancelRefetch: false }
+    );
+    void queryClient.invalidateQueries(
+      {
+        queryKey: [...settingsKeys.aiInterface, 'provider-source'],
+      },
+      { cancelRefetch: false }
+    );
   }, [queryClient]);
   const slotNames = Object.fromEntries(
     accounts.flatMap((provider) =>
@@ -312,7 +318,7 @@ export function AiInterfaceScreen() {
         }
       />
 
-      <EarlierChanges changes={changes} home={accountHome} refresh={onAccountsChanged} />
+      <EarlierChanges changes={changes} home={accountHome} />
       {inventory.kind === 'loading' ? (
         <Skeleton lines={6} />
       ) : adminDenied ? (
@@ -770,33 +776,36 @@ const accountInput = ({ subscriptionProviderId, accountSlotId }: AccountTarget) 
   accountSlotId,
 });
 const accountScope = {
+  result: (t: AccountTarget) => [
+    ...settingsKeys.aiInterface,
+    'status',
+    t.subscriptionProviderId,
+    t.accountSlotId,
+  ],
+  related: (cache: QueryClient, t: AccountTarget) =>
+    Promise.all([
+      cache.invalidateQueries({
+        queryKey: [...settingsKeys.aiInterface, 'accounts', t.subscriptionProviderId],
+      }),
+      cache.invalidateQueries({ queryKey: [...settingsKeys.aiInterface, 'diagnostics'] }),
+    ]),
   home: () => accountHome,
   identity: (t: AccountTarget) => [accountId(t)],
   reference: accountId,
   things: (t: AccountTarget) => [[accountId(t)]],
   labels: {},
-  refresh: (cache: QueryClient, t: AccountTarget) => {
-    void cache.invalidateQueries({
-      queryKey: [...settingsKeys.aiInterface, 'accounts', t.subscriptionProviderId],
-    });
-    void cache.invalidateQueries({ queryKey: [...settingsKeys.aiInterface, 'diagnostics'] });
-    return readProjection(cache, [
-      ...settingsKeys.aiInterface,
-      'status',
-      t.subscriptionProviderId,
-      t.accountSlotId,
-    ]);
-  },
 };
 const createAccount = defineForm<
   SubscriptionProviderId,
   { slotId: string; displayName: string },
   ConfigReadSet | undefined
 >()({
+  result: (t) => [...settingsKeys.aiInterface, 'accounts', t],
+  risk: 'duplicate' as const,
   id: 'provider-subscription.account-create',
   editableTarget: true,
   operation: 'provider-subscription.account-create',
-  creates: true,
+
   words: 'the account slot was created',
   refusal: "Couldn't create that account slot.",
   home: () => accountHome,
@@ -812,7 +821,6 @@ const createAccount = defineForm<
       expectedReadSet: base.revision,
     };
   },
-  refresh: async () => {},
 });
 const renameAccount = defineForm<
   AccountTarget,
@@ -863,15 +871,11 @@ const logoutAccount = defineForm<AccountTarget, Record<never, never>, null>()({
 const deleteAccount = defineForm<AccountTarget, Record<never, never>, ConnectedAppRow['readSet']>()(
   {
     ...accountScope,
+    result: (t) => [...settingsKeys.aiInterface, 'accounts', t.subscriptionProviderId],
+    related: (cache) =>
+      cache.invalidateQueries({ queryKey: [...settingsKeys.aiInterface, 'diagnostics'] }),
     id: 'provider-subscription.account-delete',
-    refresh: (cache, t) => {
-      void cache.invalidateQueries({ queryKey: [...settingsKeys.aiInterface, 'diagnostics'] });
-      return readProjection(cache, [
-        ...settingsKeys.aiInterface,
-        'accounts',
-        t.subscriptionProviderId,
-      ]);
-    },
+
     operation: 'provider-subscription.account-delete',
     words: (t) => `${t.name} was removed`,
     refusal: "Couldn't remove this account.",
@@ -884,16 +888,12 @@ const codexChange = defineForm<
   ConnectedAppRow['readSet']
 >()({
   ...accountScope,
+  result: (t) => [...settingsKeys.aiInterface, 'accounts', t.subscriptionProviderId],
+  related: (cache) =>
+    cache.invalidateQueries({ queryKey: [...settingsKeys.aiInterface, 'diagnostics'] }),
   id: 'provider-subscription.codex-settings',
   // The reply includes the complete updated account, including the next reviewed read set.
-  answerIsRead: true,
-  refresh: (cache, t) =>
-    Promise.all([
-      cache.invalidateQueries({
-        queryKey: [...settingsKeys.aiInterface, 'accounts', t.subscriptionProviderId],
-      }),
-      cache.invalidateQueries({ queryKey: [...settingsKeys.aiInterface, 'diagnostics'] }),
-    ]),
+
   operation: 'provider-subscription.codex-settings',
   words: 'the Codex settings were saved',
   refusal: "Couldn't update Codex settings.",
@@ -980,7 +980,7 @@ function ProviderAccounts({
           ))}
         </div>
       )}
-      <ChangeStatus changes={changes} state={creation} refresh={onAccountsChanged} />
+      <ChangeStatus changes={changes} state={creation} />
       <details className="min-w-0 w-full">
         <summary className="cursor-pointer text-sm font-medium text-fg">Add account slot</summary>
         <div className="mt-3 flex min-w-0 w-full flex-col gap-3">
@@ -1246,7 +1246,6 @@ function AccountControls({
           <ChangeStatus
             changes={changes}
             state={state}
-            refresh={() => status.refetch()}
             current={
               state.looked && statusData ? <p>Account status: {statusLabel.label}.</p> : null
             }
@@ -1255,7 +1254,7 @@ function AccountControls({
                 <InlineAlert
                   message="This account changed. Review its current settings."
                   onRetry={() => {
-                    if (state.key !== rename.key) changes.dismiss(state.key);
+                    if (state.key !== rename.key) changes.dismiss(state);
                     void status.refetch();
                   }}
                 />
@@ -1365,7 +1364,7 @@ function AccountControls({
                 onRetry={refresh}
               />
             ) : null}
-            {!(state && changes.forms.retryRead(state)) &&
+            {!(state && state.awaitingRead && state.checkFailed) &&
             (status.kind === 'failed' || (status.kind === 'observed' && status.retained)) ? (
               <InlineAlert
                 message={dependencyMessage(
@@ -2235,6 +2234,8 @@ function ProviderProfileForm({
       }
   >();
   const scope = {
+    result: [...settingsKeys.aiInterface, 'diagnostics'],
+    risk: 'duplicate' as const,
     dependsOn: {
       oauthAccountKey: ['kind'],
       vendor: ['kind'],
@@ -2244,7 +2245,7 @@ function ProviderProfileForm({
       replacePresetConfirmed: ['routeModelId', 'kind'],
     } as const,
     id: 'provider.create',
-    creates: true as const,
+
     identity: () => [],
     editableTarget: true,
     home: () => 'gateway',
@@ -2273,7 +2274,6 @@ function ProviderProfileForm({
         ? [[configKeyId(serverConfigKey('gateway'))]]
         : []),
     ],
-    refresh: async () => {},
   };
   const create = defineForm<Target, typeof initial, null>()({
     ...scope,

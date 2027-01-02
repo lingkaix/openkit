@@ -4,9 +4,9 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useId, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm, readProjection } from '../../app/change-form';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
-import { held, useChangeResult, useSentChanges } from '../../app/sent-change';
+import { type ChangeSnapshot, held, useChangeResult, useSentChanges } from '../../app/sent-change';
 import {
   Button,
   Card,
@@ -290,8 +290,9 @@ export function OutsideSystemReview({
   }, []);
 
   // The key holds this component's own ID: after a stop the list is read again, not remembered.
+  const secretsKey = ['settings', 'outside-systems', 'server-secrets', instance] as const;
   const savedSecrets = useQuery({
-    queryKey: ['settings', 'outside-systems', 'server-secrets', instance],
+    queryKey: secretsKey,
     staleTime: 0,
     gcTime: 0,
     retry: false,
@@ -312,7 +313,7 @@ export function OutsideSystemReview({
             'Only a Server administrator can view Server Vault secrets.'
           );
         }
-        return [];
+        throw new Error('Could not read the Server Vault.');
       }
     },
   });
@@ -362,12 +363,21 @@ export function OutsideSystemReview({
   const pendingRead = changes
     .read()
     .find(
-      (s) =>
-        s.home === 'connector-review' &&
-        s.reference === preview?.entryId &&
-        changes.forms.retryRead(s)
+      (s) => s.home === 'connector-review' && s.reference === preview?.entryId && s.awaitingRead
     );
   const openStep = held(change) && context?.instance === instance ? context.step : undefined;
+  const inspectionKey = ['settings', 'outside-systems', 'review', instance, review?.id] as const;
+  useQuery({
+    queryKey: inspectionKey,
+    enabled: false,
+    retry: false,
+    gcTime: 0,
+    queryFn: async ({ signal }) => {
+      if (!review || !activation || !(await compareWithServer(review, activation, signal)))
+        throw new Error('Could not check this system.');
+      return true;
+    },
+  });
   const runningStep = change?.phase === 'sending' ? openStep : undefined;
   const unknownStep = runningStep ? undefined : openStep;
   const needsSecret = preview !== null && preview.authentication.kind !== 'none';
@@ -744,7 +754,8 @@ export function OutsideSystemReview({
    */
   async function compareWithServer(
     checked: CheckedReview,
-    state: ActivationRunState
+    state: ActivationRunState,
+    signal?: AbortSignal
   ): Promise<ActivationRunState | null> {
     const chosen = chosenConnection(checked);
     const { entryId, endpoint } = checked.preview;
@@ -767,7 +778,7 @@ export function OutsideSystemReview({
         }),
         readLiveServerEntry(client, entryId),
       ]);
-      if (!aliveRef.current) return null;
+      if (!aliveRef.current || signal?.aborted || checkTurnRef.current !== checked.id) return null;
       const compared = reconcileActivationFromLiveState(state, {
         ...chosen,
         ...live,
@@ -777,15 +788,23 @@ export function OutsideSystemReview({
         }),
         connectionCheckedByCore: Boolean(checkedConnection),
       });
-      showActivation(compared);
+      // The automatic inspection can start before the refusal has rendered.
+      // It must not replace a later answer or a review that has since gone stale.
+      updateReview((current) =>
+        current.activation === state ? { ...current, activation: compared } : current
+      );
       if (compared.staleReason) {
         updateReview((current) => ({ ...current, confirmed: NOT_CONFIRMED }));
         clearSecretField();
       }
       if (compared.inspection) return compared;
     } catch (error) {
-      if (!aliveRef.current) return null;
-      showActivation({ ...state, inspection: null });
+      if (!aliveRef.current || signal?.aborted || checkTurnRef.current !== checked.id) return null;
+      updateReview((current) =>
+        current.activation === state
+          ? { ...current, activation: { ...state, inspection: null } }
+          : current
+      );
       if (accessRefused(error))
         message = 'Ask a Server administrator to inspect the current settings.';
     }
@@ -826,6 +845,7 @@ export function OutsideSystemReview({
       showActivation(state);
     }
     let next: ActivationRunState | null = null;
+    let sent: ChangeSnapshot | undefined;
     const target = {
       instance,
       step: request.step,
@@ -833,7 +853,22 @@ export function OutsideSystemReview({
       check: review.id,
     };
     const snapshot = { values: {}, revision: state.observedReadSet };
+    const installedKey = ['settings', 'outside-systems', 'connector-list'] as const;
+    const projection =
+      request.step === 'secret'
+        ? secretsKey
+        : request.step === 'grant' || request.step === 'grant-workers'
+          ? {
+              queryKey: ['settings', 'outside-systems', 'server-grants'],
+              queryFn: async (_signal: AbortSignal, core: CoreClient) =>
+                (await core.operations['vault.server-mcp-grant-list']({})).items.map(
+                  (row) => row.grantId
+                ),
+            }
+          : installedKey;
     const common = {
+      result: (_target: typeof target, _values: object, answer?: unknown) =>
+        answer ? projection : { all: [inspectionKey, secretsKey, installedKey] as const },
       home: () => 'connector-review',
       reference: () => target.entryId,
       identity: () => [
@@ -848,7 +883,6 @@ export function OutsideSystemReview({
       context: () => target,
       things: () => [['connector', target.entryId]],
       // Each intermediate reply supplies the complete input for the next reviewed step.
-      refresh: async () => {},
     };
     const live = {
       signal: recipient(),
@@ -874,7 +908,7 @@ export function OutsideSystemReview({
       if (answer.step === 'select') {
         restartReadTest();
         setReadWorkspaceId(choices.workspaceIds[0] ?? '');
-      } else if (answer.step !== 'stage') void savedSecrets.refetch();
+      }
     }
     switch (request.step) {
       case 'stage': {
@@ -887,7 +921,7 @@ export function OutsideSystemReview({
           input: (checked) => checked.body,
           id: 'administration.connector-stage',
           operation: 'administration.connector-stage',
-          answerIsRead: true,
+
           words: 'the definition was saved',
           validate: (output) => validateStage(state, { ...request, output }),
         });
@@ -901,7 +935,7 @@ export function OutsideSystemReview({
           setActivationError('Check the current Server settings before continuing.');
           return null;
         }
-        await form.send(undefined, {
+        sent = await form.send(undefined, {
           ...live,
           confirmed: (output, id) => saved({ ...request, output }, id),
         });
@@ -920,10 +954,11 @@ export function OutsideSystemReview({
           typeof state.observedReadSet
         >()({
           ...common,
+          risk: 'duplicate' as const,
           input: (checked) => checked.body,
           id: 'vault.server-mcp-secret-create',
           operation: 'vault.server-mcp-secret-create',
-          answerIsRead: true,
+
           words: 'the secret was saved',
           things: () => [...common.things(), ['vault', 'server', 'create']],
         });
@@ -937,7 +972,7 @@ export function OutsideSystemReview({
           setActivationError('Check the current Server settings before continuing.');
           return null;
         }
-        await form.send(material, {
+        sent = await form.send(material, {
           ...live,
           confirmed: (output, id) => saved({ ...request, output }, id),
         });
@@ -952,10 +987,11 @@ export function OutsideSystemReview({
           typeof state.observedReadSet
         >()({
           ...common,
+          risk: 'duplicate' as const,
           input: (checked) => checked.body,
           id: 'vault.server-mcp-grant-create',
           operation: 'vault.server-mcp-grant-create',
-          answerIsRead: true,
+
           words:
             request.step === 'grant'
               ? 'permission for people and their agents was saved'
@@ -975,7 +1011,7 @@ export function OutsideSystemReview({
           setActivationError('Check the current Server settings before continuing.');
           return null;
         }
-        await form.send(undefined, {
+        sent = await form.send(undefined, {
           ...live,
           confirmed: (output, id) => saved({ ...request, output }, id),
         });
@@ -992,8 +1028,7 @@ export function OutsideSystemReview({
           input: (checked) => checked.body,
           id: 'administration.connector-select',
           operation: 'administration.connector-select',
-          refresh: (cache) =>
-            readProjection(cache, ['settings', 'outside-systems', 'connector-list']),
+
           words: 'the system was turned on',
         });
         const form = changes.forms.bind(
@@ -1006,7 +1041,7 @@ export function OutsideSystemReview({
           setActivationError('Check the current Server settings before continuing.');
           return null;
         }
-        await form.send(undefined, {
+        sent = await form.send(undefined, {
           ...live,
           confirmed: (output, id) => saved({ ...request, output }, id),
         });
@@ -1014,7 +1049,14 @@ export function OutsideSystemReview({
       }
     }
     // A later repeat answers this step only. The next one needs a fresh press.
-    if (!next) clearSecretField();
+    if (!next || !sent) {
+      clearSecretField();
+      return null;
+    }
+    // A read retry must never resume this sequence. Only the live original press may proceed.
+    if (sent.awaitingRead) await changes.readAgain(sent);
+    if (live.signal.aborted || changes.read().find((s) => s.id === sent.id)?.awaitingRead)
+      return null;
     return next;
   }
 
@@ -1425,7 +1467,6 @@ export function OutsideSystemReview({
             <ChangeStatus
               changes={changes}
               state={change}
-              refresh={handleCheckCurrentState}
               current={openStep === 'secret' ? <p>{SECRET_UNCONFIRMED}</p> : null}
               allowRepeat={!connection.failed && !busy}
               afterLeave={() => onStop(source.text)}

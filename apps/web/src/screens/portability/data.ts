@@ -1,5 +1,5 @@
 import type { WorkspaceKindSchema } from '@openkit/protocol';
-import { defineForm, readProjection } from '../../app/change-form';
+import { defineForm } from '../../app/change-form';
 import { type ChangeSnapshot, changeKey } from '../../app/sent-change';
 import { useCurrentWorkspaceId, useWorkspaces } from '../chat/data';
 import { settingsKeys } from '../settings/data';
@@ -78,8 +78,9 @@ export function workspaceExportArchiveHref(workspaceId: string, exportId: string
 }
 
 export const exportWorkspace = defineForm<string, Record<string, never>, null>()({
+  result: 'none',
   id: 'workspace.export',
-  answerIsRead: true,
+
   operation: 'workspace.export',
   labels: {},
   identity: (id) => [id],
@@ -87,7 +88,6 @@ export const exportWorkspace = defineForm<string, Record<string, never>, null>()
   words: 'the Workspace was exported',
   input: (workspaceId) => ({ workspaceId }),
   // Export has no status read. Only the returned archive handle can start a download.
-  refresh: async () => {},
 });
 
 export const rebindHome = (workspaceId: string) => changeKey('rebind', workspaceId);
@@ -97,6 +97,7 @@ const reference = ({ workspaceId, referenceId }: PortabilityRebindTarget) => [
   referenceId,
 ];
 export const rebindReference = defineForm<PortabilityRebindTarget, Record<string, never>, null>()({
+  result: (t) => settingsKeys.vault(t.workspaceId),
   id: 'vault.reference-rebind',
   operation: 'vault.reference-rebind',
   labels: {},
@@ -106,13 +107,6 @@ export const rebindReference = defineForm<PortabilityRebindTarget, Record<string
   home: (t) => rebindHome(t.workspaceId),
   reference: (t) => t.referenceId,
   input: (t) => t,
-  refresh: async (cache, t) => {
-    const queryKey = settingsKeys.vault(t.workspaceId);
-    // A late reply cannot start an inventory read in a Workspace we have left.
-    if (!cache.getQueryCache().find({ queryKey, exact: true, type: 'active' }))
-      throw new Error('Return to this Workspace to read the Vault.');
-    return readProjection(cache, queryKey);
-  },
 });
 
 export function exportWorkspaceError({ code, status }: ChangeSnapshot) {

@@ -7,8 +7,8 @@ import { ApiCallError } from '@openkit/core-client';
 import type { QueryClient } from '@tanstack/react-query';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
-import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm, readProjection } from '../../app/change-form';
+import { ChangeStatus, DialogHolds } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { BlockedBy } from '../../app/DraftConflictNotice';
 import { currentList, held, useSentChanges } from '../../app/sent-change';
@@ -133,7 +133,8 @@ export function VaultSecretsPanel({
   const rotation = changes.forms.bind(rotateSecret, scope, base, queryClient);
   const grantForm = changes.forms.bind(createGrant, scope, base, queryClient);
   const receive = useRecipient(form.key);
-  const state = changes.read().findLast((s) => s.home === common.home(scope));
+  const states = changes.read().filter((s) => s.home === common.home(scope));
+  const state = states.at(-1);
   const { rotating } = rotation.values;
   const panelLocked =
     rotation.locked ||
@@ -186,6 +187,7 @@ export function VaultSecretsPanel({
     inventory.data?.grants.filter(
       (grant) => grant.status === 'active' && grant.vaultReferenceId === rotating
     ).length ?? 0;
+  const waiting = <DialogHolds changes={changes} states={states.filter((s) => s.awaitingRead)} />;
   const busy = inventory.isFetching || panelLocked;
   const disabled = disconnected || !inventory.isFetchedAfterMount || busy || inventory.isError;
   const materialDisabled = disabled || vaultLocked;
@@ -291,7 +293,7 @@ export function VaultSecretsPanel({
           the Vault to add, replace, or grant secrets.
         </p>
       ) : null}
-      {inventory.isError && !(state && changes.forms.retryRead(state)) ? (
+      {inventory.isError && !(state && state.awaitingRead && state.checkFailed) ? (
         <InlineAlert message="Vault request failed. Refresh inventory before a new request." />
       ) : null}
       {grantRefusal ? <InlineAlert message={grantRefusal} /> : null}
@@ -299,12 +301,12 @@ export function VaultSecretsPanel({
       <ChangeStatus
         changes={changes}
         state={state}
+        sources="home"
         refused={
           state?.operation === 'vault.grant-create' && state.code === 'invalid_request' ? (
             <InlineAlert message="The grant wasn't created. Check the destination: it must be one exact address without a path, for example https://api.example.com." />
           ) : undefined
         }
-        refresh={() => inventory.refetch({ throwOnError: true })}
         current={state?.looked ? <p>{currentList}</p> : null}
       />
       {grantStatus ? <p role="status">{grantStatus}</p> : null}
@@ -325,6 +327,7 @@ export function VaultSecretsPanel({
       />
       {rotating ? <p>Replacing {current?.label ?? 'an unavailable credential'}</p> : null}
       <VaultAction
+        waiting={waiting}
         key={JSON.stringify([rotating, current?.label, inventory.dataUpdatedAt, vaultLocked])}
         label={rotating ? 'Save replacement' : 'Add secret'}
         disabled={
@@ -433,6 +436,7 @@ export function VaultSecretsPanel({
       />
       {inventory.data && !inventory.isError ? (
         <VaultInventory
+          waiting={waiting}
           key={JSON.stringify([
             inventory.dataUpdatedAt,
             visibility,
@@ -501,6 +505,9 @@ const initial = {
 type Selection = { workspaceId: string; referenceId: string; grantId: string };
 const defineVault = defineForm<Selection, typeof initial, unknown>();
 const common = {
+  result: (t: Selection) => ['settings', 'vault-secrets', t.workspaceId],
+  related: (cache: QueryClient, t: Selection) =>
+    Promise.all([cache.invalidateQueries({ queryKey: ['settings', 'vault', t.workspaceId] })]),
   id: 'vault-secrets',
   identity: (t: Selection) => [t.workspaceId],
   home: (t: Selection) => JSON.stringify(['vault-admin-secret', t.workspaceId]),
@@ -514,24 +521,21 @@ const common = {
     grantDestination: 'Destination',
     grantExpiry: 'Expiry',
   },
-  refresh: (cache: QueryClient, t: Selection) =>
-    Promise.all([
-      readProjection(cache, ['settings', 'vault-secrets', t.workspaceId]),
-      cache.invalidateQueries({ queryKey: ['settings', 'vault', t.workspaceId] }),
-    ]),
 };
 const root = (t: Selection) => ['vault', 'workspace', t.workspaceId];
 const secretThings = (t: Selection) => [[...root(t), t.referenceId]];
 const grantThings = (t: Selection) => [[...root(t), t.referenceId, t.grantId]];
 const createSecret = defineVault({
+  risk: 'duplicate' as const,
   ...common,
   operation: 'vault.secret-create',
-  creates: true,
+
   words: 'the secret was saved',
   things: secretThings,
   input: ({ workspaceId }, v) => ({ workspaceId, secretKind: v.secretKind }),
 });
 const rotateSecret = defineVault({
+  risk: 'replace' as const,
   ...common,
   id: 'secret-rotate',
   operation: 'vault.secret-rotate',
@@ -550,6 +554,7 @@ function restrictionsOf({ targetAgentId, targetCapabilityId, grantExpiry }: type
   };
 }
 const createGrant = defineVault({
+  risk: 'duplicate' as const,
   ...common,
   dependsOn: { grantDestination: ['visibility'], targetCapabilityId: ['visibility'] } as const,
   id: 'vault.grant-create',

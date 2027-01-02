@@ -1,7 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { Link } from 'react-aria-components';
-import { ChangeStatus } from '../../app/ChangeStatus';
+import { ChangeStatus, DialogHolds } from '../../app/ChangeStatus';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { currentList, type Output, useSentChanges } from '../../app/sent-change';
 import {
@@ -218,15 +218,10 @@ function ProjectVault({
       return;
     setCreated(undefined);
     setVaultMaterial('');
-    void form
-      .send(encodeVaultMaterial(vaultMaterial), {
-        signal: recipient(),
-        confirmed: (r) => setCreated(r.referenceId),
-      })
-      .then((answer) => {
-        if (answer && answer.phase !== 'confirmed')
-          void rebindReference.refresh(cache, { workspaceId, referenceId }).catch(() => {});
-      });
+    void form.send(encodeVaultMaterial(vaultMaterial), {
+      signal: recipient(),
+      confirmed: (r) => setCreated(r.referenceId),
+    });
   }
   const outcomes = changes.read().filter((s) => s.home === rebindHome(workspaceId));
   const unboundHint = 'Unbound references that you can use to create a new item will appear here.';
@@ -234,7 +229,7 @@ function ProjectVault({
   return (
     <section className="flex flex-col gap-3" aria-label="Vault references">
       <Eyebrow>Vault references</Eyebrow>
-      {vault.isError && !outcomes.some((s) => changes.forms.retryRead(s)) ? (
+      {vault.isError && !outcomes.some((s) => s.awaitingRead && s.checkFailed) ? (
         <InlineAlert
           message="Couldn't load vault references."
           onRetry={() => void vault.refetch()}
@@ -242,10 +237,9 @@ function ProjectVault({
       ) : null}
       {outcomes.map((state) => (
         <ChangeStatus
-          key={state.requestId}
+          key={state.id}
           changes={changes}
           state={state}
-          refresh={vault.refetch}
           current={
             state.code === 'vault_storage_unavailable'
               ? 'Vault storage is unavailable.'
@@ -295,6 +289,7 @@ function ProjectVault({
         }}
       >
         <Dialog title={target ? `Confirm rebind ${target.secretKind}` : 'Rebind Vault reference'}>
+          {target && <DialogHolds changes={changes} form={bind(target.referenceId)} />}
           {target ? (
             <p>
               Create a new item from {target.referenceId}. The original stays unbound. The new item

@@ -1280,19 +1280,19 @@ describe('email/password session operations', () => {
             })
           : answer.reject(conflict);
       const nextList = deferred<{ items: (typeof next)[] }>();
-      const listMyWorkspaceInvitations = vi
-        .fn()
-        .mockResolvedValueOnce({ items: [before] })
-        .mockReturnValue(nextList.promise);
-      const conflictBeforeSignIn = decision === 'could not be accepted';
-      if (conflictBeforeSignIn)
-        listMyWorkspaceInvitations.mockResolvedValueOnce({ items: [before] });
+      let changed = false;
+      const listMyWorkspaceInvitations = vi.fn(
+        (): Promise<unknown> => (changed ? nextList.promise : Promise.resolve({ items: [before] }))
+      );
       const acceptWorkspaceInvitation = vi.fn(() => answer.promise);
       const { client, listAuthorizedWorkspaces } = makeSharingClient({
         methods: { acceptWorkspaceInvitation, listMyWorkspaceInvitations },
       });
       const auth = client.auth.email[operation] as ReturnType<typeof vi.fn>;
-      auth.mockResolvedValue({ success: true });
+      auth.mockImplementation(async () => {
+        changed = true;
+        return { success: true };
+      });
       const queryClient = new QueryClient({
         defaultOptions: { mutations: { retry: false }, queries: { retry: false } },
       });
@@ -1327,13 +1327,18 @@ describe('email/password session operations', () => {
         );
       }
 
-      if (conflictBeforeSignIn) expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(2);
+      // A settled decision reads the list again, still for the person before.
+      await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+      const readsBefore = listMyWorkspaceInvitations.mock.calls.length;
+      const workspacesBefore = listAuthorizedWorkspaces.mock.calls.length;
       await userEvent.click(screen.getByRole('button', { name: operation }));
-      await waitFor(() => expect(listAuthorizedWorkspaces).toHaveBeenCalledTimes(2));
+      await waitFor(() =>
+        expect(listAuthorizedWorkspaces).toHaveBeenCalledTimes(workspacesBefore + 1)
+      );
       page.rerender(tree(false));
       page.rerender(tree(true));
       await waitFor(() =>
-        expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(conflictBeforeSignIn ? 3 : 2)
+        expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(readsBefore + 1)
       );
       const expectNothingBefore = () => {
         const retained = retainedAccountSurfaces(current, guards);
@@ -1345,12 +1350,7 @@ describe('email/password session operations', () => {
       await act(async () => nextList.resolve({ items: [next] }));
       expect(await screen.findByText(new RegExp(next.invitationId))).toBeVisible();
       expectNothingBefore();
-      if (
-        decision === 'is accepted only then' ||
-        decision === 'cannot be accepted, which Core says only then'
-      ) {
-        expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(2);
-      }
+      expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(readsBefore + 1);
     }
   );
 });
@@ -1919,6 +1919,10 @@ describe('selected-Workspace member management', () => {
       const collectionReads = collection.mock.calls.length;
       const unrelatedReads = unrelatedCollection.mock.calls.length;
       const workspaceReads = listAuthorizedWorkspaces.mock.calls.length;
+      if (method === 'transferWorkspaceOwnership')
+        listAuthorizedWorkspaces.mockResolvedValue({
+          items: [response.workspace, ...OWNER_WORKSPACES.items.slice(1)],
+        });
       pending.resolve(response);
       await expectScopedOperationSettlement({
         regionName:
@@ -1930,7 +1934,10 @@ describe('selected-Workspace member management', () => {
       });
       expect(collection.mock.calls.length).toBeLessThanOrEqual(collectionReads + 1);
       expect(unrelatedCollection).toHaveBeenCalledTimes(unrelatedReads);
-      expect(listAuthorizedWorkspaces).toHaveBeenCalledTimes(workspaceReads);
+      // Only a transfer changes the Workspace record, so only it reads the Workspace list again.
+      expect(listAuthorizedWorkspaces).toHaveBeenCalledTimes(
+        workspaceReads + (method === 'transferWorkspaceOwnership' ? 1 : 0)
+      );
       expect(methods.listMyWorkspaceInvitations).toHaveBeenCalledTimes(myInvitationReads);
     }
   );
@@ -2004,9 +2011,12 @@ describe('selected-Workspace member management', () => {
       ownerUserId: 'usr_00000000-0000-7b55-a9d9-1852a5d31d88',
       registryRevision: 10,
     };
-    const transferWorkspaceOwnership = vi
-      .fn()
-      .mockResolvedValue({ workspace: transferredWorkspace });
+    const transferWorkspaceOwnership = vi.fn(async () => {
+      listAuthorizedWorkspaces.mockResolvedValue({
+        items: [transferredWorkspace, ...OWNER_WORKSPACES.items.slice(1)],
+      });
+      return { workspace: transferredWorkspace };
+    });
     const { client, listAuthorizedWorkspaces, methods } = makeSharingClient({
       methods: { transferWorkspaceOwnership },
     });
@@ -2045,15 +2055,15 @@ describe('selected-Workspace member management', () => {
     expect(
       screen.getByText(/Current owner: usr_00000000-0000-7b55-a9d9-1852a5d31d88/i)
     ).toBeInTheDocument();
-    expect(listAuthorizedWorkspaces).toHaveBeenCalledTimes(authorizedReads);
-    expect(methods.listWorkspaceMembers).toHaveBeenCalledTimes(memberReads);
+    // The transfer reads the two records that it changed, each once.
+    expect(listAuthorizedWorkspaces).toHaveBeenCalledTimes(authorizedReads + 1);
+    await waitFor(() =>
+      expect(methods.listWorkspaceMembers).toHaveBeenCalledTimes(memberReads + 1)
+    );
     expect(methods.listWorkspaceInvitations).toHaveBeenCalledTimes(invitationReads);
     expect(methods.listMyWorkspaceInvitations).toHaveBeenCalledTimes(myInvitationReads);
     expectNoRetainedInviteEmail(queryClient, guards);
 
-    listAuthorizedWorkspaces.mockResolvedValue({
-      items: [transferredWorkspace, ...OWNER_WORKSPACES.items.slice(1)],
-    });
     const appearanceNavigation = screen.getByRole('button', { name: 'Appearance' });
     await user.click(appearanceNavigation);
     await waitFor(() => expect(appearanceNavigation).toHaveAttribute('aria-current', 'page'));
@@ -2065,8 +2075,7 @@ describe('selected-Workspace member management', () => {
       screen.getByText(/Current owner: usr_00000000-0000-7b55-a9d9-1852a5d31d88/i)
     ).toBeInTheDocument();
     expect(await screen.findByRole('textbox', { name: /invitee email/i })).toBeInTheDocument();
-    expect(listAuthorizedWorkspaces).toHaveBeenCalledTimes(authorizedReads + 1);
-    expect(methods.listWorkspaceMembers).toHaveBeenCalledTimes(memberReads + 1);
+    expect(methods.listWorkspaceMembers).toHaveBeenCalledTimes(memberReads + 2);
     expect(methods.listWorkspaceInvitations).toHaveBeenCalledTimes(invitationReads + 1);
     expect(methods.listMyWorkspaceInvitations).toHaveBeenCalledTimes(myInvitationReads);
     expectNoRetainedInviteEmail(queryClient, guards);
@@ -2767,6 +2776,9 @@ describe('account-level My invitations', () => {
         ],
       ]);
       const invitationReads = listMyWorkspaceInvitations.mock.calls.length;
+      listMyWorkspaceInvitations.mockResolvedValue({
+        items: [settledInvitation, OTHER_PENDING_INVITATION],
+      });
       operation.resolve({ invitation: settledInvitation });
       expect(
         await within(invitations).findByRole('row', {
@@ -2788,7 +2800,7 @@ describe('account-level My invitations', () => {
         /ws_00000000-0000-7ec6-8e33-a3b1d758efc6.*pending|pending.*ws_00000000-0000-7ec6-8e33-a3b1d758efc6/i
       );
       expect(decision).toHaveBeenCalledTimes(1);
-      expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(invitationReads);
+      expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(invitationReads + 1);
       expectNoRetainedInviteEmail(queryClient, guards);
     }
   );
@@ -3392,6 +3404,7 @@ describe('one account per visit', () => {
       changes.send({
         key: threadId,
         operation: 'conversation.submit',
+        result: 'none',
         words: 'Send',
         input: {
           workspaceId: PRODUCT_WORKSPACES.items[0].workspace.id,
@@ -3412,7 +3425,7 @@ describe('one account per visit', () => {
     expect((await press(threadId))?.phase).toBe('unknown');
     const pending = structuredClone(submit.mock.calls[1]!);
     expect(pending[0].requestId).toEqual(expect.any(String));
-    expect(await changes.repeat(threadId)).toMatchObject({
+    expect(await changes.repeat(changes.get(threadId)!)).toMatchObject({
       phase: 'unknown',
       requestId: pending[0].requestId,
     });

@@ -1,6 +1,6 @@
 import type { ConfigReadSet, OperationOutput } from '@openkit/app-api-schemas';
-import { type QueryClient, useQueryClient } from '@tanstack/react-query';
-import { defineForm, readProjection } from '../../app/change-form';
+import { useQueryClient } from '@tanstack/react-query';
+import { defineForm } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import { DraftConflictNotice } from '../../app/DraftConflictNotice';
 import { changeKey, useSentChanges } from '../../app/sent-change';
@@ -22,9 +22,7 @@ type Binding = {
 type Empty = Record<string, never>;
 type Workspace = { workspaceId: string };
 export const catalogHome = (t: Workspace) => changeKey('catalog', t.workspaceId);
-export function refreshCatalog(cache: QueryClient, t: Workspace) {
-  return readProjection(cache, workspaceKeys.catalog(t.workspaceId));
-}
+export const catalogResult = (t: Workspace) => workspaceKeys.catalog(t.workspaceId);
 const path = (t: Target) => ['mcp', t.workspaceId, t.mcpId];
 const binding = (t: Target) => [...path(t), 'binding'];
 function tools(raw: string) {
@@ -45,7 +43,7 @@ function payload({ workspaceId, mcpId }: Target, b: Binding) {
     allowedTools: b.allowedTools,
   };
 }
-const common = { home: catalogHome, refresh: refreshCatalog };
+const common = { result: catalogResult, home: catalogHome };
 const rules = defineForm<Target, { allowed: string }, Binding>()({
   ...common,
   id: 'mcp.rules',
@@ -96,6 +94,7 @@ const selectVersion = defineForm<
 });
 const blank = { id: '', displayName: '', endpoint: '', allowed: '' };
 const create = defineForm<Workspace, typeof blank, ConfigReadSet>()({
+  risk: 'duplicate' as const,
   ...common,
   id: 'catalog.mcp-create',
   operation: 'catalog.mcp-create',

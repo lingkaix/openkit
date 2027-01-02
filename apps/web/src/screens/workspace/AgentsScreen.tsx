@@ -2,7 +2,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm, readProjection } from '../../app/change-form';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { currentList, useSentChanges } from '../../app/sent-change';
 import {
@@ -39,6 +39,14 @@ const WORKER_OBSERVATION_STALE_AFTER_MS = 60_000;
 const AGENT_OBSERVATION_STALE_AFTER_MS = 5 * 60_000;
 
 const health = defineForm<string, Record<string, never>, null>()({
+  result: (w) => workspaceKeys.agents(w),
+  related: (cache, w) => {
+    const key = workspaceKeys.agents(w);
+    return cache.invalidateQueries({
+      queryKey: key,
+      predicate: (q) => q.queryKey.length > key.length,
+    });
+  },
   id: 'agent.health-refresh',
   operation: 'agent.health-refresh',
   labels: {},
@@ -46,14 +54,6 @@ const health = defineForm<string, Record<string, never>, null>()({
   things: (w) => [['health', w]],
   words: 'Worker health was refreshed',
   input: (workspaceId) => ({ workspaceId }),
-  refresh: (cache, w) => {
-    const key = workspaceKeys.agents(w);
-    void cache.invalidateQueries({
-      queryKey: key,
-      predicate: (q) => q.queryKey.length > key.length,
-    });
-    return readProjection(cache, key);
-  },
 });
 
 /**
@@ -126,7 +126,6 @@ export function AgentsScreen() {
       <ChangeStatus
         changes={changes}
         state={state}
-        refresh={agents.refetch}
         current={state?.looked && currentList}
         refused={
           <fieldset disabled={healthRefreshBlocked} className="contents">

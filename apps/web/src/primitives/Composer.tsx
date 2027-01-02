@@ -158,8 +158,11 @@ export interface ComposerProps {
   initialDraft?: Partial<ComposerDraft>;
   /** Pending state from the existing submission mutation, including another screen's observer. */
   isSubmitting?: boolean;
-  /** Clears only a matching accepted request, preserving the current agent and model. */
-  completedRequestId?: string;
+  draftOwner?: {
+    draftIdentity(draft?: object): symbol | undefined;
+    observeDraft(key: string, clear: () => void, identity?: symbol): () => void;
+    draftChanged(key: string): void;
+  };
   frozen?: boolean;
   onDiscard?: () => void;
   placeholder?: string;
@@ -204,7 +207,7 @@ export function Composer({
   draftKey = '',
   initialDraft,
   isSubmitting = false,
-  completedRequestId,
+  draftOwner,
   frozen: frozenRequest = false,
   onDiscard,
   placeholder = 'Describe what you need — from a quick question to a whole project',
@@ -223,6 +226,7 @@ export function Composer({
   liveInput,
 }: ComposerProps) {
   const undoDescriptionId = useId();
+  const [initialIdentity] = useState(() => draftOwner?.draftIdentity(initialDraft));
   const [value, setValue] = useState(initialDraft?.input ?? '');
   const [targetRef, setTargetRef] = useState(initialDraft?.targetRef ?? '');
   const [logicalModelId, setLogicalModelId] = useState(initialDraft?.logicalModelId ?? '');
@@ -390,10 +394,12 @@ export function Composer({
 
   /** A keystroke, selection, or model change after discard is a newer draft. Undo must leave it. */
   function noteReplacementDraft() {
+    if (draftKey) draftOwner?.draftChanged(draftKey);
     setDraftUndo(null);
   }
 
   function discardCurrentDraft() {
+    if (draftKey) draftOwner?.draftChanged(draftKey);
     onDiscard?.();
     setDraftUndo(
       discardedDraftUndo(
@@ -421,6 +427,7 @@ export function Composer({
   }
 
   function undoDiscard() {
+    if (draftKey) draftOwner?.draftChanged(draftKey);
     if (!draftUndo) return;
     const draft = restoreDiscardedDraft(draftUndo, Date.now());
     setDraftUndo(null);
@@ -492,7 +499,6 @@ export function Composer({
     setEffortSubmitted(false);
   }
 
-  const consumed = useRef(completedRequestId);
   const clearDraft = useCallback((submitted?: string) => {
     const live = valueRef.current;
     const retained =
@@ -513,17 +519,16 @@ export function Composer({
     setEffortSubmitted(false);
     setDraftUndo(null);
   }, []);
-  useEffect(() => {
-    if (completedRequestId && completedRequestId !== consumed.current) clearDraft();
-    consumed.current = completedRequestId;
-  }, [completedRequestId, clearDraft]);
+  useLayoutEffect(() => {
+    if (draftKey) return draftOwner?.observeDraft(draftKey, clearDraft, initialIdentity);
+  }, [draftKey, draftOwner, clearDraft, initialIdentity]);
   async function dispatchDraft(draft: ComposerDraft, dispatch: (draft: ComposerDraft) => unknown) {
     setEffortChoice({ logicalModelId: draft.logicalModelId ?? '', value: draft.reasoningEffort });
     setEffortSubmitted(true);
     setPending(true);
     try {
       const accepted = await dispatch(draft);
-      if (accepted !== false) clearDraft(draft.input);
+      if (!draftOwner && accepted !== false) clearDraft(draft.input);
     } catch {
       // The originating surface reports the result. An unanswered draft stays here.
     } finally {

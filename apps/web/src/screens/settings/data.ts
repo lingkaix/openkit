@@ -8,7 +8,7 @@ import {
   useQueryClient,
 } from '@tanstack/react-query';
 import { useCallback } from 'react';
-import { defineForm, readProjection } from '../../app/change-form';
+import { defineForm } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import { useSentChanges } from '../../app/sent-change';
 import { useObservedQuery } from '../../primitives';
@@ -18,9 +18,7 @@ import {
   useCurrentWorkspaceId,
   useWorkspaceSummaries,
   useWorkspaces,
-  type WorkspaceAdmission,
 } from '../chat/data';
-import { useWorkspaceStore } from '../workspace-store';
 import { projectSafeValue } from './secret-safe';
 
 /**
@@ -1486,20 +1484,6 @@ export function useUsageAndAudit(workspaceId: string | null, selectors: Evidence
   };
 }
 
-/** Refreshes admission and detail projections whose registry lifecycle changed but remains active. */
-async function invalidateWorkspaceLifecycleQueries(
-  queryClient: QueryClient,
-  workspaceId: string
-): Promise<void> {
-  await Promise.all([
-    queryClient.invalidateQueries({ queryKey: accountAdmissionKey }),
-    queryClient.invalidateQueries({ queryKey: chatKeys.workspaces }),
-    queryClient.invalidateQueries({ queryKey: settingsKeys.workspace(workspaceId) }),
-  ]);
-}
-
-type WorkspaceListResult = Awaited<ReturnType<CoreClient['operations']['workspace.list']>>;
-
 /** Stops every read whose settled response could republish a Workspace lifecycle transition. */
 async function cancelWorkspaceLifecycleReads(
   queryClient: QueryClient,
@@ -1510,35 +1494,6 @@ async function cancelWorkspaceLifecycleReads(
     queryClient.cancelQueries({ exact: true, queryKey: accountAdmissionKey }),
     queryClient.cancelQueries({ exact: true, queryKey: chatKeys.workspaces }),
   ]);
-}
-
-/** Removes one no-longer-active Workspace from admission and both discovery projections. */
-function dropWorkspaceFromDiscovery(queryClient: QueryClient, workspaceId: string): void {
-  queryClient.setQueryData<WorkspaceListResult>(accountAdmissionKey, (current) =>
-    current ? { items: current.items.filter((item) => item.workspace.id !== workspaceId) } : current
-  );
-  queryClient.setQueryData<WorkspaceRecord[]>(chatKeys.workspaces, (current) =>
-    current?.filter((workspace) => workspace.id !== workspaceId)
-  );
-  queryClient.setQueryData<WorkspaceAdmission[]>(chatKeys.workspaceSummaries, (current) =>
-    current?.filter((item) => item.workspace.id !== workspaceId)
-  );
-}
-
-/** Settles a deletion-phase registry transition before discovery is read again. */
-async function settleWorkspaceDeletion(
-  queryClient: QueryClient,
-  workspaceId: string
-): Promise<void> {
-  await cancelWorkspaceLifecycleReads(queryClient, workspaceId);
-  // The detail row is now a tombstone. Remove it without invalidating: invalidation would
-  // immediately send workspace.read for the deleted identity while this screen is mounted.
-  queryClient.removeQueries({ exact: true, queryKey: settingsKeys.workspace(workspaceId) });
-  if (useWorkspaceStore.getState().currentWorkspaceId === workspaceId) {
-    useWorkspaceStore.getState().setCurrentWorkspaceId(null);
-  }
-  dropWorkspaceFromDiscovery(queryClient, workspaceId);
-  await queryClient.refetchQueries({ exact: true, queryKey: chatKeys.workspaces });
 }
 
 /** Refreshes the Workspace discovery read that owns registry revisions for lifecycle confirmation. */
@@ -1563,22 +1518,9 @@ export function useRefreshWorkspaceLifecycleState(workspaceId: string | null) {
   }, [queryClient, workspaceId]);
 }
 
-/** True when Core accepted `W4` (`archiving`) and is still draining running work or host records. */
-export function isArchiveDrainingError(error: unknown): boolean {
-  if (!(error instanceof ApiCallError) || error.status !== 409) return false;
-  if (
-    error.code === 'workspace_lifecycle_conflict' &&
-    /waiting for an outstanding Turn effect/i.test(error.message)
-  ) {
-    return true;
-  }
-  return (
-    error.code === 'recovery_required' &&
-    /^The archive is accepted and not finished yet\b/i.test(error.message)
-  );
-}
-
 const renameWorkspace = defineForm<string, { name: string }, string>()({
+  result: (id) => settingsKeys.workspace(id),
+  related: (cache) => cache.invalidateQueries({ queryKey: chatKeys.workspaces }),
   id: 'workspace.update',
   operation: 'workspace.update',
   words: 'the Workspace name was saved',
@@ -1588,17 +1530,6 @@ const renameWorkspace = defineForm<string, { name: string }, string>()({
   identity: (id) => [id],
   things: (id) => [['workspace', id, 'name']],
   input: (workspaceId, { name }) => ({ workspaceId, name: name.trim() }),
-  refresh: (cache, id) =>
-    Promise.all([
-      readProjection(cache, settingsKeys.workspace(id)),
-      cache.invalidateQueries({ queryKey: chatKeys.workspaces }),
-    ]),
-  install: (cache, id, result) =>
-    cache.setQueryData<WorkspaceRecord>(settingsKeys.workspace(id), (existing) =>
-      existing && result.id === id && existing.updatedAt <= result.updatedAt
-        ? projectWorkspace(result)
-        : existing
-    ),
 });
 
 export function useUpdateWorkspaceName(workspaceId: string | null, currentName?: string) {
@@ -1617,17 +1548,17 @@ export function useUpdateWorkspaceName(workspaceId: string | null, currentName?:
 export const lifecycleHome = 'workspace-lifecycle';
 type WorkspaceAction = { id: string; name: string };
 const lifecycle = {
+  result: (w: WorkspaceAction) => settingsKeys.workspace(w.id),
+  related: (cache: QueryClient) =>
+    Promise.all([
+      cache.invalidateQueries({ queryKey: accountAdmissionKey }),
+      cache.invalidateQueries({ queryKey: chatKeys.workspaces }),
+    ]),
   labels: {},
   home: () => lifecycleHome,
   identity: (w: WorkspaceAction) => [w.id],
   reference: (w: WorkspaceAction) => w.id,
   things: (w: WorkspaceAction) => [['workspace', w.id, 'lifecycle']],
-  refresh: (cache: QueryClient, w: WorkspaceAction) =>
-    Promise.all([
-      readProjection(cache, settingsKeys.workspace(w.id)),
-      cache.invalidateQueries({ queryKey: accountAdmissionKey }),
-      cache.invalidateQueries({ queryKey: chatKeys.workspaces }),
-    ]),
 };
 const archiveWorkspace = defineForm<
   WorkspaceAction & { digest?: string | undefined | null },
@@ -1643,19 +1574,19 @@ const archiveWorkspace = defineForm<
 });
 const reopenWorkspace = defineForm<WorkspaceAction, Record<never, never>, null>()({
   ...lifecycle,
-  id: 'workspace.unarchive',
-  operation: 'workspace.unarchive',
-  words: (w) => `${w.name} was reopened`,
-  refusal: 'Reopening conflicts with the current Workspace state.',
-  input: (w) => ({ workspaceId: w.id }),
-  refresh: (cache, w) =>
+  result: (w) => settingsKeys.workspace(w.id),
+  related: (cache, w) =>
     Promise.all([
-      readProjection(cache, settingsKeys.workspace(w.id)),
       cache.invalidateQueries({ queryKey: accountAdmissionKey }),
       cache.invalidateQueries({ queryKey: chatKeys.workspaces }),
       cache.invalidateQueries({ queryKey: chatKeys.threads(w.id) }),
       cache.invalidateQueries({ queryKey: chatKeys.navigation(w.id) }),
     ]),
+  id: 'workspace.unarchive',
+  operation: 'workspace.unarchive',
+  words: (w) => `${w.name} was reopened`,
+  refusal: 'Reopening conflicts with the current Workspace state.',
+  input: (w) => ({ workspaceId: w.id }),
 });
 const deleteWorkspace = defineForm<
   WorkspaceAction & { revision: number },
@@ -1663,8 +1594,10 @@ const deleteWorkspace = defineForm<
   null
 >()({
   ...lifecycle,
+  result: accountAdmissionKey,
+  related: (cache) => cache.invalidateQueries({ queryKey: chatKeys.workspaces, exact: true }),
   id: 'workspace.delete',
-  answerIsRead: true,
+
   operation: 'workspace.delete',
   words: (w) => `${w.name} was deleted`,
   things: (w) => [...lifecycle.things(w), ['workspace', w.id, 'name']],
@@ -1673,13 +1606,6 @@ const deleteWorkspace = defineForm<
     expectedRegistryRevision: w.revision,
     confirmation: `permanently-delete-workspace:${w.id}:${w.revision}`,
   }),
-  install: (cache, w, result) => {
-    void (result.deletion.status === 'active'
-      ? invalidateWorkspaceLifecycleQueries(cache, w.id)
-      : settleWorkspaceDeletion(cache, w.id));
-  },
-  refresh: async (cache) =>
-    cache.invalidateQueries({ queryKey: chatKeys.workspaces, refetchType: 'none' }),
 });
 
 export function useWorkspaceLifecycle(workspaceId: string) {
@@ -1694,7 +1620,6 @@ export function useWorkspaceLifecycle(workspaceId: string) {
     state,
     key: state?.key ?? '',
     refresh: useRefreshWorkspaceLifecycleState(workspaceId),
-    invalidate: () => void invalidateWorkspaceLifecycleQueries(cache, workspaceId),
     archive: (name: string, digest?: string | null) =>
       changes.forms.bind(archiveWorkspace, { id: workspaceId, name, digest }, current, cache),
     reopen: (name: string) =>

@@ -1,9 +1,9 @@
 import { hashKey, type QueryClient, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState, useSyncExternalStore } from 'react';
-import { defineForm, readProjection } from '../../app/change-form';
+import { defineForm } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import type { ChangeSnapshot, Input } from '../../app/sent-change';
-import { changeKey, held as isHeld, useSentChanges } from '../../app/sent-change';
+import { changeKey, held as isHeld, needsNotice, useSentChanges } from '../../app/sent-change';
 import { isObservedAccessDenied } from '../../primitives';
 import { accountGeneration } from '../account/generation';
 import { accountAdmissionKey } from '../account/session';
@@ -144,7 +144,9 @@ export function pairId(target: Draft['target']) {
 
 export function pairBlocked(state: ChangeSnapshot, id: string, closing: boolean) {
   return (
-    state.context === id && isHeld(state) && (!closing || state.operation === 'channel.pair-close')
+    state.context === id &&
+    (isHeld(state) || state.awaitingRead) &&
+    (!closing || state.operation === 'channel.pair-close')
   );
 }
 
@@ -181,7 +183,7 @@ function createSession({
       .some(
         (s) =>
           s.home === channelHome(user, kind) &&
-          isHeld(s) &&
+          (isHeld(s) || s.awaitingRead) &&
           (channel === undefined || s.reference === channel)
       );
   let ended = false;
@@ -233,9 +235,10 @@ function createSession({
           : [kind];
     const home = pair ? pairHome(user) : channelHome(user, close ? 'close' : 'change');
     const definition = defineForm<string[], Fields, string | null>()({
+      result: listKey,
       id: operation,
       operation,
-      creates: kind === 'add' || kind === 'pair-propose' ? true : undefined,
+
       identity: (t) => [user, ...t, kind],
       home: () => home,
       context: () => pair,
@@ -262,7 +265,6 @@ function createSession({
         kind === 'code'
           ? "This code wasn't accepted. Check the latest code you received and enter it again."
           : 'The server refused this change.',
-      refresh: (cache) => readProjection(cache, listKey),
     });
     const form = changes.forms.bind(definition, thing, current, queryClient);
     return {
@@ -373,9 +375,6 @@ function createSession({
         if (!state || state.phase === 'confirmed') return;
         if (generation !== accountGeneration()) return;
         if (state.phase === 'unknown' && fromDialog) update(() => ({ dialog: null }));
-        // An older list cannot unlock a second press, even after navigating back.
-        void queryClient.cancelQueries({ queryKey: listKey, exact: true });
-        void form.refresh().catch(() => {});
       });
   }
   return {
@@ -527,14 +526,15 @@ export function useMyChannelsSession(
     session,
     held,
     changes,
-    failedReads: changes
+    saved: changes
       .read()
       .filter(
         (s) =>
           (s.home === channelHome(user, 'change') ||
             s.home === channelHome(user, 'close') ||
             s.home === pairHome(user)) &&
-          changes.forms.retryRead(s)
+          s.phase === 'confirmed' &&
+          needsNotice(s)
       ),
     change: changes.read().findLast((s) => s.home === channelHome(user, 'change') && isHeld(s)),
     pairChanges: changes.read().filter((state) => state.home === pairHome(user) && isHeld(state)),

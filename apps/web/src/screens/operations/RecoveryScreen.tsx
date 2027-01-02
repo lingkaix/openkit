@@ -1,5 +1,5 @@
 import { useQueryClient } from '@tanstack/react-query';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { ChangeStatus } from '../../app/ChangeStatus';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { changeKey, held, missingItem, useSentChanges } from '../../app/sent-change';
@@ -19,9 +19,7 @@ import {
   operationsKeys,
   type RecoveryAdmissionRow,
   type RecoveryWorkerRow,
-  refetchExact,
   releaseCheckpoint,
-  type SchedulerAdmissionTarget,
   scheduledState,
   useCurrentWorkspaceId,
   useInterruptedWorkers,
@@ -32,15 +30,6 @@ import {
 const ADMISSION_STATUS = {
   denied: { label: 'Denied', tone: 'negative' as const },
   queued: { label: 'Queued', tone: 'notice' as const },
-};
-
-/** Per-Workspace unsettled scheduler mutation: exact target, row status, and safe message. */
-type SchedulerOwner = {
-  target: SchedulerAdmissionTarget;
-  status: RecoveryAdmissionRow['status'];
-  /** The exact mutation promise settled; this is not proof of its effect outcome. */
-  settled: boolean;
-  message: string | null;
 };
 
 const INSPECT_FIELDS = [
@@ -77,38 +66,17 @@ export function RecoveryScreen() {
   const releases = changes.read().filter((s) => s.home === changeKey('checkpoint', workspaceId));
   const schedulerHome = changeKey('scheduler', workspaceId);
   const schedulerChanges = changes.read().filter((state) => state.home === schedulerHome);
-  const workerRetry = releases.some((state) => changes.forms.retryRead(state));
-  const admissionRetry = schedulerChanges.some((state) => changes.forms.retryRead(state));
+  const workerRetry = releases.some((state) => state.awaitingRead && state.checkFailed);
+  const admissionRetry = schedulerChanges.some((state) => state.awaitingRead && state.checkFailed);
   const { failed: disconnected } = useConnection();
   const [inspectedId, setInspectedId] = useState<string | null>(null);
-  const [schedulerLock, setSchedulerLock] = useState<SchedulerAdmissionTarget | null>(null);
-  const [schedulerMessage, setSchedulerMessage] = useState<string | null>(null);
   const [workersSeen, setWorkersSeen] = useState(false);
   const [admissionsSeen, setAdmissionsSeen] = useState(false);
   const [verifiedAdmissionWorkspaces, setVerifiedAdmissionWorkspaces] = useState<Set<string>>(
     () => new Set()
   );
-  const workspaceIdRef = useRef(workspaceId);
-  const schedulerOwnersRef = useRef(new Map<string, SchedulerOwner>());
-  workspaceIdRef.current = workspaceId;
-
-  function showSchedulerOwner(owner: SchedulerOwner | undefined) {
-    setSchedulerLock(owner?.target ?? null);
-    setSchedulerMessage(owner?.message ?? null);
-  }
-
-  function writeSchedulerOwner(originWorkspaceId: string, owner: SchedulerOwner | null) {
-    if (owner) schedulerOwnersRef.current.set(originWorkspaceId, owner);
-    else schedulerOwnersRef.current.delete(originWorkspaceId);
-    if (workspaceIdRef.current === originWorkspaceId) showSchedulerOwner(owner ?? undefined);
-  }
-
-  // Display state follows the selected Workspace; complete unsettled owners stay keyed per Workspace.
   useEffect(() => {
-    const schedulerOwner = workspaceId ? schedulerOwnersRef.current.get(workspaceId) : undefined;
-    setInspectedId(null);
-    setSchedulerLock(schedulerOwner?.target ?? null);
-    setSchedulerMessage(schedulerOwner?.message ?? null);
+    if (workspaceId) setInspectedId(null);
   }, [workspaceId]);
 
   useEffect(() => {
@@ -152,40 +120,6 @@ export function RecoveryScreen() {
   const admissionsLoading =
     Boolean(workspaceId) && admissionsQuery.kind !== 'observed' && !admissionsError;
 
-  function matchesSchedulerOrigin(originWorkspaceId: string, queueEntryId: string) {
-    return schedulerOwnersRef.current.get(originWorkspaceId)?.target.queueEntryId === queueEntryId;
-  }
-
-  async function settleAdmissionRead(originWorkspaceId: string, queueEntryId: string) {
-    if (!matchesSchedulerOrigin(originWorkspaceId, queueEntryId)) return;
-    // A pre-result refresh must not settle a promise that completes during that read.
-    const ownerAtStart = schedulerOwnersRef.current.get(originWorkspaceId);
-    const eligibleOwner = ownerAtStart?.settled ? ownerAtStart : null;
-    try {
-      const ok = await refetchExact(queryClient, operationsKeys.admissions(originWorkspaceId));
-      if (!matchesSchedulerOrigin(originWorkspaceId, queueEntryId)) return;
-      if (
-        !ok ||
-        !eligibleOwner ||
-        schedulerOwnersRef.current.get(originWorkspaceId) !== eligibleOwner
-      )
-        return;
-      const owner = schedulerOwnersRef.current.get(originWorkspaceId);
-      const rows = queryClient.getQueryData<RecoveryAdmissionRow[]>(
-        operationsKeys.admissions(originWorkspaceId)
-      );
-      if (
-        owner?.message &&
-        rows?.some((row) => row.queueEntryId === queueEntryId && row.status === owner.status)
-      ) {
-        return;
-      }
-      writeSchedulerOwner(originWorkspaceId, null);
-    } catch {
-      // Keep the originating owner and stale rows until an authoritative read succeeds.
-    }
-  }
-
   const staleWorkers =
     workspaceId && queryClient.getQueryState(operationsKeys.workers(workspaceId))?.isInvalidated;
   const workersReadAvailable =
@@ -195,18 +129,13 @@ export function RecoveryScreen() {
     workersQuery.fetchStatus === 'idle';
 
   const schedulerActionsBlocked =
+    schedulerChanges.some((change) => change.phase === 'sending') ||
     disconnected ||
     !workspaceId ||
     !verifiedAdmissionWorkspaces.has(workspaceId) ||
     queryClient.getQueryState(operationsKeys.admissions(workspaceId))?.isInvalidated ||
     !admissionsSuccess ||
-    admissionsQuery.fetchStatus !== 'idle' ||
-    Boolean(
-      workspaceId &&
-        ((schedulerLock?.workspaceId === workspaceId ? schedulerLock : null) ??
-          schedulerOwnersRef.current.get(workspaceId)?.target ??
-          null)
-    );
+    admissionsQuery.fetchStatus !== 'idle';
 
   if (!workspaces.isSuccess) {
     return (
@@ -238,77 +167,21 @@ export function RecoveryScreen() {
   function retryInterrupted(row: RecoveryWorkerRow) {
     if (disconnected || !workersReadAvailable || !row.canRetry || row.workspaceId !== workspaceId)
       return;
-    void release(row)
-      .send?.()
-      .then((state) => {
-        if (state?.code === 'recovery_required')
-          void refetchExact(queryClient, operationsKeys.workers(row.workspaceId)).catch(() => {});
-      });
+    void release(row).send?.();
   }
 
-  function cancellation({ workspaceId, queueEntryId }: RecoveryAdmissionRow) {
+  function cancellation({ workspaceId, queueEntryId, status }: RecoveryAdmissionRow) {
     return changes.forms.bind(
       cancelScheduledWork,
-      { workspaceId, queueEntryId },
+      { workspaceId, queueEntryId, status },
       { revision: null, values: {} },
       queryClient
     );
   }
   function cancelAdmissionRow(row: RecoveryAdmissionRow) {
-    const { send } = cancellation(row);
-    if (!send || schedulerActionsBlocked || admissionsLoading || row.workspaceId !== workspaceId)
-      return;
-    writeSchedulerOwner(row.workspaceId, {
-      target: { workspaceId: row.workspaceId, queueEntryId: row.queueEntryId },
-      status: row.status,
-      settled: false,
-      message: null,
-    });
-    const originWorkspaceId = row.workspaceId;
-    const originQueueEntryId = row.queueEntryId;
-
-    void send().then((state) => {
-      if (!state) return;
-      if (!matchesSchedulerOrigin(originWorkspaceId, originQueueEntryId)) return;
-      if (state.phase !== 'refused') {
-        writeSchedulerOwner(originWorkspaceId, null);
-        return;
-      }
-      const owner = schedulerOwnersRef.current.get(originWorkspaceId);
-      if (!owner) return;
-      writeSchedulerOwner(originWorkspaceId, {
-        ...owner,
-        settled: true,
-        message:
-          state.reason ??
-          (state.code === 'workspace_access_denied'
-            ? 'Access denied.'
-            : "Couldn't cancel the scheduled work."),
-      });
-    });
+    if (schedulerActionsBlocked || admissionsLoading || row.workspaceId !== workspaceId) return;
+    void cancellation(row).send?.();
   }
-
-  function retryAdmissionSettlement() {
-    const origin = workspaceId ? schedulerOwnersRef.current.get(workspaceId) : undefined;
-    if (origin && matchesSchedulerOrigin(origin.target.workspaceId, origin.target.queueEntryId)) {
-      void settleAdmissionRead(origin.target.workspaceId, origin.target.queueEntryId);
-      return;
-    }
-    void admissionsQuery.refetch();
-  }
-
-  const schedulerAlert =
-    admissionsError && !admissionRetry
-      ? {
-          message: "Couldn't load scheduler admissions.",
-          onRetry: retryAdmissionSettlement,
-        }
-      : schedulerMessage
-        ? {
-            message: schedulerMessage,
-            onRetry: retryAdmissionSettlement,
-          }
-        : null;
 
   return (
     <Page>
@@ -336,15 +209,13 @@ export function RecoveryScreen() {
           ) : (
             releases.map((state) => (
               <ChangeStatus
-                key={state.requestId}
+                key={state.id}
                 state={state}
                 changes={changes}
-                readError={
-                  workersQuery.kind === 'denied'
-                    ? 'The checkpoint was released. Check your access to interrupted workers.'
-                    : "Couldn't load interrupted workers."
+                deniedReadError={
+                  'The checkpoint was released. Check your access to interrupted workers.'
                 }
-                refresh={workersQuery.refetch}
+                readError={"Couldn't load interrupted workers."}
                 current={
                   workersError && !state.checkFailed
                     ? "Couldn't load interrupted workers."
@@ -447,24 +318,39 @@ export function RecoveryScreen() {
               />
             ) : null}
           </div>
-          {schedulerAlert ? (
-            <InlineAlert message={schedulerAlert.message} onRetry={schedulerAlert.onRetry} />
+          {admissionsError && !admissionRetry ? (
+            <InlineAlert
+              message="Couldn't load scheduler admissions."
+              onRetry={() => void admissionsQuery.refetch()}
+            />
           ) : null}
+          {schedulerChanges
+            .filter(
+              (state) =>
+                state.phase === 'refused' &&
+                !admissionsError &&
+                admissions.some(
+                  (row) => row.queueEntryId === state.reference && row.status === state.context
+                )
+            )
+            .map((state) => (
+              <InlineAlert
+                key={state.id}
+                message={state.reason ?? "Couldn't cancel the scheduled work."}
+                onRetry={() => void changes.readAgain(state)}
+              />
+            ))}
           {schedulerChanges
             .filter((state) => held(state) || state.phase === 'confirmed')
             .map((state) => {
               const row = admissions.find((item) => item.queueEntryId === state.reference);
               return (
                 <ChangeStatus
-                  key={state.requestId}
+                  key={state.id}
                   state={state}
                   changes={changes}
-                  readError={
-                    admissionsQuery.kind === 'denied'
-                      ? cancelledWithoutListAccess
-                      : "Couldn't load scheduler admissions."
-                  }
-                  refresh={admissionsQuery.refetch}
+                  deniedReadError={cancelledWithoutListAccess}
+                  readError={"Couldn't load scheduler admissions."}
                   current={
                     state.looked &&
                     admissionsSuccess &&

@@ -13,15 +13,11 @@ import {
   useQueryClient,
 } from '@tanstack/react-query';
 import { useEffect, useRef, useSyncExternalStore } from 'react';
-import {
-  defineForm,
-  type FormDefinition,
-  type ReadSource,
-  readProjection,
-} from '../../app/change-form';
+import { defineForm, type FormDefinition } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import { sentChanges, useSentChanges } from '../../app/sent-change';
 import { isObservedAccessDenied, useObservedQuery } from '../../primitives';
+import { accountAdmissionKey } from '../account/AccountScope';
 import { workspaceReadSignal } from '../account/leave-scope';
 import {
   chatKeys,
@@ -571,10 +567,13 @@ export function useKnowledge(workspaceId: string | null) {
   const client = useCoreClient();
   return useQuery({
     queryKey: workspaceKeys.knowledge(workspaceId ?? ''),
-    queryFn: () =>
+    queryFn: ({ client: cache, queryKey }) =>
       client.operations['knowledge.notebook.list']({
         workspaceId: workspaceId as string,
-        limit: KNOWLEDGE_NOTEBOOK_PAGE_LIMIT,
+        limit: Math.max(
+          KNOWLEDGE_NOTEBOOK_PAGE_LIMIT,
+          cache.getQueryData<{ pages: KnowledgeNotebookPage[] }>(queryKey)?.pages?.length ?? 0
+        ),
       }),
     enabled: Boolean(workspaceId),
   });
@@ -816,6 +815,14 @@ export const proposalHome = (workspaceId: string) =>
   JSON.stringify(['knowledge-proposals', workspaceId]);
 
 const proposalChange = {
+  result: ({ source }) => workspaceKeys.attention(source.workspaceId),
+  related: (cache, { source, decision }) => {
+    if (decision === 'accepted' && isWorkspaceKnowledgeProposalSource(source, source.workspaceId))
+      return Promise.all([
+        cache.invalidateQueries({ queryKey: workspaceKeys.knowledge(source.workspaceId) }),
+        cache.invalidateQueries({ queryKey: workspaceKeys.knowledgeIndexes(source.workspaceId) }),
+      ]);
+  },
   id: 'proposal',
   operation: 'knowledge.proposal.decide',
   identity: (t) => [...proposalPath(t), t.source.candidateRevision ?? '', t.decision],
@@ -831,15 +838,6 @@ const proposalChange = {
     candidateRevision: revision,
     decision,
   }),
-  refresh: async (cache, { source, decision }) => {
-    if (decision === 'accepted' && isWorkspaceKnowledgeProposalSource(source, source.workspaceId)) {
-      void cache.invalidateQueries({ queryKey: workspaceKeys.knowledge(source.workspaceId) });
-      void cache.invalidateQueries({
-        queryKey: workspaceKeys.knowledgeIndexes(source.workspaceId),
-      });
-    }
-    return readProjection(cache, workspaceKeys.attention(source.workspaceId));
-  },
 } satisfies FormDefinition<
   KnowledgeProposalDecisionInput,
   Record<never, never>,
@@ -878,7 +876,8 @@ export function useSubmitKnowledgeProposalDecision() {
       return changes
         .read()
         .some(
-          (state) => state.home === proposalHome(workspaceId) && changes.forms.retryRead(state)
+          (state) =>
+            state.home === proposalHome(workspaceId) && state.awaitingRead && state.checkFailed
         );
     },
     bind(source: KnowledgeProposalSource, decision: KnowledgeProposalDecision = 'accepted') {
@@ -903,23 +902,10 @@ export const notebookPage = (workspaceId: string, path: string) => [
   workspaceId,
   path,
 ];
-type Notebook = Awaited<ReturnType<CoreClient['operations']['knowledge.notebook.list']>>;
-const readNotebook: ReadSource = (cache, key) => {
-  if (key.length !== 2 || key[0] !== 'knowledge' || typeof key[1] !== 'string') return [];
-  const book = cache.getQueryData<Notebook>(key);
-  return book?.notebookRevision
-    ? [{ thing: workspaceKeys.knowledge(key[1]), revision: book.notebookRevision }]
-    : [];
-};
-export function refreshNotebook(cache: QueryClient, workspaceId: string) {
-  return readProjection(cache, workspaceKeys.knowledge(workspaceId));
-}
-
 export async function refreshPublishedNotebook(cache: QueryClient, workspaceId: string) {
   void cache.invalidateQueries({ queryKey: workspaceKeys.knowledgeMasks(workspaceId) });
   void cache.invalidateQueries({ queryKey: workspaceKeys.knowledgeIndexes(workspaceId) });
   void cache.invalidateQueries({ queryKey: workspaceKeys.attention(workspaceId) });
-  return readProjection(cache, workspaceKeys.knowledge(workspaceId));
 }
 
 export const blankPage = {
@@ -930,8 +916,10 @@ export const blankPage = {
   state: 'stable' as KnowledgePageState,
 };
 export const createPage = defineForm<string, typeof blankPage, string>()({
+  result: workspaceKeys.knowledge,
+  risk: 'duplicate' as const,
   id: 'new-notebook-page',
-  creates: true,
+
   operation: 'knowledge.notebook.create',
   words: 'the notebook page was created',
   refusal: "Couldn't save that entry.",
@@ -962,11 +950,11 @@ export const createPage = defineForm<string, typeof blankPage, string>()({
     }),
     summary: `Create ${v.path}`,
   }),
-  refresh: refreshNotebook,
 });
 
 type PageTarget = { workspaceId: string; path: string };
 const pageEdit = {
+  result: (t: PageTarget) => workspaceKeys.knowledge(t.workspaceId),
   operation: 'knowledge.notebook.update' as const,
   overwrites: true,
   identity: (t: PageTarget) => [t.workspaceId, t.path],
@@ -975,14 +963,15 @@ const pageEdit = {
   reference: (t: PageTarget) => t.path,
   words: (t: PageTarget) => 'the changes to ' + t.path + ' were saved',
   refusal: "Couldn't save those changes.",
-  resultRevision: (result: { notebookRevision: string }) => result.notebookRevision,
-  reads: readNotebook,
-  readFrom: (t: PageTarget) => workspaceKeys.knowledge(t.workspaceId),
-  refresh: (cache: QueryClient, t: PageTarget) => refreshNotebook(cache, t.workspaceId),
 };
 
 export type DocumentEdit = { content: string; summary: string };
 export const saveDocument = defineForm<PageTarget, DocumentEdit, string>()({
+  related: (cache, t) =>
+    Promise.all([
+      cache.invalidateQueries({ queryKey: workspaceKeys.knowledgeIndexes(t.workspaceId) }),
+      cache.invalidateQueries({ queryKey: workspaceKeys.attention(t.workspaceId) }),
+    ]),
   ...pageEdit,
   id: 'edit-notebook-document',
   labels: { content: 'Page text', summary: 'Edit summary' },
@@ -993,11 +982,6 @@ export const saveDocument = defineForm<PageTarget, DocumentEdit, string>()({
     changes: [{ path: t.path, content }],
     summary,
   }),
-  refresh(cache, t) {
-    void cache.invalidateQueries({ queryKey: workspaceKeys.knowledgeIndexes(t.workspaceId) });
-    void cache.invalidateQueries({ queryKey: workspaceKeys.attention(t.workspaceId) });
-    return refreshNotebook(cache, t.workspaceId);
-  },
 });
 
 // The original bytes belong to the read, never to the set of editable fields.
@@ -1034,8 +1018,16 @@ export const savePageParts = defineForm<PartsTarget, PageFields, string>()({
     };
   },
 });
-export const saveBrowserPage = defineForm<PartsTarget, PageFields, string>()({
+export const saveBrowserPage = defineForm<PartsTarget & { loaded: number }, PageFields, string>()({
   ...savePageParts,
+  result: ({ workspaceId, loaded }) => ({
+    queryKey: workspaceKeys.knowledge(workspaceId),
+    queryFn: (_signal, client) =>
+      client.operations['knowledge.notebook.list']({
+        workspaceId,
+        limit: Math.max(loaded, KNOWLEDGE_NOTEBOOK_PAGE_LIMIT),
+      }),
+  }),
   id: 'edit-browser-page',
   duringSave: 'separate',
 });
@@ -1045,6 +1037,7 @@ export const removePage = defineForm<
   Record<never, never>,
   string
 >()({
+  result: (t) => workspaceKeys.knowledge(t.workspaceId),
   id: 'remove-notebook-page',
   operation: 'knowledge.notebook.delete',
   identity: (t) => [t.workspaceId, t.path],
@@ -1063,7 +1056,6 @@ export const removePage = defineForm<
     confirmRemoval: true,
     summary: 'Remove ' + t.path,
   }),
-  refresh: (cache, t) => readProjection(cache, workspaceKeys.knowledge(t.workspaceId)),
 });
 
 export type RestoreGroup = { fromRevision: string; pageIds: readonly string[] };
@@ -1080,6 +1072,8 @@ type RestoreTarget = {
   batch?: LiftedPages & { first: string };
 };
 export const restoreNotebook = defineForm<RestoreTarget, RestoreSelection, string>()({
+  result: (t) => workspaceKeys.knowledge(t.workspaceId),
+  related: (cache, t) => refreshPublishedNotebook(cache, t.workspaceId),
   id: 'restore-notebook',
   operation: 'knowledge.notebook.restore',
   identity: (t) => [
@@ -1108,14 +1102,13 @@ export const restoreNotebook = defineForm<RestoreTarget, RestoreSelection, strin
     summary: v.summary,
     ...(v.confirmRemoval ? { confirmRemoval: true as const } : {}),
   }),
-  refresh: async (cache, { workspaceId }) => {
-    return refreshPublishedNotebook(cache, workspaceId);
-  },
 });
 
 const workspaceCreation = defineForm<null, { name: string }, null>()({
+  result: { all: [accountAdmissionKey, chatKeys.workspaces] },
+  risk: 'duplicate' as const,
   id: 'new-workspace',
-  creates: true,
+
   operation: 'workspace.create',
   identity: () => ['new-workspace'],
   things: () => [['new-workspace']],
@@ -1123,13 +1116,6 @@ const workspaceCreation = defineForm<null, { name: string }, null>()({
   refusal: "Couldn't create that workspace.",
   labels: { name: 'Name' },
   input: (_, v) => ({ name: v.name.trim() }),
-  install(cache, _, workspace) {
-    cache.setQueryData<WorkspaceRecord[]>(chatKeys.workspaces, (current = []) =>
-      current.some((item) => item.id === workspace.id) ? current : [...current, workspace]
-    );
-  },
-  refresh: (cache) =>
-    cache.invalidateQueries({ queryKey: chatKeys.workspaces }, { throwOnError: true }),
 });
 export function useCreateWorkspace() {
   const changes = useSentChanges(useCoreClient());

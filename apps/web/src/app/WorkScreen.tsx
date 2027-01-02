@@ -1,7 +1,7 @@
 import { CountBadge, Tabs } from '../primitives';
 import { useCurrentWorkspaceId, useWorkspaces } from '../screens/chat/data';
 import { useHumanAttention } from '../screens/workspace/data';
-import { NewGoalDialog, NewTaskDialog } from './StartWorkDialogs';
+import { NewGoalDialog, NewTaskDialog, StartWorkNotices } from './StartWorkDialogs';
 import { WorkspaceThreadTree } from './sidebar/WorkspaceThreadTree';
 
 /**
@@ -34,6 +34,7 @@ export function WorkScreen() {
                 workspaceId={workspace.id}
                 workspaceLabel={workspace.name}
               />
+              <StartWorkNotices workspaceId={workspace.id} kind="task" />
               <WorkspaceThreadTree
                 workspaceId={workspace.id}
                 workspaceName={workspace.name}
@@ -48,6 +49,7 @@ export function WorkScreen() {
           content: (
             <div className="flex flex-col gap-1">
               <NewGoalDialog key={`goal:${workspace.id}`} workspaceId={workspace.id} />
+              <StartWorkNotices workspaceId={workspace.id} kind="goal" />
               <WorkspaceThreadTree
                 workspaceId={workspace.id}
                 workspaceName={workspace.name}

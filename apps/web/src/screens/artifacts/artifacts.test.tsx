@@ -560,8 +560,8 @@ async function startImportedIntroduction(user: ReturnType<typeof userEvent.setup
   await waitFor(() => expect(introduceWorkspaceArtifact).toHaveBeenCalledTimes(1));
   const command = acceptedIntroduce(introduceWorkspaceArtifact);
   await waitFor(() =>
-    expect(getTurn.mock.calls).toEqual([
-      [{ workspaceId: WORKSPACE.id, threadId: THREAD.id, turnId: INTRODUCE_MUTATION.turnId }],
+    expect(getTurn.mock.calls.map(([input]) => input)).toEqual([
+      { workspaceId: WORKSPACE.id, threadId: THREAD.id, turnId: INTRODUCE_MUTATION.turnId },
     ])
   );
   return {
@@ -586,10 +586,10 @@ async function assertFailClosedIntroductionRecovery(
   expect(screen.queryByText(DISTRACTOR_SUMMARY)).not.toBeInTheDocument();
   expect(screen.getByRole('button', { name: /add to conversation/i })).toBeDisabled();
   expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
-  const firstRead = structuredClone(getTurn.mock.calls[0]);
+  const firstRead = structuredClone(getTurn.mock.calls[0]![0]);
   await userEvent.click(within(alert).getByRole('button', { name: 'Try again' }));
   await waitFor(() => expect(getTurn).toHaveBeenCalledTimes(2));
-  expect(getTurn.mock.calls[1]).toEqual(firstRead);
+  expect(getTurn.mock.calls[1]![0]).toEqual(firstRead);
   expect(introduceWorkspaceArtifact).toHaveBeenCalledTimes(1);
   assertNoLeakedInternals();
 }
@@ -1140,8 +1140,8 @@ describe('Artifacts', () => {
       requestId: expect.any(String),
     });
     await waitFor(() =>
-      expect(getTurn.mock.calls).toEqual([
-        [{ workspaceId: WORKSPACE.id, threadId: THREAD.id, turnId: INTRODUCE_MUTATION.turnId }],
+      expect(getTurn.mock.calls.map(([input]) => input)).toEqual([
+        { workspaceId: WORKSPACE.id, threadId: THREAD.id, turnId: INTRODUCE_MUTATION.turnId },
       ])
     );
     expect(screen.queryByText(new RegExp(`added to ${THREAD_NAME}`, 'i'))).not.toBeInTheDocument();
@@ -2583,7 +2583,7 @@ checkForms(
       operation: 'artifact.import',
       oneField: true,
       async open(user, oneField) {
-        const write = vi.fn().mockRejectedValue(new TypeError('Lost answer'));
+        const write = vi.fn().mockResolvedValue(IMPORT_MUTATION);
         const denied = await coreFailure(403, 'workspace_access_denied', 'Access denied.');
         const { mounted } = renderApp(
           '/artifacts',
@@ -2602,7 +2602,8 @@ checkForms(
             },
           },
           calls: write.mock.calls,
-          reject: (e) => write.mockRejectedValueOnce(e instanceof TypeError ? e : denied),
+          write,
+          refusal: denied,
           async after(lost) {
             if (!lost) await user.click(await screen.findByRole('button', { name: 'Try again' }));
           },
@@ -2642,7 +2643,7 @@ checkForms(
       id: 'Add to conversation',
       operation: 'artifact.introduce',
       async open(user) {
-        const write = vi.fn().mockRejectedValue(new TypeError('Lost answer'));
+        const write = vi.fn().mockResolvedValue(INTRODUCE_MUTATION);
         const denied = await coreFailure(403, 'workspace_access_denied', 'Access denied.');
         const other = { ...THREAD_B, owner: THREAD.owner, name: 'Second discussion' };
         const { mounted } = renderApp(
@@ -2668,7 +2669,9 @@ checkForms(
             },
           },
           calls: write.mock.calls,
-          reject: (e) => write.mockRejectedValueOnce(e instanceof TypeError ? e : denied),
+          write,
+          refusal: denied,
+          ownNotice: "Couldn't confirm the addition to the conversation.",
           async after(lost) {
             if (!lost) await user.click(await screen.findByRole('button', { name: 'Try again' }));
           },

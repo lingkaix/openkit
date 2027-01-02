@@ -3,12 +3,11 @@ import {
   type OperationInput,
 } from '@openkit/app-api-schemas';
 import { ApiCallError } from '@openkit/core-client';
-import type { QueryClient } from '@tanstack/react-query';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm, readProjection } from '../../app/change-form';
+import { ChangeStatus, DialogHolds } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { BlockedBy } from '../../app/DraftConflictNotice';
 import { currentList, held, useSentChanges } from '../../app/sent-change';
@@ -186,6 +185,7 @@ export function ServerVaultSecretsPanel() {
     capabilityId || 'No new capability restriction',
     redactSecretShapedText(expiresAt) || 'No new expiry',
   ].join(' · ');
+  const waiting = <DialogHolds changes={changes} states={states.filter((s) => s.awaitingRead)} />;
   const busy = inventory.isFetching || panelLocked || rotationPhase !== null;
   const disabled =
     selectionChanged || !inventory.isFetchedAfterMount || busy || disconnected || inventory.isError;
@@ -348,10 +348,9 @@ export function ServerVaultSecretsPanel() {
       <BlockedBy change={form.by ?? rotation.by ?? grantForm.by} />
       {states.map((state) => (
         <ChangeStatus
-          key={state.key}
+          key={state.id}
           changes={changes}
           state={state}
-          refresh={() => inventory.refetch({ throwOnError: true })}
           refused={state?.code === 'vault_version_conflict' && notice ? false : undefined}
           current={state.looked ? <p>{currentList}</p> : null}
         />
@@ -448,6 +447,7 @@ export function ServerVaultSecretsPanel() {
             </div>
           ) : null}
           <VaultAction
+            waiting={waiting}
             key={JSON.stringify([
               rotating?.referenceId,
               rotating?.expectedVersion,
@@ -528,6 +528,7 @@ export function ServerVaultSecretsPanel() {
           </p>
           {inventory.data && !inventory.isError ? (
             <VaultInventory
+              waiting={waiting}
               key={JSON.stringify([inventory.dataUpdatedAt, chosenAgent?.label])}
               server
               references={inventory.data.references}
@@ -600,6 +601,7 @@ const initial = {
 type Selection = { workspaceId: string; referenceId: string; grantId: string; label?: string };
 const defineVault = defineForm<Selection, typeof initial, unknown>();
 const common = {
+  result: ['settings', 'server-mcp-vault'],
   id: 'server-mcp-secrets',
   identity: (t: Selection) => [t.workspaceId],
   home: () => serverVaultHome,
@@ -611,20 +613,21 @@ const common = {
     capabilityId: 'Capability',
     expiresAt: 'Expiry',
   },
-  refresh: (cache: QueryClient) => readProjection(cache, ['settings', 'server-mcp-vault']),
 };
 const root = (_t: Selection) => ['vault', 'server'];
 const secretThings = (t: Selection) => [[...root(t), t.referenceId]];
 const grantThings = (t: Selection) => [[...root(t), t.referenceId, t.grantId]];
 const createSecret = defineVault({
+  risk: 'duplicate' as const,
   ...common,
   operation: 'vault.server-mcp-secret-create',
-  creates: true,
+
   words: 'the secret was saved',
   things: secretThings,
   input: () => ({}),
 });
 const rotateSecret = defineVault({
+  risk: 'replace' as const,
   ...common,
   id: 'server-mcp-secret-rotate',
   dependsOn: { confirmed: ['rotating'] } as const,
@@ -667,6 +670,7 @@ const revokeGrant = defineVault({
   input: ({ grantId }) => ({ grantId }),
 });
 const createGrant = defineVault({
+  risk: 'duplicate' as const,
   ...common,
   id: 'vault.server-mcp-grant-create',
   operation: 'vault.server-mcp-grant-create',

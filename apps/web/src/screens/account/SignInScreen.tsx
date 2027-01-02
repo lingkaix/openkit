@@ -2,9 +2,9 @@ import { ApiCallError } from '@openkit/core-client';
 import { useQueryClient } from '@tanstack/react-query';
 import { type FormEvent, type ReactNode, useEffect, useRef, useState } from 'react';
 import { Link, useInRouterContext } from 'react-router-dom';
-import { ChangeStatus } from '../../app/ChangeStatus';
+import { ChangeStatus, DialogHolds } from '../../app/ChangeStatus';
 import { CopyText } from '../../app/CopyText';
-import { defineForm, readProjection } from '../../app/change-form';
+import { defineForm } from '../../app/change-form';
 import { useBrowserOnline, useConnection, useCoreClient } from '../../app/core-client';
 import { useSentChanges } from '../../app/sent-change';
 import type { Surface } from '../../app/surfaces';
@@ -808,6 +808,7 @@ function signInTime(at: string) {
 }
 
 const endSession = defineForm<{ id: string; label: string }, Record<never, never>, null>()({
+  result: credentialsKey,
   id: 'credential.revoke',
   operation: 'credential.revoke',
   labels: {},
@@ -818,7 +819,6 @@ const endSession = defineForm<{ id: string; label: string }, Record<never, never
   words: (t) => `the sign-in from ${t.label} ended`,
   refusal: "Couldn't end that sign-in.",
   input: ({ id }) => ({ kind: 'auth-session', id }),
-  refresh: (cache) => readProjection(cache, credentialsKey),
 });
 
 /** Only a different active session may be ended here. This browser uses Sign out. */
@@ -845,20 +845,14 @@ function SignIns({
       {notices.map((state) => {
         const session = sessions.find((item) => item.id === state.reference);
         return state.phase === 'sending' ? (
-          <p key={state.key} role="status">
+          <p key={state.id} role="status">
             Ending sign-in…
           </p>
         ) : (
           <ChangeStatus
-            key={state.key}
+            key={state.id}
             changes={changes}
             state={state}
-            refresh={() =>
-              cache.invalidateQueries(
-                { queryKey: credentialsKey, exact: true },
-                { throwOnError: true }
-              )
-            }
             current={
               state.looked && !blocked
                 ? session?.status === 'active'
@@ -920,6 +914,7 @@ function SignIns({
                   }
                 >
                   <Dialog title="End sign-in?">
+                    <DialogHolds changes={changes} form={end} />
                     <p>
                       The browser signed in on {label} will lose access. This browser will stay
                       signed in.

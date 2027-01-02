@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Disclosure, DisclosurePanel } from 'react-aria-components';
 import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
-import { defineForm, readProjection } from '../../app/change-form';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import type { Input } from '../../app/sent-change';
 import { held, useSentChanges } from '../../app/sent-change';
@@ -43,6 +43,9 @@ type RestoreTarget = {
   damage?: string | undefined;
 };
 const restoreWorkspace = defineForm<RestoreTarget, Record<never, never>, null>()({
+  result: accountAdmissionKey,
+  related: (cache) =>
+    Promise.all([cache.invalidateQueries({ queryKey: chatKeys.workspaces, exact: true })]),
   id: 'workspace.backup-restore',
   operation: 'workspace.backup-restore',
   home: () => 'workspace.backup-restore',
@@ -60,11 +63,6 @@ const restoreWorkspace = defineForm<RestoreTarget, Record<never, never>, null>()
     confirmedChoice: choice,
     ...(damage ? { acceptDamagedState: damage } : {}),
   }),
-  refresh: (cache) =>
-    Promise.all([
-      readProjection(cache, accountAdmissionKey),
-      cache.invalidateQueries({ queryKey: chatKeys.workspaces, exact: true }),
-    ]),
 });
 
 /**
@@ -98,7 +96,6 @@ function RestoreForm() {
   const state = changes
     .read()
     .findLast((s) => s.home === 'workspace.backup-restore' && s.reference === workspaceId);
-  const key = state?.key ?? '';
   const recipient = useRecipient(workspaceId);
   const [backupId, setBackupId] = useState('');
   const [preview, setPreview] = useState<WorkspaceRestorePreview | null>(null);
@@ -179,7 +176,7 @@ function RestoreForm() {
   }, [missingSelection, workspaces.isSuccess, clearAllDisplayed]);
 
   async function loadCandidates(nextWorkspaceId: string) {
-    changes.dismiss(key);
+    if (state) changes.dismiss(state);
     clearAllDisplayed(false);
     const myEpoch = epochRef.current;
     setWorkspaceId(nextWorkspaceId);
@@ -201,7 +198,7 @@ function RestoreForm() {
   }
 
   async function loadComparison(nextBackupId: string) {
-    changes.dismiss(key);
+    if (state) changes.dismiss(state);
     if (!workspaceId) return;
     const myEpoch = ++epochRef.current;
     setBackupId(nextBackupId);

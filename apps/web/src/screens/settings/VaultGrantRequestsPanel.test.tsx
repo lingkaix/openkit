@@ -7,8 +7,10 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { deferred } from '../../test/deferred';
+import { unknownOutcome } from '../../test/sent-change';
 import { AccountScope } from '../account/AccountScope';
 import { useAccountMutation } from '../account/session';
+import { useInterruptTurn } from '../chat/data';
 import {
   GRANT_ID,
   REQUESTED_REFERENCE_ID,
@@ -21,6 +23,19 @@ import {
   WORKSPACE_ID,
 } from './grant-requests-test-support';
 import { VaultGrantRequestsPanel } from './VaultGrantRequestsPanel';
+
+function StopRun() {
+  const stop = useInterruptTurn();
+  const target = { workspaceId: WORKSPACE_ID, threadId: THREAD_ID, turnId: TURN_ID };
+  return (
+    <>
+      <button type="button" onClick={() => stop.mutate(target)}>
+        Stop the run elsewhere
+      </button>
+      <output aria-label="Stop phase">{stop.state(WORKSPACE_ID, THREAD_ID, TURN_ID)?.phase}</output>
+    </>
+  );
+}
 
 describe('Vault grant request and review controls', () => {
   it('discloses complete captured terms before enabling the exact approval', async () => {
@@ -101,6 +116,19 @@ it('keeps unavailable exact disclosure non-approvable while deny and withdrawal 
   expect(operations['approval.respond']).not.toHaveBeenCalled();
 });
 
+// A-web-late-answer-P2
+it('shows the unanswered decision of the reviewed request and nothing else of its conversation', async () => {
+  const { operations } = setup(request, <StopRun />);
+  operations['approval.respond'].mockRejectedValue(new TypeError('Failed to fetch'));
+  await userEvent.click(await screen.findByRole('button', { name: 'Review exact effect' }));
+  await userEvent.click(screen.getByRole('button', { name: 'Stop the run elsewhere' }));
+  await waitFor(() => expect(screen.getByLabelText('Stop phase')).toHaveTextContent('unknown'));
+  await userEvent.click(await screen.findByRole('button', { name: 'Approve' }));
+  await userEvent.click(await screen.findByRole('button', { name: 'Confirm approval' }));
+  expect(await screen.findAllByText(unknownOutcome.approval)).toHaveLength(1);
+  expect(screen.queryByText(unknownOutcome.interrupt)).toBeNull();
+});
+
 it('shows actual current grant issue separately from approval and disables issue after an uncertain response', async () => {
   const approved: VaultGrantRequestView = { ...request, state: 'resolved', resolution: 'granted' };
   const { operations } = setup(approved);
@@ -109,8 +137,10 @@ it('shows actual current grant issue separately from approval and disables issue
   await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
   await waitFor(() => expect(operations['vault.grant-issue']).toHaveBeenCalledTimes(1));
   expect(await screen.findByRole('button', { name: 'Issue approved grant' })).toBeDisabled();
+  const list = operations['vault.grant-request-list'];
+  const before = list.mock.calls.length;
   await userEvent.click(screen.getByRole('button', { name: 'Refresh credential requests' }));
-  await waitFor(() => expect(operations['vault.grant-request-list']).toHaveBeenCalledTimes(2));
+  await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(before));
   expect(operations['vault.grant-issue']).toHaveBeenCalledTimes(1);
 });
 

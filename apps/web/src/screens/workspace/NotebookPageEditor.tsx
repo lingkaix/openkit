@@ -3,7 +3,7 @@ import { editedKnowledgeText, type KnowledgeRead } from '@openkit/knowledge-ui';
 import { type QueryClient, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { ChangeStatus } from '../../app/ChangeStatus';
-import type { fetchProjection } from '../../app/change-form';
+
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { BlockedBy, DraftConflictNotice } from '../../app/DraftConflictNotice';
 import {
@@ -27,6 +27,7 @@ import {
   pageFields,
   saveBrowserPage,
   saveDocument,
+  workspaceKeys,
 } from './data';
 import {
   isKnowledgePageState,
@@ -205,12 +206,7 @@ export function NotebookPageEditor(props: NotebookPageEditorProps) {
             currentText={props.content}
             draftText={content}
           />
-          <PageStatus
-            changes={changes}
-            state={form.state}
-            refresh={form.refresh}
-            blocked={blocked}
-          />
+          <PageStatus changes={changes} state={form.state} blocked={blocked} />
         </>
       )}
       {form.state?.phase === 'sending' ? <p role="status">Publishing page edit…</p> : null}
@@ -226,12 +222,11 @@ export function NotebookPageEditor(props: NotebookPageEditorProps) {
 export function PageStatus({
   changes,
   state,
-  refresh,
   blocked,
 }: {
   changes: ReturnType<typeof useSentChanges>;
   state?: ChangeSnapshot;
-  refresh: () => unknown;
+
   blocked: boolean;
 }) {
   const sent = state?.context as
@@ -247,8 +242,8 @@ export function PageStatus({
     <ChangeStatus
       changes={changes}
       state={state}
-      refresh={refresh}
       allowRepeat={!blocked}
+      readError="Couldn't load knowledge."
       current={
         <>
           {sent && (
@@ -277,7 +272,6 @@ export function BrowserPageEditor({
   revision,
   opened,
   saved,
-  refresh,
   disabled,
 }: {
   core: CoreClient;
@@ -288,26 +282,28 @@ export function BrowserPageEditor({
   revision: string;
   opened: KnowledgeRead;
   saved: (read: KnowledgeRead) => void;
-  refresh: () => ReturnType<typeof fetchProjection>;
+
   disabled: boolean;
 }) {
-  const changes = useSentChanges(core);
+  const changes = useSentChanges(core, cache);
   const current = { revision, values: pageFields(path, raw) };
   const form = changes.forms.bind(
-    { ...saveBrowserPage, refresh },
-    { workspaceId, path, original: raw },
+    saveBrowserPage,
+    {
+      workspaceId,
+      path,
+      original: raw,
+      loaded:
+        cache.getQueryData<{ pages: unknown[] }>(workspaceKeys.knowledge(workspaceId))?.pages
+          ?.length ?? 0,
+    },
     current,
     cache
   );
-  const [previous] = useState(form.state?.phase === 'confirmed' ? form.state.requestId : undefined);
+  const [previous] = useState(form.state?.completionId);
   const answer = form.state;
   useEffect(() => {
-    if (
-      answer?.phase === 'confirmed' &&
-      previous !== answer.requestId &&
-      !form.dirty &&
-      !form.behind
-    )
+    if (answer?.completionId && previous !== answer.completionId && !form.dirty && !form.behind)
       saved({ ...opened, version: revision, body: current.values.content });
   }, [answer, previous, form.dirty, form.behind, opened, saved, revision, current.values.content]);
   return (
@@ -328,7 +324,7 @@ export function BrowserPageEditor({
         currentText={current.values.content}
         draftText={form.values.content}
       />
-      <PageStatus changes={changes} state={answer} refresh={refresh} blocked={disabled} />
+      <PageStatus changes={changes} state={answer} blocked={disabled} />
       <Button isDisabled={disabled || !form.send || !form.dirty} onPress={() => void form.send?.()}>
         Save
       </Button>

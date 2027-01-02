@@ -28,6 +28,7 @@ import {
 import { coreFailure } from '../../test/operation-failure';
 import {
   failedResultRead,
+  holdDeadline,
   leaveChange,
   lookAgain,
   pressPastDeadline,
@@ -5385,6 +5386,46 @@ describe('Knowledge (board 14)', () => {
     expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
   });
 
+  // A-web-late-answer-D1
+  it('keeps a page editor open that was opened again before the earlier edit arrives', async () => {
+    const user = userEvent.setup();
+    const late = deferred<unknown>();
+    let saved = false;
+    const list = vi.fn(async () => ({
+      knowledgeBaseId: WORKSPACE_A_KNOWLEDGE_BASE_ID,
+      notebookRevision: saved ? 'opaque-base-two' : 'opaque-base-one',
+      pages: [saved ? UPDATED_KNOWLEDGE_LIST_PAGE : KNOWLEDGE_LIST_PAGE],
+    }));
+    const update = vi.fn().mockReturnValue(late.promise);
+    renderApp(
+      '/knowledge',
+      makeClient({
+        operations: { 'knowledge.notebook.list': list, 'knowledge.notebook.update': update },
+      })
+    );
+    const open = await screen.findByRole('button', { name: `Edit ${KNOWLEDGE_ENTRY.title}` });
+    await user.click(open);
+    await user.type(screen.getByRole('textbox', { name: 'Title' }), ' revised');
+    await pressPastDeadline(screen.getByRole('button', { name: 'Save changes' }));
+    await screen.findByText(unknownOutcome.pageEdit(KNOWLEDGE_LIST_PAGE.path));
+    await leaveChange(user);
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    await waitFor(() => expect(open).toBeEnabled());
+    await user.click(open);
+    expect(screen.getByRole('textbox', { name: 'Title' })).toBeEnabled();
+    const before = list.mock.calls.length;
+    saved = true;
+    await act(async () =>
+      late.resolve({ ...UPDATED_KNOWLEDGE_ENTRY, notebookRevision: 'opaque-base-two' })
+    );
+    await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(before));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    });
+    expect(screen.getByRole('textbox', { name: 'Title' })).toBeVisible();
+    expect(update).toHaveBeenCalledOnce();
+  });
+
   it('asks before saving over a newer page and keeps the other writer’s body', async () => {
     const user = userEvent.setup();
     const listKnowledge = vi.fn().mockResolvedValue({
@@ -5912,53 +5953,76 @@ describe('Knowledge (board 14)', () => {
     await waitFor(() => expect(screen.queryByText(KNOWLEDGE_ENTRY.title)).not.toBeInTheDocument());
   });
 
-  it('keeps a deleted row until a failed authoritative refetch is retried successfully', async () => {
-    const user = userEvent.setup();
-    const listKnowledge = vi
-      .fn()
-      .mockResolvedValueOnce({
-        knowledgeBaseId: WORKSPACE_A_KNOWLEDGE_BASE_ID,
-        notebookRevision: 'notebook-fixture-revision',
-        pages: [KNOWLEDGE_LIST_PAGE],
-      })
-      .mockRejectedValueOnce(new Error('authoritative read failed'))
-      .mockResolvedValueOnce({
-        knowledgeBaseId: WORKSPACE_A_KNOWLEDGE_BASE_ID,
-        notebookRevision: 'notebook-fixture-revision',
-        pages: [],
+  it.each(['offline', 'denied'])(
+    'keeps a deleted row until a failed authoritative refetch is retried successfully (%s)',
+    async (failure) => {
+      const other = knowledgeNotebookPageFixture({
+        id: 'other',
+        title: 'Another page',
+        body: 'Also visible.',
+        workspaceId: WORKSPACE_A.id,
+        timestamp: TIMESTAMP_OLD,
+        contentDigest: 'sha256:' + 'c'.repeat(64),
       });
-    const deleteKnowledge = vi.fn().mockResolvedValue(undefined);
-    renderApp(
-      '/knowledge',
-      makeClient({
-        core: {
-          'knowledge.notebook.delete': deleteKnowledge,
-          'knowledge.notebook.list': listKnowledge,
-        },
-      })
-    );
+      const user = userEvent.setup();
+      const listKnowledge = vi
+        .fn()
+        .mockResolvedValueOnce({
+          knowledgeBaseId: WORKSPACE_A_KNOWLEDGE_BASE_ID,
+          notebookRevision: 'notebook-fixture-revision',
+          pages: [KNOWLEDGE_LIST_PAGE, other],
+        })
+        .mockRejectedValueOnce(
+          failure === 'denied'
+            ? await coreFailure(403, 'workspace_access_denied', 'Access denied.')
+            : new Error('authoritative read failed')
+        )
+        .mockResolvedValueOnce({
+          knowledgeBaseId: WORKSPACE_A_KNOWLEDGE_BASE_ID,
+          notebookRevision: 'after-removal',
+          pages: [other],
+        });
+      const deleteKnowledge = vi.fn().mockResolvedValue(undefined);
+      renderApp(
+        '/knowledge',
+        makeClient({
+          core: {
+            'knowledge.notebook.delete': deleteKnowledge,
+            'knowledge.notebook.list': listKnowledge,
+          },
+        })
+      );
 
-    await user.click(
-      await screen.findByRole('button', { name: `Remove ${KNOWLEDGE_ENTRY.title}` })
-    );
-    await user.click(
-      within(await screen.findByRole('dialog', { name: 'Remove knowledge' })).getByRole('button', {
-        name: 'Remove',
-      })
-    );
-    await waitFor(() => expect(listKnowledge).toHaveBeenCalledTimes(2));
+      await user.click(
+        await screen.findByRole('button', { name: `Remove ${KNOWLEDGE_ENTRY.title}` })
+      );
+      await user.click(
+        within(await screen.findByRole('dialog', { name: 'Remove knowledge' })).getByRole(
+          'button',
+          {
+            name: 'Remove',
+          }
+        )
+      );
+      await waitFor(() => expect(listKnowledge).toHaveBeenCalledTimes(2));
 
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent("Couldn't load knowledge.");
-    expect(screen.getByText(KNOWLEDGE_ENTRY.title)).toBeInTheDocument();
-    expect(screen.getByText(KNOWLEDGE_ENTRY.content)).toBeInTheDocument();
-    expect(deleteKnowledge).toHaveBeenCalledTimes(1);
+      const alert = await screen.findByRole('alert');
+      if (failure === 'denied') {
+        expect(alert).toHaveTextContent(failedResultRead + ' Check your access.');
+      } else expect(alert).toHaveTextContent("Couldn't load knowledge.");
+      expect(screen.getByRole('button', { name: 'Remove Another page' })).toBeEnabled();
+      expect(screen.getByText(KNOWLEDGE_ENTRY.title)).toBeInTheDocument();
+      expect(screen.getByText(KNOWLEDGE_ENTRY.content)).toBeInTheDocument();
+      expect(deleteKnowledge).toHaveBeenCalledTimes(1);
 
-    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
-    await waitFor(() => expect(listKnowledge).toHaveBeenCalledTimes(3));
-    expect(deleteKnowledge).toHaveBeenCalledTimes(1);
-    await waitFor(() => expect(screen.queryByText(KNOWLEDGE_ENTRY.title)).not.toBeInTheDocument());
-  });
+      await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+      await waitFor(() => expect(listKnowledge).toHaveBeenCalledTimes(3));
+      expect(deleteKnowledge).toHaveBeenCalledTimes(1);
+      await waitFor(() =>
+        expect(screen.queryByText(KNOWLEDGE_ENTRY.title)).not.toBeInTheDocument()
+      );
+    }
+  );
 
   it.each(['update', 'delete'] as const)(
     'keeps authoritative entry bytes after an unanswered %s',
@@ -6046,6 +6110,46 @@ describe('Knowledge (board 14)', () => {
         path: KNOWLEDGE_LIST_PAGE.path,
       });
   }
+
+  // A-web-late-answer-P2
+  it('explains inside the reopened removal dialog why a page saved as removed can not be confirmed yet', async () => {
+    const user = userEvent.setup();
+    const late = deferred<unknown>();
+    const remove = vi.fn().mockReturnValueOnce(late.promise);
+    const notebook = (pages: (typeof KNOWLEDGE_LIST_PAGE)[]) => ({
+      knowledgeBaseId: WORKSPACE_A_KNOWLEDGE_BASE_ID,
+      notebookRevision: 'notebook-fixture-revision',
+      pages,
+    });
+    const list = vi.fn().mockResolvedValue(notebook([KNOWLEDGE_LIST_PAGE]));
+    renderApp(
+      '/knowledge',
+      makeClient({ core: { 'knowledge.notebook.list': list, 'knowledge.notebook.delete': remove } })
+    );
+    await screen.findByRole('button', { name: `Remove ${KNOWLEDGE_ENTRY.title}` });
+    const passDeadline = holdDeadline();
+    await removeFirstPage(user);
+    await passDeadline();
+    await leaveChange(user);
+    await user.click(
+      await screen.findByRole('button', { name: `Remove ${KNOWLEDGE_ENTRY.title}` })
+    );
+    const dialog = within(await screen.findByRole('dialog', { name: 'Remove knowledge' }));
+    expect(dialog.getByRole('button', { name: 'Remove' })).toBeEnabled();
+
+    const read = deferred<unknown>();
+    list.mockReturnValue(read.promise);
+    await act(async () => late.resolve(undefined));
+    await waitFor(() => expect(dialog.getByRole('button', { name: 'Remove' })).toBeDisabled());
+    expect(await dialog.findAllByText(/^Saved\./)).toHaveLength(1);
+    expect(screen.getAllByText(/^Saved\./)).toHaveLength(1);
+    await act(async () => read.reject(new Error('Offline')));
+    list.mockResolvedValue(notebook([]));
+    await user.click(await dialog.findByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(screen.queryByText(KNOWLEDGE_ENTRY.title)).toBeNull());
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(remove).toHaveBeenCalledOnce();
+  });
 
   it('checks an unanswered removal without repeating it and asks for a new removal after Leave it', async () => {
     const user = userEvent.setup();
@@ -7304,9 +7408,7 @@ describe('Knowledge (board 14)', () => {
               },
             },
             calls: register.mock.calls,
-            reject(error) {
-              register.mockRejectedValueOnce(error);
-            },
+            write: register,
             async fill(pass) {
               if (pass === 2) await waitFor(() => expect(button()).toBeEnabled());
               const next = pass === 1 ? REGISTER_SOURCE_INPUT : NEXT_REGISTER_SOURCE_INPUT;
@@ -8426,6 +8528,29 @@ describe('Archived threads', () => {
   });
 });
 
+const CREATED_WORKSPACE = {
+  id: 'ws_00000000-0000-7d43-b70e-4865c8f2a794',
+  name: 'Launch prep',
+  kind: 'general' as const,
+  status: 'active' as const,
+  counts: WORKSPACE_COUNTS,
+  createdAt: TIMESTAMP_NEW,
+  updatedAt: TIMESTAMP_NEW,
+};
+function admissions(...workspaces: (typeof WORKSPACE_A | typeof CREATED_WORKSPACE)[]) {
+  return {
+    items: workspaces.map((workspace) => ({
+      membershipStatus: 'active' as const,
+      accessCause: 'membership' as const,
+      workspace,
+      isOwner: true,
+      membershipRevision: 1,
+      ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+      registryRevision: 1,
+    })),
+  };
+}
+
 describe('New workspace (board 07)', () => {
   it('creates a workspace from the form', async () => {
     const user = userEvent.setup();
@@ -8448,6 +8573,66 @@ describe('New workspace (board 07)', () => {
     await waitFor(() =>
       expect(createWorkspace).toHaveBeenCalledWith(expect.objectContaining({ name: 'Launch prep' }))
     );
+  });
+
+  // A-web-late-answer-D4
+  it('shows a late creation with its own Try again beside the refusal of the next one', async () => {
+    const user = userEvent.setup();
+    const late = deferred<unknown>();
+    const create = vi
+      .fn()
+      .mockReturnValueOnce(late.promise)
+      .mockRejectedValue(await coreFailure(400, 'invalid_request', 'Invalid request.'));
+    const list = vi.fn().mockResolvedValue(admissions(WORKSPACE_A));
+    renderApp(
+      '/settings/workspaces/new',
+      makeClient({ operations: { 'workspace.create': create, 'workspace.list': list } })
+    );
+    const name = () => screen.getByRole('textbox', { name: 'Name' });
+    const submit = () => screen.getByRole('button', { name: 'Create workspace' });
+    await user.type(await screen.findByRole('textbox', { name: 'Name' }), 'First');
+    await pressPastDeadline(submit());
+    await leaveChange(user);
+    await user.clear(name());
+    await user.type(name(), 'Second');
+    await user.click(submit());
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    const refusal = await screen.findByText("Couldn't create that workspace.");
+
+    list.mockRejectedValue(new TypeError('Failed to fetch'));
+    await act(async () => late.resolve(CREATED_WORKSPACE));
+    await screen.findByText(failedResultRead);
+    expect(refusal).toBeVisible();
+    expect(name()).toHaveValue('Second');
+    list.mockResolvedValue(admissions(WORKSPACE_A, CREATED_WORKSPACE));
+    await retryResultRead(user);
+    await waitFor(() => expect(screen.queryByText(failedResultRead)).toBeNull());
+    await waitFor(() => expect(submit()).toBeEnabled());
+    expect(name()).toHaveValue('Second');
+    expect(create).toHaveBeenCalledTimes(2);
+  });
+
+  // A-web-late-answer-D5
+  it('offers the read again when only the earlier Workspace list could be shown after a creation', async () => {
+    const user = userEvent.setup();
+    const create = vi.fn().mockResolvedValue(CREATED_WORKSPACE);
+    const list = vi.fn().mockResolvedValue(admissions(WORKSPACE_A));
+    renderApp(
+      '/settings/workspaces/new',
+      makeClient({ operations: { 'workspace.create': create, 'workspace.list': list } })
+    );
+    await user.type(await screen.findByRole('textbox', { name: 'Name' }), 'Launch prep');
+    await screen.findByRole('button', { name: WORKSPACE_A.name });
+    list.mockRejectedValue(new TypeError('Failed to fetch'));
+    await user.click(screen.getByRole('button', { name: 'Create workspace' }));
+    await screen.findByText(failedResultRead);
+    list.mockResolvedValue(admissions(WORKSPACE_A, CREATED_WORKSPACE));
+    await retryResultRead(user);
+    await waitFor(() =>
+      expect(useWorkspaceStore.getState().currentWorkspaceId).toBe(CREATED_WORKSPACE.id)
+    );
+    await waitFor(() => expect(screen.queryByRole('textbox', { name: 'Name' })).toBeNull());
+    expect(create).toHaveBeenCalledOnce();
   });
 });
 

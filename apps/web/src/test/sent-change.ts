@@ -1,6 +1,6 @@
 import { act, fireEvent, screen, within } from '@testing-library/react';
 import type userEvent from '@testing-library/user-event';
-import { vi } from 'vitest';
+import { onTestFinished, vi } from 'vitest';
 
 export async function pressPastDeadline(button: HTMLElement) {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -12,6 +12,28 @@ export async function pressPastDeadline(button: HTMLElement) {
   } finally {
     vi.useRealTimers();
   }
+}
+
+/** Keeps the 30 s limit of an answer in the hands of the test. Every other timer runs as usual. */
+export function holdDeadline() {
+  const timer = globalThis.setTimeout;
+  const due: (() => void)[] = [];
+  const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+    run: () => void,
+    ms?: number
+  ) => {
+    if (ms !== 30_000) return timer(run, ms);
+    due.push(run);
+    return timer(() => {}, 0);
+  }) as typeof setTimeout);
+  onTestFinished(() => spy.mockRestore());
+  return async () => {
+    spy.mockRestore();
+    if (!due.length) throw Error('No answer was awaited.');
+    await act(async () => {
+      for (const run of due) run();
+    });
+  };
 }
 
 type User = Pick<ReturnType<typeof userEvent.setup>, 'click'>;

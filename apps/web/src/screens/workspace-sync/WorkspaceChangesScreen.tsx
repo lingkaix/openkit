@@ -2,9 +2,9 @@ import { workspaceSyncReviewPatchBytes } from '@openkit/protocol/retained';
 import { useQueryClient } from '@tanstack/react-query';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
+import { ChangeStatus, DialogHolds, EarlierChanges } from '../../app/ChangeStatus';
 import { useConnection, useCoreClient } from '../../app/core-client';
-import { changeKey, held, missingItem } from '../../app/sent-change';
+import { changeKey, held, missingItem, useSentChanges } from '../../app/sent-change';
 import {
   Badge,
   Button,
@@ -77,6 +77,7 @@ export function WorkspaceChangesScreen() {
   const workspace =
     workspaces.data?.find((candidate) => candidate.id === currentWorkspaceId) ?? null;
   const syncEligible = Boolean(workspace) && isWorkspaceSyncEligible(workspace);
+  const changes = useSentChanges(useCoreClient());
   const projection = useWorkspaceSyncProjection(syncEligible && workspace ? workspace.id : null);
 
   const { failed: disconnected } = useConnection();
@@ -119,7 +120,12 @@ export function WorkspaceChangesScreen() {
     <Page>
       <WorkspaceChangesHeader stale={disconnected || projection.isFetching} />
 
-      {projection.isError ? (
+      {projection.isError &&
+      !changes
+        .read()
+        .some(
+          (s) => s.awaitingRead && s.checkFailed && s.home === changeKey('reviews', workspaceId)
+        ) ? (
         <InlineAlert
           message="Couldn't load workspace changes."
           onRetry={() => void projection.refetch()}
@@ -174,7 +180,7 @@ function WorkspaceSyncSections({
     <>
       <section className="flex flex-col gap-3" aria-label="Reviews">
         <Eyebrow>Reviews</Eyebrow>
-        <EarlierChanges home={review.home} changes={review.changes} refresh={onRetryReview} />
+        <EarlierChanges home={review.home} changes={review.changes} />
 
         {data.reviews.length === 0 ? (
           <EmptyState
@@ -206,7 +212,7 @@ function WorkspaceSyncSections({
                     <ChangeStatus
                       changes={review.changes}
                       state={actionState}
-                      refresh={onRetryReview}
+                      readError="Couldn't load workspace changes."
                       current={
                         <p>Current review: {workspaceSyncStatusLabel(item.review.status)}</p>
                       }
@@ -437,23 +443,20 @@ function WorkspaceSyncSections({
         <Eyebrow>Recovery</Eyebrow>
         {changes
           .read()
-          .filter(
-            (state) => state.home === recoveryHome && (held(state) || state.phase === 'refused')
-          )
+          .filter((state) => state.home === recoveryHome)
           .map((state) => {
             const record = data.recovery.find((r) => r.id === state.reference);
             return (
               <ChangeStatus
                 changes={changes}
-                key={state.key}
+                key={state.id}
                 state={state}
-                refresh={onRetryReview}
                 refused={
                   <InlineAlert
                     message={state.reason ?? "Couldn't submit that recovery decision."}
                     onRetry={async () => {
                       await onRetryReview();
-                      changes.dismiss(state.key);
+                      changes.dismiss(state);
                     }}
                   />
                 }
@@ -568,6 +571,7 @@ function WorkspaceSyncSections({
                               }
                             >
                               <Dialog title="Abandon recovery">
+                                <DialogHolds changes={changes} form={press} />
                                 <p>
                                   This recovery becomes unrecoverable. Teardown-backend proceeds and
                                   retained evidence stays associated with this record.

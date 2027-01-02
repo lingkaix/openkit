@@ -1,9 +1,9 @@
 import type { CoreClient } from '@openkit/core-client';
-import { QueryClient, QueryObserver } from '@tanstack/react-query';
+import { isCancelledError, onlineManager, QueryClient, QueryObserver } from '@tanstack/react-query';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { advanceAccountGeneration } from '../screens/account/generation';
 import { rangeCorrection } from '../screens/artifacts/judgement-data';
-import { type GoalView, goalForms } from '../screens/goal/data';
+import { type GoalView, goalForms, goalKeys } from '../screens/goal/data';
 import { materialKeys, materialSave } from '../screens/material/data';
 import { pageHome, removePage, workspaceKeys } from '../screens/workspace/data';
 import { deferred } from '../test/deferred';
@@ -126,7 +126,10 @@ function browser() {
       'goal.change.propose',
     ].map((op) => [op, receive(op)])
   );
-  const changes = sentChanges({ operations } as unknown as CoreClient);
+  operations['goal.read'] = async () => {
+    throw new TypeError('No further response');
+  };
+  const changes = sentChanges({ operations } as unknown as CoreClient, cache);
   async function press(
     send: (() => Promise<unknown>) | undefined,
     operation: string,
@@ -219,26 +222,69 @@ function revisionSummary(revisionId: string) {
     createdAt: at,
   };
 }
-function readHead(visit: ReturnType<typeof browser>, revisionId: string, content?: string) {
-  visit.cache.setQueryData(materialKeys.material('ws', 'notes'), head(revisionId));
+type Visit = ReturnType<typeof browser>;
+
+// One page read. A later automatic request has no reply until the test supplies one.
+function fetchPage(visit: Visit, queryKey: readonly unknown[], answer: object) {
+  let answered = false;
+  const reply = visit.cache.fetchQuery({
+    queryKey,
+    queryFn: async () => {
+      if (answered) throw new TypeError('No further response');
+      answered = true;
+      return answer;
+    },
+  });
+  expect(answered, 'a new read started').toBe(true);
+  return reply;
+}
+async function readHead(visit: Visit, revisionId: string, content?: string) {
+  await fetchPage(visit, materialKeys.material('ws', 'notes'), head(revisionId));
   if (content !== undefined)
-    visit.cache.setQueryData(materialKeys.revision('ws', 'notes', revisionId), {
+    await fetchPage(visit, materialKeys.revision('ws', 'notes', revisionId), {
       revision: { ...revisionSummary(revisionId), content, judgements: [] },
     });
 }
+function readBoard(visit: Visit, view: GoalView) {
+  return fetchPage(visit, goalKeys.view('ws', 'thread'), structuredClone(view));
+}
+function delayedHead(visit: Visit, revision: string) {
+  const gate = deferred<void>();
+  let request: AbortSignal | undefined;
+  const fetching = visit.cache
+    .fetchQuery({
+      queryKey: materialKeys.material('ws', 'notes'),
+      queryFn: async ({ signal }) => {
+        if (request) throw new TypeError('No further response');
+        request = signal;
+        await gate.promise;
+        return head(revision);
+      },
+    })
+    .catch((error) => {
+      if (!isCancelledError(error)) throw error;
+    });
+  expect(request, 'a new detail read started').toBeDefined();
+  return async () => {
+    gate.resolve();
+    await fetching;
+    // Cancellation can resolve the promise with the data from a previous read.
+    return !request!.aborted;
+  };
+}
+function readAgain(visit: Visit, state: Parameters<typeof visit.changes.readAgain>[0]) {
+  return visit.changes.readAgain(state);
+}
 
-it.each(
-  (['material', 'list', 'thread'] as const).flatMap((source) =>
-    ['before', 'after'].map((when) => ({ source, when }))
-  )
-)('frees a correction on a new $source read $when confirmation', async ({ source, when }) => {
-  const visit = browser();
-  const read = (revisionId: string) => {
-    const resource = head(revisionId).material;
-    if (source === 'material') readHead(visit, revisionId);
-    else if (source === 'list') visit.cache.setQueryData(materialKeys.list('ws'), [resource]);
-    else
-      visit.cache.setQueryData(materialKeys.thread('ws', 'thread'), {
+it.each(['material', 'list', 'thread'] as const)(
+  'requires the Material detail after a save, including when a %s read arrives',
+  async (source) => {
+    const visit = browser();
+    const read = (revisionId: string) => {
+      const resource = head(revisionId).material;
+      if (source === 'material') return readHead(visit, revisionId);
+      if (source === 'list') return fetchPage(visit, materialKeys.list('ws'), [resource]);
+      return fetchPage(visit, materialKeys.thread('ws', 'thread'), {
         material: {
           workspaceId: 'ws',
           threadId: 'thread',
@@ -250,26 +296,29 @@ it.each(
           currentTurnRevisionId: null,
         },
       });
-  };
-  read('r1');
-  editor(visit, 'r1', 'A').edit({ content: 'B' });
-  const first = await visit.press(editor(visit, 'r1', 'A').send, 'material.revision-save', saveB);
-  if (when === 'before') read('r2');
-  expect(correction(visit).send).toBeUndefined();
-  first.answer.resolve(savedB);
-  await first.done;
-  if (when === 'after') {
-    read('r1');
+    };
+    await read('r1');
+    editor(visit, 'r1', 'A').edit({ content: 'B' });
+    const first = await visit.press(editor(visit, 'r1', 'A').send, 'material.revision-save', saveB);
+    await read('r2');
     expect(correction(visit).send).toBeUndefined();
-    read('r2');
+    first.answer.resolve(savedB);
+    await first.done;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(correction(visit).send).toBeUndefined();
+    await read('r2');
+    if (source !== 'material') {
+      expect(correction(visit).send).toBeUndefined();
+      await readHead(visit, 'r2');
+    }
+    expect(correction(visit).send).toBeDefined();
+    expect(visit.calls).toHaveLength(1);
   }
-  expect(correction(visit).send).toBeDefined();
-  expect(visit.calls).toHaveLength(1);
-});
+);
 it('keeps a correction held when an old list still names an earlier revision', async () => {
   const visit = browser();
-  visit.cache.setQueryData(materialKeys.list('ws'), [head('r1').material]);
-  readHead(visit, 'r2', 'B');
+  await fetchPage(visit, materialKeys.list('ws'), [head('r1').material]);
+  await readHead(visit, 'r2', 'B');
   const current = () => editor(visit, 'r2', 'B');
   current().edit({ content: 'C' });
   const save = await visit.press(current().send, 'material.revision-save', {
@@ -280,13 +329,13 @@ it('keeps a correction held when an old list still names an earlier revision', a
   save.answer.resolve({ materialId: 'notes', revisionId: 'r3' });
   expect(await save.done).toMatchObject({ phase: 'confirmed' });
   expect(correction(visit).send).toBeUndefined();
-  visit.cache.setQueryData(materialKeys.revision('ws', 'notes', 'r1'), {
+  await fetchPage(visit, materialKeys.revision('ws', 'notes', 'r1'), {
     revision: { ...revisionSummary('r1'), content: 'A', judgements: [] },
   });
   expect(correction(visit).send).toBeUndefined();
   expect(current().phase).not.toBe('check');
   expect(current().send).toBeUndefined();
-  readHead(visit, 'r3', 'C');
+  await readHead(visit, 'r3', 'C');
   expect(correction(visit).send).toBeDefined();
   const fresh = editor(visit, 'r3', 'C');
   expect(fresh.values.content).toBe('C');
@@ -300,17 +349,18 @@ it('frees a correction at the new head and keeps the later text while the revisi
   current().edit({ content: 'B' });
   const first = await visit.press(current().send, 'material.revision-save', saveB);
   current().edit({ content: 'C' });
+  const finishOlder = delayedHead(visit, 'r1');
   first.answer.resolve(savedB);
   await first.done;
-  readHead(visit, 'r1', 'A');
+  await finishOlder();
   expect(correction(visit).send).toBeUndefined();
-  readHead(visit, 'r2');
+  await readHead(visit, 'r2');
   expect(correction(visit).send).toBeDefined();
   const waiting = visit.changes.forms.bind(materialSave, material, undefined, visit.cache);
   expect(waiting.values.content).toBe('C');
   expect(waiting.phase).not.toBe('check');
   expect(visit.calls).toHaveLength(1);
-  readHead(visit, 'r2', 'B');
+  await readHead(visit, 'r2', 'B');
   const fresh = editor(visit, 'r2', 'B');
   expect(fresh.values.content).toBe('C');
   expect(fresh.base?.revision).toBe('r2');
@@ -335,10 +385,11 @@ it.each(['no edit', 'edit before answer', 'edit after answer'])(
     const first = await visit.press(current().send, 'material.revision-save', saveB);
     await leaveAfterDeadline(visit, first.done);
     if (timing === 'edit before answer') current().edit({ content: 'C' });
+    const finishOlder = delayedHead(visit, 'r1');
     first.answer.resolve(savedB);
     await vi.advanceTimersByTimeAsync(0);
     if (timing === 'edit after answer') current().edit({ content: 'C' });
-    readHead(visit, 'r1', 'A');
+    await finishOlder();
     const waiting = current();
     expect(waiting.values.content).toBe(typed ? 'C' : 'B');
     expect(waiting.send).toBeUndefined();
@@ -346,7 +397,7 @@ it.each(['no edit', 'edit before answer', 'edit after answer'])(
     expect(correction(visit).send).toBeUndefined();
     editor(visit, 'r2', 'B');
     expect(correction(visit).send).toBeUndefined();
-    readHead(visit, 'r2', 'B');
+    await readHead(visit, 'r2', 'B');
     expect(correction(visit).send).toBeDefined();
     const fresh = editor(visit, 'r2', 'B');
     expect(fresh.values.content).toBe(typed ? 'C' : 'B');
@@ -366,6 +417,7 @@ it('keeps the editor held across a return and an old read after a correction', a
     target: { originalText: 'A' },
   });
   expect(editor(visit, 'other', 'Other', { ...material, materialId: 'other' }).send).toBeDefined();
+  const finishOlder = delayedHead(visit, 'r1');
   first.answer.resolve({
     judgement: {
       kind: 'correct',
@@ -380,9 +432,9 @@ it('keeps the editor held across a return and an old read after a correction', a
   await vi.advanceTimersByTimeAsync(0);
   expect(current().editable).toBe(false);
   expect(current().send).toBeUndefined();
-  readHead(visit, 'r1', 'A');
+  await finishOlder();
   expect(correction(visit).send).toBeUndefined();
-  readHead(visit, 'r2', 'B');
+  await readHead(visit, 'r2', 'B');
   expect(correction(visit).send).toBeDefined();
   const fresh = editor(visit, 'r2', 'B');
   expect(fresh.editable).toBe(true);
@@ -397,7 +449,7 @@ it('does not settle an unanswered correction with a refused exact repeat', async
   first.answer.reject(new TypeError('No answer'));
   await first.done;
   expect(correction(visit).state?.phase).toBe('unknown');
-  const repeating = visit.changes.repeat(form.key);
+  const repeating = visit.changes.repeat(correction(visit).state!);
   await vi.advanceTimersByTimeAsync(0);
   expect(visit.calls).toHaveLength(2);
   const second = visit.calls[1]!;
@@ -565,48 +617,239 @@ function publishedRemoval(requestId: string) {
   };
 }
 
-it.each(['already pending', 'failed'] as const)(
-  'requires a new successful read after confirmed removal (read %s)',
-  async (read) => {
-    const visit = browser();
-    const target = { workspaceId: 'ws', path: 'notes/one.md', digest: 'first' };
-    const form = () =>
-      visit.changes.forms.bind(removePage, target, { revision: 'r1', values: {} }, visit.cache);
-    const pending = deferred<{ notebookRevision: string }>();
-    const fresh = deferred<{ notebookRevision: string }>();
-    const query = vi.fn().mockReturnValueOnce(pending.promise).mockReturnValue(fresh.promise);
-    // With no cached data a refetch can join a read that started before the write.
+function notebookVisit() {
+  const visit = browser();
+  const key = workspaceKeys.knowledge('ws');
+  let revision = 'r1';
+  const reads: { atStart: string; reply: ReturnType<typeof deferred<void>> }[] = [];
+  const queryFn = async () => {
+    const atStart = revision;
+    const reply = deferred<void>();
+    reads.push({ atStart, reply });
+    await reply.promise;
+    return { notebookRevision: atStart };
+  };
+  function watch(empty = false) {
     const reader = new QueryObserver(visit.cache, {
-      queryKey: workspaceKeys.knowledge('ws'),
-      queryFn: query,
-      ...(read === 'failed' ? { initialData: { notebookRevision: 'r1' } } : {}),
+      queryKey: key,
+      queryFn,
       staleTime: Infinity,
+      ...(empty ? {} : { initialData: { notebookRevision: revision } }),
     });
     const stop = reader.subscribe(() => {});
-    try {
-      const write = await visit.press(form().send, 'knowledge.notebook.delete', {
-        path: target.path,
-        expectedContentDigest: 'first',
-        confirmRemoval: true,
+    return { reader, stop };
+  }
+  const form = (path = 'notes/one.md', base = 'r1') =>
+    visit.changes.forms.bind(
+      removePage,
+      { workspaceId: 'ws', path, digest: 'first' },
+      { revision: base, values: {} },
+      visit.cache
+    );
+  async function remove(path = 'notes/one.md') {
+    const base = revision;
+    const write = await visit.press(form(path, base).send, 'knowledge.notebook.delete', {
+      path,
+      baseRevision: base,
+      expectedContentDigest: 'first',
+      confirmRemoval: true,
+    });
+    return async (next = 'r2') => {
+      revision = next;
+      write.answer.resolve({
+        ...publishedRemoval(write.id),
+        baseRevision: base,
+        notebookRevision: next,
+        changedPageIds: [path.slice(0, -3)],
       });
-      expect(query).toHaveBeenCalledTimes(read === 'failed' ? 0 : 1);
-      write.answer.resolve(publishedRemoval(write.id));
       await write.done;
-      expect.soft(form().send).toBeUndefined();
-      expect(query).toHaveBeenCalled();
-      if (read === 'failed') pending.reject(new TypeError('Read failed'));
-      else pending.resolve({ notebookRevision: 'r1' });
       await vi.advanceTimersByTimeAsync(0);
-      if (read === 'failed') expect(reader.getCurrentResult().isError).toBe(true);
-      expect.soft(form().send).toBeUndefined();
-      const retry = form().refresh();
-      fresh.resolve({ notebookRevision: 'r2' });
-      await retry;
+    };
+  }
+  return {
+    ...visit,
+    key,
+    watch,
+    reads,
+    form,
+    remove,
+    advanceHead: (value: string) => {
+      revision = value;
+    },
+  };
+}
+
+it.each([
+  'first load',
+  'background',
+  'failed',
+  'returned revision',
+  'manual update',
+  'callback',
+] as const)('requires a new successful read after confirmed removal (%s)', async (read) => {
+  const visit = notebookVisit();
+  const { reader, stop } = visit.watch(read === 'first load');
+  try {
+    if (read === 'background') void reader.refetch();
+    const earlier = visit.reads[0];
+    const save = await visit.remove();
+    expect(visit.reads).toHaveLength(read === 'background' || read === 'first load' ? 1 : 0);
+    await save();
+    if (earlier) {
+      expect(earlier.atStart).toBe('r1');
+      earlier.reply.resolve();
+    }
+    if (read === 'failed') visit.reads.at(-1)!.reply.reject(new TypeError('Read failed'));
+    if (read === 'callback') {
+      const finishRefresh = () =>
+        visit.cache.fetchQuery({
+          queryKey: workspaceKeys.knowledge('other'),
+          queryFn: async () => ({ notebookRevision: 'r2' }),
+        });
+      await finishRefresh();
+    }
+    if (read === 'manual update') visit.cache.setQueryData(visit.key, { notebookRevision: 'r2' });
+    await vi.advanceTimersByTimeAsync(0);
+    if (read === 'failed') expect(reader.getCurrentResult().isError).toBe(true);
+    const form = () => visit.form('notes/one.md', read === 'returned revision' ? 'r2' : 'r1');
+    expect.soft(form().send).toBeUndefined();
+    const pageRead = reader.refetch();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(visit.reads.at(-1)!.atStart).toBe('r2');
+    visit.reads.at(-1)!.reply.resolve();
+    await pageRead;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(reader.getCurrentResult().data).toEqual({ notebookRevision: 'r2' });
+    expect(form().send).toBeDefined();
+    expect(visit.calls).toHaveLength(1);
+  } finally {
+    stop();
+  }
+});
+
+it.each(['between answers', 'after both answers'])(
+  'counts a shared notebook read that finishes %s only for the pages it covers',
+  async (order) => {
+    const visit = notebookVisit();
+    const { stop } = visit.watch();
+    try {
+      editor(visit, 'r1', 'A').edit({ content: 'B' });
+      const other = await visit.press(
+        editor(visit, 'r1', 'A').send,
+        'material.revision-save',
+        saveB
+      );
+      other.answer.resolve(savedB);
+      await other.done;
+      await (await visit.remove())();
+      const second = await visit.remove('notes/two.md');
+      const check = (one: boolean, two: boolean) => {
+        expect(Boolean(visit.form().send)).toBe(one);
+        expect(Boolean(visit.form('notes/two.md', 'r2').send)).toBe(two);
+        expect(correction(visit).send).toBeUndefined();
+      };
+      check(false, false);
+      if (order === 'after both answers') await second('r3');
+      expect(visit.reads[0]!.atStart).toBe('r2');
+      visit.reads[0]!.reply.resolve();
       await vi.advanceTimersByTimeAsync(0);
-      expect(reader.getCurrentResult().data).toEqual({ notebookRevision: 'r2' });
-      expect(form().send).toBeDefined();
+      check(order === 'between answers', false);
+      if (order === 'between answers') await second('r3');
+      expect(visit.reads.at(-1)!.atStart).toBe('r3');
+      visit.reads.at(-1)!.reply.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      check(true, true);
+      expect(visit.calls).toHaveLength(3);
+    } finally {
+      stop();
+    }
+  }
+);
+
+it.each([
+  ['older first', 'succeeds'],
+  ['newer first', 'succeeds'],
+  ['older first', 'fails'],
+  ['newer first', 'fails'],
+  ['cancelled', 'succeeds'],
+  ['recreated', 'succeeds'],
+] as const)('accepts only the latest notebook read (%s, latest %s)', async (order, result) => {
+  const visit = notebookVisit();
+  let { reader, stop } = visit.watch();
+  try {
+    await (await visit.remove())();
+    const first = visit.reads[0]!;
+    expect(first.atStart).toBe('r2');
+    if (order === 'cancelled') await visit.cache.cancelQueries({ queryKey: visit.key });
+    visit.advanceHead('r3');
+    if (order === 'recreated') {
+      stop();
+      visit.cache.removeQueries({ queryKey: visit.key });
+      ({ reader, stop } = visit.watch(true));
+    } else void reader.refetch();
+    await vi.advanceTimersByTimeAsync(0);
+    const newer = visit.reads.at(-1)!;
+    expect(newer.atStart).toBe('r3');
+    const failure = new TypeError('Newer read failed');
+    const late = async () => {
+      first.reply.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reader.getCurrentResult().data?.notebookRevision).not.toBe('r2');
+    };
+    if (order === 'older first') {
+      await late();
+      expect(visit.form().send).toBeUndefined();
+    }
+    if (result === 'fails') newer.reply.reject(failure);
+    else newer.reply.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    if (order !== 'older first') await late();
+    if (result === 'fails') {
+      expect(reader.getCurrentResult().error).toBe(failure);
+      expect(visit.form().send).toBeUndefined();
+    } else {
+      expect(reader.getCurrentResult().data?.notebookRevision).toBe('r3');
+      expect(visit.form().send).toBeDefined();
+    }
+    expect(visit.calls).toHaveLength(1);
+  } finally {
+    stop();
+  }
+});
+
+it.each(['unanswered', 'paused offline'])(
+  'bounds the saved result read when %s and ignores it after retry',
+  async (mode) => {
+    const visit = notebookVisit();
+    const { reader, stop } = visit.watch();
+    try {
+      const save = await visit.remove();
+      if (mode === 'paused offline') onlineManager.setOnline(false);
+      await save();
+      const expired = visit.reads[0];
+      if (mode === 'unanswered') expect(expired?.atStart).toBe('r2');
+      else expect(reader.getCurrentResult().fetchStatus).toBe('paused');
+      await vi.advanceTimersByTimeAsync(30001);
+      const state = visit.form().state!;
+      expect(visit.form().send).toBeUndefined();
+      expect(state).toMatchObject({ awaitingRead: true, checkFailed: true });
+      visit.advanceHead('r3');
+      onlineManager.setOnline(true);
+      const again = readAgain(visit, state);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(visit.reads.at(-1)!.atStart).toBe('r3');
+      expired?.reply.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(visit.form().send).toBeUndefined();
+      expect(reader.getCurrentResult().data?.notebookRevision).not.toBe('r2');
+      visit.reads.at(-1)!.reply.resolve();
+      await again;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reader.getCurrentResult().data?.notebookRevision).toBe('r3');
+      expect(visit.form().send).toBeDefined();
       expect(visit.calls).toHaveLength(1);
     } finally {
+      onlineManager.setOnline(true);
       stop();
     }
   }
@@ -637,9 +880,9 @@ it('offers a read without sending again when the read after Save failed', async 
     expect(held.values.content).toBe('B');
     expect(held.send).toBeUndefined();
     failed = false;
-    await held.refresh();
+    await readAgain(visit, held.state!);
     expect(reader.getCurrentResult().data).toEqual(head('r2'));
-    readHead(visit, 'r2', 'B');
+    await readHead(visit, 'r2', 'B');
     expect(editor(visit, 'r2', 'B').send).toBeDefined();
     expect(visit.calls).toHaveLength(1);
   } finally {
@@ -662,10 +905,7 @@ it.each(['nothing else sent', 'a second change under way'])(
         confirmRemoval: true,
       });
     };
-    const query = vi
-      .fn()
-      .mockRejectedValueOnce(new TypeError('Read failed'))
-      .mockResolvedValue({ notebookRevision: 'r2' });
+    const query = vi.fn().mockResolvedValue({ notebookRevision: 'r1' });
     const reader = new QueryObserver(cache, {
       queryKey: workspaceKeys.knowledge('ws'),
       queryFn: query,
@@ -684,21 +924,34 @@ it.each(['nothing else sent', 'a second change under way'])(
       expect(changes.leave(unknown!)).toBe(true);
       expect(byId(first.id)).toBeUndefined();
       const second = scenario === 'a second change under way' ? await remove() : undefined;
-      expect(query).not.toHaveBeenCalled();
+      query
+        .mockRejectedValueOnce(new TypeError('Read failed'))
+        .mockResolvedValue({ notebookRevision: 'r2' });
       first.answer.resolve(publishedRemoval(first.id));
       await vi.advanceTimersByTimeAsync(0);
       expect(reader.getCurrentResult().isError).toBe(true);
-      const confirmed = { phase: 'confirmed', requestId: first.id };
+      const confirmed = { phase: 'confirmed', requestId: first.id, awaitingRead: true };
       expect.soft(byId(first.id)).toMatchObject(confirmed);
       const notice = atHome();
       expect(notice).toMatchObject(confirmed);
       if (second) expect(byId(second.id)?.phase).toBe('sending');
-      const retry = changes.forms.retryRead(notice!);
-      expect(retry).toBeDefined();
+      expect(notice?.checkFailed).toBe(true);
       const failed = query.mock.calls.length;
-      await retry!();
+      await readAgain(visit, notice!);
       expect(query.mock.calls.length).toBeGreaterThan(failed);
       expect(reader.getCurrentResult().data).toEqual({ notebookRevision: 'r2' });
+      const saved = { ...confirmed, awaitingRead: false, checkFailed: false };
+      expect(byId(first.id)).toMatchObject(saved);
+      expect(atHome()).toMatchObject(saved);
+      if (second) expect(byId(second.id)?.phase).toBe('sending');
+      else
+        expect(
+          changes.forms.bind(removePage, target, { revision: 'r2', values: {} }, cache).send
+        ).toBeDefined();
+      const reads = query.mock.calls.length;
+      await readAgain(visit, atHome()!);
+      expect(query).toHaveBeenCalledTimes(reads);
+      changes.dismiss(atHome()!);
       expect(byId(first.id)).toBeUndefined();
       expect(atHome()).toBeUndefined();
       if (second) expect(byId(second.id)?.phase).toBe('sending');
@@ -732,7 +985,7 @@ type Action =
 type Subject = 'save' | 'pause' | 'continue' | 'card' | 'unchanged card';
 
 // Merge two ordered sequences without changing the order within either one.
-function* interleave(left: Action[], right: Action[]): Generator<Action[]> {
+function* interleave<T>(left: T[], right: T[]): Generator<T[]> {
   if (!left.length || !right.length) {
     yield [...left, ...right];
     return;
@@ -740,6 +993,92 @@ function* interleave(left: Action[], right: Action[]): Generator<Action[]> {
   for (const rest of interleave(left.slice(1), right)) yield [left[0]!, ...rest];
   for (const rest of interleave(left, right.slice(1))) yield [right[0]!, ...rest];
 }
+
+type Step = 'first' | 'second' | 'start' | 'finish';
+
+// Both writes target r1. Only one can win. The two page reads are serial, but either
+// answer may arrive at any cut, including between the start and end of a read.
+async function twoSaves(
+  order: Step[],
+  winner: 'first' | 'second' | 'neither',
+  late: boolean,
+  refusal: Error
+) {
+  const visit = browser();
+  const current = () => editor(visit, 'r1', 'A');
+  current().edit({ content: 'B' });
+  const first = await visit.press(current().send, 'material.revision-save', saveB);
+  await leaveAfterDeadline(visit, first.done);
+  current().edit({ content: 'C' });
+  const second = await visit.press(current().send, 'material.revision-save', {
+    ...saveB,
+    content: 'C',
+  });
+  expect(correction(visit).send).toBeUndefined();
+  if (late) {
+    await vi.advanceTimersByTimeAsync(30_000);
+    await second.done;
+    expect(correction(visit).send).toBeUndefined();
+    expect(visit.changes.leave(current().state!)).toBe(true);
+    expect(correction(visit).send).toBeDefined();
+  }
+  let waiting = !late;
+  let savedAt = -1;
+  let readAt = -1;
+  let started = -1;
+  let finish!: () => Promise<void>;
+  for (const [time, step] of order.entries()) {
+    if (step === 'start') {
+      started = time;
+      // A different writer publishes r3 before the second read if a save succeeded.
+      const revision = savedAt < 0 ? 'r1' : readAt < 0 ? 'r2' : 'r3';
+      const complete = delayedHead(visit, revision);
+      finish = async () => {
+        if (await complete()) readAt = started;
+      };
+    } else if (step === 'finish') {
+      await finish();
+    } else {
+      const call = step === 'first' ? first : second;
+      if (step === 'second') waiting = false;
+      if (step === winner) {
+        savedAt = time;
+        call.answer.resolve(savedB);
+      } else call.answer.reject(refusal);
+      await call.done;
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    const held = waiting || savedAt > readAt;
+    expect(!!correction(visit).send, order.slice(0, time + 1).join(' → ')).toBe(!held);
+  }
+  expect(visit.calls).toHaveLength(2);
+}
+
+it.each(['first', 'second', 'neither'] as const)(
+  'checks both answer orders across two reads, with and without leaving the second save (saved: %s)',
+  async (winner) => {
+    const refusal = await coreFailure(403, 'forbidden', 'Access denied.');
+    const reads: Step[] = ['start', 'finish', 'start', 'finish'];
+    const failures: string[] = [];
+    for (const late of [false, true]) {
+      for (const replies of [
+        ['first', 'second'],
+        ['second', 'first'],
+      ] as const) {
+        for (const order of interleave<Step>([...replies], reads)) {
+          try {
+            await twoSaves(order, winner, late, refusal);
+          } catch (error) {
+            failures.push((late ? 'leave → ' : '') + order.join(' → ') + ' — ' + String(error));
+          } finally {
+            advanceAccountGeneration();
+          }
+        }
+      }
+    }
+    if (failures.length) throw new Error(failures.join('\n'));
+  }
+);
 
 function orders(subject: Subject) {
   const unique = new Map<string, Action[]>();
@@ -785,7 +1124,7 @@ function orders(subject: Subject) {
 async function play(subject: Subject, order: Action[], refusal: Error) {
   const visit = browser();
   const text = subject === 'save';
-  const fullAnswer = !text;
+  let latestBoard: GoalView | undefined;
   const reason = subject === 'pause';
   const editingCard = subject === 'card' || subject === 'unchanged card';
   const valueForm = text || editingCard;
@@ -804,6 +1143,7 @@ async function play(subject: Subject, order: Action[], refusal: Error) {
       saved,
       editingCard ? shown : 1
     );
+    latestBoard = reply;
     goalRevision = reply.goal!.changeRevision;
     return { revision: editingCard ? reply.cards[0]!.revision : reply.goal!.changeRevision, reply };
   }
@@ -827,7 +1167,7 @@ async function play(subject: Subject, order: Action[], refusal: Error) {
     return reason ? forms.pause : forms.resume;
   };
   const peer = () => {
-    const revision = gone && receipt ? receipt.revision : shown;
+    const revision = shown;
     if (text) return correction(visit);
     if (editingCard)
       return gone ? cancelGoal(visit, goalRevision) : cardPage(visit, revision, saved).cancel;
@@ -835,6 +1175,10 @@ async function play(subject: Subject, order: Action[], refusal: Error) {
   };
   const remote = () =>
     text ? editor(visit, 'other', 'Z', { ...material, materialId: 'other' }) : sibling(visit);
+  const currentRead = async () => {
+    if (text) await readHead(visit, 'r' + shown, saved);
+    else if (latestBoard) await readBoard(visit, latestBoard);
+  };
   const before = bind();
   const beforePeer = peer();
   const choice = () => valueForm && typed !== undefined && started !== shown && !outcome;
@@ -842,6 +1186,7 @@ async function play(subject: Subject, order: Action[], refusal: Error) {
   for (const action of order) {
     if (action === 'gone') gone = true;
     const form = gone ? before : bind();
+    let newHead = false;
     switch (action) {
       case 'type':
       case 'earlier edit':
@@ -934,6 +1279,7 @@ async function play(subject: Subject, order: Action[], refusal: Error) {
           await vi.advanceTimersByTimeAsync(0);
           receipt = { content, revision, edits, late: true };
           delayed = undefined;
+          if (reason && edits === changesToDraft && !pending) typed = undefined;
           if (!pending) {
             outcome = 'confirmed';
           }
@@ -947,9 +1293,10 @@ async function play(subject: Subject, order: Action[], refusal: Error) {
           const { reply, revision } = serverAnswer(sent);
           receipt = { content: sent, revision, edits: changesAtPress, late: false };
           pending.answer.resolve(structuredClone(reply));
+          if (reason) typed = undefined;
         } else pending.answer.reject(action === 'lost' ? new TypeError('No reply') : refusal);
         await pending.done;
-
+        await vi.advanceTimersByTimeAsync(0);
         outcome = action === 'refused' ? undefined : action;
         pending = undefined;
 
@@ -976,8 +1323,18 @@ async function play(subject: Subject, order: Action[], refusal: Error) {
       case 'new head':
         // A different server edit cannot share the just accepted revision.
         if (!delayed && (!outcome || outcome === 'lost')) {
+          newHead = true;
           shown++;
-          if (fullAnswer) goalRevision++;
+          if (!text) {
+            latestBoard = goalAnswer(
+              goalRevision,
+              editingCard ? 'edit' : 'continue',
+              'Other',
+              saved,
+              shown - 1
+            );
+            goalRevision++;
+          }
           saved = 'Other';
         }
         break;
@@ -997,27 +1354,26 @@ async function play(subject: Subject, order: Action[], refusal: Error) {
         break;
     }
 
-    if (fullAnswer && outcome === 'confirmed' && receipt) {
-      if (changesToDraft === receipt.edits) typed = undefined;
-      if (receipt.revision === shown) {
-        // The card stayed at N, but even a no-op advances the Goal.
-        expect(cancelGoal(visit, goalRevision - 1).send).toBeUndefined();
-        expect(cancelGoal(visit, goalRevision).send).toBeDefined();
-        outcome = undefined;
-        receipt = undefined;
-      }
-    }
-    if (text && (action === 'read' || action === 'new head')) readHead(visit, 'r' + shown, saved);
+    if (action === 'read' || newHead) await currentRead();
     expect(visit.calls).toHaveLength(writes);
     expect(remote().send).toBeDefined();
     if (gone) {
       const remaining = peer();
-      const held =
-        outcome === 'sending' || outcome === 'lost' || (!fullAnswer && outcome === 'confirmed');
+      const held = outcome !== undefined;
       expect(!!remaining.send, 'remaining form can send').toBe(!held);
       expect(remaining.editable).toBe(!held);
-      if (outcome === 'sending' || outcome === 'lost')
+      if (pending && receipt?.late) {
+        const first = visit.calls[0]!.id;
+        expect(visit.changes.read()).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ requestId: first, phase: 'confirmed', awaitingRead: true }),
+            expect.objectContaining({ requestId: pending.id, phase: 'sending' }),
+          ])
+        );
+        expect([first, pending.id]).toContain(remaining.by?.requestId);
+      } else if (outcome === 'sending' || outcome === 'lost') {
         expect(remaining.by?.requestId).toBe(visit.calls.at(-1)!.id);
+      }
       continue;
     }
     const current = bind();
@@ -1033,7 +1389,7 @@ async function play(subject: Subject, order: Action[], refusal: Error) {
       expect(current.send).toBeUndefined();
       expect(peer().send, 'a second form can send during ' + outcome).toBeUndefined();
       expect(peer().editable).toBe(false);
-      if (outcome === 'confirmed') expect(current.refresh).toBeTypeOf('function');
+      if (outcome === 'confirmed') expect(current.state?.awaitingRead).toBe(true);
       else expect(current.state?.phase).toBe(outcome === 'lost' ? 'unknown' : 'sending');
     } else {
       expect(current.phase === 'check').toBe(choice());
@@ -1041,6 +1397,22 @@ async function play(subject: Subject, order: Action[], refusal: Error) {
       if (editingCard && !choice()) expect(current.base?.revision).toBe(shown);
       if (text && !choice()) expect(current.base?.revision).toBe('r' + shown);
     }
+  }
+  if (gone && pending && writes === 2) {
+    expect(visit.changes.read()).toContainEqual(
+      expect.objectContaining({
+        requestId: visit.calls[0]!.id,
+        phase: 'confirmed',
+        awaitingRead: false,
+      })
+    );
+    expect(peer().by?.requestId).toBe(pending.id);
+    pending.answer.reject(refusal);
+    await pending.done;
+    await vi.advanceTimersByTimeAsync(0);
+    await currentRead();
+    expect(peer().send).toBeDefined();
+    expect(visit.calls).toHaveLength(2);
   }
 }
 
@@ -1076,18 +1448,20 @@ it.each([false, true])(
   'releases a late save when a newer revision of another person was read before the answer (edited: %s)',
   async (edited) => {
     const visit = browser();
-    readHead(visit, 'r1', 'A');
+    await readHead(visit, 'r1', 'A');
     const original = () => editor(visit, 'r1', 'A');
     original().edit({ content: 'B' });
     const first = await visit.press(original().send, 'material.revision-save', saveB);
     await leaveAfterDeadline(visit, first.done);
     if (edited) original().edit({ content: 'C' });
-    readHead(visit, 'r3', 'Other');
+    await readHead(visit, 'r3', 'Other');
     const current = () => editor(visit, 'r3', 'Other');
     expect(current().phase).toBe('check');
     expect(current().send).toBeUndefined();
     first.answer.resolve(savedB);
     await vi.advanceTimersByTimeAsync(0);
+    expect(correction(visit).send).toBeUndefined();
+    await readHead(visit, 'r3', 'Other');
     expect(correction(visit).send).toBeDefined();
     const fresh = current();
     expect(fresh.editable).toBe(true);
@@ -1283,6 +1657,8 @@ it.each(
     await first.done;
     await vi.advanceTimersByTimeAsync(0);
     const cancel = () => cancelGoal(visit, revision);
+    expect(cancel().send).toBeUndefined();
+    await readBoard(visit, answer);
     expect(cancel().send).toBeDefined();
     cancel().edit({ reason: 'Finished' });
     await visit.press(cancel().send, 'goal.cancel', {
@@ -1329,6 +1705,8 @@ it.each([false, true])(
     first.answer.resolve(answer);
     await first.done;
     await vi.advanceTimersByTimeAsync(0);
+    expect(cancelGoal(visit, 3).send).toBeUndefined();
+    await readBoard(visit, answer);
     expect(cancelGoal(visit, 3).send).toBeDefined();
     checkDraft();
     expect(visit.calls).toHaveLength(1);
@@ -1346,8 +1724,9 @@ it.each(['answer', 'read'])('does not send from an older view after a newer %s',
       visit.cache
     ),
   });
+  const older = page(1);
   if (source === 'answer') {
-    page(1).edit.edit({ line: 'Maps' });
+    older.edit.edit({ line: 'Maps' });
     const first = await visit.press(page(1).edit.send, 'goal.card.edit', {
       ...card,
       line: 'Maps',
@@ -1355,16 +1734,21 @@ it.each(['answer', 'read'])('does not send from an older view after a newer %s',
     });
     first.answer.resolve(goalAnswer(1, 'edit', 'Maps'));
     await first.done;
-  } else page(2);
-  const older = page(1);
-  for (const form of Object.values(older)) {
-    expect(form.send).toBeUndefined();
-    expect(form.editable).toBe(false);
+    await vi.advanceTimersByTimeAsync(0);
+    const waiting = page(1);
+    for (const form of [waiting.edit, waiting.cancel]) {
+      expect(form.base?.revision).toBe(1);
+      expect(form.send).toBeUndefined();
+      expect(form.editable).toBe(false);
+    }
+    expect(waiting.edit.base?.values.line).toBe('');
   }
-  older.edit.edit({ line: 'Obsolete' });
-  older.cancel.edit({ reason: 'Obsolete' });
-  older.pause.edit({ reason: 'Obsolete' });
+  await readBoard(visit, goalAnswer(1, 'edit', 'Maps'));
   const fresh = page(2);
+  if (source === 'read') {
+    for (const form of Object.values(older)) await visit.stalePress(form.send);
+    expect(visit.calls).toHaveLength(0);
+  }
   for (const form of Object.values(fresh)) {
     expect(form.send).toBeDefined();
     expect(form.base?.revision).toBe(2);

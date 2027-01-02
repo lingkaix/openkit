@@ -177,6 +177,17 @@ checkForms(
         );
         await user.click(screen.getByRole('button', { name: 'Assess selected revision' }));
         const write = correcting ? correct : add;
+        if (!correcting)
+          add.mockImplementation(async ({ judgement, requestId, workspaceId }) => ({
+            judgement: {
+              ...judgement,
+              schemaVersion: 1,
+              requestId,
+              workspaceId,
+              actor: { kind: 'user', id: 'human-assessor' },
+              recordedAt: '2026-10-17T03:00:00.000Z',
+            },
+          }));
         const note = textField(user, correcting ? 'Correction note' : 'Assessment note');
         const replacement = textField(user, 'Replacement text');
         const start = textField(user, 'Range start');
@@ -193,7 +204,7 @@ checkForms(
             },
           },
           calls: write.mock.calls,
-          reject: (e) => write.mockRejectedValueOnce(e),
+          write: write,
           async after(lost) {
             if (!lost)
               await user.click(

@@ -80,7 +80,7 @@ function MaterialAssessment(props: Parameters<typeof MaterialJudgements>[0]) {
   async function refreshRefused() {
     if (await props.onRefresh?.()) {
       if (assessment.refused) assessment.reset();
-      if (refused) changes.dismiss(form.key);
+      if (refused) form.state && changes.dismiss(form.state);
     }
   }
   return (
@@ -141,13 +141,6 @@ function MaterialAssessment(props: Parameters<typeof MaterialJudgements>[0]) {
         changes={changes}
         state={form.state}
         allowRepeat={!props.disabled && !props.unavailable && !!range}
-        refresh={
-          props.onRefresh
-            ? async () => {
-                if (!(await props.onRefresh?.(true))) throw new Error();
-              }
-            : undefined
-        }
         current={
           <>
             <p>You sent: {form.state?.verb}.</p>

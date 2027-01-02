@@ -2,6 +2,7 @@ import type { VaultGrantRequestTerms, VaultGrantRequestView } from '@openkit/app
 import type { CoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import type { ReactNode } from 'react';
 import { vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { renderForm as render } from '../../test/form-check';
@@ -61,7 +62,7 @@ export const request: VaultGrantRequestView = {
 };
 
 /** Observe production controls over the definition-derived client without browser storage or material inputs. */
-export function setup(row: VaultGrantRequestView = request) {
+export function setup(row: VaultGrantRequestView = request, beside?: ReactNode) {
   const operations = {
     'workspace.resources': vi.fn().mockResolvedValue({
       agents: [
@@ -126,6 +127,7 @@ export function setup(row: VaultGrantRequestView = request) {
       },
     }),
     'approval.respond': vi.fn().mockResolvedValue({}),
+    'turn.interrupt': vi.fn().mockRejectedValue(new TypeError('Failed to fetch')),
     'pending-request.withdraw': vi.fn().mockResolvedValue({}),
     'vault.grant-issue': vi.fn().mockResolvedValue({ ...row, grantId: GRANT_ID }),
   };
@@ -138,6 +140,7 @@ export function setup(row: VaultGrantRequestView = request) {
         }
       >
         <VaultGrantRequestsPanel references={references} workspaceId={WORKSPACE_ID} />
+        {beside}
       </CoreClientProvider>
     </QueryClientProvider>
   );

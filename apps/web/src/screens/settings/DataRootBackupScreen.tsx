@@ -35,6 +35,7 @@ function backupSummary(response: DataRootBackupCreateResponse) {
 }
 
 const createBackup = defineForm<null, Record<never, never>, null>()({
+  result: 'none',
   id: 'backup.create',
   operation: 'backup.create',
   labels: {},
@@ -42,8 +43,6 @@ const createBackup = defineForm<null, Record<never, never>, null>()({
   identity: () => [],
   things: () => [['deployment-backup']],
   input: () => ({}),
-  answerIsRead: true as const,
-  refresh: async () => {},
 });
 
 /** Create and verify deployment backups; server authority is checked on each operation. */
@@ -58,7 +57,7 @@ export function DataRootBackupScreen() {
     { revision: null, values: {} },
     useQueryClient()
   );
-  const { key, state } = form;
+  const { state } = form;
   const recipient = useRecipient(client);
   const [created, setCreated] = useState<ReturnType<typeof backupSummary>>();
   const backup = useMutation({
@@ -97,7 +96,7 @@ export function DataRootBackupScreen() {
               variant="secondary"
               onPress={() => {
                 backup.reset();
-                changes.dismiss(key);
+                if (state) changes.dismiss(state);
                 setCreated(undefined);
                 setKnownBackupId('');
               }}

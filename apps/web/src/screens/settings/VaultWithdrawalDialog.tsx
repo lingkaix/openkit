@@ -7,7 +7,7 @@ import { ApiCallError } from '@openkit/core-client';
 import { type QueryClient, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm, readProjection } from '../../app/change-form';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import {
   type ChangeSnapshot,
@@ -224,7 +224,6 @@ export function VaultWithdrawalDialog({
   onOrdinaryComplete,
   onWatchedHoldersChange,
   inventoryName = 'vault',
-  onInventoryChanged,
 }: {
   readonly workspaceId: string;
   readonly target: VaultWithdrawalTarget | null;
@@ -302,7 +301,6 @@ export function VaultWithdrawalDialog({
       ? changes.forms.bind(emergencyWithdrawal, selection, current, queryClient)
       : undefined;
   const state = target ? withdrawalState(changes, home, target.kind, target.id) : undefined;
-  const key = state?.key;
   const busy = held(state);
   const reviewed = held(state) ? (state?.context as VaultWithdrawalTarget) : target;
   function withdrawalStatus(
@@ -318,9 +316,6 @@ export function VaultWithdrawalDialog({
         ordinaryKey={inside ? ordinary?.key : undefined}
         emergencyKey={inside ? emergency?.key : undefined}
         state={snapshot}
-        refresh={
-          inside ? () => Promise.all([preview.refetch({ throwOnError: true }), refresh()]) : refresh
-        }
         ordinary={(message) => {
           onOrdinaryComplete(message);
           if (inside) closeModal();
@@ -336,13 +331,6 @@ export function VaultWithdrawalDialog({
         }}
       />
     );
-  }
-  async function refresh() {
-    await Promise.all([
-      onInventoryChanged(),
-      queryClient.invalidateQueries({ queryKey: ['settings', 'vault', workspaceId] }),
-      queryClient.invalidateQueries({ queryKey: ['settings', 'vault-secrets', workspaceId] }),
-    ]);
   }
   function closeModal() {
     setLeakedMode(false);
@@ -550,10 +538,15 @@ export function VaultWithdrawalDialog({
     <>
       {changes
         .read()
-        .filter((s) => s.home === home && s.key !== key && (held(s) || changes.forms.retryRead(s)))
+        .filter(
+          (s) =>
+            s.home === home &&
+            s.id !== state?.id &&
+            (held(s) || s.awaitingRead || s.resurfaced || s.consequence)
+        )
         .map((s) => {
           if (s.phase === 'confirmed')
-            return <ChangeStatus key={s.requestId} changes={changes} state={s} />;
+            return <ChangeStatus key={s.id} changes={changes} state={s} />;
           const item = s.context as VaultWithdrawalTarget;
           const listed =
             item.kind === 'grant'
@@ -573,7 +566,6 @@ function WithdrawalStatus({
   emergencyKey,
   target,
   state,
-  refresh,
   ordinary,
   emergency,
 }: {
@@ -582,7 +574,6 @@ function WithdrawalStatus({
   emergencyKey: string | undefined;
   target: VaultWithdrawalTarget;
   state: ChangeSnapshot | undefined;
-  refresh: () => unknown;
   ordinary: (message: string) => void;
   emergency: (outcome: EmergencyOutcome) => void;
 }) {
@@ -602,7 +593,6 @@ function WithdrawalStatus({
     <ChangeStatus
       changes={changes}
       state={state}
-      refresh={refresh}
       refused={
         <InlineAlert
           message={
@@ -617,12 +607,6 @@ function WithdrawalStatus({
       current={
         <>
           <p>{target.label}</p>
-          {state?.code === 'recovery_required' ? (
-            <p>
-              The {target.kind === 'grant' ? 'grant' : 'credential'} is withdrawn. A later step is
-              not finished. Send the same again to finish it.
-            </p>
-          ) : null}
         </>
       }
     />
@@ -647,6 +631,13 @@ type Withdrawal = {
   preview: string;
 };
 const withdrawal = {
+  result: (t: Withdrawal) => ['settings', t.inventoryName, t.workspaceId],
+  related: (cache: QueryClient, { workspaceId, inventoryName }: Withdrawal) =>
+    Promise.all([
+      cache.invalidateQueries({
+        queryKey: ['settings', inventoryName === 'vault' ? 'vault-secrets' : 'vault', workspaceId],
+      }),
+    ]),
   identity: ({ workspaceId, item, preview }: Withdrawal) => [
     changeKey('withdrawal', workspaceId),
     item.kind,
@@ -657,13 +648,6 @@ const withdrawal = {
   things: ({ workspaceId, item }: Withdrawal) => [['withdrawal', workspaceId, item.kind, item.id]],
   context: ({ item }: Withdrawal) => item,
   labels: {},
-  refresh: (cache: QueryClient, { workspaceId, inventoryName }: Withdrawal) =>
-    Promise.all([
-      readProjection(cache, ['settings', inventoryName, workspaceId]),
-      cache.invalidateQueries({
-        queryKey: ['settings', inventoryName === 'vault' ? 'vault-secrets' : 'vault', workspaceId],
-      }),
-    ]),
 };
 const defineWithdrawal = defineForm<Withdrawal, Record<never, never>, string | undefined>();
 const withdrawSecret = defineWithdrawal({
@@ -698,13 +682,7 @@ export function useWithdrawalNotice(
     if (!state?.context || !held(state)) return null;
     return (
       <div className="flex flex-wrap items-center gap-2">
-        <p>
-          {state.code === 'recovery_required'
-            ? kind === 'grant'
-              ? 'The grant is withdrawn. A later step is not finished.'
-              : 'The credential is withdrawn. A later step is not finished.'
-            : 'Withdrawal not confirmed'}
-        </p>
+        <p>Withdrawal not confirmed</p>
         <Button
           size="sm"
           variant="secondary"

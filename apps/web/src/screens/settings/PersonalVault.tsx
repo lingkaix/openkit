@@ -3,8 +3,8 @@ import { VaultFieldTypeSchema } from '@openkit/app-api-schemas';
 import type { QueryClient } from '@tanstack/react-query';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
-import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm, readProjection } from '../../app/change-form';
+import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { BlockedBy, DraftConflictNotice } from '../../app/DraftConflictNotice';
 import { currentList, useSentChanges } from '../../app/sent-change';
@@ -56,11 +56,18 @@ export function ShowValue({
   disabled: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const changes = useSentChanges(useCoreClient());
   return (
     <>
       <Button size="sm" variant="secondary" isDisabled={disabled} onPress={() => setOpen(true)}>
         Show value
       </Button>
+      {workspaceId ? (
+        <EarlierChanges
+          changes={changes}
+          home={(s) => s.home === revealHome(workspaceId) && s.reference === referenceId}
+        />
+      ) : null}
       {open ? (
         <ShowDialog
           referenceId={referenceId}
@@ -153,13 +160,13 @@ export function PersonalVault({ workspaceId }: { workspaceId: string | null }) {
           Add secret
         </Button>
       </div>
+      {workspaceId ? <EarlierChanges changes={changes} home={revealHome(workspaceId)} /> : null}
       {changes.unshown('personal-vault').map((change) => (
         <ChangeStatus
-          key={change.key}
+          key={change.id}
           fallback
           changes={changes}
           state={change}
-          refresh={() => inventory.refetch({ throwOnError: true })}
           current={change.looked ? <p>{currentList}</p> : null}
         />
       ))}
@@ -445,17 +452,7 @@ function PersonalDialog({
           label="Review secret"
           {...compareFields(form.written, shared.labels, current.values, form.values)}
         />
-        <ChangeStatus
-          changes={changes}
-          state={state}
-          refresh={() =>
-            cache.invalidateQueries(
-              { queryKey: ['settings', 'personal-vault'] },
-              { throwOnError: true }
-            )
-          }
-          afterLeave={close}
-        />
+        <ChangeStatus changes={changes} state={state} afterLeave={close} />
         {item ? <p>{item.displayName ?? referenceId}</p> : null}
         {kind === 'add' || kind === 'edit' ? (
           <TextField
@@ -600,15 +597,17 @@ function PersonalDialog({
 }
 
 const refreshPersonal = (cache: QueryClient) =>
-  Promise.all([
-    readProjection(cache, ['settings', 'personal-vault']),
-    cache.invalidateQueries({ queryKey: ['settings', 'vault-workspace-shares'] }),
-  ]);
+  Promise.all([cache.invalidateQueries({ queryKey: ['settings', 'vault-workspace-shares'] })]);
 type RevealTarget = { workspaceId?: string | undefined; referenceId: string };
 const reveal = defineForm<RevealTarget, Record<never, never>, null>();
+const revealHome = (workspaceId?: string) =>
+  workspaceId ? `workspace-reveal/${workspaceId}` : 'personal-vault';
 const revealFields = {
+  home: ({ workspaceId }: RevealTarget) => revealHome(workspaceId),
+  reference: ({ referenceId }: RevealTarget) => referenceId,
+  result: 'none' as const,
   id: 'vault-reveal',
-  answerIsRead: true as const,
+
   identity: ({ workspaceId, referenceId }: RevealTarget) => [workspaceId ?? '', referenceId],
   things: ({ workspaceId, referenceId }: RevealTarget) => [
     workspaceId
@@ -618,10 +617,6 @@ const revealFields = {
   labels: {},
   words: 'the value was shown',
   refusal: 'Could not show the value.',
-  refresh: (cache: QueryClient, t: RevealTarget) =>
-    t.workspaceId
-      ? cache.invalidateQueries({ queryKey: ['settings', 'vault', t.workspaceId] })
-      : refreshPersonal(cache),
 };
 const revealWorkspace = reveal({
   ...revealFields,
@@ -644,6 +639,8 @@ type PersonalFields = {
 };
 const personal = defineForm<Resource, PersonalFields, Item | undefined>();
 const shared = {
+  result: ['settings', 'personal-vault'],
+  related: refreshPersonal,
   identity: (t: Resource) => [t.referenceId, t.shareId],
   things: (t: Resource) => [['vault', 'personal', t.referenceId]],
   labels: {
@@ -655,13 +652,13 @@ const shared = {
     expiry: 'Expiry',
   },
   home: () => 'personal-vault',
-  refresh: refreshPersonal,
 };
 const addPersonal = personal({
+  risk: 'duplicate' as const,
   ...shared,
   id: 'add-personal',
   operation: 'vault.user-secret-create',
-  creates: true,
+
   words: 'the secret was saved',
   input: (_, v) => ({
     displayName: v.name,
@@ -671,6 +668,7 @@ const addPersonal = personal({
   }),
 });
 const replacePersonal = personal({
+  risk: 'replace' as const,
   ...shared,
   id: 'replace-personal',
   operation: 'vault.user-secret-rotate',
@@ -692,6 +690,7 @@ const editPersonal = personal({
   }),
 });
 const sharePersonal = personal({
+  risk: 'duplicate' as const,
   ...shared,
   id: 'share-personal',
   operation: 'vault.share-create',

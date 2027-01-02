@@ -1,9 +1,8 @@
 import type { OperationInput, WorkspaceQuickAction } from '@openkit/app-api-schemas';
 import type { CoreClient, GetArtifactResponse } from '@openkit/core-client';
-import type { QueryClient } from '@tanstack/react-query';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
-import { type Baseline, defineForm, type ReadSource, readProjection } from '../../app/change-form';
+import { type Baseline, defineForm } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import {
   changeKey,
@@ -15,7 +14,7 @@ import {
 import { useAccountVisit } from '../account/AccountScope';
 import { accountGeneration } from '../account/generation';
 import { useAccountCredentials, useAccountIdentity } from '../account/session';
-import { decisionKey, threadPath, threadRouteState } from '../chat/data';
+import { conversationViews, decisionKey, threadPath, threadRouteState } from '../chat/data';
 import { workspaceKeys } from '../workspace/data';
 import {
   activeCoordinatorPermission,
@@ -189,46 +188,17 @@ const cardPath = (t: CardScope) => [...goalPath(t), 'card', t.cardId];
 function scope({ workspaceId, threadId, goalId }: Scope) {
   return { workspaceId, threadId, goalId };
 }
-function install(cache: QueryClient, t: Scope, view: GoalView) {
-  if (
-    view?.goal?.goalId !== t.goalId ||
-    view.goal.workspaceId !== t.workspaceId ||
-    view.goal.threadId !== t.threadId
-  )
-    return;
-  const key = goalKeys.view(t.workspaceId, t.threadId);
-  void cache.cancelQueries({ queryKey: key, exact: true });
-  cache.setQueryData<GoalView>(key, (old) =>
-    old?.goal && old.goal.changeRevision > view.goal!.changeRevision ? old : view
-  );
-}
 const intentPath = (t: Scope) => [...goalPath(t), 'intent'];
-// A single board read covers the Goal and every card, including filtered rows.
-const boardRead: ReadSource = (cache, key) => {
-  if (key.length !== 3 || key[0] !== 'goal') return [];
-  const view = cache.getQueryData<GoalView>(key);
-  const goal = view?.goal;
-  if (!goal || goal.workspaceId !== key[1] || goal.threadId !== key[2]) return [];
-  return [
-    { thing: goalPath(goal), revision: goal.changeRevision },
-    { thing: intentPath(goal), revision: goal.intentRevision },
-    ...(view.cards ?? []).map((card) => ({
-      thing: cardPath({ ...scope(goal), cardId: card.cardId }),
-      revision: card.revision,
-    })),
-  ];
-};
+const boardResult = (t: Scope) => ({
+  queryKey: goalKeys.view(t.workspaceId, t.threadId),
+  queryFn: (_signal: AbortSignal, client: CoreClient) =>
+    client.operations['goal.read']({ workspaceId: t.workspaceId, threadId: t.threadId }),
+});
 const board = {
-  answerIsRead: true as const,
-  reads: boardRead,
+  result: boardResult,
+
   home: (t: Scope) => changeKey(...goalPath(t)),
   identity: goalPath,
-  refresh: (cache: QueryClient, t: Scope) =>
-    cache.invalidateQueries(
-      { queryKey: goalKeys.view(t.workspaceId, t.threadId), exact: true },
-      { throwOnError: true }
-    ),
-  install,
 };
 const governanceAction = { ...board, things: (t: Scope) => [governance(t)] };
 const cardAction = {
@@ -280,7 +250,7 @@ type CancelScope = Scope & { confirmCascadeDigest?: string };
 const cancelGoal = defineForm<CancelScope, Reason, number>()({
   ...board,
   id: 'cancel-goal',
-  observes: goalPath,
+
   operation: 'goal.cancel',
   words: 'the Goal was cancelled',
   labels: reasonLabels,
@@ -296,7 +266,7 @@ const cancelGoal = defineForm<CancelScope, Reason, number>()({
 const cancelCard = defineForm<CancelScope & CardScope, Reason, number>()({
   ...cardAction,
   id: 'cancel-card',
-  observes: cardPath,
+
   operation: 'goal.card.cancel',
   words: 'the card was cancelled',
   verb: (_, v) => `Cancel card — ${v.reason}`,
@@ -314,7 +284,7 @@ export const goalForms = {
   settings: defineForm<Scope, SettingsFields, number>()({
     ...governanceAction,
     id: 'goal-settings',
-    observes: goalPath,
+
     overwrites: true,
     operation: 'goal.settings.update',
     words: 'the Goal settings were saved',
@@ -333,7 +303,7 @@ export const goalForms = {
   pause: defineForm<Scope, Reason, number>()({
     ...governanceAction,
     id: 'pause',
-    observes: goalPath,
+
     operation: 'goal.pause',
     words: 'the Goal was paused',
     labels: reasonLabels,
@@ -342,7 +312,7 @@ export const goalForms = {
   resume: defineForm<Scope, {}, number>()({
     ...governanceAction,
     id: 'resume',
-    observes: goalPath,
+
     operation: 'goal.resume',
     words: 'the Goal was resumed',
     labels: {},
@@ -351,7 +321,7 @@ export const goalForms = {
   continueCard: defineForm<CardScope, { settings: GoalSettings }, number>()({
     ...cardAction,
     id: 'continue-card',
-    observes: goalPath,
+
     operation: 'goal.settings.update',
     words: 'the card was continued',
     labels: { settings: 'Goal settings' },
@@ -366,7 +336,7 @@ export const goalForms = {
   editCard: defineForm<CardScope, ReturnType<typeof cardFields>, number>()({
     ...cardAction,
     id: 'edit-card',
-    observes: cardPath,
+
     overwrites: true,
     operation: 'goal.card.edit',
     dependsOn: { dispositionReason: ['disposition'] },
@@ -425,6 +395,7 @@ const newCard = defineForm<
   { description: string; line: string; labels: string },
   null
 >()({
+  risk: 'duplicate' as const,
   ...board,
   id: 'new-card',
   operation: 'goal.card.create',
@@ -452,7 +423,7 @@ const link = defineForm<Scope, {}, null>()({
 const intentForm = defineForm<Scope, { intent: string }, number>()({
   ...board,
   id: 'edit-intent',
-  observes: intentPath,
+
   overwrites: true,
   operation: 'goal.intent.revise',
   words: 'the Goal was changed',
@@ -464,7 +435,7 @@ function archiveAction(restore: boolean) {
   return defineForm<CardScope, {}, number>()({
     ...cardAction,
     id: restore ? 'restore-card' : 'archive-card',
-    observes: cardPath,
+
     operation: 'goal.change.propose',
     words: restore ? 'the card was restored' : 'the card was archived',
     labels: {},
@@ -488,7 +459,7 @@ function archiveAction(restore: boolean) {
 const entry = defineForm<CardScope & { requirementRevision: number }, EntryFields, number>()({
   ...cardAction,
   id: 'entry',
-  observes: cardPath,
+
   operation: 'goal.entry.add',
   words: 'your note was added',
   labels: { body: 'Card entry', kind: 'Entry kind', target: 'Delivery' },
@@ -556,6 +527,7 @@ export function useBoardForms(
   const empty = { revision: null, values: {} };
   return {
     changes,
+    home,
     states: changes.read().filter((s) => s.home === home),
     settings: forms.bind(
       goalForms.settings,
@@ -675,6 +647,7 @@ const reviewChoice = defineForm<
   { reason: string },
   null
 >()({
+  result: (t) => goalKeys.reviews(t.workspaceId, t.artifactId),
   id: 'select-version',
   operation: 'artifact.review.select',
   words: 'your choice was recorded',
@@ -682,7 +655,6 @@ const reviewChoice = defineForm<
   things: (t) => [[...reviewPath(t), 'select']],
   labels: { reason: 'Selection reason' },
   input: (t, { reason }) => ({ ...t, ...(reason.trim() ? { reason: reason.trim() } : {}) }),
-  refresh: (cache, t) => readProjection(cache, goalKeys.reviews(t.workspaceId, t.artifactId)),
 });
 type Feedback = {
   feedback: string;
@@ -693,6 +665,9 @@ const reviewDecision = defineForm<
   Feedback,
   null
 >()({
+  result: (t) => goalKeys.reviews(t.workspaceId, t.artifactId),
+  related: (cache, t) =>
+    Promise.all([cache.invalidateQueries({ queryKey: workspaceKeys.attention(t.workspaceId) })]),
   id: 'decide-version',
   operation: 'artifact.review.decide',
   words: 'your review was recorded',
@@ -705,11 +680,6 @@ const reviewDecision = defineForm<
     ...(feedback.trim() ? { feedback: feedback.trim() } : {}),
     ...(rangeFeedback ? { rangeFeedback } : {}),
   }),
-  refresh: (cache, t) =>
-    Promise.all([
-      readProjection(cache, goalKeys.reviews(t.workspaceId, t.artifactId)),
-      cache.invalidateQueries({ queryKey: workspaceKeys.attention(t.workspaceId) }),
-    ]),
 });
 export function useArtifactReviewChanges(
   workspaceId: string,
@@ -754,7 +724,7 @@ const permissionForm = defineForm<Permission, {}, number>()({
       ? "the Coordinator's permission was taken back"
       : 'the Coordinator received the permission',
   identity: intentPath,
-  observes: intentPath,
+
   things: (t) => [intentPath(t)],
   labels: {},
   reference: (t) => (t.initial ? 'goal.create' : undefined),
@@ -775,7 +745,7 @@ const permissionEdit = defineForm<
   operation: 'goal.intent.revise',
   words: 'the Coordinator received the permission',
   identity: intentPath,
-  observes: intentPath,
+
   things: (t) => [intentPath(t)],
   overwrites: true,
   labels: { editor: 'Coordinator permission' },
@@ -823,15 +793,6 @@ export function useGoalChanges(workspaceId: string, threadId: string, goal: Goal
     ? changes.forms.bind(
         {
           ...permissionEdit,
-          install(cache, target, view) {
-            install(cache, target, view);
-            if (
-              previous?.phase === 'refused' &&
-              previous.reference === 'goal.create' &&
-              changes.get(previous.key) === previous
-            )
-              changes.dismiss(previous.key);
-          },
         },
         { ...scope(goal), goal },
         current,
@@ -846,7 +807,11 @@ export function useGoalChanges(workspaceId: string, threadId: string, goal: Goal
   ) {
     const action = mode === 'withdraw' ? withdraw : editor;
     void action?.send?.().then((result) => {
-      if (result?.phase === 'confirmed') onSuccess();
+      if (result?.phase === 'confirmed') {
+        if (previous?.phase === 'refused' && previous.reference === 'goal.create')
+          changes.dismiss(previous);
+        onSuccess();
+      }
       if (result?.phase === 'refused' && result.code === 'revision_conflict') onConflict();
     });
   }
@@ -856,6 +821,8 @@ export function useGoalChanges(workspaceId: string, threadId: string, goal: Goal
       state: changes.get(key),
       decide: (decision: 'granted' | 'denied') =>
         void changes.send({
+          result: goalKeys.view(workspaceId, threadId),
+          related: conversationViews(workspaceId, threadId),
           key,
           home: threadHome(workspaceId, threadId),
           operation: 'approval.respond',
@@ -870,11 +837,16 @@ export function useGoalChanges(workspaceId: string, threadId: string, goal: Goal
 }
 
 type CreationTarget = { workspaceId: string; originThreadId?: string };
+export const newGoalHome = (workspaceId: string) => changeKey('new-goal', workspaceId);
 const creationPath = (t: CreationTarget) => ['new-goal', t.workspaceId, t.originThreadId ?? ''];
 const createForm = defineForm<CreationTarget, NewGoal, null>()({
+  result: (_, __, created) => (created?.goal ? boardResult(created.goal) : 'none'),
+  risk: 'duplicate' as const,
   id: 'create',
   operation: 'goal.create',
-  creates: true,
+
+  home: (t) =>
+    t.originThreadId ? threadHome(t.workspaceId, t.originThreadId) : newGoalHome(t.workspaceId),
   identity: creationPath,
   things: (t) => [creationPath(t)],
   words: 'the Goal was created',
@@ -884,20 +856,31 @@ const createForm = defineForm<CreationTarget, NewGoal, null>()({
     intent,
     ...(originThreadId ? { originThreadId } : {}),
   }),
-  refresh: async () => {},
-  followUp(created, { workspaceId }, { permission }, _id, cache, forms) {
-    // Start the optional permission once. Reopening never runs either write.
-    const finish = async () => {
-      const goal = created.goal;
-      if (!goal) return;
-      const target = scope(goal);
-      install(cache, target, created);
-      const delegation = permission && initialPermission(workspaceId, permission);
-      if (delegation) {
+
+  continuation({ workspaceId }, { permission }, cache, forms) {
+    const delegation = permission && initialPermission(workspaceId, permission);
+    if (!delegation) return;
+    return {
+      skipped: 'The Goal was created. The permission was not given.',
+      async afterRead(created) {
+        const first = created.goal;
+        if (!first) return false;
+        const goal = cache.getQueryData<GoalView>(goalKeys.view(workspaceId, first.threadId))?.goal;
+        // Creation names the caller as responsible. Do not extend a different intent or authority.
+        if (
+          !goal ||
+          goal.workspaceId !== workspaceId ||
+          goal.goalId !== first.goalId ||
+          goal.threadId !== first.threadId ||
+          goal.responsibleUserId !== first.responsibleUserId ||
+          goal.intentRevision !== first.intentRevision ||
+          goal.intent !== first.intent
+        )
+          return false;
         const form = forms.bind(
           permissionForm,
           {
-            ...target,
+            ...scope(goal),
             intent: goal.intent,
             initial: true,
             delegation: withGoalContainer(delegation, workspaceId, goal.goalId),
@@ -905,12 +888,9 @@ const createForm = defineForm<CreationTarget, NewGoal, null>()({
           { revision: goal.intentRevision, values: {} },
           cache
         );
-        await form.send?.();
-      }
-      return { receivingWorkspaceId: workspaceId, receivingThreadId: goal.threadId };
+        return !!(await form.send?.());
+      },
     };
-    const destination = finish();
-    return () => destination;
   },
 });
 export function useCreateGoal(

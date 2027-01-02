@@ -1001,7 +1001,7 @@ const automationForms: FormCheck[] = (['create', 'edit', 'resume'] as const).map
     const create = kind === 'create',
       resume = kind === 'resume';
     let current = original;
-    const write = vi.fn();
+    const write = vi.fn().mockResolvedValue({ ...original, revision: original.revision + 1 });
     const { mounted } = fixture({
       'automation.list': async () => ({ items: [current] }),
       [create ? 'automation.create' : 'automation.update']: write,
@@ -1025,9 +1025,7 @@ const automationForms: FormCheck[] = (['create', 'edit', 'resume'] as const).map
           resume ? [instant.field()] : [name.field(), prompt.field(), interval.field()],
       },
       calls: write.mock.calls,
-      reject(error) {
-        write.mockRejectedValue(error);
-      },
+      write,
       async fill(pass) {
         if (resume) return instant.fill(pass === 1 ? resumeAt : '2999-01-02T00:00:00.000Z');
         await name.fill(pass === 1 ? 'Watch changes' : 'Check releases');

@@ -3,7 +3,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { FileTrigger } from 'react-aria-components';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { ChangeStatus } from '../../app/ChangeStatus';
+import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import {
   changeKey,
@@ -35,6 +35,7 @@ import { ArtifactVersionHistory } from './ArtifactVersionHistory';
 import {
   type ArtifactImportMediaType,
   type ArtifactListItem,
+  artifactHome,
   artifactImportErrorMessage,
   artifactIntroduceErrorMessage,
   artifactListErrorMessage,
@@ -214,7 +215,6 @@ export function ArtifactsScreen() {
     { revision: null, values: { threadId: '' } },
     cache
   );
-  const introduceKey = destination.key;
   const introduction = destination.state;
   const { threadId } = destination.values;
   useChangeResult(changes, importKey, 'artifact.import', () => {
@@ -363,6 +363,18 @@ export function ArtifactsScreen() {
     );
   }
 
+  const home = artifactHome({ workspaceId });
+  const listFailures = changes
+    .read()
+    .filter(
+      (s) =>
+        s.home === home &&
+        s.awaitingRead &&
+        s.checkFailed &&
+        (s.operation === 'artifact.import' ||
+          s.operation === 'artifact.version-commit' ||
+          s.operation === 'artifact.version-file-commit')
+    );
   const items = artifacts.data;
   const filterQuery = filter.trim().toLowerCase();
   const shownItems = filterQuery
@@ -380,7 +392,7 @@ export function ArtifactsScreen() {
   const listedItem = selectedId ? (items.find((item) => item.id === selectedId) ?? null) : null;
   const introducedThreadName =
     introduction?.phase === 'confirmed' &&
-    !introduction.opening &&
+    !introduction.awaitingRead &&
     inspectedVersion &&
     threads.isSuccess
       ? threads.data.find(
@@ -419,7 +431,7 @@ export function ArtifactsScreen() {
   const introduceActionBlocked =
     writeBlocked ||
     held(introduction) ||
-    !!introduction?.opening ||
+    !!introduction?.awaitingRead ||
     (introduction?.phase === 'refused' &&
       introduction.code !== 'thread_busy' &&
       !introduction.notSent);
@@ -431,6 +443,7 @@ export function ArtifactsScreen() {
       !['invalid_request', 'source_digest_mismatch'].includes(imported.code ?? ''));
   return (
     <Page>
+      <EarlierChanges changes={changes} home={home} />
       <PageHeader
         title="Artifacts"
         subtitle="Documents, reports and files explicitly submitted as outputs or imported into this Workspace."
@@ -466,7 +479,16 @@ export function ArtifactsScreen() {
         .
       </p>
 
-      {artifacts.isError ? (
+      {artifacts.isError && listFailures.length ? (
+        listFailures.map((state) => (
+          <ChangeStatus
+            key={state.id}
+            changes={changes}
+            state={state}
+            readError="Saved. Couldn't load artifacts."
+          />
+        ))
+      ) : artifacts.isError ? (
         <InlineAlert
           message={artifactListErrorMessage(artifacts.error)}
           onRetry={retryArtifactList}
@@ -539,7 +561,6 @@ export function ArtifactsScreen() {
               <ChangeStatus
                 state={imported}
                 changes={changes}
-                refresh={() => artifacts.refetch()}
                 current={
                   imported?.looked &&
                   catalogAuthorized &&
@@ -557,7 +578,7 @@ export function ArtifactsScreen() {
                                 imported.code === 'workspace_access_denied' ? workspaces : artifacts
                               )
                                 .refetch()
-                                .finally(() => changes.dismiss(importKey))
+                                .finally(() => imported && changes.dismiss(imported))
                           : undefined
                       }
                     />
@@ -575,7 +596,7 @@ export function ArtifactsScreen() {
                 isDisabled={held(imported)}
                 onPress={() => {
                   importForm.discard();
-                  changes.dismiss(importKey);
+                  imported && changes.dismiss(imported);
                   resetImportForm();
                 }}
               >
@@ -727,7 +748,7 @@ export function ArtifactsScreen() {
                         introduction?.reference === changeKey(threadId, String(listedItem?.version))
                       }
                       changes={changes}
-                      openingError="Couldn't confirm the addition to the conversation."
+                      readError="Couldn't confirm the addition to the conversation."
                       refused={
                         introduction && (
                           <InlineAlert
@@ -737,7 +758,7 @@ export function ArtifactsScreen() {
                                 ? () =>
                                     void workspaces
                                       .refetch()
-                                      .finally(() => changes.dismiss(introduceKey))
+                                      .finally(() => introduction && changes.dismiss(introduction))
                                 : ['stale', 'conflict', 'idempotency_key_conflict'].includes(
                                       introduction.code ?? ''
                                     )
@@ -745,7 +766,9 @@ export function ArtifactsScreen() {
                                       void Promise.all([
                                         artifacts.refetch(),
                                         selected.refetch(),
-                                      ]).finally(() => changes.dismiss(introduceKey))
+                                      ]).finally(
+                                        () => introduction && changes.dismiss(introduction)
+                                      )
                                   : undefined
                             }
                           />

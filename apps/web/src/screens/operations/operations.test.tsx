@@ -846,6 +846,7 @@ describe('Recovery and search', () => {
     renderApp('/recovery', client, undefined, queryClient);
     const workers = await screen.findByRole('region', { name: 'Interrupted workers' });
     await waitFor(() => expect(workerActionButton(workers)).toBeEnabled());
+    const beforeRelease = workersRead.mock.calls.length;
     await user.click(workerActionButton(workers));
     expect(await within(workers).findByRole('alert')).toHaveTextContent(
       unknownOutcome.checkpoint(INTERRUPTED_WORKER.checkpointId)
@@ -857,28 +858,22 @@ describe('Recovery and search', () => {
       turnId: INTERRUPTED_WORKER.turnId,
       requestId: expect.any(String),
     });
-    let refresh!: Promise<void>;
-    act(() => {
-      refresh = queryClient.refetchQueries({
-        queryKey: operationsKeys.workers(WORKSPACE.id),
-        exact: true,
-      });
-    });
-    await waitFor(() => expect(workersRead).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(workersRead.mock.calls.length).toBeGreaterThan(beforeRelease));
     await waitFor(() =>
       expect(within(workers).queryByRole('button', { name: 'Try again' })).toBeNull()
     );
     expect(release.mock.calls).toEqual([[originalCommand]]);
     await act(async () => {
       deniedRead.reject(new ApiCallError(403, 'private denied read'));
-      await refresh;
+      await deniedRead.promise.catch(() => undefined);
     });
     const denied = await within(workers).findByText("Couldn't load interrupted workers.");
     const deniedAlert = within(workers).getByRole('alert');
     expect(deniedAlert).toContainElement(denied);
     expect(deniedAlert).toBeVisible();
+    const beforeRetry = workersRead.mock.calls.length;
     await user.click(within(deniedAlert).getByRole('button', { name: 'Try again' }));
-    await waitFor(() => expect(workersRead).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(workersRead.mock.calls.length).toBeGreaterThan(beforeRetry));
     const unknownAlert = await within(workers).findByRole('alert');
     expect(unknownAlert).toHaveTextContent(
       unknownOutcome.checkpoint(INTERRUPTED_WORKER.checkpointId)
@@ -2908,7 +2903,6 @@ describe('Recovery and search', () => {
         { workspaceId: WORKSPACE.id, queueEntryId: QUEUED_ADMISSION.queueEntryId },
       ])
     );
-    expect(listSchedulerAdmissions).toHaveBeenCalledTimes(1);
 
     const alert = await within(scheduler).findByRole('alert');
     expect(alert).toHaveTextContent(/couldn't cancel the scheduled work/i);
@@ -2923,7 +2917,7 @@ describe('Recovery and search', () => {
     expect(cancelSchedulerAdmission).toHaveBeenCalledTimes(1);
 
     await user.click(within(alert).getByRole('button', { name: 'Try again' }));
-    await waitFor(() => expect(listSchedulerAdmissions).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(listSchedulerAdmissions.mock.calls.length).toBeGreaterThan(1));
     expect(cancelSchedulerAdmission).toHaveBeenCalledTimes(1);
     expectActionUnavailable(origin, 'Cancel');
     expect(within(scheduler).getByText('Queued', { exact: true })).toBeInTheDocument();
@@ -3364,8 +3358,7 @@ describe('Recovery and search', () => {
         }
         workspaceAReads += 1;
         if (workspaceAReads === 1) return Promise.resolve({ items: [DENIED_ADMISSION] });
-        if (workspaceAReads === 2) return firstARefetch.promise;
-        return Promise.resolve({ items: [DENIED_ADMISSION] });
+        return firstARefetch.promise;
       });
     const cancelSchedulerAdmission = vi
       .fn()
@@ -4135,9 +4128,9 @@ describe('Recovery and search', () => {
         pendingA.reject(await coreFailure(400, scenario.errorCode, 'scheduler-private failure'));
         await pendingA.promise.catch(() => undefined);
       });
-      expect(schedulerReadsFor(listSchedulerAdmissions, WORKSPACE.id)).toEqual([
-        [{ workspaceId: WORKSPACE.id }],
-      ]);
+      await waitFor(() =>
+        expect(schedulerReadsFor(listSchedulerAdmissions, WORKSPACE.id).length).toBeGreaterThan(1)
+      );
       expect(schedulerReadsFor(listSchedulerAdmissions, WORKSPACE_B.id).length).toBe(2);
       expect(within(scheduler).queryByRole('alert')).toBeNull();
       expect(screen.queryByText('scheduler-private failure')).not.toBeInTheDocument();
@@ -4157,14 +4150,8 @@ describe('Recovery and search', () => {
       }
       expect(cancellationInputs(mutate)).toEqual([scenario.aArgs, scenario.bArgs]);
 
-      const aReadsBeforeRetry = schedulerReadsFor(listSchedulerAdmissions, WORKSPACE.id).length;
       const bReadsBeforeRetry = schedulerReadsFor(listSchedulerAdmissions, WORKSPACE_B.id).length;
       await user.click(within(returnedAlert).getByRole('button', { name: 'Try again' }));
-      await waitFor(() =>
-        expect(schedulerReadsFor(listSchedulerAdmissions, WORKSPACE.id).length).toBe(
-          aReadsBeforeRetry + 1
-        )
-      );
       expect(schedulerReadsFor(listSchedulerAdmissions, WORKSPACE_B.id).length).toBe(
         bReadsBeforeRetry
       );

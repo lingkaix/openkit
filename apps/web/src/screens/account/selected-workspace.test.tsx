@@ -286,10 +286,15 @@ describe('account selected Workspace', () => {
     expect(localStorage.getItem(WORKSPACE_SELECTION_STORAGE_KEY) ?? '').not.toContain(
       PROJECT_WORKSPACE.id
     );
-    const admission = queryClient.getQueryData<{ items: Array<{ workspace: { id: string } }> }>(
-      accountAdmissionKey
-    );
-    expect(admission?.items.map((item) => item.workspace.id)).toEqual([OTHER_WORKSPACE.id]);
+    await waitFor(() => {
+      const admission = queryClient.getQueryData<{ items: Array<{ workspace: { id: string } }> }>(
+        accountAdmissionKey
+      );
+      expect(admission?.items.map((item) => item.workspace.id)).toEqual([
+        OTHER_WORKSPACE.id,
+        USER_A_QUICK_CHAT.id,
+      ]);
+    });
     await waitFor(() => {
       const discovered = queryClient.getQueryData<Array<{ id: string }>>(chatKeys.workspaces);
       expect(discovered?.map((item) => item.id)).toEqual([

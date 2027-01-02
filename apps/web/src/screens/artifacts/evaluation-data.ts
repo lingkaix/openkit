@@ -2,9 +2,10 @@ import type { OperationOutput } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import type { EvaluationCandidate } from '@openkit/protocol/retained';
 import { useQuery } from '@tanstack/react-query';
-import { defineForm, readProjection } from '../../app/change-form';
+import { defineForm } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import type { ChangeSnapshot } from '../../app/sent-change';
+import { artifactHome } from './data';
 
 /** App API response projection of one immutable candidate comparison set. */
 export type CandidateSetView = OperationOutput<'evaluation.candidate-set-read'>;
@@ -169,17 +170,18 @@ export const comparisonCreation = defineForm<
   { candidates: EvaluationCandidate[] },
   null
 >()({
+  result: (t) => candidateSetKeys.list(t.workspaceId),
+  risk: 'duplicate' as const,
   id: 'create-comparison',
   operation: 'evaluation.candidate-set-create',
-  creates: true,
+
+  home: artifactHome,
   identity: candidateList,
   things: (t) => [candidateList(t)],
   words: 'the candidate set was created',
   labels: { candidates: 'Candidates' },
   input: (t, v) => ({ ...t, ...v }),
   validate: (result, id, t, v) => validateSet({ ...t, ...v }, result, id),
-  refresh: (cache, t) =>
-    cache.invalidateQueries({ queryKey: candidateSetKeys.list(t.workspaceId) }),
 });
 type Selection = { workspaceId: string; candidateSetId: string };
 type SelectionFields = { candidate: EvaluationCandidate | null; note: string };
@@ -189,17 +191,16 @@ function choose(t: Selection, v: SelectionFields) {
   return { ...t, choice: v.candidate, ...(v.note.trim() ? { note: v.note } : {}) };
 }
 export const candidateChoice = defineForm<Selection, SelectionFields, null>()({
+  result: (t) => candidateSetKeys.read(t.workspaceId, t.candidateSetId),
+  related: (cache, t) =>
+    Promise.all([cache.invalidateQueries({ queryKey: candidateSetKeys.list(t.workspaceId) })]),
   id: 'choose',
   operation: 'evaluation.candidate-set-select',
+  home: artifactHome,
   identity: setPath,
   things: (t) => [setPath(t)],
   words: 'your choice was recorded',
   labels: { candidate: 'Candidate', note: 'Note' },
   input: choose,
   validate: (result, id, t, v) => validateChoice(choose(t, v), result, id),
-  refresh: (cache, t) =>
-    Promise.all([
-      readProjection(cache, candidateSetKeys.read(t.workspaceId, t.candidateSetId)),
-      cache.invalidateQueries({ queryKey: candidateSetKeys.list(t.workspaceId) }),
-    ]),
 });

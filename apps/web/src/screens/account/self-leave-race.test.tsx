@@ -9,15 +9,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChangeStatus } from '../../app/ChangeStatus';
 import { CoreClientProvider, useCoreClient } from '../../app/core-client';
 import { ToastProvider, toastQueue } from '../../primitives';
+import { deferred } from '../../test/deferred';
 import { automationKeys, useAutomationHistory } from '../automations/data';
-import { useCreateThread } from '../chat/data';
+import { useCreateThread, useWorkspaces } from '../chat/data';
 import { TimelineToasts } from '../chat/timeline/TimelineToasts';
 import { resetToastPolicy } from '../chat/timeline/toast-policy';
 import { useMaterialProposalText } from '../material/data';
 import { useWorkspaceStore } from '../workspace-store';
 import { AccountScope } from './AccountScope';
 import { useSelfLeave } from './data';
-import { bindWorkspaceFetch, resumeWorkspaceReads, workspaceReadsHalted } from './leave-scope';
+import { advanceAccountGeneration } from './generation';
+import { bindWorkspaceFetch, workspaceReadsHalted } from './leave-scope';
 import { accountAdmissionKey, useAccountAdmission, useAccountMutation } from './session';
 
 const WORKSPACE = 'ws_00000000-0000-7b10-9af8-12fd37a880e0';
@@ -315,9 +317,14 @@ function SelectionAndAdmissionProbe() {
       >
         Leave
       </button>
-      <ChangeStatus changes={leave.changes} state={leave.attempts.at(-1)} refresh={leave.refresh} />
+      <ChangeStatus changes={leave.changes} state={leave.attempts.at(-1)} />
     </>
   );
+}
+
+function WorkspaceDiscovery() {
+  useWorkspaces();
+  return null;
 }
 
 function FreshAdmissionMount() {
@@ -358,8 +365,7 @@ function renderWithClient(
 
 describe('self-leave race', () => {
   beforeEach(() => {
-    resumeWorkspaceReads(WORKSPACE);
-    resumeWorkspaceReads(OTHER);
+    advanceAccountGeneration();
     useWorkspaceStore.setState({ currentWorkspaceId: null, selectionUserKey: null });
     useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE, selectionUserKey: null });
   });
@@ -510,6 +516,201 @@ describe('self-leave race', () => {
     await waitFor(() => expect(screen.getByLabelText('Created thread')).toHaveTextContent(THREAD));
     transport.settleLeave();
   });
+
+  function departure() {
+    const first = deferred<Response>();
+    const second = deferred<Response>();
+    const leave = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const here = activeWorkspaceAdmission(WORKSPACE, 'Rejoined');
+    const other = activeWorkspaceAdmission(OTHER, 'Other');
+    const lists = vi.fn<() => Promise<Response>>(async () => Response.json({ items: [other] }));
+    const reads = vi.fn((id: string) => {
+      const item = id === WORKSPACE ? here : other;
+      return Promise.resolve(Response.json({ ...item, ...item.workspace }));
+    });
+    const transport = installFetch({
+      onCustom(url, init) {
+        if (url.pathname.endsWith('/workspace.leave')) return leave();
+        if (url.pathname.endsWith('/workspace.list')) return lists();
+        if (url.pathname.endsWith('/workspace.read')) {
+          const id =
+            typeof init?.body === 'string'
+              ? JSON.parse(init.body).workspaceId
+              : url.searchParams.get('workspaceId');
+          return reads(id);
+        }
+      },
+    });
+    return {
+      client: transport.client,
+      first,
+      second,
+      leave,
+      lists,
+      reads,
+      active: { items: [here, other] },
+    };
+  }
+
+  it.each([
+    ['deadline', 'before'],
+    ['deadline', 'after'],
+    ['refusal', 'before'],
+    ['refusal', 'after'],
+  ] as const)(
+    'keeps a confirmed departure closed when the second Leave ends by %s and the first succeeds %s it',
+    async (end, order) => {
+      const { client, first, second, leave, lists, reads, active } = departure();
+      const cache = renderWithClient(client, <SelectionAndAdmissionProbe />);
+      const read = (workspaceId: string) => client.operations['workspace.read']({ workspaceId });
+      const advance = (ms = 0) =>
+        act(async () => {
+          await vi.advanceTimersByTimeAsync(ms);
+        });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const press = () => fireEvent.click(screen.getByRole('button', { name: 'Leave' }));
+        press();
+        await advance();
+        expect(leave).toHaveBeenCalledOnce();
+        await advance(30_001);
+        fireEvent.click(screen.getByRole('button', { name: 'Leave it' }));
+        await advance();
+        await expect(read(WORKSPACE)).resolves.toMatchObject({ id: WORKSPACE });
+        press();
+        await advance();
+        expect(leave).toHaveBeenCalledTimes(2);
+        const confirm = async () => {
+          first.resolve(Response.json({ member: REMOVED_MEMBER }));
+          await advance();
+        };
+        if (order === 'before') await confirm();
+        if (end === 'deadline') await advance(30_001);
+        else {
+          second.resolve(
+            Response.json(
+              {
+                protocolVersion: '0.7.0',
+                code: 'workspace_access_denied',
+                message: 'Workspace access denied.',
+              },
+              { status: 403 }
+            )
+          );
+          await advance();
+        }
+        if (order === 'after') await confirm();
+      } finally {
+        vi.useRealTimers();
+      }
+
+      reads.mockClear();
+      await expect(read(OTHER)).resolves.toMatchObject({ id: OTHER });
+      await expect(read(WORKSPACE)).rejects.toMatchObject({ name: 'AbortError' });
+      expect(reads.mock.calls).toEqual([[OTHER]]);
+      const before = lists.mock.calls.length;
+      lists.mockImplementation(async () => Response.json(active));
+      render(
+        <QueryClientProvider client={cache}>
+          <CoreClientProvider client={client}>
+            <FreshAdmissionMount />
+          </CoreClientProvider>
+        </QueryClientProvider>
+      );
+      await waitFor(() => expect(lists.mock.calls.length).toBeGreaterThan(before));
+      await waitFor(() => expect(cache.isFetching()).toBe(0));
+      await expect(read(WORKSPACE)).resolves.toMatchObject({ id: WORKSPACE });
+      expect(reads.mock.calls).toEqual([[OTHER], [WORKSPACE]]);
+      expect(leave).toHaveBeenCalledTimes(2);
+    }
+  );
+
+  it.each(['admission', 'discovery', 'reused admission'] as const)(
+    'keeps protected reads closed across older and failed %s results until a fresh membership arrives',
+    async (entrance) => {
+      const { client, first, second, leave, lists: list, reads, active } = departure();
+      const older = deferred<Response>();
+      const cache = renderWithClient(client, <SelectionAndAdmissionProbe />);
+      const discover = (mode: typeof entrance) =>
+        render(
+          <QueryClientProvider client={cache}>
+            <CoreClientProvider client={client}>
+              {mode === 'admission' ? <FreshAdmissionMount /> : <WorkspaceDiscovery />}
+            </CoreClientProvider>
+          </QueryClientProvider>
+        );
+      const expectClosed = async () => {
+        reads.mockClear();
+        await expect(
+          client.operations['workspace.read']({ workspaceId: OTHER })
+        ).resolves.toMatchObject({ id: OTHER });
+        await expect(
+          client.operations['workspace.read']({ workspaceId: WORKSPACE })
+        ).rejects.toMatchObject({ name: 'AbortError' });
+        expect(reads.mock.calls).toEqual([[OTHER]]);
+      };
+      const advance = (ms = 0) =>
+        act(async () => {
+          await vi.advanceTimersByTimeAsync(ms);
+        });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const press = () => fireEvent.click(screen.getByRole('button', { name: 'Leave' }));
+        press();
+        await advance(30_001);
+        fireEvent.click(screen.getByRole('button', { name: 'Leave it' }));
+        await advance();
+        press();
+        await advance();
+        expect(leave).toHaveBeenCalledTimes(2);
+        second.reject(new TypeError('No answer'));
+        await advance();
+        const count = list.mock.calls.length;
+        list.mockReturnValueOnce(older.promise);
+        const reuse = entrance === 'reused admission';
+        const prior = discover(reuse ? 'admission' : entrance);
+        await advance();
+        expect(list.mock.calls.length).toBeGreaterThan(count);
+        if (reuse) {
+          older.resolve(Response.json(active));
+          await advance();
+          expect(cache.getQueryData(accountAdmissionKey)).toMatchObject(active);
+          prior.unmount();
+        }
+        first.resolve(Response.json({ member: REMOVED_MEMBER }));
+        await advance();
+        await expectClosed();
+        const stale = reuse ? discover('discovery') : prior;
+        if (!reuse) older.resolve(Response.json(active));
+        await advance();
+        await expectClosed();
+        stale.unmount();
+      } finally {
+        vi.useRealTimers();
+      }
+      async function readList(answer: () => Promise<Response>) {
+        list.mockImplementation(answer);
+        const count = list.mock.calls.length;
+        const next = discover(entrance);
+        await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(count));
+        await waitFor(() => expect(cache.isFetching()).toBe(0));
+        next.unmount();
+      }
+      await readList(async () => Response.json({ items: [] }));
+      await expectClosed();
+      await readList(async () =>
+        Response.json(
+          { protocolVersion: '0.7.0', code: 'workspace_access_denied', message: 'Access denied.' },
+          { status: 403 }
+        )
+      );
+      await expectClosed();
+      await readList(async () => Response.json(active));
+      await expect(
+        client.operations['workspace.read']({ workspaceId: WORKSPACE })
+      ).resolves.toMatchObject({ id: WORKSPACE });
+    }
+  );
 
   async function checkLeave(reply: 'timely' | 'unknown' | 'dismissed') {
     const prior = activeWorkspaceAdmission(WORKSPACE, 'Prior');

@@ -11,8 +11,6 @@ import {
   type ConfigReadResult,
   type ConfigReadSet,
   configKeyId,
-  configSourceFromRead,
-  nextCommittedConfigSource,
   serverConfigKey,
   useConfigDraft,
 } from './config-draft';
@@ -154,52 +152,14 @@ it('keeps the reviewed dependencies on drift and admits a new route only against
   ).toEqual(candidate);
 });
 
-it('uses only the dependencies published by this save for the next edit', () => {
-  const gatewayKey = serverConfigKey('gateway');
-  const reviewedReadSet = reviewedDependencies();
-  const gatewaySource = configSourceFromRead(
-    makeRead(gatewayKey, REV_1, { schemaVersion: 1 }, { readSet: reviewedReadSet })
-  );
-  const postSaveReadSet: ConfigReadSet = {
-    expectedRevision: REV_2,
-    targetGeneration: GEN_1,
-    dependencies: [
-      {
-        kind: 'provider',
-        target: 'p-beta',
-        status: 'resolved',
-        revisionId: REV_3,
-        digest: REV_3,
-      },
-    ],
-  };
-
-  const expected = structuredClone(postSaveReadSet);
-  const nextWithPostSave = nextCommittedConfigSource(
-    gatewaySource,
-    { ...makeApply(gatewayKey, REV_2), readSet: postSaveReadSet },
-    '{"schemaVersion":1,"models":[{"id":"core"}]}\n',
-    'Edit 1'
-  );
-  expect(nextWithPostSave.readSet).toEqual(expected);
-  expect(nextWithPostSave.readSet).not.toEqual(reviewedReadSet);
-
-  // When applied.readSet is absent (or replayed), pre-save base.readSet is stripped rather than reused.
-  const nextWithoutReadSet = nextCommittedConfigSource(
-    gatewaySource,
-    makeApply(gatewayKey, REV_2),
-    '{"schemaVersion":1,"models":[{"id":"core"}]}\n',
-    'Edit 1 no readSet'
-  );
-  expect(nextWithoutReadSet.readSet).toBeUndefined();
-  const nextReplayed = nextCommittedConfigSource(
-    gatewaySource,
-    { ...makeApply(gatewayKey, REV_2, { replayed: true }), readSet: postSaveReadSet },
-    '{"schemaVersion":1,"models":[{"id":"core"}]}\n',
-    'Edit 1 replayed'
-  );
-  expect(nextReplayed.readSet).toBeUndefined();
-});
+/** What Core stores with a save. Only the read after the save can give it to the next edit. */
+const storedReadSet: ConfigReadSet = {
+  expectedRevision: REV_2,
+  targetGeneration: GEN_1,
+  dependencies: [
+    { kind: 'provider', target: 'p-beta', status: 'resolved', revisionId: REV_3, digest: REV_3 },
+  ],
+};
 
 const useEditor = (client: CoreClient, key: ConfigEntityKey, changeSlot: string) =>
   useConfigDraft(
@@ -215,18 +175,17 @@ function mountEditors(secondKey: ConfigEntityKey) {
   const firstKey = serverConfigKey('agent', 'reports');
   const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const pending = deferred<ConfigApplyResult>();
-  const read = vi.fn(async ({ key }: { key: ConfigEntityKey }) =>
-    makeRead(key, REV_1, {
-      schemaVersion: 2,
-      id: key.instanceId,
-      displayName: key.instanceId,
-    })
-  );
-  const published = (key: ConfigEntityKey) => ({
-    ...makeApply(key, REV_2),
-    documentDigest: REV_1,
-    readSet: { expectedRevision: REV_2, targetGeneration: GEN_1, dependencies: [] },
+  const saved = new Set<string>();
+  const read = vi.fn(async ({ key }: { key: ConfigEntityKey }) => {
+    const document = { schemaVersion: 2, id: key.instanceId, displayName: key.instanceId };
+    return saved.has(configKeyId(key))
+      ? makeRead(key, REV_2, document, { readSet: storedReadSet })
+      : makeRead(key, REV_1, document);
   });
+  const published = (key: ConfigEntityKey) => {
+    saved.add(configKeyId(key));
+    return { ...makeApply(key, REV_2), documentDigest: REV_1 };
+  };
   const apply = vi
     .fn()
     .mockReturnValueOnce(pending.promise)
@@ -290,7 +249,7 @@ it.each(['same', 'different'])(
       expect(result.current.second.blocked).toBe(false);
     });
     expect(result.current.first.current?.value).toBe(original);
-    expect(result.current.first.current?.base.readSet?.expectedRevision).toBe(REV_2);
+    expect(result.current.first.current?.base.readSet).toEqual(storedReadSet);
     if (same) {
       expect(saved).not.toHaveBeenCalled();
       expect(apply).toHaveBeenCalledOnce();

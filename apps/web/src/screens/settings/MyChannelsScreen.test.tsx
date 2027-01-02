@@ -315,10 +315,10 @@ describe('My channels', () => {
       page.core.caller.mockImplementationOnce(() => check.promise);
       await page.checkIdentity();
       await waitFor(() => expect(screen.queryByText('Channels')).toBeNull());
+      const newer = deferred<ChannelList>();
+      page.core.list.mockImplementation(() => newer.promise);
       await settle(() => answer.resolve({ channel: waiting, code: CODE }));
       await settle(() => early.resolve(listOf()));
-      const newer = deferred<ChannelList>();
-      page.core.list.mockImplementationOnce(() => newer.promise);
       await settle(() => check.resolve({ userId: ME, credential: { kind: 'local', scope: null } }));
       expect(await screen.findByText(/Checking the current list/)).toBeVisible();
       expect(button('Add connection')).toBeDisabled();
@@ -1659,19 +1659,15 @@ describe('My channels', () => {
         )
       ).toBeVisible();
 
+      page.core.nowPairs = { pairs: [], offers: [] };
       await send(page, 'Close this pair');
-      await screen.findByText(unknownOutcome.closePair);
       expect(
-        screen.getByText('The pair is closed. Some of its message text may still be stored.')
+        await screen.findByText('The pair is closed. Some of its message text may still be stored.')
       ).toBeVisible();
-      await press(page, `Actions for ${rowLabel}`);
-      expect(await screen.findByRole('menuitem', { name: 'Close this pair' })).toHaveAttribute(
-        'aria-disabled',
-        'true'
+      await waitFor(() =>
+        expect(screen.queryByRole('button', { name: 'Actions for ' + rowLabel })).toBeNull()
       );
-      await page.user.keyboard('{Escape}');
-      expect(page.core.pairClose).toHaveBeenCalledTimes(2);
-      await leaveChange(page.user);
+      expect(screen.queryByText(unknownOutcome.closePair)).toBeNull();
       expect(page.core.pairClose).toHaveBeenCalledTimes(2);
     });
 

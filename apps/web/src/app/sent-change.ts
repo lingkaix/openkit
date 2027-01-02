@@ -2,13 +2,31 @@ import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient, createRequestId } from '@openkit/core-client';
 import { workspaceIdForOwner } from '@openkit/protocol';
 import { OPERATION_METADATA } from '@openkit/protocol/operations';
+import { type QueryClient, useQueryClient } from '@tanstack/react-query';
 import { useEffectEvent, useLayoutEffect, useSyncExternalStore } from 'react';
 import { setChangeWarning } from '../pwa/unsent-draft';
 import { notSentMessage } from '../screens/account/account-visit';
 import { defineAccountState } from '../screens/account/generation';
+import {
+  beginWorkspaceLeave,
+  completeWorkspaceLeave,
+  forgetWorkspace,
+  resumeWorkspaceReads,
+} from '../screens/account/leave-scope';
 import { DraftFileError, fileInventory } from '../screens/chat/file-drafts';
-import { ChangeForms, type DirectReply, type FormEvents, freeze } from './change-form';
-import { operationFailure } from './operation-failure';
+import {
+  ChangeForms,
+  type DirectReply,
+  type FormPress,
+  freeze,
+  type ReadSet,
+  type Result,
+  revisionRefusal,
+  type Warning,
+} from './change-form';
+import { overlap, type Path } from './form-transition';
+import { ambiguous, operationFailure, savedError } from './operation-failure';
+import { ResultReads } from './result-reads';
 
 type Upload<F extends 'import' | 'commitVersion'> = (
   input: Parameters<CoreClient['artifactFiles'][F]>[0] & { body: Blob }
@@ -49,7 +67,18 @@ export type Input<K extends Operation> = K extends Operation
 export type Output<K extends keyof Calls> = Awaited<ReturnType<Calls[K]>>;
 type Phase = 'sending' | 'checking' | 'unknown' | 'confirmed' | 'refused';
 
+type NoticePlace = { depth: number; fallback: boolean };
+
 export interface ChangeSnapshot {
+  readonly id: number;
+  readonly awaitingRead?: boolean;
+  readonly canCheck?: boolean;
+  readonly denied?: boolean;
+  readonly risk?: Warning;
+  readonly consequence?: string;
+  readonly resurfaced?: boolean;
+  /** Present only on a timely result for the waiting source. Never derive this from phase. */
+  readonly completionId?: string;
   readonly key: string;
   readonly home?: string;
   readonly notSent?: boolean;
@@ -80,6 +109,35 @@ export interface ChangeSnapshot {
   readonly judgement?: Output<'material.range-correct'>['judgement'];
 }
 
+export function changeKey(...parts: (string | null | undefined)[]) {
+  return JSON.stringify(parts);
+}
+
+export function threadActionKey(
+  action: 'archive' | 'restore' | 'rename',
+  workspaceId: string,
+  threadId: string
+) {
+  return changeKey(action === 'rename' ? action : 'thread.status', workspaceId, threadId);
+}
+
+export function threadHome(workspaceId: string, threadId: string) {
+  return changeKey('thread', workspaceId, threadId);
+}
+
+export function held(state?: ChangeSnapshot) {
+  return state?.phase === 'sending' || state?.phase === 'checking' || state?.phase === 'unknown';
+}
+export function needsNotice(state: ChangeSnapshot) {
+  return !!(
+    held(state) ||
+    state.awaitingRead ||
+    state.resurfaced ||
+    state.consequence ||
+    state.opening
+  );
+}
+
 interface Destination {
   receivingWorkspaceId: string;
   receivingThreadId: string;
@@ -103,7 +161,10 @@ export type Press<K extends Operation> = {
     ? () => Promise<string>
     : never;
   key: string;
+  result: Result;
+  risk?: Warning;
   targets?: readonly string[];
+  related?: readonly (readonly unknown[])[];
   home?: string;
   words: string;
   /** Shown only for a definite refusal with no public reason. */
@@ -119,7 +180,9 @@ export type Press<K extends Operation> = {
   validate?: (value: Output<K>, requestId: string) => void;
   confirmed?: (value: Output<K>, requestId: string) => void;
   settled?: (state: ChangeSnapshot) => void;
-  followUp?: (value: Output<K>) => Open;
+  followUp?: (value: Output<K>, id: string) => Open;
+  /** A second write needs the original live recipient. It cannot be retried as an opening. */
+  continuation?: { skipped: string; afterRead?(out: Output<K>): Promise<boolean> };
 } & (
   | { input: Input<K>; prepare?: (id: string) => Promise<void> }
   | { input?: never; prepare: Prepare<K> }
@@ -139,46 +202,6 @@ export type Secret<K extends Operation> = K extends 'vault.user-secret-rotate'
         | MaterialOperation
     ? string
     : never;
-interface Entry {
-  form?: FormEvents;
-  left?: boolean;
-  candidate?: Input<'administration.configuration-apply'>['candidate'];
-  state: ChangeSnapshot;
-  refusal?: string;
-  keys: readonly string[];
-  run?: (
-    stillCurrent: () => boolean,
-    dispatch: () => void,
-    secret?: string | SecretFields
-  ) => Promise<unknown>;
-  confirmed?: (value: never, requestId: string) => void;
-  settled?: (state: ChangeSnapshot) => void;
-  followUp?: (value: never) => Open;
-  open?: Open;
-  assistant: boolean;
-  finish?: () => void;
-}
-
-export function changeKey(...parts: (string | null | undefined)[]) {
-  return JSON.stringify(parts);
-}
-
-export function threadActionKey(
-  action: 'archive' | 'restore' | 'rename',
-  workspaceId: string,
-  threadId: string
-) {
-  return changeKey(action === 'rename' ? action : 'thread.status', workspaceId, threadId);
-}
-
-export function threadHome(workspaceId: string, threadId: string) {
-  return changeKey('thread', workspaceId, threadId);
-}
-
-export function held(state?: ChangeSnapshot) {
-  return state?.phase === 'sending' || state?.phase === 'checking' || state?.phase === 'unknown';
-}
-
 function repeatable(operation: Operation) {
   const definition = OPERATION_METADATA[operation];
   return 'exactRepeat' in definition && definition.exactRepeat;
@@ -198,8 +221,10 @@ const visits = defineAccountState((signal) => {
   };
 });
 
-export function sentChanges(client: CoreClient) {
-  return visits()(client);
+export function sentChanges(client: CoreClient, cache?: QueryClient) {
+  const changes = visits()(client);
+  if (cache) changes.attach(cache);
+  return changes;
 }
 
 /** Read the same public snapshots the screens observe, including during dispatch. */
@@ -207,8 +232,8 @@ export function readSentChanges(client: CoreClient) {
   return sentChanges(client).read();
 }
 
-export function useSentChanges(client: CoreClient) {
-  const owner = sentChanges(client);
+export function useSentChanges(client: CoreClient, cache?: QueryClient) {
+  const owner = sentChanges(client, useQueryClient(cache));
   useSyncExternalStore(owner.subscribe, owner.read);
   return owner;
 }
@@ -227,38 +252,95 @@ export function useChangeResult<K extends Operation>(
   }, [changes, source, operation]);
 }
 
-class SentChanges {
-  readonly forms = new ChangeForms({
-    readTurn: (input) => this.client.operations['turn.read'](input),
-    state: (key) => this.entries.get(key)?.state,
-    ended: () => this.ended,
-    changed: (key) => {
-      if (key && this.entries.get(key)?.state.phase === 'refused') this.entries.delete(key);
-      this.publish();
-    },
-    dispatch: (press, secret, events, direct) => this.dispatch(press, secret, events, direct),
-  });
-  private results = new Map<string, (state: ChangeSnapshot, outcome?: unknown) => void>();
-  private visible = new Map<string, number>();
-  private entries = new Map<string, Entry>();
-  private commits = new Map<string, number>();
+type Detail = Omit<ChangeSnapshot, 'phase' | 'repeatable'>;
+type Dispatch = {
+  recipient?: symbol;
+  recipientSignal?: AbortSignal;
+  expires: number;
+  sent?: number;
+  expired?: number;
+  refusal?: number;
+  unanswered?: number;
+  finish?: () => void;
+};
+
+interface Entry {
+  detail: Detail;
+  keys: readonly string[];
+  state: ChangeSnapshot;
+  sends: Dispatch[];
+  draft?: symbol;
+  saved?: number;
+  hidden?: number;
+  dismissed?: number;
+  receipt?: boolean;
+  checked?: number;
+  checking?: number;
+  result: ReadSet;
+  projection?: Result;
+  form?: FormPress;
+  related?: Press<Operation>['related'];
+  candidate?: Input<'administration.configuration-apply'>['candidate'];
+  refusal?: string;
+  assistant: boolean;
+  run?: (
+    current: () => boolean,
+    dispatch: () => void,
+    secret?: string | SecretFields
+  ) => Promise<unknown>;
+  confirmed?: (value: never, id: string) => void;
+  settled?: (state: ChangeSnapshot) => void;
+  followUp?: (value: never, id: string) => Open;
+  continuation?: { skipped: string; afterRead?: (out: never) => Promise<boolean> };
+  open?: Open;
+}
+
+function refused(e: Entry) {
+  return e.sends.length > 0 && e.sends.every((s) => s.refusal);
+}
+
+function visible(e: Entry) {
+  return !e.dismissed && (!e.hidden || !!e.saved);
+}
+
+export class SentChanges {
+  readonly forms = new ChangeForms(this);
+  private entries = new Map<number, Entry>();
+  private clock = 0;
+  private tick = () => ++this.clock;
+  private reads = new ResultReads(
+    this.tick,
+    () => this.publish(true),
+    () => this.client
+  );
+  private results = new Map<
+    string,
+    { id: symbol; receive(state: ChangeSnapshot, outcome?: unknown): void }
+  >();
   private listeners = new Set<() => void>();
   private snapshots: readonly ChangeSnapshot[] = [];
+  private visible = new Map<number, Map<symbol, NoticePlace>>();
+  private drafts = new Map<string | symbol, { clear(): void; identity: symbol }>();
+  private generations = new WeakMap<object, symbol>();
+  private commits = new Map<string, number>();
   private warning = false;
-  private readonly client: CoreClient;
-  private readonly signal: AbortSignal;
+  readonly client: CoreClient;
+  private signal: AbortSignal;
+  private cache?: QueryClient;
   constructor(client: CoreClient, signal: AbortSignal) {
     this.client = client;
     this.signal = signal;
     signal.addEventListener(
       'abort',
       () => {
-        for (const entry of this.entries.values()) entry.finish?.();
-        this.forms.clear();
+        for (const e of this.entries.values()) for (const s of e.sends) s.finish?.();
+        this.reads.clear();
         this.entries.clear();
         this.results.clear();
-        this.visible.clear();
+        this.drafts.clear();
+        this.forms.clear();
         this.commits.clear();
+        this.visible.clear();
         this.listeners.clear();
         this.publish();
       },
@@ -268,6 +350,11 @@ class SentChanges {
   get ended() {
     return this.signal.aborted;
   }
+  attach(cache: QueryClient) {
+    if (this.ended) return;
+    this.cache = cache;
+    this.reads.attach(cache);
+  }
   read = () => this.snapshots;
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
@@ -275,39 +362,145 @@ class SentChanges {
       this.listeners.delete(listener);
     };
   };
-  private publish() {
-    const snapshots = [];
-    for (const state of this.forms.awaitingReads()) {
-      if (this.entries.get(state.key)?.state.requestId !== state.requestId)
-        snapshots.push(Object.freeze(state));
+
+  private derive(e: Entry) {
+    const unread = !!e.saved && !this.reads.covers(e.result, e.saved);
+    const last = e.sends.at(-1);
+    const phase: Phase = e.saved
+      ? 'confirmed'
+      : refused(e)
+        ? 'refused'
+        : last?.finish
+          ? e.sends.length > 1
+            ? 'checking'
+            : 'sending'
+          : e.checking
+            ? 'checking'
+            : 'unknown';
+    // After the read nothing can display the frozen form again. Drop its
+    // submission, including any files, and any peer editor's copy of its text.
+    if (e.form && !unread && (e.saved || refused(e))) {
+      e.form = undefined;
+      if (e.detail.operation.startsWith('knowledge.notebook.'))
+        e.detail = { ...e.detail, context: undefined };
     }
-    for (const entry of this.entries.values()) snapshots.push(Object.freeze(entry.state));
-    this.snapshots = Object.freeze(snapshots);
-    const warning = this.snapshots.some(held);
+    const refusal = refused(e) && revisionRefusal(e.detail.code) ? last?.refusal : undefined;
+    const since = unread ? e.saved : refusal;
+    const failure = since ? this.reads.failure(e.result, since) : undefined;
+    const next: ChangeSnapshot = {
+      ...e.detail,
+      phase,
+      repeatable: !!e.run && !e.saved && !refused(e),
+      awaitingRead: unread,
+      canCheck: e.result !== 'none',
+      resurfaced: !!e.saved && (!!e.hidden || !!e.detail.resurfaced),
+      denied: failure?.denied,
+      checkFailed: e.saved || refusal ? !!failure : e.detail.checkFailed,
+      looked: !!e.checked,
+    };
+    if (
+      !e.state ||
+      Object.keys(next).some(
+        (k) => next[k as keyof ChangeSnapshot] !== e.state[k as keyof ChangeSnapshot]
+      )
+    )
+      e.state = Object.freeze(next);
+    return e.state;
+  }
+  publish(readOnly = false) {
+    const list = [];
+    for (const entry of this.entries.values()) {
+      const state = this.derive(entry);
+      if (entry.dismissed || (entry.hidden && refused(entry))) this.entries.delete(entry.detail.id);
+      else if (visible(entry)) list.push(state);
+    }
+    if (
+      readOnly &&
+      list.length === this.snapshots.length &&
+      list.every((s, i) => this.snapshots[i] === s)
+    )
+      return;
+    this.snapshots = Object.freeze(list);
+    const warning = list.some(held);
     if (warning !== this.warning) {
       this.warning = warning;
       setChangeWarning(this, warning);
     }
     for (const listener of this.listeners) listener();
   }
-  private current(entry: Entry) {
-    return !this.signal.aborted && this.entries.get(entry.state.key) === entry;
+  private exact(state: ChangeSnapshot) {
+    const e = this.entries.get(state.id);
+    return e && e.state === state && visible(e) ? e : undefined;
   }
-  private find(key: string) {
-    return (
-      Array.from(this.entries.values()).find(
-        (entry) => held(entry.state) && entry.keys.includes(key)
-      ) ?? Array.from(this.entries.values()).findLast((entry) => entry.keys.includes(key))
-    );
+  reservation(key: string) {
+    return Array.from(this.entries.values())
+      .reverse()
+      .find((e) => visible(e) && e.keys.includes(key) && (held(e.state) || e.state.awaitingRead));
   }
-  dismiss(key: string) {
-    const entry = this.find(key);
-    if (!entry || held(entry.state) || entry.state.opening) return;
-    this.entries.delete(entry.state.key);
-    this.publish();
+  blocking(things: readonly Path[], key: string) {
+    for (const e of this.entries.values()) {
+      if (
+        e.form &&
+        visible(e) &&
+        e.detail.key !== key &&
+        (held(e.state) || e.state.awaitingRead) &&
+        overlap(things, e.form.things)
+      )
+        return e.state;
+    }
   }
   get(key: string) {
-    return this.find(key)?.state;
+    const candidates = Array.from(this.entries.values()).filter(
+      (e) => visible(e) && e.keys.includes(key)
+    );
+    return (
+      candidates.findLast((e) => held(e.state)) ??
+      candidates.findLast((e) => !e.hidden) ??
+      candidates.at(-1)
+    )?.state;
+  }
+  edited(key: string) {
+    for (const e of this.entries.values())
+      if (e.detail.key === key && e.state.phase === 'refused') e.dismissed = this.tick();
+    this.publish();
+  }
+  dismiss(state: ChangeSnapshot) {
+    const e = this.exact(state);
+    if (e && !held(e.state) && !e.state.awaitingRead && !e.open) {
+      e.dismissed = this.tick();
+      this.publish();
+    }
+  }
+  // A message can move from a starter to a Thread, and two New Task dialogs
+  // can share a command key without sharing an editor. Never compare the text.
+  draftIdentity(draft?: object) {
+    return draft && this.generations.get(draft);
+  }
+  observeDraft(key: string | symbol, clear: () => void, identity = Symbol()) {
+    const editor = { clear, identity };
+    this.drafts.set(key, editor);
+    return () => {
+      if (this.drafts.get(key) === editor) this.drafts.delete(key);
+    };
+  }
+  draftChanged(key: string | symbol) {
+    const editor = this.drafts.get(key);
+    if (editor) editor.identity = Symbol();
+  }
+  identifyDraft(key: string | symbol, draft: object) {
+    const editor = this.drafts.get(key);
+    if (editor) this.generations.set(draft, editor.identity);
+  }
+  private consumeDraft(identity: symbol) {
+    for (const entry of this.entries.values()) {
+      if (entry.draft === identity && !held(entry.state))
+        entry.detail = { ...entry.detail, context: undefined };
+    }
+    for (const editor of this.drafts.values()) {
+      if (editor.identity !== identity) continue;
+      editor.identity = Symbol();
+      editor.clear();
+    }
   }
   onResult<K extends Operation>(
     source: string,
@@ -317,18 +510,30 @@ class SentChanges {
     const key = changeKey(source, operation);
     const receive = (state: ChangeSnapshot, outcome?: unknown) =>
       outcome === undefined ? consume(state) : consume(state, outcome as Output<K>);
-    this.results.set(key, receive);
+    const listener = { id: Symbol(), receive };
+    this.results.set(key, listener);
     return () => {
-      if (this.results.get(key) === receive) this.results.delete(key);
+      if (this.results.get(key) === listener) this.results.delete(key);
     };
   }
 
   private deliver(entry: Entry, outcome?: unknown) {
     const { key, operation, phase, opening } = entry.state;
-    if (!this.current(entry) || phase !== 'confirmed' || opening) return;
-    const receive = this.results.get(changeKey(key, operation));
+    if (
+      this.ended ||
+      entry.hidden ||
+      phase !== 'confirmed' ||
+      opening ||
+      !entry.detail.completionId
+    )
+      return;
+    const listener = this.results.get(changeKey(key, operation));
+    // A separate open read may finish on the current instance of the same source.
+    if (!listener) return;
+    const { receive } = listener;
     // Only these operations may deliver a repeat result to the currently mounted view.
     if (
+      operation === 'generative-ui.action' ||
       operation === 'workspace.create' ||
       operation === 'knowledge.notebook.restore' ||
       operation === 'material.create' ||
@@ -345,23 +550,52 @@ class SentChanges {
     else receive?.(entry.state);
   }
 
-  represent(state: ChangeSnapshot) {
-    const id = state.requestId;
-    this.visible.set(id, (this.visible.get(id) ?? 0) + 1);
+  // Multiple controls can borrow the same change. An open dialog takes
+  // precedence over the controls behind it. A missing row uses the page fallback.
+  represent(
+    state: ChangeSnapshot,
+    place = Symbol(),
+    location: NoticePlace = { depth: 0, fallback: false }
+  ) {
+    const id = state.id;
+    const places = this.visible.get(id) ?? new Map<symbol, NoticePlace>();
+    places.set(place, location);
+    this.visible.set(id, places);
     this.publish();
     return () => {
-      const remaining = (this.visible.get(id) ?? 0) - 1;
-      if (remaining > 0) this.visible.set(id, remaining);
-      else this.visible.delete(id);
+      places.delete(place);
+      if (!places.size) this.visible.delete(id);
       this.publish();
     };
   }
-  unshown(home: string) {
+  private foremost(id: number) {
+    const places = this.visible.get(id);
+    if (!places) return;
+    let first: { place: symbol; location: NoticePlace } | undefined;
+    for (const [place, location] of places) {
+      if (
+        !first ||
+        location.depth > first.location.depth ||
+        (location.depth === first.location.depth && first.location.fallback && !location.fallback)
+      )
+        first = { place, location };
+    }
+    return first;
+  }
+  shownHere(state: ChangeSnapshot, place: symbol) {
+    const first = this.foremost(state.id);
+    return !first || first.place === place;
+  }
+  private represented(id: number, depth: number) {
+    const location = this.foremost(id)?.location;
+    return location && !location.fallback && location.depth >= depth;
+  }
+  unshown(home: string | ((state: ChangeSnapshot) => boolean), depth = 0) {
     return this.snapshots.filter(
-      (state) =>
-        state.home === home &&
-        (held(state) || !!this.forms.retryRead(state)) &&
-        !this.visible.has(state.requestId)
+      (s) =>
+        needsNotice(s) &&
+        !this.represented(s.id, depth) &&
+        (typeof home === 'string' ? s.home === home : home(s))
     );
   }
   commitCount(key: string) {
@@ -395,99 +629,6 @@ class SentChanges {
     return this.dispatch(press, secret);
   }
 
-  private async dispatch<K extends Operation>(
-    press: Press<K>,
-    secret?: Secret<K>,
-    form?: FormEvents,
-    direct?: DirectReply<K>
-  ): Promise<ChangeSnapshot | undefined> {
-    const { key, operation, words, targets = [], confirmed, settled, followUp } = press;
-    const keys = [key, ...targets];
-    if (
-      this.signal.aborted ||
-      keys.some((k) => {
-        const s = this.get(k);
-        return held(s) || s?.opening;
-      })
-    )
-      return;
-    const requestId = press.fixedId ? '' : createRequestId();
-    const requiresKey = operation === 'config.apply' && secret !== undefined;
-    const sensitive =
-      operation === 'composer.transcribe' ||
-      secret !== undefined ||
-      operation === 'vault.provider-api-key-set';
-    const entry: Entry = {
-      form,
-      keys,
-      refusal: press.refusal,
-      confirmed: sensitive ? undefined : confirmed,
-      settled: sensitive ? undefined : settled,
-      followUp: sensitive ? undefined : followUp,
-      assistant:
-        operation === 'conversation.submit' &&
-        !!press.input &&
-        'targetRef' in press.input &&
-        press.input.targetRef === 'internal-role:assistant',
-      state: {
-        key,
-        operation,
-        home: press.home,
-        turnId:
-          operation === 'task.steer' && press.input && 'turnId' in press.input
-            ? press.input.turnId
-            : undefined,
-        words,
-        requestId,
-        phase: 'sending',
-        repeatable: (!sensitive || requiresKey) && repeatable(operation),
-        requiresKey,
-        reference: press.reference,
-        verb: press.verb,
-        selection:
-          operation === 'conversation.submit' && press.input && 'targetRef' in press.input
-            ? Object.freeze({
-                targetRef: press.input.targetRef,
-                logicalModelId: press.input.logicalModelId,
-              })
-            : undefined,
-        context: operation === 'composer.transcribe' ? undefined : freeze(press.context),
-      },
-    };
-    this.entries.delete(key);
-    this.entries.set(key, entry);
-    this.publish();
-    // A private value belongs only to the live call. Never put it or the
-    // caller's handlers in an entry that survives the call.
-    const run = this.command(
-      entry,
-      operation,
-      press.input,
-      press.prepare,
-      press.fixedId,
-      sensitive && operation !== 'workspace.invitation-redeem' ? undefined : press.validate
-    );
-    if (entry.state.repeatable) entry.run = run;
-    return this.attempt(
-      entry,
-      run,
-      false,
-      secret,
-      direct
-        ? (result, id) => {
-            if (!direct.signal.aborted) direct.confirmed?.(result, id);
-          }
-        : sensitive
-          ? confirmed
-          : undefined,
-      direct
-        ? (error) => {
-            if (!direct.signal.aborted) direct.refused?.(error);
-          }
-        : press.refused
-    );
-  }
-
   private command<K extends Operation>(
     entry: Entry,
     operation: K,
@@ -503,11 +644,11 @@ class SentChanges {
       if (fixedId) {
         const id = await fixedId();
         if (!current()) return;
-        entry.state = { ...entry.state, requestId: id };
+        entry.detail = { ...entry.detail, requestId: id };
         fixedId = undefined;
         this.publish();
       }
-      const { requestId } = entry.state;
+      const { requestId } = entry.detail;
       if (prepare) {
         const prepared = await prepare(
           requestId,
@@ -600,8 +741,8 @@ class SentChanges {
     if (!validate) return execute;
     return async (...args) => {
       const result = await execute(...args);
-      if (!this.ended && (this.current(entry) || entry.left))
-        validate(result as Output<K>, entry.state.requestId);
+      if (!this.ended && result !== undefined)
+        validate(result as Output<K>, entry.detail.requestId);
       return result;
     };
   }
@@ -612,61 +753,562 @@ class SentChanges {
     return this.client.operations['thread.mark-read']({ workspaceId, threadId, itemIds });
   }
 
-  repeat(key: string, freshKey?: string) {
-    const entry = this.find(key);
-    if (!entry?.run || entry.state.phase !== 'unknown') return;
-    if (entry.state.requiresKey ? !freshKey : freshKey !== undefined) return;
-    return this.attempt(entry, entry.run, false, freshKey);
-  }
-  look(key: string, refresh: () => unknown) {
-    const entry = this.find(key);
-    if (!entry || entry.state.phase !== 'unknown') return;
+  async dispatch<K extends Operation>(
+    press: Press<K>,
+    secret?: Secret<K>,
+    form?: FormPress,
+    direct?: DirectReply<K>
+  ) {
+    const { key, operation, words, targets = [], input } = press;
+    const keys = [key, ...targets];
+    if (this.ended || keys.some((k) => this.reservation(k) || this.get(k)?.opening)) return;
+    const requiresKey = operation === 'config.apply' && secret !== undefined;
+    const sensitive =
+      operation === 'composer.transcribe' ||
+      secret !== undefined ||
+      operation === 'vault.provider-api-key-set';
+    const selection =
+      operation === 'conversation.submit' && input && 'targetRef' in input
+        ? Object.freeze({ targetRef: input.targetRef, logicalModelId: input.logicalModelId })
+        : undefined;
+    const detail: Detail = {
+      id: this.tick(),
+      key,
+      operation,
+      words,
+      selection,
+      requiresKey,
+      requestId: press.fixedId ? '' : createRequestId(),
+      risk: press.risk,
+      home: press.home,
+      reference: press.reference,
+      verb: press.verb,
+      context: operation === 'composer.transcribe' ? undefined : freeze(press.context),
+      turnId: operation === 'task.steer' && input && 'turnId' in input ? input.turnId : undefined,
+    };
+    const entry: Entry = {
+      keys,
+      detail,
+      form,
+      result: this.resolve(press.result),
+      projection: press.result,
+      related: press.related,
+      sends: [],
+      refusal: press.refusal,
+      assistant: selection?.targetRef === 'internal-role:assistant',
+      state: undefined as unknown as ChangeSnapshot,
+      confirmed: sensitive ? undefined : press.confirmed,
+      settled: sensitive ? undefined : press.settled,
+      followUp: sensitive ? undefined : press.followUp,
+      continuation: press.continuation,
+    };
+    if (
+      operation === 'conversation.submit' ||
+      operation === 'thread.create' ||
+      operation === 'task.steer'
+    ) {
+      const draft = (detail.context as { draft?: object } | undefined)?.draft;
+      if (draft) {
+        entry.draft =
+          this.draftIdentity((press.context as { draft: object }).draft) ??
+          this.drafts.get(key)?.identity ??
+          Symbol();
+        this.generations.set(draft, entry.draft);
+      }
+    }
+    const run = this.command(
+      entry,
+      operation,
+      input,
+      press.prepare,
+      press.fixedId,
+      sensitive && operation !== 'workspace.invitation-redeem' ? undefined : press.validate
+    );
+    if ((!sensitive || requiresKey) && repeatable(operation)) entry.run = run;
+    for (const previous of this.entries.values()) {
+      if (
+        previous.detail.key === key &&
+        !previous.hidden &&
+        !previous.state.resurfaced &&
+        !previous.state.consequence &&
+        !previous.state.awaitingRead
+      )
+        previous.dismissed = this.tick();
+    }
+    this.entries.set(detail.id, entry);
     return this.attempt(
       entry,
-      async () => {
-        const result = await refresh();
-        if (result && typeof result === 'object' && 'isError' in result && result.isError)
-          throw 'error' in result ? result.error : new Error();
-      },
-      true
+      run,
+      secret,
+      direct
+        ? (out, id) => {
+            if (!direct.signal.aborted) direct.confirmed?.(out, id);
+          }
+        : sensitive
+          ? press.confirmed
+          : undefined,
+      direct
+        ? (error) => {
+            if (!direct.signal.aborted) direct.refused?.(error);
+          }
+        : press.refused,
+      direct?.signal
     );
   }
+
+  repeat(state: ChangeSnapshot, freshKey?: string) {
+    const e = this.exact(state);
+    if (
+      !e?.run ||
+      state.phase !== 'unknown' ||
+      (state.requiresKey ? !freshKey : freshKey !== undefined)
+    )
+      return;
+    return this.attempt(e, e.run, freshKey);
+  }
   leave(state: ChangeSnapshot) {
-    if (state.phase !== 'unknown' || this.entries.get(state.key)?.state !== state) return false;
-    const entry = this.entries.get(state.key)!;
-    entry.form?.leave();
-    entry.left = true;
-    entry.run = entry.confirmed = entry.followUp = entry.settled = undefined;
-    this.entries.delete(state.key);
+    const e = this.exact(state);
+    if (!e || state.phase !== 'unknown') return false;
+    e.hidden = this.tick();
+    e.run = e.confirmed = e.followUp = e.settled = undefined;
     this.publish();
     return true;
   }
+  private resolve(result: Result): ReadSet {
+    if (typeof result === 'object' && 'current' in result) {
+      if (!this.cache) throw new Error('A moving projection needs a query client.');
+      return result.current(this.cache);
+    }
+    return result;
+  }
 
+  async readAgain(state: ChangeSnapshot) {
+    const e = this.exact(state);
+    if (
+      !e ||
+      e.checking ||
+      state.phase === 'sending' ||
+      (state.phase === 'confirmed' && !state.awaitingRead) ||
+      state.phase === 'checking' ||
+      e.result === 'none'
+    )
+      return;
+    if (e.projection) e.result = this.resolve(e.projection);
+    if (!e.saved) this.invalidateRelated(e);
+    await this.check(e, true);
+  }
+  private async check(e: Entry, explicit = false) {
+    if (this.ended || e.result === 'none') return;
+    const ticket = this.tick();
+    if (explicit) e.checking = ticket;
+    if (explicit) this.publish();
+    // A command denial already starts verification in the client, before rejecting its promise.
+    // Join that verification only for the refusal. A save always needs a later start.
+    const denied = e.detail.status === 401 || e.detail.status === 403;
+    const verification = !explicit && denied && !e.saved ? e.sends.at(-1)?.sent : undefined;
+    if (verification && this.reads.failure(e.result, verification)) return;
+    // A refusal starts a read too. A press while it runs joins it, a later press reads anew.
+    const refusal = explicit && refused(e) ? e.sends.at(-1)?.refusal : undefined;
+    const pending = refusal && !this.reads.covers(e.result, refusal) ? refusal : undefined;
+    const err = await this.reads.run(e.result, e.saved ?? verification ?? pending ?? ticket);
+    if (this.ended || e.checking !== ticket) return;
+    e.checking = undefined;
+    e.checked = ticket;
+    if (!e.saved && !refused(e)) {
+      const reason = err ? operationFailure(err) : undefined;
+      e.detail = {
+        ...e.detail,
+        checkFailed: !!err,
+        reason: reason?.kind === 'refused' ? (reason.reason ?? undefined) : undefined,
+      };
+    }
+    this.publish();
+  }
+  private afterAnswer(e: Entry, related = e.form?.related) {
+    if (e.projection) e.result = this.resolve(e.projection);
+    const read = this.check(e);
+    this.invalidateRelated(e, related);
+    return read;
+  }
+  private invalidateRelated(e: Entry, related = e.form?.related) {
+    if (e.related) this.reads.invalidateRelated(e.result, e.related);
+    void Promise.resolve()
+      .then(() => !this.ended && related?.())
+      .catch(() => {});
+  }
+  private attempt(
+    e: Entry,
+    run: NonNullable<Entry['run']>,
+    secret?: string | SecretFields,
+    direct?: Entry['confirmed'],
+    directRefused?: (error: unknown) => void,
+    recipientSignal?: AbortSignal
+  ) {
+    const recipient = this.results.get(changeKey(e.detail.key, e.detail.operation))?.id;
+    const s: Dispatch = { recipient, recipientSignal, expires: Date.now() + deadline };
+    e.sends.push(s);
+    const leaving = e.detail.operation === 'workspace.leave' ? e.detail.reference : undefined;
+    if (leaving) beginWorkspaceLeave(leaving);
+    return new Promise<ChangeSnapshot>((resolve) => {
+      const live = () => !this.ended && !!s.finish && !e.saved && !e.hidden && !refused(e);
+      const timeout = setTimeout(() => {
+        if (!live()) return;
+        s.expired = this.tick();
+        if (!s.sent) {
+          s.refusal = s.expired;
+          e.detail = {
+            ...e.detail,
+            notSent: true,
+            reason: 'Preparation took too long. Try again.',
+          };
+        }
+        this.finish(e, s);
+      }, deadline);
+      s.finish = () => {
+        clearTimeout(timeout);
+        s.finish = undefined;
+        s.recipientSignal = undefined;
+        if (leaving && !this.ended) {
+          if (e.detail.code === 'revision_conflict') completeWorkspaceLeave(leaving);
+          resumeWorkspaceReads(leaving);
+        }
+        resolve(e.state);
+      };
+      this.publish();
+      void run(
+        live,
+        () => {
+          s.sent = this.tick();
+        },
+        secret
+      ).then(
+        (value) => {
+          if (this.ended || !s.sent) return;
+          const op = e.detail.operation;
+          if (
+            (op === 'provider-subscription.account-use-reset' ||
+              op === 'worker-environment.purge') &&
+            (value as Output<'worker-environment.purge'>).outcome === 'unknown'
+          ) {
+            s.unanswered = this.tick();
+            if (!e.saved) this.finish(e, s);
+            return;
+          }
+          if (op === 'administration.configuration-apply') {
+            const response = value as Output<'administration.configuration-apply'>;
+            if (!this.matchesCandidate(e, response)) s.unanswered = this.tick();
+            else if (!response.persisted) s.refusal = this.tick();
+            if (s.unanswered || s.refusal) {
+              this.finish(e, s);
+              return;
+            }
+          }
+          const notify = live();
+          this.save(e, value);
+          if (notify && !this.ended) direct?.(value as never, e.detail.requestId);
+        },
+        (error) => {
+          if (this.ended || e.saved || (!s.sent && s.expired)) return;
+          const notify = live();
+          const { operation } = e.detail;
+          const parsed = error instanceof ApiCallError && error.coreMessage !== undefined;
+          const code = parsed ? (error.code ?? undefined) : undefined;
+          const status = error instanceof ApiCallError ? error.status : undefined;
+          const consequence = s.sent && savedError(operation, status, code);
+          if (consequence) {
+            this.save(e, undefined, consequence);
+            return;
+          }
+          const outcome = operationFailure(error, e.assistant);
+          const refusedHere =
+            !s.sent || (outcome.kind !== 'unknown' && !ambiguous(operation, status, code));
+          if (refusedHere) s.refusal = this.tick();
+          else s.unanswered = this.tick();
+          if (e.detail.requiresKey && code === 'idempotency_key_conflict' && e.sends.length > 1)
+            e.run = undefined;
+          if (s === e.sends.at(-1) || refused(e)) {
+            e.detail = {
+              ...e.detail,
+              status,
+              code,
+              stopped: outcome.kind === 'stopped',
+              notSent: !s.sent || !!notSentMessage(error),
+              reason:
+                error instanceof DraftFileError
+                  ? error.message
+                  : outcome.kind === 'refused' && refusedHere
+                    ? (outcome.reason ?? e.refusal)
+                    : undefined,
+              checkFailed: e.sends.length > 1,
+            };
+          }
+          this.finish(e, s);
+          if (notify && refused(e) && !this.ended) directRefused?.(error);
+        }
+      );
+    });
+  }
+
+  private finish(e: Entry, s: Dispatch) {
+    const done = s.finish;
+    const terminal = refused(e);
+    const related = e.form?.related;
+    if (terminal) {
+      e.run = e.confirmed = e.followUp = e.continuation = undefined;
+      if (revisionRefusal(e.detail.code)) e.form?.refused(e.detail.id);
+      e.detail = { ...e.detail, reason: e.detail.reason ?? e.refusal };
+    }
+    s.finish = undefined;
+    this.publish();
+    if (!e.hidden && s === e.sends.at(-1)) e.settled?.(e.state);
+    done?.();
+    if (terminal) e.settled = undefined;
+    if (s.sent && !e.saved) this.afterAnswer(e, related);
+  }
+
+  /** A dispatch can affect its page only while the same recipient still waits for it. */
+  private waiting(e: Entry) {
+    const attempt = e.sends.at(-1);
+    if (!attempt?.finish || this.ended || e.hidden || e.dismissed || Date.now() >= attempt.expires)
+      return false;
+    // A closed one-time dialog can no longer receive even an on-time answer.
+    if (attempt.recipientSignal?.aborted) return false;
+    const listener = this.results.get(changeKey(e.detail.key, e.detail.operation));
+    // Some result panels mount only after dispatch, keyed by the new entry.
+    // A continuation, however, always needs the recipient present at the press.
+    if (!attempt.recipient) return !e.continuation;
+    return attempt.recipient === listener?.id;
+  }
+
+  private async continueAfterRead(
+    e: Entry,
+    start: (out: never) => Promise<boolean>,
+    value: unknown,
+    skipped: string
+  ) {
+    await this.afterAnswer(e);
+    if (this.ended) return;
+    const started =
+      !e.state.awaitingRead && this.waiting(e) && (await start(value as never).catch(() => false));
+    if (this.ended) return;
+    const live = started && this.waiting(e);
+    e.continuation = undefined;
+    e.detail = {
+      ...e.detail,
+      opening: undefined,
+      consequence: started ? undefined : skipped,
+      completionId: live ? e.detail.requestId : undefined,
+      resurfaced: started && !live,
+    };
+    this.publish();
+    if (live) this.deliver(e);
+    for (const s of e.sends) s.finish?.();
+  }
+
+  private save(e: Entry, value?: unknown, consequence?: string) {
+    if (e.saved) {
+      // A replay can report further progress, but the original proof still
+      // settles this write. Refresh without moving the required read boundary.
+      void this.reads.run(e.projection ? this.resolve(e.projection) : e.result, this.tick());
+      return;
+    }
+    const deliver = this.waiting(e) && !consequence;
+    const step = e.continuation;
+    if (!deliver && step) consequence = step.skipped;
+    e.saved = this.tick();
+    e.checking = undefined;
+    e.run = undefined;
+    e.detail = {
+      ...e.detail,
+      reason: undefined,
+      code: undefined,
+      context: e.form || (step && !step.afterRead) ? e.detail.context : undefined,
+      consequence: consequence ?? e.detail.consequence,
+      resurfaced: !deliver && !consequence,
+      completionId: deliver ? e.detail.requestId : undefined,
+    };
+    if (e.form) e.projection = e.form.saved(value, e.detail.requestId);
+    if (e.projection) e.result = this.resolve(e.projection);
+    if (e.draft && e.detail.operation !== 'thread.create') this.consumeDraft(e.draft);
+    const { operation, reference } = e.detail;
+    if (reference && operation === 'workspace.leave') {
+      completeWorkspaceLeave(reference);
+      if (this.cache) forgetWorkspace(this.cache, reference);
+    }
+    if (
+      reference &&
+      operation === 'workspace.delete' &&
+      this.cache &&
+      (value as Output<'workspace.delete'>).deletion.status !== 'active'
+    )
+      forgetWorkspace(this.cache, reference);
+    if (value) this.project(e, value);
+    if (deliver) e.open = e.followUp?.(value as never, e.detail.requestId);
+    if (deliver && step?.afterRead) {
+      e.detail = { ...e.detail, opening: 'pending', completionId: undefined };
+      this.publish();
+      void this.continueAfterRead(e, step.afterRead, value, step.skipped);
+      return;
+    }
+    const related = e.form?.related;
+    const { confirmed, settled } = e;
+    e.confirmed = e.settled = e.followUp = e.continuation = undefined;
+    this.publish();
+    if (deliver && !this.ended) {
+      settled?.(e.state);
+      confirmed?.(value as never, e.detail.requestId);
+    }
+    if (e.open) void this.open(e.state);
+    else {
+      for (const s of e.sends) s.finish?.();
+      if (deliver) this.deliver(e, value);
+      if (step && !step.afterRead && deliver) {
+        // The first message now owns its draft, including files.
+        e.detail = { ...e.detail, context: undefined };
+        this.publish();
+      }
+    }
+    this.afterAnswer(e, related);
+  }
+
+  /** Only these safe fields outlive the one-time response. */
+  private project(e: Entry, value: unknown) {
+    const op = e.detail.operation;
+    const add = (fields: Partial<Detail>) => {
+      e.detail = { ...e.detail, ...fields };
+    };
+    switch (op) {
+      case 'artifact.version-commit':
+      case 'artifact.version-file-commit':
+        add({ reference: String((value as Output<'artifact.version-commit'>).artifact.version) });
+        break;
+      case 'workspace.invitation-create':
+        if (e.detail.home === 'invitation-links') {
+          const { invitationId, revision, effectiveStatus, workspaceId } = (
+            value as Output<'workspace.invitation-create'>
+          ).invitation;
+          add({ link: Object.freeze({ invitationId, revision, effectiveStatus, workspaceId }) });
+        }
+        break;
+      case 'artifact.folder-extract':
+        add({ reference: (value as Output<'artifact.folder-extract'>).status });
+        break;
+      case 'evaluation.candidate-set-create':
+        add({ reference: (value as Output<'evaluation.candidate-set-create'>).candidateSetId });
+        break;
+      case 'evaluation.judgement-add':
+      case 'material.range-correct':
+        add({ judgement: (value as Output<'material.range-correct'>).judgement });
+        break;
+      case 'goal.create': {
+        const goal = (value as Output<'goal.create'>).goal;
+        if (goal)
+          add({
+            destination: {
+              receivingWorkspaceId: goal.workspaceId,
+              receivingThreadId: goal.threadId,
+            },
+          });
+        break;
+      }
+      case 'thread.create': {
+        const thread = value as Output<'thread.create'>;
+        add({
+          destination: {
+            receivingWorkspaceId: workspaceIdForOwner(thread.owner),
+            receivingThreadId: thread.id,
+          },
+        });
+        break;
+      }
+      case 'conversation.submit': {
+        const { receivingWorkspaceId, receivingThreadId } = value as Output<'conversation.submit'>;
+        add({ destination: { receivingWorkspaceId, receivingThreadId } });
+        break;
+      }
+      case 'config.apply':
+      case 'config.bundle-apply':
+      case 'vault.provider-api-key-set': {
+        const items =
+          op === 'config.apply'
+            ? [value as Output<'config.apply'>]
+            : op === 'config.bundle-apply'
+              ? (value as Output<'config.bundle-apply'>).results
+              : [];
+        add({ revisions: freeze(items.map(({ key, revisionId }) => ({ key, revisionId }))) });
+        for (const key of new Set(e.keys)) this.commits.set(key, this.commitCount(key) + 1);
+      }
+    }
+  }
+  async open(state: ChangeSnapshot) {
+    const e = this.exact(state);
+    if (!e?.open || e.detail.opening === 'pending') return;
+    e.detail = { ...e.detail, opening: 'pending' };
+    this.publish();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const destination = await Promise.race([
+        e.open(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(reject, deadline);
+        }),
+      ]);
+      if (this.ended) return;
+      e.open = undefined;
+      e.detail = {
+        ...e.detail,
+        opening: undefined,
+        destination: destination ?? e.detail.destination,
+      };
+    } catch {
+      e.detail = { ...e.detail, opening: 'failed' };
+    } finally {
+      clearTimeout(timer);
+      if (!this.ended) {
+        this.publish();
+        for (const s of e.sends) s.finish?.();
+        if (!e.open) this.deliver(e);
+      }
+    }
+  }
+  private matchesCandidate(e: Entry, receipt: Output<'administration.configuration-apply'>) {
+    const c = e.candidate;
+    return (
+      c &&
+      c.artifactId === receipt.candidate.artifactId &&
+      c.artifactVersion === receipt.candidate.artifactVersion &&
+      c.contentDigest === receipt.candidate.contentDigest
+    );
+  }
+  private witness(e: Entry, ok: boolean, value?: unknown, reason?: string) {
+    if (e.receipt || e.saved || refused(e)) return;
+    e.receipt = true;
+    if (ok) this.save(e, value);
+    else {
+      for (const s of e.sends) s.refusal = this.tick();
+      e.detail = { ...e.detail, reason };
+      this.finish(e, e.sends.at(-1)!);
+    }
+  }
   configurationReceipt(key: string, receipt: Output<'administration.configuration-apply'>) {
-    const entry = this.find(key);
-    const candidate = entry?.candidate;
-    if (
-      entry?.state.operation === 'administration.configuration-apply' &&
-      candidate &&
-      candidate.artifactId === receipt.candidate.artifactId &&
-      candidate.artifactVersion === receipt.candidate.artifactVersion &&
-      candidate.contentDigest === receipt.candidate.contentDigest
-    )
-      this.terminal(entry, receipt.persisted ? 'confirmed' : 'refused', receipt);
+    for (const e of this.entries.values())
+      if (
+        e.detail.operation === 'administration.configuration-apply' &&
+        e.detail.key === key &&
+        this.matchesCandidate(e, receipt)
+      )
+        this.witness(e, receipt.persisted, receipt);
   }
-
-  /** Preparation alone leaves a lost start unresolved. */
   updateReceipt(key: string, receipt: Output<'app-update.status'>) {
-    const entry = this.find(key);
-    if (
-      entry?.state.operation === 'app-update.start' &&
-      entry.state.requestId === receipt.requestId &&
-      (receipt.outcome === 'running' || receipt.outcome === 'succeeded')
-    )
-      this.terminal(entry, 'confirmed', receipt);
+    if (receipt.outcome !== 'running' && receipt.outcome !== 'succeeded') return;
+    for (const e of this.entries.values())
+      if (
+        e.detail.operation === 'app-update.start' &&
+        e.detail.key === key &&
+        e.detail.requestId === receipt.requestId
+      )
+        this.witness(e, true, receipt);
   }
-
-  /** Only the receipt for this exact command can pre-empt its current attempt. */
   receipt(
     key: string,
     requestId: string,
@@ -674,286 +1316,21 @@ class SentChanges {
     turnId: string,
     reason?: string
   ) {
-    const entry = this.entries.get(key);
-    if (
-      entry?.state.operation !== 'task.steer' ||
-      entry.state.turnId !== turnId ||
-      !held(entry.state) ||
-      entry.state.requestId !== requestId
-    )
-      return;
-    if (delivery === 'sending' || delivery === 'unknown') {
-      if (!entry.state.repeatable) return;
-      entry.run = undefined;
-      entry.state = { ...entry.state, repeatable: false };
-      this.publish();
-    } else if (delivery === 'not-delivered') this.terminal(entry, 'refused', undefined, reason);
-    else this.terminal(entry, 'confirmed');
-  }
-
-  private terminal(entry: Entry, phase: 'confirmed' | 'refused', value?: unknown, reason?: string) {
-    if (!this.current(entry) || !held(entry.state)) return;
-    const { confirmed, settled, followUp } = entry;
-    entry.candidate = undefined;
-    entry.run = entry.confirmed = entry.settled = entry.followUp = undefined;
-    entry.state = {
-      ...entry.state,
-      phase,
-      reason: phase === 'refused' ? (reason ?? entry.refusal) : undefined,
-      checkFailed: false,
-      repeatable: false,
-      context: phase === 'confirmed' ? undefined : entry.state.context,
-    };
-    if (
-      phase === 'confirmed' &&
-      (entry.state.operation === 'artifact.version-commit' ||
-        entry.state.operation === 'artifact.version-file-commit')
-    )
-      entry.state = {
-        ...entry.state,
-        reference: String((value as Output<'artifact.version-commit'>).artifact.version),
-      };
-    if (
-      phase === 'confirmed' &&
-      entry.state.operation === 'workspace.invitation-create' &&
-      entry.state.home === 'invitation-links'
-    ) {
-      const { invitationId, revision, effectiveStatus, workspaceId } = (
-        value as Output<'workspace.invitation-create'>
-      ).invitation;
-      entry.state = {
-        ...entry.state,
-        link: Object.freeze({ invitationId, revision, effectiveStatus, workspaceId }),
-      };
-    }
-    if (phase === 'confirmed' && entry.state.operation === 'evaluation.candidate-set-create')
-      entry.state = {
-        ...entry.state,
-        reference: (value as Output<'evaluation.candidate-set-create'>).candidateSetId,
-      };
-    if (phase === 'confirmed' && entry.state.operation === 'artifact.folder-extract')
-      entry.state = {
-        ...entry.state,
-        reference: (value as Output<'artifact.folder-extract'>).status,
-      };
-    if (phase === 'confirmed' && entry.state.operation === 'evaluation.judgement-add')
-      entry.state = {
-        ...entry.state,
-        judgement: (value as Output<'evaluation.judgement-add'>).judgement,
-      };
-    if (phase === 'confirmed' && entry.state.operation === 'material.range-correct')
-      entry.state = {
-        ...entry.state,
-        judgement: (value as Output<'material.range-correct'>).judgement,
-      };
-    if (phase === 'confirmed') entry.form?.confirmed(value, false);
-    else entry.form?.refused(entry.state);
-    entry.form = undefined;
-    if (phase === 'confirmed' && entry.state.operation === 'thread.create' && value) {
-      const thread = value as Output<'thread.create'>;
-      entry.state = {
-        ...entry.state,
-        destination: {
-          receivingWorkspaceId: workspaceIdForOwner(thread.owner),
-          receivingThreadId: thread.id,
-        },
-      };
-    }
-    if (phase === 'confirmed' && entry.state.operation === 'conversation.submit' && value) {
-      const { receivingWorkspaceId, receivingThreadId } = value as Output<'conversation.submit'>;
-      entry.state = { ...entry.state, destination: { receivingWorkspaceId, receivingThreadId } };
-    }
-    if (
-      phase === 'confirmed' &&
-      (entry.state.operation === 'config.apply' ||
-        entry.state.operation === 'config.bundle-apply' ||
-        entry.state.operation === 'vault.provider-api-key-set')
-    ) {
-      const applied =
-        entry.state.operation === 'config.apply'
-          ? [value as Output<'config.apply'>]
-          : entry.state.operation === 'config.bundle-apply'
-            ? (value as Output<'config.bundle-apply'>).results
-            : [];
-      entry.state = {
-        ...entry.state,
-        revisions: freeze(applied.map(({ key, revisionId }) => ({ key, revisionId }))),
-      };
-      for (const key of new Set(entry.keys)) this.commits.set(key, this.commitCount(key) + 1);
-    }
-    if (phase === 'confirmed') entry.open = followUp?.(value as never);
-    if (entry.open) void this.open(entry.state.key);
-    else this.publish();
-    if (this.current(entry)) settled?.(entry.state);
-    if (this.current(entry) && phase === 'confirmed')
-      confirmed?.(value as never, entry.state.requestId);
-    if (!entry.open) {
-      entry.finish?.();
-      this.deliver(entry, value);
-    }
-  }
-
-  async open(key: string) {
-    const entry = this.entries.get(key);
-    if (!entry?.open || entry.state.opening === 'pending') return;
-    entry.state = { ...entry.state, opening: 'pending' };
-    this.publish();
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const token = entry.state;
-    const current = () => this.current(entry) && entry.state === token;
-    try {
-      const destination = await Promise.race([
-        entry.open(),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(reject, deadline);
-        }),
-      ]);
-      if (!current()) return;
-      entry.open = undefined;
-      entry.state = {
-        ...entry.state,
-        opening: undefined,
-        destination: destination ?? entry.state.destination,
-      };
-    } catch {
-      if (!current()) return;
-      entry.state = { ...entry.state, opening: 'failed' };
-    } finally {
-      clearTimeout(timer);
-      if (this.current(entry)) this.publish();
-      entry.finish?.();
-      if (!entry.open) this.deliver(entry);
-    }
-  }
-
-  private attempt(
-    entry: Entry,
-    run: NonNullable<Entry['run']>,
-    reading = false,
-    secret?: string | SecretFields,
-    liveConfirmed?: Entry['confirmed'],
-    liveRefused?: (error: unknown) => void
-  ) {
-    const checking = entry.state.phase === 'unknown';
-    if (checking) {
-      entry.state = {
-        ...entry.state,
-        phase: 'checking',
-        checkFailed: false,
-        reason: undefined,
-        ...(!reading && entry.state.requiresKey ? { code: undefined } : {}),
-      };
-      this.publish();
-    }
-    let sent = false;
-    return new Promise<ChangeSnapshot>((resolve) => {
-      const current = () => this.current(entry) && entry.finish === finish;
-      const finish = () => {
-        clearTimeout(timer);
-        if (entry.finish === finish) entry.finish = undefined;
-        resolve(entry.state);
-      };
-      const uncertain = (reason?: string, failed = checking) => {
-        entry.form?.lost();
-        entry.state = {
-          ...entry.state,
-          phase: 'unknown',
-          checkFailed: failed,
-          looked: reading && !failed,
-          reason,
-        };
-        if (!reading) entry.settled?.(entry.state);
+    for (const e of this.entries.values()) {
+      const d = e.detail;
+      if (
+        d.operation !== 'task.steer' ||
+        d.key !== key ||
+        d.turnId !== turnId ||
+        d.requestId !== requestId
+      )
+        continue;
+      if (delivery === 'accepted' || delivery === 'not-delivered')
+        this.witness(e, delivery === 'accepted', undefined, reason);
+      else if (e.run) {
+        e.run = undefined;
         this.publish();
-        finish();
-      };
-      const timer = setTimeout(() => {
-        if (!current() || !held(entry.state)) return;
-        if (checking || sent) uncertain();
-        else this.terminal(entry, 'refused', undefined, 'Preparation took too long. Try again.');
-      }, deadline);
-      entry.finish = finish;
-      void run(
-        current,
-        () => {
-          sent = true;
-        },
-        secret
-      ).then(
-        (value) => {
-          if (reading) {
-            if (current()) uncertain(undefined, false);
-          } else if (sent) {
-            if (entry.state.operation === 'administration.configuration-apply') {
-              if (!this.current(entry) || !held(entry.state)) return;
-              this.configurationReceipt(
-                entry.state.key,
-                value as Output<'administration.configuration-apply'>
-              );
-              if (current() && held(entry.state)) uncertain();
-              return;
-            }
-            if (
-              (entry.state.operation === 'provider-subscription.account-use-reset' ||
-                entry.state.operation === 'worker-environment.purge') &&
-              (
-                value as Output<
-                  'provider-subscription.account-use-reset' | 'worker-environment.purge'
-                >
-              ).outcome === 'unknown'
-            ) {
-              if (current()) uncertain();
-              return;
-            }
-            if (entry.left && !this.ended) {
-              entry.form?.confirmed(value, true);
-              entry.form = undefined;
-              return;
-            }
-            const notify = current() && held(entry.state);
-            this.terminal(entry, 'confirmed', value);
-            if (notify && this.current(entry))
-              liveConfirmed?.(value as never, entry.state.requestId);
-          }
-        },
-        (error) => {
-          if (!this.current(entry) || !held(entry.state)) return;
-          const outcome = operationFailure(error, entry.assistant);
-          if (outcome.kind === 'stopped') {
-            entry.state = { ...entry.state, stopped: true };
-            this.terminal(entry, 'refused');
-            return;
-          }
-          if (!current()) return;
-          if (!reading && error instanceof ApiCallError)
-            entry.state = {
-              ...entry.state,
-              status: error.status,
-              code: error.coreMessage === undefined ? undefined : (error.code ?? undefined),
-              notSent: !checking && !!notSentMessage(error),
-            };
-          const reason = outcome.kind === 'refused' ? (outcome.reason ?? undefined) : undefined;
-          if (
-            checking &&
-            !reading &&
-            entry.state.requiresKey &&
-            entry.state.code === 'idempotency_key_conflict' &&
-            outcome.kind === 'refused'
-          ) {
-            entry.run = undefined;
-            entry.state = { ...entry.state, repeatable: false };
-          }
-          if (checking) uncertain(reason);
-          else if (!sent || outcome.kind === 'refused') {
-            this.terminal(
-              entry,
-              'refused',
-              undefined,
-              error instanceof DraftFileError ? error.message : reason
-            );
-            if (this.current(entry)) liveRefused?.(error);
-          } else uncertain();
-        }
-      );
-    });
+      }
+    }
   }
 }

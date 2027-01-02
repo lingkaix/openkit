@@ -1,5 +1,5 @@
 import { useNavigate } from 'react-router-dom';
-import { ChangeStatus } from '../../app/ChangeStatus';
+import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
 import { held } from '../../app/sent-change';
 import {
   ActionButton,
@@ -33,6 +33,12 @@ export function ArchivedThreadsScreen() {
         subtitle="Archived conversations for this Workspace."
       />
 
+      {workspaceId && (
+        <EarlierChanges
+          changes={restore.changes}
+          home={(s) => s.operation === 'thread.archive' && s.reference === workspaceId}
+        />
+      )}
       {!workspaceId || threads.isLoading ? (
         <Skeleton lines={4} />
       ) : threads.isError ? (
@@ -61,7 +67,6 @@ export function ArchivedThreadsScreen() {
                 <ChangeStatus
                   changes={restore.changes}
                   state={restore.state(workspaceId, thread.id)}
-                  refresh={threads.refetch}
                 />
                 <ActionButton
                   size="sm"

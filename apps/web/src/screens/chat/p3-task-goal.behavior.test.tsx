@@ -7,13 +7,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
 import { deferred } from '../../test/deferred';
-import { checkForms, renderForm, textField } from '../../test/form-check';
+import { checkForms, expectOpenerExplains, renderForm, textField } from '../../test/form-check';
 import { boardDefaults } from '../../test/goal-fixtures';
 import { coreFailure } from '../../test/operation-failure';
 import {
+  backToDraft,
   leaveChange,
   leaveLabel,
   lookLabel,
+  pressPastDeadline,
   repeatChange,
   repeatLabel,
   unknownOutcome,
@@ -1696,6 +1698,37 @@ describe('P3 New Task dialog', () => {
     expect(submitConversation).toHaveBeenCalledOnce();
   });
 
+  // A-web-late-answer-D1
+  it('keeps the next brief and the open dialog when the Task before it starts after Back to draft', async () => {
+    const user = userEvent.setup();
+    const late = deferred<ReturnType<typeof chatResponse>>();
+    const submitConversation = vi.fn().mockReturnValueOnce(late.promise);
+    renderAt(
+      '/needs-you',
+      makeClient({
+        navigation: [navigationRow(RECEIVING_THREAD_ID, 'Receiving task', 'task')],
+        createThread: vi.fn().mockResolvedValue(threadRecord(DRAFT_THREAD_ID, 'Task draft')),
+        submitConversation,
+      })
+    );
+    const dialog = within(await openDesktopNewTask(user));
+    const brief = () => dialog.getByRole('textbox', { name: 'Brief' });
+    await user.type(brief(), 'First task');
+    await waitFor(() => expect(dialog.getByRole('button', { name: 'Start Task' })).toBeEnabled());
+    await pressPastDeadline(dialog.getByRole('button', { name: 'Start Task' }));
+    await dialog.findByText(unknownOutcome.message);
+    await backToDraft(user, dialog);
+    await user.clear(brief());
+    await user.type(brief(), 'Second task');
+    await act(async () =>
+      late.resolve(chatResponse(DRAFT_THREAD_ID, RECEIVING_THREAD_ID, NEW_TASK_TARGET.targetRef))
+    );
+    expect(await dialog.findByText(/The earlier change was saved/)).toBeVisible();
+    expect(brief()).toHaveValue('Second task');
+    expect(screen.getByLabelText('Location').textContent).toBe('/needs-you');
+    expect(submitConversation).toHaveBeenCalledOnce();
+  });
+
   it('freezes an uncertain New Task start and repeats the same request after reconnect', async () => {
     const user = userEvent.setup();
     const createThread = vi.fn().mockResolvedValue(threadRecord(DRAFT_THREAD_ID, 'Task draft'));
@@ -2546,6 +2579,191 @@ describe('Thread route activity beyond the first navigation page', () => {
   });
 });
 
+/** Every place that opens New Task and New Goal. The phone drawer stays open over its page. */
+const startPlaces = [
+  {
+    place: 'the phone Work page',
+    path: '/work',
+    width: 390,
+    async open(user: User, title: string) {
+      await user.click(await screen.findByRole('tab', { name: `${title.slice(4)}s` }));
+      await user.click(await screen.findByRole('button', { name: title }));
+    },
+    drawer: undefined,
+  },
+  {
+    place: 'the phone navigation',
+    path: '/needs-you',
+    width: 390,
+    async open(user: User, title: string) {
+      await user.click(await screen.findByRole('button', { name: 'More' }));
+      await openFromWorkspaceMenu(user, title);
+    },
+    drawer: 'More',
+  },
+  {
+    place: 'the desktop sidebar',
+    path: '/needs-you',
+    width: 1024,
+    open: openFromWorkspaceMenu,
+    drawer: undefined,
+  },
+];
+
+async function openFromWorkspaceMenu(user: User, title: string) {
+  await (title === 'New Task' ? openDesktopNewTask(user) : openDesktopNewGoal(user));
+}
+
+const startedWork = [
+  {
+    what: 'a Goal',
+    title: 'New Goal',
+    field: 'Goal intent',
+    press: 'Create Goal',
+    notice: unknownOutcome.goal,
+  },
+  {
+    what: 'the brief of a Task',
+    title: 'New Task',
+    field: 'Brief',
+    press: 'Start Task',
+    notice: unknownOutcome.message,
+  },
+];
+
+// A-web-late-answer-P2
+describe.each(startPlaces)('Work started from $place, after its dialog was closed', (from) => {
+  it.each(['Leave it', 'Dismiss'])(
+    'keeps the unsent Task brief in view for %s on its creation notice',
+    async (ending) => {
+      const user = userEvent.setup();
+      setViewportWidth(from.width);
+      const late = deferred<unknown>();
+      const createThread = vi.fn().mockReturnValue(late.promise);
+      const submitConversation = vi.fn();
+      const client = makeClient({
+        createThread,
+        submitConversation,
+        targets: {
+          ...targetCatalog(),
+          targets: [
+            ASSISTANT_TARGET,
+            { ...NEW_TASK_TARGET, requiresFileHandoffConfirmation: true, label: 'New Task' },
+          ],
+        },
+      });
+      renderAt(from.path, client);
+      await from.open(user, 'New Task');
+      const dialog = within(await screen.findByRole('dialog', { name: 'New Task' }));
+      const brief = 'Plan the launch and compare the attached notes with the original schedule.';
+      const file = new File(['notes'], 'schedule.txt', { type: 'text/plain' });
+      await user.type(dialog.getByRole('textbox', { name: 'Brief' }), brief);
+      await user.upload(dialog.getByLabelText('Task files'), file);
+      await user.click(dialog.getByRole('button', { name: 'Start Task' }));
+      const consent = await screen.findByRole('dialog', {
+        name: 'Share selected files with Worker',
+      });
+      await pressPastDeadline(
+        within(consent).getByRole('button', { name: 'Share files and send' })
+      );
+      const unknown = "We don't know if the Task was created.";
+      const saved = 'The conversation was created. Your message was not sent.';
+      expect(await dialog.findByText(unknown)).toBeVisible();
+      await user.click(dialog.getByRole('button', { name: 'Close New Task' }));
+
+      async function outside(message: string, action?: string) {
+        const opener = from.drawer
+          ? within(screen.getByRole('dialog', { name: from.drawer }))
+          : screen;
+        expect(await opener.findAllByText(message)).toHaveLength(1);
+        expect(screen.queryByRole('dialog', { name: 'New Task' })).toBeNull();
+        expect(opener.queryByRole('button', { name: /^(Leave it|Dismiss)$/ })).toBeNull();
+        if (action) expect(await opener.findByRole('button', { name: action })).toBeEnabled();
+      }
+      const created = threadRecord(DRAFT_THREAD_ID, 'Plan the launch');
+      await outside(unknown, 'Look again');
+      if (ending === 'Dismiss') {
+        const list = client.operations['thread.list'];
+        const read = deferred<Awaited<ReturnType<typeof list>>>();
+        vi.mocked(list).mockReturnValueOnce(read.promise);
+        await act(async () => late.resolve(created));
+        await outside(saved, 'Read again');
+        await act(async () => read.resolve({ items: [created] }));
+        await waitFor(() =>
+          expect(screen.queryByRole('button', { name: 'Read again' })).toBeNull()
+        );
+        await outside(saved);
+      }
+
+      if (from.drawer) await openDesktopNewTask(user);
+      else await from.open(user, 'New Task');
+      const reopened = within(await screen.findByRole('dialog', { name: 'New Task' }));
+      function expectBrief() {
+        expect(reopened.getByRole('textbox', { name: 'Brief' })).toHaveValue(brief);
+        expect(reopened.getByText(file.name)).toBeVisible();
+      }
+      expectBrief();
+      await user.click(await reopened.findByRole('button', { name: ending }));
+      if (ending === 'Leave it') {
+        await act(async () => late.resolve(created));
+        expect(await reopened.findByText(saved)).toBeVisible();
+      } else {
+        await waitFor(() => expect(screen.queryByText(saved)).toBeNull());
+      }
+      expectBrief();
+      if (ending === 'Dismiss') {
+        await user.click(reopened.getByRole('button', { name: 'Close New Task' }));
+        expect(screen.queryByText(saved)).toBeNull();
+      }
+      expect(createThread).toHaveBeenCalledOnce();
+      expect(submitConversation).not.toHaveBeenCalled();
+      expect(screen.getByLabelText('Location').textContent).toBe(from.path);
+    }
+  );
+
+  it.each(
+    startedWork.flatMap((work) => [
+      { ...work, left: false, state: 'still unanswered' },
+      { ...work, left: true, state: 'left' },
+    ])
+  )('explains $what that is $state, and its late save, where it was started', async (work) => {
+    const user = userEvent.setup();
+    setViewportWidth(from.width);
+    const late = deferred<unknown>();
+    const write = vi.fn().mockReturnValue(late.promise);
+    const goal = goalView('Plan the launch');
+    const thread = threadRecord(DRAFT_THREAD_ID, 'Plan the launch');
+    const core = {
+      'a Goal': { answer: goal, options: { goalCreate: write, goal } },
+      'the brief of a Task': {
+        answer: chatResponse(DRAFT_THREAD_ID, RECEIVING_THREAD_ID, NEW_TASK_TARGET.targetRef),
+        options: {
+          createThread: vi.fn().mockResolvedValue(thread),
+          submitConversation: write,
+        },
+      },
+    }[work.what]!;
+    renderAt(from.path, makeClient(core.options));
+    await from.open(user, work.title);
+    const dialog = within(await screen.findByRole('dialog', { name: work.title }));
+    await user.type(dialog.getByRole('textbox', { name: work.field }), 'Plan the launch');
+    const press = dialog.getByRole('button', { name: work.press });
+    await waitFor(() => expect(press).toBeEnabled());
+    await pressPastDeadline(press);
+    expect(await dialog.findByText(work.notice)).toBeVisible();
+    await user.click(dialog.getByRole('button', { name: `Close ${work.title}` }));
+
+    await expectOpenerExplains(user, {
+      notice: work.notice,
+      left: work.left,
+      drawer: from.drawer,
+      save: () => late.resolve(core.answer),
+    });
+    expect(write).toHaveBeenCalledOnce();
+    expect(screen.getByLabelText('Location').textContent).toBe(from.path);
+  });
+});
+
 checkForms(
   [
     {
@@ -2568,7 +2786,7 @@ checkForms(
             },
           },
           calls: goalCreate.mock.calls,
-          reject: (e) => goalCreate.mockRejectedValueOnce(e),
+          write: goalCreate,
           fill: (pass) => intent.fill(pass === 1 ? 'Prepare guide' : 'Publish map'),
           read: () => ({ workspaceId: WORKSPACE_ID, intent: intent.read() }),
           press: () => user.click(screen.getByRole('button', { name: 'Create Goal' })),

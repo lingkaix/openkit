@@ -1,8 +1,9 @@
-import { type ReactNode, useEffect, useRef } from 'react';
+import { type ReactNode, useContext, useEffect, useRef } from 'react';
 import { createPortal, flushSync } from 'react-dom';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { usePersistentNavigation } from '../../../app/AppShell';
 import { ActionButton, Icon } from '../../../primitives';
+import { DialogDepth } from '../../../primitives/Dialog';
 import { timelineCopy } from './copy';
 import type { NowModel } from './now';
 import {
@@ -208,6 +209,7 @@ export function PhoneSheetFrame({
   children: ReactNode;
   footer?: ReactNode;
 }) {
+  const depth = useContext(DialogDepth);
   const full = mode === 'full' || expanded === true;
   const dialogRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
@@ -300,12 +302,14 @@ export function PhoneSheetFrame({
             <Icon name="close" />
           </ActionButton>
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto px-4">{children}</div>
-        {footer ? (
-          <div className="flex max-h-[50dvh] min-h-[40%] shrink-0 flex-col justify-end-safe gap-3 overflow-y-auto border-t border-separator px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
-            {footer}
-          </div>
-        ) : null}
+        <DialogDepth value={covered ? -1 : depth + 1}>
+          <div className="min-h-0 flex-1 overflow-y-auto px-4">{children}</div>
+          {footer ? (
+            <div className="flex max-h-[50dvh] min-h-[40%] shrink-0 flex-col justify-end-safe gap-3 overflow-y-auto border-t border-separator px-4 pt-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+              {footer}
+            </div>
+          ) : null}
+        </DialogDepth>
       </div>
     </div>,
     document.body

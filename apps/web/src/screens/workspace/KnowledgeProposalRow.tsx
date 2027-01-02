@@ -73,7 +73,7 @@ export function UnlistedDecisions({
   return decision.changes
     .unshown(proposalHome(workspaceId))
     .map((state) => (
-      <ChangeStatus key={state.key} changes={decision.changes} state={state} fallback />
+      <ChangeStatus key={state.id} changes={decision.changes} state={state} fallback />
     ));
 }
 
@@ -105,7 +105,7 @@ export function KnowledgeProposalReview({
     if (disabled) return;
     setReason(null);
     for (const choice of choices)
-      if (choice.state?.phase === 'refused') decision.changes.dismiss(choice.key);
+      if (choice.state?.phase === 'refused') decision.changes.dismiss(choice.state);
     const controller = new AbortController();
     active.current = controller;
     const result = await decision.bind(source, input.decision).send?.(undefined, {
@@ -135,7 +135,6 @@ export function KnowledgeProposalReview({
       <ChangeStatus
         changes={decision.changes}
         state={state}
-        refresh={form.refresh}
         current={
           <>
             {state?.verb && <p>You sent: {state.verb}.</p>}
@@ -151,8 +150,8 @@ export function KnowledgeProposalReview({
                   className={reviewAction}
                   onPress={async () => {
                     await form
-                      .refresh()
-                      .then(() => decision.changes.dismiss(state?.key ?? form.key))
+                      .readAgain()
+                      .then(() => state && decision.changes.dismiss(state))
                       .catch(() => {});
                   }}
                 >

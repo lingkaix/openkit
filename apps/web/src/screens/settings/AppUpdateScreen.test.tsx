@@ -406,6 +406,10 @@ describe('App update administration', () => {
     const client = makeClient({
       'app-update.start': vi.fn().mockRejectedValue(new TypeError(privateDetail)),
     });
+    // The page looks once by itself. That look gives no answer here, so the person looks again.
+    vi.mocked(client.operations['app-update.status']).mockRejectedValueOnce(
+      new TypeError(privateDetail)
+    );
     const { queryClient, container } = renderScreen(client);
     await fillPublishedSource(user);
     await user.click(screen.getByRole('button', { name: 'Prepare' }));
@@ -416,11 +420,12 @@ describe('App update administration', () => {
     expect(JSON.stringify(readSentChanges(client))).not.toContain(privateDetail);
     expect(container.innerHTML).not.toContain(privateDetail);
     expect(screen.getByLabelText('Request ID')).toHaveValue(REQUEST_ID);
+    const statusReads = vi.mocked(client.operations['app-update.status']).mock.calls;
+    const looks = statusReads.length;
     await lookAgain(user);
     await screen.findByText('launching');
-    expect(client.operations['app-update.status']).toHaveBeenCalledExactlyOnceWith({
-      requestId: REQUEST_ID,
-    });
+    expect(statusReads.length).toBeGreaterThan(looks);
+    for (const call of statusReads) expect(call).toEqual([{ requestId: REQUEST_ID }]);
     expect(client.operations['app-update.start']).toHaveBeenCalledTimes(1);
     expect(
       queryClient

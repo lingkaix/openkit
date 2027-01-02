@@ -1,6 +1,35 @@
 import { OPERATION_DEFINITIONS, type OperationDefinition } from '@openkit/app-api-schemas';
+import type { CoreClient } from '@openkit/core-client';
 import type { Query, QueryClient, QueryKey } from '@tanstack/react-query';
+import { useWorkspaceStore } from '../workspace-store';
 import { defineAccountState } from './generation';
+
+export const accountAdmissionKey = ['account', 'authorized-workspaces'] as const;
+export const workspaceListKeys = {
+  workspaces: ['workspaces'] as const,
+  workspaceSummaries: ['workspaces', 'summaries'] as const,
+};
+type Admission = Awaited<ReturnType<CoreClient['operations']['workspace.list']>>;
+
+/** Drop inaccessible data immediately. A removal supplies no new list or admission. */
+export function forgetWorkspace(cache: QueryClient, id: string) {
+  void cache.cancelQueries({ queryKey: accountAdmissionKey, exact: true });
+  void cache.cancelQueries({ queryKey: workspaceListKeys.workspaces, exact: true });
+  cache.removeQueries(workspaceQueryFilter(id));
+  const selection = useWorkspaceStore.getState();
+  if (selection.currentWorkspaceId === id) selection.setCurrentWorkspaceId(null);
+  cache.setQueryData<Admission>(
+    accountAdmissionKey,
+    (old) => old && { ...old, items: old.items.filter((row) => row.workspace.id !== id) }
+  );
+  cache.setQueryData<Admission['items']>(workspaceListKeys.workspaceSummaries, (old) =>
+    old?.filter((row) => row.workspace.id !== id)
+  );
+  cache.setQueryData<Admission['items'][number]['workspace'][]>(
+    workspaceListKeys.workspaces,
+    (old) => old?.filter((row) => row.id !== id)
+  );
+}
 
 const OPERATION_PATH_PREFIX = '/api/app/operations/';
 const ARCHIVE_DOWNLOAD_PATTERN = /^\/api\/app\/workspaces\/([^/]+)\/exports\/[^/]+\/archive$/;
@@ -9,7 +38,11 @@ const TURN_EVENTS_PATTERN = /^\/api\/workspaces\/([^/]+)\/threads\//;
 const leave = defineAccountState(() => ({
   controllers: new Map<string, AbortController>(),
   halted: new Set<string>(),
-  pendingLeaves: new Set<string>(),
+  // An outstanding transport and a confirmed departure are independent facts.
+  live: new Set<string>(),
+  closedSince: new Map<string, number>(),
+  order: 0,
+  accepted: 0,
   watched: new WeakSet<QueryClient>(),
   watchedRefs: new Set<WeakRef<QueryClient>>(),
 }));
@@ -62,45 +95,43 @@ export function haltWorkspaceReads(workspaceId: string): void {
   }
 }
 
-/** Starts a pending Workspace leave so selection or stale discovery cannot reopen reads. */
-export function beginWorkspaceLeave(workspaceId: string): void {
-  leave().pendingLeaves.add(workspaceId);
+/** Stop scoped reads for the bounded send. Only this send's lifetime ends here. */
+export function beginWorkspaceLeave(workspaceId: string) {
+  leave().live.add(workspaceId);
   haltWorkspaceReads(workspaceId);
 }
 
-/** A late confirmation must also stop reads resumed while the outcome was unknown. */
-export function completeWorkspaceLeave(workspaceId: string): void {
+export function completeWorkspaceLeave(workspaceId: string) {
+  const gate = leave();
+  gate.closedSince.set(workspaceId, ++gate.order);
   haltWorkspaceReads(workspaceId);
-  leave().pendingLeaves.delete(workspaceId);
 }
 
-/** Allow reads for one Workspace after a non-departing leave failure or fresh admission. */
-export function resumeWorkspaceReads(workspaceId: string): void {
-  leave().pendingLeaves.delete(workspaceId);
-  leave().halted.delete(workspaceId);
-  if (leave().controllers.get(workspaceId)?.signal.aborted) leave().controllers.delete(workspaceId);
+export function resumeWorkspaceReads(workspaceId: string) {
+  const gate = leave();
+  gate.live.delete(workspaceId);
+  if (gate.closedSince.has(workspaceId)) return;
+  gate.halted.delete(workspaceId);
+  gate.controllers.delete(workspaceId);
 }
 
-/**
- * Re-enables reads for a departed Workspace only after fresh admission confirms active
- * membership and no leave is currently pending for that Workspace.
- */
-export function admitWorkspaceReads(
-  items: ReadonlyArray<{
-    readonly workspace: { readonly id: string };
-    readonly membershipStatus: string | null;
-  }>
-): void {
-  for (const item of items) {
-    const id = item.workspace.id;
-    if (
-      item.membershipStatus === 'active' &&
-      leave().halted.has(id) &&
-      !leave().pendingLeaves.has(id)
-    ) {
-      resumeWorkspaceReads(id);
+/** Only the actual workspace.list request can supply a fresh admission. */
+export function startMembershipRead() {
+  const gate = leave();
+  const start = ++gate.order;
+  return (rows: readonly { workspace: { id: string }; membershipStatus: string | null }[]) => {
+    if (gate !== leave() || start <= gate.accepted) throw leaveAbortError();
+    gate.accepted = start;
+    for (const {
+      workspace: { id },
+      membershipStatus,
+    } of rows) {
+      const closed = gate.closedSince.get(id);
+      if (membershipStatus !== 'active' || closed === undefined || start <= closed) continue;
+      gate.closedSince.delete(id);
+      if (!gate.live.has(id)) resumeWorkspaceReads(id);
     }
-  }
+  };
 }
 
 /** Cancel a refetch that starts while this Workspace's reads are leave().halted. */

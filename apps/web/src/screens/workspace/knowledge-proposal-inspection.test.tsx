@@ -170,9 +170,10 @@ it('requires every part and page, then checks current state after an uncertain a
   expect(await screen.findByRole('alert')).toHaveTextContent(unknownOutcome.proposal);
   expect(screen.getByText('You sent: accepted.')).toBeVisible();
   for (const label of ['Accept', 'Reject', 'Defer']) expect(button(label)).toBeDisabled();
+  const before = inventories();
   button(lookLabel).focus();
   await user.keyboard('{Enter}');
-  await waitFor(() => expect(inventories()).toBe(2));
+  await waitFor(() => expect(inventories()).toBeGreaterThan(before));
   for (const label of ['Accept', 'Reject', 'Defer']) expect(button(label)).toBeDisabled();
   expect(writes).toHaveLength(1);
   await leaveChange(user);

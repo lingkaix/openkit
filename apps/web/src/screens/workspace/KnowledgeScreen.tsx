@@ -3,7 +3,7 @@ import { KnowledgeBrowser } from '@openkit/knowledge-ui';
 import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-aria-components';
-import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
+import { ChangeStatus, DialogHolds, EarlierChanges } from '../../app/ChangeStatus';
 import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { BlockedBy, DraftConflictNotice } from '../../app/DraftConflictNotice';
@@ -224,8 +224,8 @@ export function KnowledgeScreen() {
     if (
       opened &&
       editing &&
-      editState?.phase === 'confirmed' &&
-      editState.requestId !== opened.previous &&
+      editState?.completionId &&
+      editState.completionId !== opened.previous &&
       !changing.behind &&
       !changing.dirty &&
       knowledge.isSuccess &&
@@ -252,7 +252,7 @@ export function KnowledgeScreen() {
     );
     openEditor({
       id: page.id,
-      previous: form.state?.phase === 'confirmed' ? form.state.requestId : undefined,
+      previous: form.state?.completionId,
     });
   }
   function stopEditing() {
@@ -261,25 +261,21 @@ export function KnowledgeScreen() {
     returnFocus.current = editButtonRefs.current.get(editing.id) ?? null;
     openEditor(null);
   }
-  const removalReadFailed = changes
+  const pageReadFailed = changes
     .read()
-    .some(
-      (state) =>
-        state.home === pageHome(id) &&
-        state.operation === removePage.operation &&
-        changes.forms.retryRead(state)
-    );
+    .some((state) => state.home === pageHome(id) && state.awaitingRead && state.checkFailed);
   function retryKnowledgeRead() {
     return knowledge.refetch();
   }
-  const entryWriteBlocked =
+  const removalBlocked =
     !acceptsChanges ||
     checking ||
     failed ||
-    knowledge.isError ||
+    (knowledge.isError && !pageReadFailed) ||
     knowledge.isFetching ||
     !workspaceId ||
     !knowledge.data?.notebookRevision;
+  const entryWriteBlocked = removalBlocked || knowledge.isError;
   const knowledgeClient = useOpenKitKnowledgeClient(workspaceId, entryWriteBlocked);
   const proposalWriteBlocked = entryWriteBlocked || attention.isFetching || attention.isError;
   const connectionBlocked = checking || failed;
@@ -355,7 +351,7 @@ export function KnowledgeScreen() {
                 isDisabled={entryWriteBlocked || !!addDraft.path}
                 onPress={() => {
                   if (revision) {
-                    changes.dismiss(adding.key);
+                    adding.state && changes.dismiss(adding.state);
                     adding.edit({ path: changes.newNotebookPath() });
                   }
                 }}
@@ -368,7 +364,7 @@ export function KnowledgeScreen() {
       )}
       <div className={pagePending ? 'hidden' : undefined}>
         <NotebookHistoryPanel workspaceId={workspaceId} />
-        <EarlierChanges home={pageHome(id)} changes={changes} refresh={retryKnowledgeRead} />
+        <EarlierChanges home={pageHome(id)} changes={changes} />
         {acceptsChanges && addDraft.path ? (
           <Card className="flex flex-col gap-3">
             <Eyebrow>New notebook page</Eyebrow>
@@ -430,12 +426,7 @@ export function KnowledgeScreen() {
               </p>
             ) : null}
             <BlockedBy change={adding.by} />
-            <PageStatus
-              changes={changes}
-              state={adding.state}
-              refresh={retryKnowledgeRead}
-              blocked={entryWriteBlocked}
-            />
+            <PageStatus changes={changes} state={adding.state} blocked={entryWriteBlocked} />
             {adding.state?.phase === 'confirmed' && adding.dirty ? (
               <p>
                 The earlier version was saved. Copy your later changes before closing this draft.
@@ -465,7 +456,7 @@ export function KnowledgeScreen() {
                   if (adding.locked) return;
                   returnFocus.current = addKnowledgeRef.current;
                   adding.discard();
-                  changes.dismiss(adding.key);
+                  adding.state && changes.dismiss(adding.state);
                 }}
               >
                 Cancel
@@ -474,7 +465,7 @@ export function KnowledgeScreen() {
           </Card>
         ) : null}
 
-        {knowledge.isError && !removalReadFailed ? (
+        {knowledge.isError && !pageReadFailed ? (
           <fieldset disabled={knowledge.isFetching} className="contents">
             <InlineAlert
               message="Couldn't load knowledge."
@@ -552,13 +543,14 @@ export function KnowledgeScreen() {
                                   variant="negative"
                                   fillStyle="outline"
                                   aria-label={`Remove ${display.title}`}
-                                  isDisabled={entryWriteBlocked || !removal.send}
+                                  isDisabled={removalBlocked || !removal.send}
                                 >
                                   {'Remove '}
                                 </Button>
                               }
                             >
                               <Dialog title="Remove knowledge">
+                                <DialogHolds changes={changes} form={removal} />
                                 <p className="text-sm text-fg-muted">
                                   {changed
                                     ? 'The notebook changed. Cancel and review the current page before removing it.'
@@ -571,7 +563,7 @@ export function KnowledgeScreen() {
                                   <Button
                                     slot="close"
                                     variant="negative"
-                                    isDisabled={changed || entryWriteBlocked || !removal.send}
+                                    isDisabled={changed || removalBlocked || !removal.send}
                                     onPress={() => {
                                       if (!changed) void removal.send?.();
                                     }}
@@ -624,7 +616,6 @@ export function KnowledgeScreen() {
                         changes={changes}
                         state={removal.state}
                         readError="Couldn't load knowledge."
-                        refresh={retryKnowledgeRead}
                         current={
                           removal.state?.looked ? 'The page is still in the notebook.' : undefined
                         }
@@ -664,7 +655,6 @@ export function KnowledgeScreen() {
                           <PageStatus
                             changes={changes}
                             state={changing.state}
-                            refresh={retryKnowledgeRead}
                             blocked={entryWriteBlocked}
                           />
                           <DraftConflictNotice
@@ -829,9 +819,11 @@ export function KnowledgeScreen() {
 }
 
 const registerSource = defineForm<string, SourceDraft, null>()({
+  result: workspaceKeys.knowledgeSources,
+  risk: 'duplicate' as const,
   id: 'register-source',
   operation: 'knowledge.source.register',
-  creates: true,
+
   identity: (id) => [id],
   things: (id) => [['new-source', id]],
   words: 'the source was registered',
@@ -841,11 +833,6 @@ const registerSource = defineForm<string, SourceDraft, null>()({
     if (!kind || !isSourceKind(kind)) throw new Error('Choose a source kind.');
     return { workspaceId, kind, title: title.trim(), content };
   },
-  refresh: (cache, id) =>
-    cache.refetchQueries(
-      { queryKey: workspaceKeys.knowledgeSources(id), type: 'all' },
-      { throwOnError: true }
-    ),
 });
 
 function KnowledgeSourcesPanel({
@@ -906,7 +893,7 @@ function KnowledgeSourcesPanel({
   return (
     <section aria-label="Sources" className="flex flex-col gap-2">
       <Eyebrow>Sources</Eyebrow>
-      {sources.isError ? (
+      {sources.isError && !(register.state?.awaitingRead && register.state.checkFailed) ? (
         <fieldset disabled={catalogRetryBlocked} className="contents">
           <InlineAlert
             message={knowledgeActionErrorMessage(
@@ -949,7 +936,7 @@ function KnowledgeSourcesPanel({
         <ChangeStatus
           changes={changes}
           state={register.state}
-          refresh={register.refresh}
+          readError="Couldn't load Knowledge Store details."
           current={
             register.state?.looked
               ? sources.data?.length

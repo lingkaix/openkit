@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { ChangeStatus } from '../../app/ChangeStatus';
+import { type ReactNode, useState } from 'react';
+import { ChangeStatus, DialogHolds } from '../../app/ChangeStatus';
 import { currentList, held } from '../../app/sent-change';
 import {
   Button,
@@ -11,6 +11,7 @@ import {
   StatusLight,
   TextField,
 } from '../../primitives';
+import { isObservedAccessDenied } from '../../primitives/ObservedState';
 import { useWorkspaceStore } from '../workspace-store';
 import {
   type AccountWorkspaceInvitation,
@@ -44,10 +45,12 @@ function CollectionLoading({ label }: { label: string }) {
 /** Confirmation surface for leaving one selected active non-owner membership. */
 function LeaveConfirmation({
   pending,
+  notice,
   workspaceName,
   onConfirm,
 }: {
   pending: boolean;
+  notice: ReactNode;
   workspaceName: string;
   onConfirm: () => void;
 }) {
@@ -61,6 +64,7 @@ function LeaveConfirmation({
     >
       <Dialog title="Confirm leave Workspace">
         <p>Leave {workspaceName}? You will lose access to this Workspace.</p>
+        {notice}
         <DialogFooter>
           <Button slot="close" variant="secondary">
             Cancel
@@ -79,11 +83,13 @@ function ConfirmAction({
   label,
   message,
   pending,
+  notice,
   onConfirm,
 }: {
   label: string;
   message: string;
   pending: boolean;
+  notice: ReactNode;
   onConfirm: () => void;
 }) {
   return (
@@ -96,6 +102,7 @@ function ConfirmAction({
     >
       <Dialog title={`Confirm ${label.toLowerCase()}`}>
         <p>{message}</p>
+        {notice}
         <DialogFooter>
           <Button slot="close" variant="secondary">
             Cancel
@@ -139,22 +146,45 @@ function WorkspaceMembers({
   const membershipRevision = selectedWorkspace?.membershipRevision ?? null;
 
   const { leave } = selfLeave;
-  const notices = (members: boolean) =>
-    management.attempts
-      .filter(
-        (state) =>
-          (state.operation === 'workspace.member-remove' ||
-            state.operation === 'workspace.ownership-transfer') === members
-      )
-      .map((state) => (
-        <ChangeStatus
-          key={state.key}
-          changes={management.changes}
-          state={state}
-          refresh={() => management.refresh(state)}
-          current={state.looked ? currentList : undefined}
-        />
-      ));
+  function notices(members: boolean) {
+    const list = members ? management.members : management.invitations;
+    const attempts = management.attempts.filter(
+      (state) =>
+        (state.operation === 'workspace.member-remove' ||
+          state.operation === 'workspace.ownership-transfer') === members
+    );
+    // A denied write and its denied verification describe the same loss of access.
+    const denial = isObservedAccessDenied(list.error)
+      ? attempts.findLast(
+          (state) => state.phase === 'refused' && state.status === 403 && state.reason
+        )
+      : undefined;
+    return (
+      <>
+        {attempts.map((state) =>
+          state === denial ? null : (
+            <ChangeStatus
+              key={state.id}
+              changes={management.changes}
+              state={state}
+              current={state.looked ? currentList : undefined}
+            />
+          )
+        )}
+        {list.isError ? (
+          <InlineAlert
+            message={
+              denial?.reason ??
+              (members
+                ? "Couldn't load Workspace members."
+                : "Couldn't load Workspace invitations.")
+            }
+            onRetry={() => void list.refetch()}
+          />
+        ) : null}
+      </>
+    );
+  }
   const transferSuccess = management.attempts.findLast(
     (s) =>
       s.operation === 'workspace.ownership-transfer' &&
@@ -196,7 +226,13 @@ function WorkspaceMembers({
               selfLeave.selectedWorkspaceId ? (
                 <LeaveConfirmation
                   key={membershipRevision}
-                  pending={paused || held(leave.state)}
+                  notice={
+                    leave.state &&
+                    (held(leave.state) || leave.state.awaitingRead) && (
+                      <ChangeStatus changes={leave.changes} state={leave.state} />
+                    )
+                  }
+                  pending={paused || held(leave.state) || !!leave.state?.awaitingRead}
                   workspaceName={selectedWorkspace.workspace.name}
                   onConfirm={() =>
                     selfLeave.leave.mutate({
@@ -214,7 +250,7 @@ function WorkspaceMembers({
       </section>
       {leave.attempts.map((state) => (
         <ChangeStatus
-          key={state.key}
+          key={state.id}
           changes={leave.changes}
           state={state}
           refused={
@@ -222,7 +258,6 @@ function WorkspaceMembers({
               <InlineAlert message="Transfer ownership before leaving this Workspace." />
             ) : undefined
           }
-          refresh={leave.refresh}
           current={state.looked ? currentList : undefined}
         />
       ))}
@@ -256,12 +291,6 @@ function WorkspaceMembers({
               {notices(true)}
               {management.members.isPending ? (
                 <CollectionLoading label="Workspace members" />
-              ) : null}
-              {management.members.isError ? (
-                <InlineAlert
-                  message="Couldn't load Workspace members."
-                  onRetry={() => void management.members.refetch()}
-                />
               ) : null}
               {management.members.isSuccess ? (
                 management.members.data.items.length > 0 ? (
@@ -319,14 +348,26 @@ function WorkspaceMembers({
                                   <ConfirmAction
                                     label="Remove member"
                                     message={`Remove ${memberIdentity} from this Workspace?`}
-                                    pending={paused || !remove}
-                                    onConfirm={() => remove?.()}
+                                    notice={
+                                      <DialogHolds
+                                        changes={management.changes}
+                                        form={remove.form}
+                                      />
+                                    }
+                                    pending={paused || !remove.confirm}
+                                    onConfirm={() => remove.confirm?.()}
                                   />
                                   <ConfirmAction
                                     label="Transfer ownership"
                                     message={`Transfer Workspace ownership to ${memberIdentity}?`}
-                                    pending={paused || !transfer}
-                                    onConfirm={() => transfer?.()}
+                                    notice={
+                                      <DialogHolds
+                                        changes={management.changes}
+                                        form={transfer.form}
+                                      />
+                                    }
+                                    pending={paused || !transfer.confirm}
+                                    onConfirm={() => transfer.confirm?.()}
                                   />
                                 </div>
                               </td>
@@ -379,7 +420,8 @@ function WorkspaceMembers({
                   type="email"
                   value={inviteeEmail}
                   onChange={(value) => {
-                    management.changes.dismiss(management.createInvitation.key);
+                    if (management.createInvitation.state)
+                      management.changes.dismiss(management.createInvitation.state);
                     setInviteeEmail(value);
                   }}
                   isDisabled={management.createInvitation.locked}
@@ -409,12 +451,6 @@ function WorkspaceMembers({
               ) : null}
               {management.invitations.isPending ? (
                 <CollectionLoading label="Workspace invitations" />
-              ) : null}
-              {management.invitations.isError ? (
-                <InlineAlert
-                  message="Couldn't load Workspace invitations."
-                  onRetry={() => void management.invitations.refetch()}
-                />
               ) : null}
               {management.invitations.isSuccess ? (
                 management.invitations.data.items.length > 0 ? (
@@ -482,8 +518,14 @@ function WorkspaceMembers({
                                   <ConfirmAction
                                     label="Revoke invitation"
                                     message={`Revoke the invitation for ${revokeLabel}?`}
-                                    pending={paused || !withdraw}
-                                    onConfirm={() => withdraw?.()}
+                                    notice={
+                                      <DialogHolds
+                                        changes={management.changes}
+                                        form={withdraw.form}
+                                      />
+                                    }
+                                    pending={paused || !withdraw.confirm}
+                                    onConfirm={() => withdraw.confirm?.()}
                                   />
                                 </td>
                               ) : null}

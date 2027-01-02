@@ -4,7 +4,7 @@ import type {
   AppUpdateStatusResponse,
   PrepareAppUpdateResponse,
 } from '@openkit/app-api-schemas';
-import { ApiCallError } from '@openkit/core-client';
+import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { ChangeStatus } from '../../app/ChangeStatus';
@@ -30,11 +30,10 @@ import {
 import { useRecipient } from './setting-forms';
 
 const deployment = {
+  result: 'none' as const,
   identity: () => [],
   things: () => [['app-update']],
   home: () => 'app-update',
-  answerIsRead: true as const,
-  refresh: async () => {},
 };
 const emptySource = { tag: '', sourceCommit: '', appDigest: '', expectedCurrentImageId: '' };
 const prepareUpdate = defineForm<null, typeof emptySource, null>()({
@@ -53,16 +52,30 @@ const prepareUpdate = defineForm<null, typeof emptySource, null>()({
     source: { appDigest: appDigest.trim(), sourceCommit: sourceCommit.trim(), tag: tag.trim() },
   }),
 });
+function updateStatus(requestId: string) {
+  return {
+    queryKey: ['settings', 'app-update', 'status', requestId],
+    queryFn: async (signal: AbortSignal, client: CoreClient) => {
+      try {
+        const response = await client.operations['app-update.status']({ requestId });
+        signal.throwIfAborted();
+        return response;
+      } catch (error) {
+        signal.throwIfAborted();
+        throw safeUpdateError(error);
+      }
+    },
+  };
+}
 const startUpdate = defineForm<string, Record<never, never>, null>()({
   ...deployment,
+  result: updateStatus,
   id: 'app-update.start',
   operation: 'app-update.start',
   labels: {},
   words: 'the update was started',
   fixedId: async (id) => id,
   input: () => ({ maintenanceConsent: true }),
-  install: (cache, _, result) =>
-    cache.setQueryData(['settings', 'app-update', 'status', result.requestId], result),
 });
 
 /** Deployment-admin App update: prepare a source, then start with maintenance consent. */
@@ -178,19 +191,14 @@ export function AppUpdateScreen() {
       });
   }
   const requestId = pendingStart ? state.requestId : knownRequestId.trim();
+  const read = updateStatus(requestId);
   const refresh = useObservedQuery(
     {
-      queryKey: ['settings', 'app-update', 'status', requestId],
+      queryKey: read.queryKey,
       queryFn: async ({ signal }) => {
-        try {
-          const response = await client.operations['app-update.status']({ requestId });
-          signal.throwIfAborted();
-          changes.updateReceipt(key, response);
-          return response;
-        } catch (error) {
-          signal.throwIfAborted();
-          throw safeUpdateError(error);
-        }
+        const response = await read.queryFn(signal, client);
+        changes.updateReceipt(key, response);
+        return response;
       },
       enabled: false,
       retry: false,
@@ -243,7 +251,7 @@ export function AppUpdateScreen() {
             <Button
               variant="secondary"
               onPress={() => {
-                changes.dismiss(key);
+                if (state) changes.dismiss(state);
                 setMaintenanceConsent(false);
                 void adminAccess.refetch().then((current) => {
                   if (current.isSuccess) {
@@ -264,11 +272,7 @@ export function AppUpdateScreen() {
         />
       ) : (
         <>
-          <ChangeStatus
-            changes={changes}
-            state={state}
-            refresh={pendingStart ? () => refresh.refetch() : undefined}
-          />
+          <ChangeStatus changes={changes} state={state} sources="home" />
           {error ? <InlineAlert message={errorMessage(error)} /> : null}
           <Card className="flex flex-col gap-2">
             <h2 className="text-sm font-bold text-fg-strong">Operational diagnostics</h2>

@@ -2,7 +2,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { Checkbox, CheckboxGroup } from 'react-aria-components';
 import { useSearchParams } from 'react-router-dom';
-import { ChangeStatus } from '../../app/ChangeStatus';
+import { ChangeStatus, DialogHolds } from '../../app/ChangeStatus';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { BlockedBy } from '../../app/DraftConflictNotice';
 import { useSentChanges } from '../../app/sent-change';
@@ -426,6 +426,7 @@ function NotebookHistory({ workspaceId }: { workspaceId: string }) {
                           }
                         >
                           <Dialog title="Restore Notebook pages">
+                            <DialogHolds changes={owner} form={form} />
                             <p>
                               This creates a new revision with the selected page changes shown in
                               the preview.
@@ -478,7 +479,6 @@ function NotebookHistory({ workspaceId }: { workspaceId: string }) {
             <ChangeStatus
               changes={owner}
               state={form.state}
-              refresh={refreshHistory}
               allowRepeat={!blocked}
               current={
                 sent && (

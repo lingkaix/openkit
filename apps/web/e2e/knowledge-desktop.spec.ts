@@ -273,6 +273,8 @@ test('keeps a page edit whose answer was lost, and saves it once', async ({ page
   await expect(text).toHaveValue(new RegExp(revised));
   expect(attempts).toHaveLength(1);
   await button('Send the same again').click();
+  // The saved text is in the list before the repeat. The closed editor shows that the repeat was answered.
+  await expect(page.getByRole('textbox', { name: 'Content', exact: true })).toHaveCount(0);
   await expect(
     page.getByRole('list', { name: 'Pages' }).getByText(revised, { exact: true })
   ).toBeVisible();

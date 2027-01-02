@@ -1146,6 +1146,7 @@ function register_notebook_history_test_tsx_3() {
           })
         )
       : [];
+    let listReads = 0;
     let currentRevision = BASE;
     let historyDenied = false;
     let resolveOldDiff: (() => void) | undefined;
@@ -1180,6 +1181,7 @@ function register_notebook_history_test_tsx_3() {
             })),
           });
         case operationHttpPath('knowledge.notebook.list'):
+          listReads++;
           return Response.json({
             knowledgeBaseId: KNOWLEDGE_BASE_ID,
             notebookRevision: currentRevision,
@@ -1374,6 +1376,7 @@ function register_notebook_history_test_tsx_3() {
         currentRevision = 'e'.repeat(64);
       },
       restores,
+      listReads: () => listReads,
       updates,
       diffs,
       queryClient,
@@ -1647,6 +1650,7 @@ function register_notebook_history_test_tsx_3() {
       await user.click(
         await screen.findByRole('button', { name: 'Keep my draft on newer version' })
       );
+      const before = f.listReads();
       expect(f.updates).toHaveLength(1);
       await user.click(screen.getByRole('button', { name: 'Apply page edit' }));
       await screen.findByText('Page was published in a new revision.');
@@ -1658,10 +1662,7 @@ function register_notebook_history_test_tsx_3() {
         summary: 'Correct the page',
       });
       expect(f.updates[1]?.requestId).not.toBe(f.updates[0]?.requestId);
-      expect(invalidate).toHaveBeenCalledWith(
-        { queryKey: ['knowledge', WORKSPACE], exact: true, refetchType: 'all' },
-        { throwOnError: true }
-      );
+      await waitFor(() => expect(f.listReads()).toBeGreaterThan(before));
       for (const key of [
         ['knowledge-indexes', WORKSPACE],
         ['attention', WORKSPACE],

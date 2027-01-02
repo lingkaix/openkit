@@ -8,8 +8,8 @@ import { ApiCallError } from '@openkit/core-client';
 import type { QueryClient } from '@tanstack/react-query';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
-import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
-import { defineForm, readProjection } from '../../app/change-form';
+import { ChangeStatus, DialogHolds, EarlierChanges } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { currentList, threadHome, useSentChanges } from '../../app/sent-change';
 import {
@@ -208,7 +208,7 @@ export function VaultGrantRequestsPanel({
   function refresh() {
     setReviewedId(null);
     setNotice(null);
-    if (action) changes.dismiss(action.key);
+    if (action) changes.dismiss(action);
     void shares.refetch();
     void threads.refetch();
     if (threadId) void requests.refetch();
@@ -238,12 +238,12 @@ export function VaultGrantRequestsPanel({
       <ChangeStatus
         changes={changes}
         state={action}
+        sources="home"
         refused={
           action?.status === 401 || action?.status === 403 ? (
             <InlineAlert message="Access denied. Current request or administrator authority is required." />
           ) : undefined
         }
-        refresh={() => requests.refetch({ throwOnError: true })}
         current={action?.looked ? <p>{currentList}</p> : null}
       />
       {threads.isLoading ? <Skeleton lines={3} /> : null}
@@ -261,7 +261,6 @@ export function VaultGrantRequestsPanel({
           changes={changes}
           home={threadHome(workspaceId, threadId)}
           forKey={decisionKey(workspaceId, threadId, reviewedId)}
-          refresh={() => requests.refetch({ throwOnError: true })}
         />
       )}
       <Button
@@ -363,6 +362,7 @@ export function VaultGrantRequestsPanel({
             disabled={disabled || !permittedTerms}
             onConfirm={requestGrant}
           >
+            <DialogHolds changes={changes} form={form} />
             <p>
               {threadItems.find((t) => t.id === threadId)?.label} · {chosen?.label}
             </p>
@@ -486,6 +486,7 @@ export function VaultGrantRequestsPanel({
                     }
                   >
                     {terms}
+                    <DialogHolds changes={changes} form={issue(record)} />
                     <p>Issue only the approved terms. Delivery is separate.</p>
                     <p className="whitespace-pre-wrap break-all">{exact?.text}</p>
                   </VaultAction>
@@ -643,25 +644,26 @@ function terms(
   });
 }
 const grantScope = {
-  id: 'grant-request',
-  home: (t: Scope) => JSON.stringify(['grant-request', t.workspaceId, t.threadId]),
-  identity: (t: Scope) => [t.workspaceId, t.threadId],
-  refresh: (cache: QueryClient, { workspaceId, threadId }: Scope) =>
+  result: (t: Scope) => ['settings', 'vault-grant-requests', t.workspaceId, t.threadId],
+  related: (cache: QueryClient, { workspaceId }: Scope) =>
     Promise.all([
-      readProjection(cache, ['settings', 'vault-grant-requests', workspaceId, threadId]),
       cache.invalidateQueries({ queryKey: workspaceKeys.attention(workspaceId) }),
       cache.invalidateQueries({ queryKey: ['settings', 'vault', workspaceId] }),
       cache.invalidateQueries({ queryKey: ['settings', 'vault-secrets', workspaceId] }),
     ]),
+  id: 'grant-request',
+  home: (t: Scope) => JSON.stringify(['grant-request', t.workspaceId, t.threadId]),
+  identity: (t: Scope) => [t.workspaceId, t.threadId],
 };
 const grantRequest = defineForm<
   Scope & { shares: { shareId: string; referenceId: string }[] },
   typeof emptyRequest,
   null
 >()({
+  risk: 'duplicate' as const,
   ...grantScope,
   operation: 'vault.grant-request',
-  creates: true,
+
   words: 'the credential request was submitted',
   dependsOn: {
     destination: ['visibility'],
@@ -697,6 +699,7 @@ const grantIssue = defineForm<
   Record<never, never>,
   string
 >()({
+  risk: 'duplicate' as const,
   ...grantScope,
   id: 'grant-issue',
   identity: (t) => [t.workspaceId, t.threadId, t.approvalRequestId],

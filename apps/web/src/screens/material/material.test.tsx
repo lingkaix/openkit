@@ -13,10 +13,12 @@ import { deferred } from '../../test/deferred';
 import { checkForms, renderForm, textField } from '../../test/form-check';
 import { coreFailure } from '../../test/operation-failure';
 import {
+  failedResultRead,
   leaveChange,
   lookAgain,
   repeatChange,
   repeatLabel,
+  retryResultRead,
   unknownOutcome,
 } from '../../test/sent-change';
 import type { ArtifactReview } from '../goal/data';
@@ -776,6 +778,7 @@ describe('Workspace Material Plane 1 S11', () => {
       const user = userEvent.setup();
       const firstAcceptedId = 'mrev_00000000-0000-7d6b-9c3a-1a2dc21c80d4';
       const secondAcceptedId = 'mrev_00000000-0000-7d6b-9c3a-1a2dc21c80d5';
+      const savedDetail = deferred<{ material: typeof MATERIAL }>();
       const staleDetail = deferred<{ material: typeof MATERIAL }>();
       const revisionsById = new Map(
         [REVISION_1, REVISION_2].map((revision) => [revision.revisionId, revision])
@@ -783,7 +786,7 @@ describe('Workspace Material Plane 1 S11', () => {
       let head = REVISION_2.revisionId;
       const read = vi.fn(async () =>
         head === firstAcceptedId
-          ? staleDetail.promise
+          ? savedDetail.promise
           : { material: { ...MATERIAL, currentRevisionId: head } }
       );
       const readRevision = vi.fn(async ({ revisionId }: { revisionId: string }) => ({
@@ -806,6 +809,9 @@ describe('Workspace Material Plane 1 S11', () => {
       const queryClient = renderMaterial(
         makeClient({
           operations: {
+            'material.list': vi.fn(async () => ({
+              materials: [{ ...MATERIAL, currentRevisionId: head }],
+            })),
             'material.read': read,
             'material.revision-read': readRevision,
             'material.revision-save': save,
@@ -815,6 +821,15 @@ describe('Workspace Material Plane 1 S11', () => {
       const editor = await screen.findByRole('textbox', { name: 'Release notes' });
       const saveButton = screen.getByRole('button', { name: 'Save' });
       await user.type(editor, 'First save.');
+      if (olderFirst) {
+        read.mockReturnValueOnce(staleDetail.promise);
+        const before = read.mock.calls.length;
+        void queryClient.refetchQueries({
+          queryKey: materialKeys.material(WORKSPACE_ID, MATERIAL_ID),
+          exact: true,
+        });
+        await waitFor(() => expect(read.mock.calls.length).toBeGreaterThan(before));
+      }
       await user.click(saveButton);
       await screen.findByText('Saved');
       expect(head).toBe(firstAcceptedId);
@@ -830,19 +845,13 @@ describe('Workspace Material Plane 1 S11', () => {
         expect(save).toHaveBeenCalledOnce();
       };
       expectHeld();
-      const saved = { material: { ...MATERIAL, currentRevisionId: firstAcceptedId } };
-      await act(async () => {
-        staleDetail.resolve(olderFirst ? { material: MATERIAL } : saved);
-      });
       if (olderFirst) {
+        await act(async () => staleDetail.resolve({ material: MATERIAL }));
         expectHeld();
-        read.mockResolvedValueOnce(saved);
-        await act(async () => {
-          await queryClient.invalidateQueries({
-            queryKey: materialKeys.material(WORKSPACE_ID, MATERIAL_ID),
-          });
-        });
       }
+      await act(async () =>
+        savedDetail.resolve({ material: { ...MATERIAL, currentRevisionId: firstAcceptedId } })
+      );
       await waitFor(() =>
         expect(readRevision).toHaveBeenCalledWith(
           expect.objectContaining({ revisionId: firstAcceptedId })
@@ -1045,9 +1054,15 @@ describe('Workspace Material Plane 1 S11', () => {
       currentRevisionId: null,
     };
     let head = REVISION_2.revisionId;
-    const current = () => ({ ...MATERIAL, currentRevisionId: head });
+    const next = deferred<void>();
+    let waiting = false;
+    async function current() {
+      const value = { ...MATERIAL, currentRevisionId: head };
+      if (waiting) await next.promise;
+      return value;
+    }
     const read = vi.fn(async ({ materialId }: { materialId: string }) => ({
-      material: materialId === other.materialId ? other : current(),
+      material: materialId === other.materialId ? other : await current(),
     }));
     const correct = vi.fn().mockRejectedValue(new TypeError('Response lost'));
     const save = vi.fn().mockResolvedValue({
@@ -1057,7 +1072,9 @@ describe('Workspace Material Plane 1 S11', () => {
     const assess = vi.fn().mockRejectedValue(new TypeError('Answer lost'));
     const client = makeClient({
       operations: {
-        'material.list': vi.fn(async () => ({ materials: [current(), other] })),
+        'material.list': vi.fn(async () => ({
+          materials: [{ ...MATERIAL, currentRevisionId: head }, other],
+        })),
         'material.read': read,
         'material.revision-list': vi.fn(async ({ materialId }) => ({
           revisions:
@@ -1082,20 +1099,19 @@ describe('Workspace Material Plane 1 S11', () => {
         'material.revision-save': save,
       },
     });
-    const cache = renderMaterial(client);
+    renderMaterial(client);
     const user = userEvent.setup();
     return {
       user,
       read,
       assess,
       other,
-      readNext: async () => {
+      holdNext: () => {
         head = nextRevision.revisionId;
-        await act(async () => {
-          await cache.invalidateQueries({
-            queryKey: materialKeys.material(WORKSPACE_ID, MATERIAL_ID),
-          });
-        });
+        waiting = true;
+      },
+      readNext: async () => {
+        await act(async () => next.resolve());
       },
       correct,
       save,
@@ -1116,7 +1132,7 @@ describe('Workspace Material Plane 1 S11', () => {
   }
 
   it('keeps the accepted text until the page reads it, when a save answers after the person left it', async () => {
-    const { user, save, read, readNext } = twoMaterials();
+    const { user, save, read, holdNext, readNext } = twoMaterials();
     const field = () => screen.getByRole('textbox', { name: MATERIAL.title });
     const submit = () => screen.getByRole('button', { name: 'Save' });
     const editor = await screen.findByRole('textbox', { name: MATERIAL.title });
@@ -1143,6 +1159,7 @@ describe('Workspace Material Plane 1 S11', () => {
       expectedRevisionId: REVISION_2.revisionId,
     });
     await leaveChange(user);
+    holdNext();
     const count = read.mock.calls.length;
     await act(async () =>
       answer.resolve({ materialId: MATERIAL_ID, revisionId: nextRevision.revisionId })
@@ -1164,7 +1181,7 @@ describe('Workspace Material Plane 1 S11', () => {
   });
 
   it('keeps the editor locked until the corrected revision was read, also after another Material was open', async () => {
-    const { user, correct, save, read, other, readNext } = twoMaterials();
+    const { user, correct, save, read, other, holdNext, readNext } = twoMaterials();
     const answer = deferred<unknown>();
     correct.mockReturnValueOnce(answer.promise);
     await screen.findByRole('textbox', { name: MATERIAL.title });
@@ -1175,6 +1192,8 @@ describe('Workspace Material Plane 1 S11', () => {
     expect(request.target.revisionId).toBe(REVISION_2.revisionId);
     await user.click(screen.getByRole('button', { name: other.title }));
     await screen.findByRole('textbox', { name: other.title });
+    holdNext();
+    const before = read.mock.calls.length;
     await act(async () =>
       answer.resolve({
         judgement: {
@@ -1199,14 +1218,11 @@ describe('Workspace Material Plane 1 S11', () => {
         },
       })
     );
-    const pending = deferred<{ material: typeof MATERIAL }>();
-    const before = read.mock.calls.length;
-    read.mockReturnValueOnce(pending.promise);
     await user.click(screen.getByRole('button', { name: MATERIAL.title }));
     await waitFor(() =>
-      expect(read.mock.calls.slice(before)).toContainEqual([
-        expect.objectContaining({ materialId: MATERIAL_ID }),
-      ])
+      expect(read.mock.calls.slice(before).map(([input]) => input)).toContainEqual(
+        expect.objectContaining({ materialId: MATERIAL_ID })
+      )
     );
     await screen.findByRole('textbox', { name: MATERIAL.title });
     const editor = () => screen.getByRole('textbox', { name: MATERIAL.title });
@@ -1217,8 +1233,6 @@ describe('Workspace Material Plane 1 S11', () => {
       expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
       expect(save).not.toHaveBeenCalled();
     };
-    held();
-    await act(async () => pending.resolve({ material: MATERIAL }));
     held();
     await readNext();
     await waitFor(() => expect(editor()).toHaveValue(nextRevision.content));
@@ -1465,6 +1479,11 @@ describe('Workspace Material Plane 1 S11', () => {
       );
     const client = makeClient({
       operations: {
+        'material.list': vi.fn(async () => ({
+          materials: [
+            applyAccepted ? { ...MATERIAL, currentRevisionId: nextRevision.revisionId } : MATERIAL,
+          ],
+        })),
         'material.read': materialRead,
         'material.revision-read': vi.fn().mockImplementation(async ({ revisionId }) => ({
           revision:
@@ -1751,6 +1770,84 @@ describe('Workspace Material Plane 1 S12', () => {
     }
   );
 
+  it.each(['refused', 'still sending'])(
+    'shows a late binding and its failed read beside the second bind (%s)',
+    async (secondState) => {
+      const user = userEvent.setup();
+      const first = deferred<unknown>();
+      const second = deferred<never>();
+      const conflict = await coreFailure(409, 'conflict', 'Binding conflict.');
+      const bind = vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+      const read = vi.fn().mockResolvedValue({ material: null });
+      const client = makeClient({
+        operations: { 'material.thread-read': read, 'material.bind': bind },
+      });
+      const { mounted } = mountMaterial(client);
+      const submit = await screen.findByRole('button', { name: 'Bind Material' });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        fireEvent.click(submit);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(30_001);
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+      await screen.findByText("We don't know if the Material was bound to the Thread.");
+      await leaveChange(user);
+      await user.click(screen.getByRole('button', { name: 'Bind Material' }));
+      await waitFor(() => expect(bind).toHaveBeenCalledTimes(2));
+      const body = {
+        requestId: expect.any(String),
+        threadId: THREAD_ID,
+        workspaceId: WORKSPACE_ID,
+        materialId: MATERIAL_ID,
+        expectedBindingState: 'not_bound',
+      };
+      expect(bind.mock.calls).toEqual([[body], [body]]);
+      expect(bind.mock.calls[1]![0].requestId).not.toBe(bind.mock.calls[0]![0].requestId);
+      const refused = 'This Thread Material changed since it was opened.';
+      const refuse = async () => {
+        second.reject(conflict);
+        await screen.findByText(refused);
+      };
+      if (secondState === 'refused') await refuse();
+      const before = read.mock.calls.length;
+      read.mockRejectedValue(new TypeError('Read failed'));
+      await act(async () => {
+        first.resolve({ materialId: MATERIAL_ID, threadId: THREAD_ID, outcome: 'bound' });
+      });
+      await waitFor(() => expect(read.mock.calls.length).toBeGreaterThan(before));
+      async function notices() {
+        expect(await screen.findByText(failedResultRead)).toBeVisible();
+        if (secondState === 'refused') expect(screen.getByText(refused)).toBeVisible();
+        else expect(screen.getByRole('button', { name: 'Bind Material' })).toBeDisabled();
+      }
+      await notices();
+      mounted.remountInSameSession();
+      await screen.findByRole('region', { name: 'Thread Material' });
+      await notices();
+      const count = read.mock.calls.length;
+      read.mockResolvedValue({ material: THREAD_MATERIAL });
+      await retryResultRead(user);
+      await waitFor(() => expect(read.mock.calls.length).toBeGreaterThan(count));
+      if (secondState === 'still sending') {
+        expect(await screen.findByRole('button', { name: 'Unbind' })).toBeDisabled();
+        await refuse();
+      }
+      for (const name of ['Unbind', 'Exclude'])
+        await waitFor(() => expect(screen.getByRole('button', { name })).toBeEnabled());
+      expect(screen.queryByText(failedResultRead)).toBeNull();
+      const saved = screen.getByText('The earlier change was saved.');
+      expect(saved).toBeVisible();
+      await user.click(within(saved).getByRole('button', { name: 'Dismiss' }));
+      expect(screen.queryByText('The earlier change was saved.')).toBeNull();
+      expect(bind).toHaveBeenCalledTimes(2);
+      for (const op of ['material.unbind', 'material.exclude', 'material.restore'] as const)
+        expect(client.operations[op]).not.toHaveBeenCalled();
+    }
+  );
+
   it('refetches the authoritative Thread Material projection after a successful bind without local advancement', async () => {
     const user = userEvent.setup();
     let resolveAuthoritativeRead:
@@ -1996,7 +2093,10 @@ describe('Workspace Material Plane 1 S12', () => {
     expect(panel).toHaveTextContent(THREAD_QUEUED_REVISION_ID);
     expect(screen.getByRole('button', { name: 'Try again' })).toBeInTheDocument();
     expect(excludeThreadMaterial).toHaveBeenCalledOnce();
-    expect(getThreadMaterial).toHaveBeenCalledOnce();
+    const reads = getThreadMaterial.mock.calls.length;
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(getThreadMaterial.mock.calls.length).toBeGreaterThan(reads));
+    expect(excludeThreadMaterial).toHaveBeenCalledOnce();
   });
 });
 
@@ -2310,7 +2410,7 @@ checkForms(
           },
           visit: { mounted, fields: () => [editor.field()] },
           calls: save.mock.calls,
-          reject: (e) => save.mockRejectedValueOnce(e),
+          write: save,
           fill: (pass) => editor.fill(pass === 1 ? 'North' : 'South'),
           read: () => ({
             workspaceId: WORKSPACE_ID,
@@ -2337,7 +2437,9 @@ checkForms(
       operation: 'material.create',
       oneField: true,
       async open(user, oneField) {
-        const write = vi.fn().mockRejectedValue(new TypeError('Lost answer'));
+        const write = vi
+          .fn()
+          .mockResolvedValue({ materialId: 'mat_00000000-0000-72a5-8964-fa2b62341db0' });
         const { mounted } = mountMaterial(makeClient({ operations: { 'material.create': write } }));
         await user.click(await screen.findByRole('button', { name: /new material/i }));
         const title = () => screen.getByRole('textbox', { name: /title/i });
@@ -2355,7 +2457,7 @@ checkForms(
             },
           },
           calls: write.mock.calls,
-          reject: (e) => write.mockRejectedValueOnce(e),
+          write: write,
           async fill(pass) {
             await user.clear(title());
             await user.type(title(), pass === 1 ? 'Brief' : 'Changed brief');

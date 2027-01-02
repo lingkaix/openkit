@@ -96,9 +96,15 @@ const join = defineForm<
   Record<never, never>,
   null
 >()({
+  result: accountAdmissionKey,
+  related: (cache) =>
+    Promise.all([
+      refreshMyInvitations(cache),
+      cache.invalidateQueries({ queryKey: chatKeys.workspaces }),
+    ]),
   id: 'invitation-link',
   operation: 'workspace.invitation-redeem',
-  answerIsRead: true,
+
   labels: {},
   identity: (t) => [t.visit],
   home: () => 'my-invitations',
@@ -117,12 +123,6 @@ const join = defineForm<
   input: () => ({}),
   validate: ({ invitation }) => {
     if (invitation.effectiveStatus !== 'accepted') throw unavailable;
-  },
-  async refresh(cache) {
-    await Promise.all([
-      refreshMyInvitations(cache),
-      cache.invalidateQueries({ queryKey: chatKeys.workspaces }),
-    ]);
   },
 });
 
@@ -272,6 +272,7 @@ function Invitation({
           onRetry={connection.retry}
         />
       )}
+      {result && <ChangeStatus changes={decision.changes} state={attempt} />}
       {result ? (
         <div className="flex flex-col gap-2">
           <p role="status">{result.message}</p>

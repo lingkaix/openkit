@@ -545,7 +545,6 @@ function ArtifactVersionCreate(props: {
       <ChangeStatus
         changes={changes}
         state={state}
-        refresh={() => head.refetch()}
         current={state?.looked && head.isSuccess && <p>Current version: {head.data.version}.</p>}
         allowRepeat={!props.disabled && !head.isError && threadAvailable}
         refused={refused && <InlineAlert message={artifactVersionCommitErrorMessage(state)} />}
@@ -582,7 +581,7 @@ function ArtifactVersionCreate(props: {
           isDisabled={props.disabled || held(state)}
           onPress={() => {
             form.continueFromCurrent();
-            changes.dismiss(key);
+            if (state) changes.dismiss(state);
           }}
         >
           Use version {head.data.version} as parent
@@ -602,7 +601,7 @@ function ArtifactVersionCreate(props: {
           isDisabled={held(state)}
           onPress={() => {
             form.discard();
-            changes.dismiss(key);
+            if (state) changes.dismiss(state);
             props.onCancel();
           }}
         >

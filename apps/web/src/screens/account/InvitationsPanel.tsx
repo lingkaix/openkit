@@ -1,7 +1,7 @@
 import { useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ChangeStatus } from '../../app/ChangeStatus';
+import { ChangeStatus, DialogHolds } from '../../app/ChangeStatus';
 import { useConnection } from '../../app/core-client';
 import { currentList } from '../../app/sent-change';
 import {
@@ -120,10 +120,9 @@ function CallerInvitations() {
         ) : null}
         {decision.attempts.map((state) => (
           <ChangeStatus
-            key={state.key}
+            key={state.id}
             state={state}
             changes={decision.changes}
-            refresh={decision.refresh}
             current={state.looked ? currentList : undefined}
           />
         ))}
@@ -191,6 +190,12 @@ function CallerInvitations() {
                                   <Dialog
                                     title={accepting ? 'Confirm acceptance' : 'Confirm decline'}
                                   >
+                                    <DialogHolds
+                                      changes={decision.changes}
+                                      states={decision.attempts.filter(
+                                        (s) => s.reference === invitation.invitationId
+                                      )}
+                                    />
                                     <p className="wrap-anywhere">
                                       {accepting
                                         ? `Join ${workspaceOfferText(workspaceName, invitation.workspaceId)} as a full member?`

@@ -34,7 +34,6 @@ import { useWorkspaceAcceptsChanges, type WorkspaceKnownLifecycleCommandState } 
 import { WorkspaceRepositoryCard } from '../workspace/WorkspaceRepositoryCard';
 import { parseWorkspaceFreezeRefusal, WorkspaceFreezeRefusalPanel } from '../workspace-freeze';
 import {
-  isArchiveDrainingError,
   lifecycleHome,
   useCurrentWorkspaceId,
   useRefreshWorkspaceDiscovery,
@@ -148,10 +147,9 @@ export function GeneralSettingsScreen() {
       {lifecycle.changes.unshown(lifecycleHome).map((state) => (
         <ChangeStatus
           fallback
-          key={state.requestId}
+          key={state.id}
           state={state}
           changes={lifecycle.changes}
-          refresh={state.key === lifecycle.key ? lifecycle.refresh : undefined}
           allowRepeat={!disconnected && state.key === lifecycle.key}
           current={
             state.looked && state.key === lifecycle.key && workspace.data
@@ -235,7 +233,6 @@ export function GeneralSettingsScreen() {
                 <ChangeStatus
                   changes={updateName.changes}
                   state={updateName.state}
-                  refresh={() => workspace.refetch()}
                   current={
                     updateName.state?.looked ? <p>Current name: {workspace.data.name}</p> : null
                   }
@@ -389,12 +386,11 @@ function LifecycleStatus({
   archiving?: boolean;
   disconnected: boolean;
 }) {
-  const { changes, state, refresh } = useWorkspaceLifecycle(workspace.id);
+  const { changes, state } = useWorkspaceLifecycle(workspace.id);
   return (
     <ChangeStatus
       changes={changes}
       state={state}
-      refresh={refresh}
       allowRepeat={!disconnected}
       current={
         state?.looked
@@ -649,7 +645,7 @@ function ArchiveWorkspaceDialog({
   const [digestChanged, setDigestChanged] = useState(false);
   const client = useOptionalCoreClient();
   const previewSupported = hasCascadePreviewSupport(client);
-  const { key, state, changes, invalidate, archive } = useWorkspaceLifecycle(workspace.id);
+  const { state, changes, archive } = useWorkspaceLifecycle(workspace.id);
   const recipient = useRecipient(workspace.id);
   const archivePreview = useCascadePreview(
     { workspaceId: workspace.id, action: 'workspace.archive' },
@@ -663,7 +659,7 @@ function ArchiveWorkspaceDialog({
     if (!next) {
       setDigestChanged(false);
       setFreeze(null);
-      changes.dismiss(key);
+      if (state) changes.dismiss(state);
     }
     setOpen(next);
   }
@@ -680,11 +676,7 @@ function ArchiveWorkspaceDialog({
         setOpen(false);
       },
       refused: (error) => {
-        if (isArchiveDrainingError(error)) {
-          onCommandState('archiving');
-          setOpen(false);
-          invalidate();
-        } else if (
+        if (
           error instanceof ApiCallError &&
           error.status === 409 &&
           error.code === 'cascade_confirmation_required'
@@ -773,7 +765,7 @@ export function ReopenWorkspaceDialog({
   function changeOpen(next: boolean) {
     if (isPending) return;
     if (!next) {
-      changes.dismiss(key);
+      if (state) changes.dismiss(state);
       setFreeze(null);
     }
     setOpen(next);
@@ -891,7 +883,7 @@ function DeleteWorkspaceDialog({
     { workspaceId: workspace.id, action: 'workspace.delete' },
     open
   );
-  const { changes, key, state, remove } = useWorkspaceLifecycle(workspace.id);
+  const { changes, state, remove } = useWorkspaceLifecycle(workspace.id);
   const recipient = useRecipient(workspace.id);
   const isPending = state?.phase === 'sending';
   const [failure, setFailure] = useState<ReturnType<typeof parseWorkspaceSharingError>>(null);
@@ -905,14 +897,14 @@ function DeleteWorkspaceDialog({
     setOpen(next);
     if (!next) {
       setTypedName('');
-      changes.dismiss(key);
+      if (state) changes.dismiss(state);
       setFailure(null);
       setFreeze(null);
     }
   }
 
   function refreshAfterConflict() {
-    changes.dismiss(key);
+    if (state) changes.dismiss(state);
     setFailure(null);
     setFreeze(null);
     setTypedName('');

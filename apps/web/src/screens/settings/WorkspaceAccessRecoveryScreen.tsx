@@ -2,8 +2,8 @@ import { ApiCallError } from '@openkit/core-client';
 import type { RecoverWorkspaceAccessRequest } from '@openkit/protocol/retained';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
-import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
-import { defineForm, readProjection } from '../../app/change-form';
+import { ChangeStatus, DialogHolds, EarlierChanges } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { held, useSentChanges } from '../../app/sent-change';
 import {
@@ -32,6 +32,9 @@ type RecoveryTarget = {
   revision: number;
 };
 const recoverAccess = defineForm<RecoveryTarget, Record<never, never>, null>()({
+  result: accountAdmissionKey,
+  related: (cache) =>
+    Promise.all([cache.invalidateQueries({ queryKey: chatKeys.workspaces, exact: true })]),
   id: 'workspace.access-recover',
   operation: 'workspace.access-recover',
   home: () => 'workspace.access-recover',
@@ -45,11 +48,6 @@ const recoverAccess = defineForm<RecoveryTarget, Record<never, never>, null>()({
     action,
     expectedRegistryRevision: revision,
   }),
-  refresh: (cache) =>
-    Promise.all([
-      readProjection(cache, accountAdmissionKey),
-      cache.invalidateQueries({ queryKey: chatKeys.workspaces, exact: true }),
-    ]),
 });
 
 /** Explicit self-recovery after a current authority read, bound to the loaded registry revision. */
@@ -97,10 +95,10 @@ function RecoveryForm() {
   });
   const target = choices.find((item) => item.id === workspaceId);
   const changes = useSentChanges(client);
-  const state = changes
+  const attempts = changes
     .read()
-    .findLast((s) => s.home === 'workspace.access-recover' && s.reference === workspaceId);
-  const key = state?.key ?? '';
+    .filter((s) => s.home === 'workspace.access-recover' && s.reference === workspaceId);
+  const state = attempts.at(-1);
   const recipient = useRecipient(workspaceId);
   type Summary = Pick<
     Awaited<ReturnType<(typeof client.operations)['workspace.access-recovery-read']>>['recovery'],
@@ -134,7 +132,7 @@ function RecoveryForm() {
   const busy =
     connection.failed ||
     recovery.isPending ||
-    held(state) ||
+    attempts.some((s) => held(s) || s.awaitingRead) ||
     !admitted ||
     adminAccess.fetchStatus !== 'idle' ||
     workspaces.fetchStatus !== 'idle';
@@ -143,7 +141,7 @@ function RecoveryForm() {
   function selectWorkspace(id: string) {
     setWorkspaceId(id);
     setConfirmation('');
-    changes.dismiss(key);
+    if (state) changes.dismiss(state);
     setSaved(undefined);
     recovery.reset();
   }
@@ -237,7 +235,7 @@ function RecoveryForm() {
           isDisabled={!target || busy}
           onPress={() => {
             setConfirmation('');
-            changes.dismiss(key);
+            if (state) changes.dismiss(state);
             setSaved(undefined);
             recovery.mutate(workspaceId);
           }}
@@ -248,7 +246,6 @@ function RecoveryForm() {
       <ChangeStatus
         changes={changes}
         state={state}
-        refresh={() => recovery.mutateAsync(workspaceId)}
         afterLeave={() => selectWorkspace(workspaceId)}
         refused={
           <InlineAlert
@@ -294,6 +291,7 @@ function RecoveryForm() {
           }
         >
           <Dialog title="Confirm membership">
+            <DialogHolds changes={changes} states={attempts} />
             <p className="wrap-anywhere">
               Join {target?.label} as a full member? The current owner will not change.
             </p>

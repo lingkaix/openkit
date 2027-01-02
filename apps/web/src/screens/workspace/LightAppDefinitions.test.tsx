@@ -60,19 +60,22 @@ const version = {
 };
 
 /** Uses the real typed client methods as the mock boundary; no alternate API shape is introduced. */
-function fixture() {
+function fixture(id = 'notes') {
   const client = createCoreClient({ baseUrl: 'http://unused.invalid' });
   const operations = client.operations;
   vi.spyOn(operations, 'catalog.light-app-list').mockResolvedValue({
     revision: 7,
     readSet: listSet,
-    entries: [entry],
+    entries: [{ ...entry, id }],
   });
   vi.spyOn(operations, 'catalog.light-app-read').mockResolvedValue({
     revision: 7,
     readSet: detailSet,
-    entry,
-    versions: [version, { ...version, digest: earlier, parentDigest: null }],
+    entry: { ...entry, id },
+    versions: [
+      { ...version, entryId: id },
+      { ...version, entryId: id, digest: earlier, parentDigest: null },
+    ],
     pin: null,
   });
   vi.spyOn(operations, 'kernel.apps.list').mockResolvedValue({
@@ -158,6 +161,21 @@ function liveAppFixture() {
 }
 
 describe('Light App definitions in the Workspace Catalog', () => {
+  it('keeps a definition named list separate from the catalog list', async () => {
+    const { client } = fixture('list');
+    const user = userEvent.setup();
+    const inspect = { name: 'Inspect definition Notes' };
+    await user.click(await screen.findByRole('button', inspect));
+    await user.click(await screen.findByRole('button', { name: 'Choose version ' + earlier }));
+    expect(await screen.findByText('Actor: user author')).toBeVisible();
+    expect(screen.getByRole('button', inspect)).toBeVisible();
+    expect(client.operations['catalog.light-app-read']).toHaveBeenCalledWith({
+      workspaceId,
+      entryId: 'list',
+    });
+    expect(client.operations['catalog.light-app-list']).toHaveBeenCalledWith({ workspaceId });
+  });
+
   it('imports only on explicit submission, preserves the entered ID, and selects an earlier default without activation', async () => {
     const user = userEvent.setup();
     const { imported, select, activate } = fixture();
@@ -303,6 +321,44 @@ describe('Light App definitions in the Workspace Catalog', () => {
         })
       )
     );
+  });
+
+  // A-web-late-answer-D5
+  it('reads the page of live apps that is shown after a Light App was created', async () => {
+    const user = userEvent.setup();
+    const { client } = fixture();
+    const list = vi.mocked(client.operations['kernel.apps.list']);
+    const first = await client.operations['kernel.apps.list']({
+      workspaceId,
+      page: 1,
+      perPage: 100,
+    });
+    let created = false;
+    list.mockImplementation(async ({ page }) => ({
+      ...first,
+      page: page ?? 1,
+      totalItems: 101,
+      totalPages: 2,
+      items: [{ ...first.items[0]!, title: page === 2 && created ? 'New notes' : `Page ${page}` }],
+    }));
+    vi.spyOn(client.operations, 'kernel.apps.instantiate').mockImplementation(async () => {
+      created = true;
+      return {
+        ...liveAppFixture(),
+        schema: { ...definition, references: [], collections: [], appId, schemaRevision: 3 },
+        capabilities: LIGHT_APP_CAPABILITIES,
+      };
+    });
+    await user.click(await screen.findByRole('button', { name: 'Inspect definition Notes' }));
+    await user.click(await screen.findByRole('button', { name: 'Choose version ' + earlier }));
+    await user.click(await screen.findByRole('button', { name: 'Next apps' }));
+    await screen.findByRole('button', { name: 'Inspect app Page 2' });
+    const create = () => screen.getByRole('button', { name: 'Create Light App' });
+    await waitFor(() => expect(create()).toBeEnabled());
+    await user.click(create());
+    expect(await screen.findByRole('button', { name: 'Inspect app New notes' })).toBeVisible();
+    await waitFor(() => expect(create()).toBeEnabled());
+    expect(client.operations['kernel.apps.instantiate']).toHaveBeenCalledOnce();
   });
 
   it('imports historical facts without applying exported selections or live data', async () => {

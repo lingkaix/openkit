@@ -1,6 +1,7 @@
 import { projectOperationFailure } from '@openkit/app-api-schemas';
 import { ApiCallError } from '@openkit/core-client';
 import { notSentMessage } from '../screens/account/account-visit';
+import type { Operation } from './sent-change';
 
 /** A client fallback can carry a code too. Only a parsed Core answer can settle a write. */
 export function operationFailure(error: unknown, assistantSubmit = false) {
@@ -27,4 +28,29 @@ export function operationFailure(error: unknown, assistantSubmit = false) {
 export function operationFailureMessage(error: unknown, refused: string, unknown: string): string {
   const result = operationFailure(error);
   return result.kind === 'refused' ? (result.reason ?? refused) : unknown;
+}
+
+export function savedError(op: Operation, status?: number, code?: string) {
+  if (op === 'channel.pair-close' && status === 503 && code === 'channel_text_removal_unknown')
+    return 'The pair is closed. Some of its message text may still be stored.';
+  if (
+    status === 409 &&
+    [
+      'catalog.mcp-create',
+      'catalog.mcp-remove',
+      'catalog.mcp-select',
+      'catalog.mcp-binding',
+    ].includes(op) &&
+    (code === 'mcp_config_saved_activation_failed' ||
+      code === 'mcp_config_saved_activation_unknown')
+  )
+    return 'The MCP configuration was saved. Check runtime status before making another change. This version may not be active.';
+}
+export function ambiguous(op: Operation, status?: number, code?: string) {
+  return (
+    status === 409 &&
+    ((op === 'vault.provider-api-key-set' && code === 'provider_api_key_recovery_required') ||
+      (op === 'workspace.archive' && code === 'workspace_lifecycle_conflict') ||
+      (op.startsWith('vault.') && code === 'vault_recovery_required'))
+  );
 }

@@ -149,9 +149,8 @@ export function ArtifactCandidateSets(props: { workspaceId: string; disabled: bo
 
   function notice(state: typeof choice) {
     return (
-      state &&
-      state.phase !== 'confirmed' && (
-        <div key={state.key} className="flex flex-col gap-2">
+      state && (
+        <div key={state.id} className="flex flex-col gap-2">
           {state.phase === 'sending' ? (
             <StatusLight tone="notice">
               {state === creation ? 'Creating comparison' : 'Recording choice'}
@@ -160,7 +159,6 @@ export function ArtifactCandidateSets(props: { workspaceId: string; disabled: bo
           <ChangeStatus
             changes={changes}
             state={state}
-            refresh={state === creation ? () => list.refetch() : () => refreshComparison(state.key)}
             allowRepeat={
               !props.disabled &&
               list.isSuccess &&
@@ -200,7 +198,7 @@ export function ArtifactCandidateSets(props: { workspaceId: string; disabled: bo
                   variant="secondary"
                   isDisabled={props.disabled}
                   onPress={() => {
-                    changes.dismiss(state.key);
+                    changes.dismiss(state);
                   }}
                 >
                   Edit refused request

@@ -7,7 +7,9 @@ import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { deferred } from '../../test/deferred';
+import { expectOpenerExplains } from '../../test/form-check';
 import { coreFailure } from '../../test/operation-failure';
+import { holdDeadline, pressPastDeadline } from '../../test/sent-change';
 import { AdministrationScreen } from '../settings/AdministrationScreen';
 import { useWorkspaceStore } from '../workspace-store';
 import { RequestNotSentError } from './account-visit';
@@ -230,6 +232,19 @@ describe('workspace.member-list and workspace.ownership-transfer', () => {
     const { operations, user } = await openMembers();
     expect(screen.queryByRole('button', { name: 'Leave Workspace' })).toBeNull();
     expect(screen.getByText(/Transfer ownership before leaving/)).toBeVisible();
+    const transferred = {
+      ...team,
+      isOwner: false,
+      ownerUserId: member.userId,
+      registryRevision: 10,
+    };
+    operations['workspace.list'].mockResolvedValue({ items: [transferred, other] });
+    operations['workspace.member-list'].mockResolvedValue({
+      items: [
+        { ...member, userId: team.ownerUserId },
+        { ...member, isOwner: true },
+      ],
+    });
     await user.click(screen.getByRole('button', { name: 'Transfer ownership' }));
     await user.click(screen.getByRole('button', { name: 'Confirm' }));
     expect(operations['workspace.ownership-transfer']).toHaveBeenCalledExactlyOnceWith({
@@ -239,7 +254,7 @@ describe('workspace.member-list and workspace.ownership-transfer', () => {
       targetUserId: member.userId,
     });
     const successor = screen.getByRole('row', { name: new RegExp(member.userId) });
-    expect(within(successor).getByRole('status', { name: 'owner' })).toBeVisible();
+    expect(await within(successor).findByRole('status', { name: 'owner' })).toBeVisible();
     await user.click(await screen.findByRole('button', { name: 'Leave Workspace' }));
     await user.click(screen.getByRole('button', { name: 'Confirm leave' }));
     expect(operations['workspace.leave']).toHaveBeenCalledExactlyOnceWith({
@@ -254,6 +269,7 @@ async function invitePerson(baseUrl = 'https://openkit.example.test') {
   const code = crypto.randomUUID().padEnd(43, 'x');
   const links = [crypto.randomUUID(), crypto.randomUUID()];
   const denied = { ...team, workspace: { ...team.workspace, id: 'private', name: 'Restricted' } };
+  const withdrawn: (typeof invitation & { workspaceId: string })[] = [];
   const operations = {
     'workspace.member-list': vi.fn().mockResolvedValue({
       items: [{ ...member, userId: team.ownerUserId, isOwner: true }, member],
@@ -265,15 +281,17 @@ async function invitePerson(baseUrl = 'https://openkit.example.test') {
     'user.registration-invite': vi.fn().mockResolvedValue({ code }),
     'workspace.invitation-list': vi.fn(async ({ workspaceId }) => {
       if (workspaceId === denied.workspace.id) throw new ApiCallError(403, 'denied');
-      return { items: [] as (typeof invitation & { workspaceId: string })[] };
+      return { items: withdrawn.filter((item) => item.workspaceId === workspaceId) };
     }),
     'workspace.invitation-create': vi.fn().mockImplementation(async ({ workspaceId }) => ({
       invitation: { ...invitation, workspaceId },
       inviteLink: `/invite/workspace?code=${links[workspaceId === team.workspace.id ? 0 : 1]}`,
     })),
-    'workspace.invitation-revoke': vi
-      .fn()
-      .mockResolvedValue({ invitation: { ...invitation, effectiveStatus: 'revoked' } }),
+    'workspace.invitation-revoke': vi.fn(async ({ workspaceId }: { workspaceId: string }) => {
+      const revoked = { ...invitation, workspaceId, effectiveStatus: 'revoked' };
+      withdrawn.push(revoked);
+      return { invitation: revoked };
+    }),
   };
   const client = { operations, core: { meta: async () => ({}) } } as unknown as CoreClient;
   const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -713,6 +731,77 @@ describe('One invitation for a new person', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  // A-web-late-answer-P2
+  it('says once that a link was created after its dialog was closed, and never shows the link', async () => {
+    const { operations, send, press, cache } = await invitePerson();
+    const late = deferred<unknown>();
+    const lateCode = crypto.randomUUID();
+    const create = operations['workspace.invitation-create'];
+    create.mockReturnValueOnce(late.promise);
+    const passDeadline = holdDeadline();
+    await send(/Research/);
+    await waitFor(() => expect(create).toHaveBeenCalledOnce());
+    await passDeadline();
+    await press('Close invitation');
+    await press('Invite a person');
+    await screen.findByLabelText('Email address');
+    await act(async () =>
+      late.resolve({
+        invitation: { ...invitation, workspaceId: team.workspace.id },
+        inviteLink: `/invite/workspace?code=${lateCode}`,
+      })
+    );
+    expect(await screen.findAllByText(/^(The earlier change was saved|Saved)\./)).toHaveLength(1);
+    expectLinkAbsent(cache, lateCode);
+    expect(create).toHaveBeenCalledOnce();
+  });
+
+  // A-web-late-answer-P2
+  it.each([
+    { what: 'a link made in Members', left: false },
+    { what: 'a link made in Members', left: true },
+    { what: 'a link made in Administration', left: false },
+    { what: 'a link made in Administration', left: true },
+    { what: 'a setup code', left: false },
+    { what: 'a setup code', left: true },
+  ])('explains $what on the page after its dialog was closed (left: $left)', async (row) => {
+    const late = deferred<unknown>();
+    const lateCode = crypto.randomUUID();
+    const link = {
+      invitation: { ...invitation, workspaceId: team.workspace.id },
+      inviteLink: `/invite/workspace?code=${lateCode}`,
+    };
+    const notice = "We don't know if the link for Research was created.";
+    if (row.what === 'a link made in Members') {
+      const { operations, user, queryClient } = await openMembers();
+      operations['workspace.invitation-create'].mockReturnValueOnce(late.promise);
+      await user.click(screen.getByRole('button', { name: 'Copy a link' }));
+      const create = await screen.findByRole('button', { name: 'Create link' });
+      await waitFor(() => expect(create).toBeEnabled());
+      await pressPastDeadline(create);
+      await user.click(await screen.findByRole('button', { name: 'Close invitation' }));
+      await expectOpenerExplains(user, { notice, left: row.left, save: () => late.resolve(link) });
+      expectLinkAbsent(queryClient, lateCode);
+      return;
+    }
+    const { operations, send, press, cache, user } = await invitePerson();
+    const setup = row.what === 'a setup code';
+    const write = operations[setup ? 'user.registration-invite' : 'workspace.invitation-create'];
+    write.mockReturnValueOnce(late.promise);
+    const passDeadline = holdDeadline();
+    await send(/Research/);
+    await waitFor(() => expect(write).toHaveBeenCalledOnce());
+    await passDeadline();
+    await press('Close invitation');
+    await expectOpenerExplains(user, {
+      notice: setup ? "We don't know if the setup code was created." : notice,
+      left: row.left,
+      save: () => late.resolve(setup ? { code: lateCode } : link),
+    });
+    expectLinkAbsent(cache, lateCode);
+    expect(write).toHaveBeenCalledOnce();
   });
 
   it('checks a lost withdrawal before offering a new link', async () => {

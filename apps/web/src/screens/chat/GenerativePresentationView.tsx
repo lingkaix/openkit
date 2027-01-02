@@ -3,10 +3,16 @@ import { A2uiSurface } from '@a2ui/react/v0_9';
 import { MessageProcessor } from '@a2ui/web_core/v0_9';
 import { workspaceIdForOwner } from '@openkit/protocol';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ChangeStatus } from '../../app/ChangeStatus';
 import { useCoreClient } from '../../app/core-client';
-import { changeKey, held, threadHome, useSentChanges } from '../../app/sent-change';
+import {
+  changeKey,
+  held,
+  threadHome,
+  useChangeResult,
+  useSentChanges,
+} from '../../app/sent-change';
 import { nativeGenerativeCatalog } from '../../generative/native-catalog';
 import type { GenerativeTextSource } from '../../generative/source-groups';
 import { Card, InlineAlert, ItemCard, ObservedState, useObservedQuery } from '../../primitives';
@@ -38,7 +44,6 @@ export function GenerativePresentationView({
   const queryClient = useQueryClient();
   const itemWorkspaceId = item.owner.kind === 'workspace' ? item.owner.workspaceId : null;
   const presentationKey = ['generative-presentation', itemWorkspaceId, item.presentationId];
-  const [refreshed, setRefreshed] = useState(false);
   const [refreshError, setRefreshError] = useState<Error | null>(null);
   const query = useObservedQuery(
     {
@@ -64,15 +69,50 @@ export function GenerativePresentationView({
   const draft = useRef<Record<string, string | boolean>>({});
   const [hasDraft, setHasDraft] = useState(false);
   const presentation = query.kind === 'observed' ? query.data : undefined;
-  const messages = presentation?.messages ?? [];
-  const historical = !refreshed;
+  type Presentation = NonNullable<typeof presentation>;
+  const [observation, setObservation] = useState<{
+    source: Presentation;
+    messages: Presentation['messages'];
+    observedAt: string;
+    refreshUnavailable?: boolean;
+  }>();
+  const live = observation?.source === presentation ? observation : undefined;
+  const messages = live?.messages ?? presentation?.messages ?? [];
+  const sequence = useRef(0);
+  useLayoutEffect(() => {
+    if (!presentation || changes.ended) return;
+    return () => {
+      sequence.current++;
+    };
+  }, [presentation, changes]);
+
+  function show(
+    order: number,
+    result: Pick<Presentation, 'messages' | 'observedAt'> & { refreshUnavailable?: boolean },
+    submitted?: unknown
+  ) {
+    if (
+      !presentation ||
+      order !== sequence.current ||
+      queryClient.getQueryData(presentationKey) !== presentation
+    )
+      return;
+    draft.current = readDraft(surface, messages, submitted);
+    setRefreshError(null);
+    setObservation({
+      source: presentation,
+      messages: [...presentation.messages.slice(0, 2), ...result.messages],
+      observedAt: result.observedAt,
+      refreshUnavailable: result.refreshUnavailable,
+    });
+  }
 
   const refresh = useMutation({
     mutationFn: async ({
       event,
     }: {
       event: { name: string; surfaceId: string; sourceComponentId: string };
-      presentationSnapshot: NonNullable<typeof presentation>;
+      order: number;
     }) =>
       client.operations['generative-ui.refresh']({
         workspaceId: workspaceIdForOwner(item.owner),
@@ -80,28 +120,19 @@ export function GenerativePresentationView({
         version: 'v0.9',
         action: { ...event, timestamp: new Date().toISOString() },
       }),
-    onSuccess: (result, submitted) => {
-      const snapshot = submitted.presentationSnapshot;
-      draft.current = readDraft(surface, snapshot.messages);
-      setRefreshError(null);
-      setRefreshed(true);
-      // A pending Save owns the next committed revision; a clear or replacement ends this writer.
-      if (
-        changes.get(key)?.phase !== 'sending' &&
-        queryClient.getQueryData(presentationKey) === snapshot
-      ) {
-        queryClient.setQueryData(presentationKey, {
-          ...snapshot,
-          messages: [...snapshot.messages.slice(0, 2), ...result.messages],
-          observedAt: result.observedAt,
-        });
-      }
-    },
-    onError: (error) => {
+    onSuccess: (result, submitted) => show(submitted.order, result),
+    onError: (error, submitted) => {
+      if (submitted.order !== sequence.current) return;
       setRefreshError(
         error instanceof Error ? error : new Error('The view could not be refreshed.')
       );
     },
+  });
+  const saving = useRef<{ order: number; submitted: unknown } | null>(null);
+  useChangeResult(changes, key, 'generative-ui.action', (_, result) => {
+    const sent = saving.current;
+    saving.current = null;
+    if (result && sent) show(sent.order, result, sent.submitted);
   });
   const actionHandler = useRef<
     (action: {
@@ -122,14 +153,16 @@ export function GenerativePresentationView({
     if (!admitted) {
       return;
     }
+    const order = ++sequence.current;
     if (admitted.kind === 'refresh') {
       refresh.mutate({
         event: { name: action.name, surfaceId, sourceComponentId },
-        presentationSnapshot: presentation,
+        order,
       });
       return;
     }
     const context = structuredClone(action.context ?? {});
+    saving.current = { order, submitted: context.values };
     void changes.send({
       key,
       words: 'your changes were saved',
@@ -147,17 +180,8 @@ export function GenerativePresentationView({
           context,
         },
       },
-      confirmed: (result) => {
-        draft.current = readDraft(surface, presentation.messages, context.values);
-        setRefreshed(true);
-        if (queryClient.getQueryData(presentationKey) === presentation) {
-          queryClient.setQueryData(presentationKey, {
-            ...presentation,
-            messages: [...presentation.messages.slice(0, 2), ...result.messages],
-            observedAt: result.observedAt,
-          });
-        }
-      },
+      // Core observes the record inside this action after saving it. The GET only returns history.
+      result: 'none',
     });
   };
 
@@ -218,9 +242,9 @@ export function GenerativePresentationView({
       </div>
       <div className="flex flex-col gap-3 p-4">
         <div className="flex flex-wrap items-center gap-2 text-xs text-fg-muted">
-          <span>{historical ? 'Historical' : 'Refreshed'}</span>
+          <span>{live?.refreshUnavailable ? 'Saved' : live ? 'Refreshed' : 'Historical'}</span>
           <ObservedState
-            observedAt={query.observedAt}
+            observedAt={live?.observedAt ?? query.observedAt}
             retained={query.retained}
             staleAfterMs={60_000}
           />
@@ -234,9 +258,6 @@ export function GenerativePresentationView({
             actionState?.code === 'conflict' ? (
               <InlineAlert message="This record changed. Check the latest version." />
             ) : undefined
-          }
-          refresh={() =>
-            queryClient.invalidateQueries({ queryKey: presentationKey }, { throwOnError: true })
           }
         />
         <fieldset disabled={held(actionState)} className="min-w-0">

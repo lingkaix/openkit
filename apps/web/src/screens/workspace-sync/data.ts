@@ -1,6 +1,6 @@
 import type { CoreClient } from '@openkit/core-client';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { defineForm, readProjection } from '../../app/change-form';
+import { useQuery } from '@tanstack/react-query';
+import { defineForm } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import { changeKey, threadHome, useSentChanges } from '../../app/sent-change';
 import { useCurrentWorkspaceId, useWorkspaces } from '../chat/data';
@@ -91,23 +91,22 @@ export function useReviewComparisonScope(workspaceId: string | null, reviewId: s
 export function useReviewDecision(workspaceId: string, threadId?: string) {
   const home = threadId ? threadHome(workspaceId, threadId) : changeKey('reviews', workspaceId);
   const changes = useSentChanges(useCoreClient());
-  const cache = useQueryClient();
   const key = (id: string) => changeKey('review', workspaceId, id);
   function decide(reviewId: string, decision: WorkspaceSyncReviewDecision) {
     void changes.send({
       key: key(reviewId),
       home,
       operation: 'sync.review-decide',
+      result: {
+        queryKey: workspaceSyncKeys.projection(workspaceId),
+        queryFn: (_signal, client) => loadWorkspaceSyncProjection(client, workspaceId),
+      },
       words: 'your review was recorded',
       input: { workspaceId, reviewId, decision },
-      confirmed: () => {
-        for (const queryKey of [
-          workspaceSyncKeys.projection(workspaceId),
-          ['turn-changes', workspaceId],
-          ['attention', workspaceId],
-        ])
-          void cache.invalidateQueries({ queryKey });
-      },
+      related: [
+        ['turn-changes', workspaceId],
+        ['attention', workspaceId],
+      ],
     });
   }
   return { home, changes, decide, state: (id: string) => changes.get(key(id)) };
@@ -212,6 +211,7 @@ const recoveryPath = (t: RecoveryTarget) => [
   t.reconciliationRecordId,
 ];
 export const recoveryDecision = defineForm<RecoveryTarget, {}, null>()({
+  result: (t) => workspaceSyncKeys.projection(t.workspaceId),
   id: 'recovery',
   labels: {},
   identity: recoveryPath,
@@ -222,5 +222,4 @@ export const recoveryDecision = defineForm<RecoveryTarget, {}, null>()({
   words: 'your recovery decision was recorded',
   refusal: "Couldn't submit that recovery decision.",
   input: (t) => t,
-  refresh: (cache, t) => readProjection(cache, workspaceSyncKeys.projection(t.workspaceId)),
 });

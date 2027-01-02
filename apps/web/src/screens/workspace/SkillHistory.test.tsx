@@ -196,10 +196,10 @@ describe('Skill retained history', () => {
         )
       ).toBeVisible();
       expect(screen.getByRole('button', { name })).toBeDisabled();
+      const list = operations['catalog.skill-version-list'];
+      const before = list.mock.calls.length;
       await user.click(screen.getByRole('button', { name: 'Look again' }));
-      await waitFor(() =>
-        expect(operations['catalog.skill-version-list']).toHaveBeenCalledTimes(2)
-      );
+      await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(before));
       expect(screen.getByRole('button', { name })).toBeDisabled();
       expect(mutation).toHaveBeenCalledTimes(1);
     }

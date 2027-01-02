@@ -6,10 +6,9 @@ import {
 } from '@openkit/app-api-schemas';
 import type { CoreClient } from '@openkit/core-client';
 import { type QueryKey, useQuery, useQueryClient } from '@tanstack/react-query';
-import { type ParseError, parse as parseJsonc } from 'jsonc-parser';
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm, fetchProjection } from '../../app/change-form';
+import { defineForm } from '../../app/change-form';
 import { sha256DigestOfUtf8 } from '../../app/content-digest';
 import { BlockedBy, DraftConflictNotice } from '../../app/DraftConflictNotice';
 import {
@@ -266,11 +265,15 @@ export function externalErasureNotice(erasure: NonNullable<ConfigApplyResult['ex
 /** Reads one or more standing configuration sources together before review. */
 export async function readConfigSources(
   client: CoreClient,
-  keys: readonly ConfigEntityKey[]
+  keys: readonly ConfigEntityKey[],
+  signal?: AbortSignal
 ): Promise<readonly ConfigSource[]> {
   const sources: ConfigSource[] = [];
   for (const key of keys) {
-    const read = await client.operations['config.read']({ key });
+    const read = await client.operations['config.read'](
+      { key },
+      ...(signal ? ([{ signal }] as const) : [])
+    );
     if (!sameConfigKey(read.key, key)) {
       throw new Error('Configuration source unavailable.');
     }
@@ -420,7 +423,7 @@ export function ConfigurationNotices({
     )
     .map((state) => (
       <ConfigurationNotice
-        key={state.requestId}
+        key={state.id}
         client={client}
         state={state}
         disconnected={disconnected}
@@ -445,10 +448,10 @@ function ConfigurationNotice({
   const target = state.context as ConfigTarget | undefined;
   const [fresh, setFresh] = useState('');
   const [summary, setSummary] = useState<string[]>([]);
-  const pending = useRef(state.phase !== 'confirmed');
+  const pending = useRef(!state.completionId);
   const removal = useRef(target?.removing);
   useEffect(() => {
-    if (!pending.current || state.phase !== 'confirmed') return;
+    if (!pending.current || !state.completionId) return;
     pending.current = false;
     if (state.verb === 'remove-provider') {
       if (removal.current) {
@@ -492,7 +495,35 @@ function ConfigurationNotice({
       () => setSummary([...saved, 'Could not read the current setting.'])
     );
   }, [state, client, onChanged]);
-  if (state.phase === 'confirmed' && changes.forms.retryRead(state))
+  useEffect(() => {
+    if (!state.looked || state.checkFailed || state.phase !== 'unknown') return;
+    async function display() {
+      if (!target) return;
+      // The notice and the editor must see the same current revision. The bound
+      // draft keeps its reviewed base even when this read moves the query ahead.
+      const rows = target.queryKey
+        ? [
+            configSourceFromRead(
+              cache.getQueryData<Awaited<ReturnType<CoreClient['operations']['config.read']>>>(
+                target.queryKey
+              )!
+            ),
+          ]
+        : await readConfigSources(client, target.keys);
+
+      setSummary(
+        rows.map((row) =>
+          target?.removing && !row.exists
+            ? `${target.removing} is no longer in the list.`
+            : target?.priorBinding
+              ? `Previous key: ${target.priorBinding}. Current key: ${row.providerKeyBinding ? formatProviderKeyBinding(row.providerKeyBinding) : 'None'}.`
+              : `${configEntityLabel(row.key)}: ${row.exists ? `revision ${row.currentRevisionId}` : 'Not created'}.`
+        )
+      );
+    }
+    void display().catch(() => setSummary([]));
+  }, [cache, client, state, target]);
+  if (state.phase === 'confirmed' && (state.awaitingRead || state.resurfaced || state.consequence))
     return <ChangeStatus changes={changes} state={state} />;
   if (state.phase === 'confirmed')
     return summary.length ? (
@@ -500,7 +531,7 @@ function ConfigurationNotice({
         variant="notice"
         message={summary.join(' ')}
         action={
-          <Button size="sm" variant="secondary" onPress={() => changes.dismiss(state.key)}>
+          <Button size="sm" variant="secondary" onPress={() => changes.dismiss(state)}>
             Dismiss
           </Button>
         }
@@ -508,39 +539,10 @@ function ConfigurationNotice({
     ) : null;
   const mismatch = state.requiresKey && state.code === 'idempotency_key_conflict';
   const needsKey = state.requiresKey && state.repeatable;
-  async function refresh() {
-    if (!target) return;
-    // The notice and the editor must see the same current revision. The bound
-    // draft keeps its reviewed base even when this read moves the query ahead.
-    const rows = target.queryKey
-      ? [
-          configSourceFromRead(
-            await cache.fetchQuery({
-              queryKey: target.queryKey,
-              staleTime: 0,
-              gcTime: 0,
-              retry: false,
-              queryFn: () => client.operations['config.read']({ key: target.keys[0]! }),
-            })
-          ),
-        ]
-      : await readConfigSources(client, target.keys);
-
-    setSummary(
-      rows.map((row) =>
-        target?.removing && !row.exists
-          ? `${target.removing} is no longer in the list.`
-          : target?.priorBinding
-            ? `Previous key: ${target.priorBinding}. Current key: ${row.providerKeyBinding ? formatProviderKeyBinding(row.providerKeyBinding) : 'None'}.`
-            : `${configEntityLabel(row.key)}: ${row.exists ? `revision ${row.currentRevisionId}` : 'Not created'}.`
-      )
-    );
-  }
   return (
     <ChangeStatus
       changes={changes}
       state={state}
-      refresh={target ? refresh : undefined}
       allowRepeat={!disconnected && !state.requiresKey}
       current={
         <>
@@ -567,7 +569,7 @@ function ConfigurationNotice({
                 isDisabled={disconnected || state.phase !== 'unknown' || !fresh.trim()}
                 onPress={() => {
                   setFresh('');
-                  void changes.repeat(state.key, fresh.trim());
+                  void changes.repeat(state, fresh.trim());
                 }}
               >
                 Send the same again
@@ -721,8 +723,12 @@ export function useConfigFields<T extends object>(
   const slot = options?.changeSlot ?? noticeScope;
   const recipient = useRecipient(key ? slot + configKeyId(key) : null);
   let checked: ConfigValidateResult;
-  let document: { base: ConfigSource; text: string } | undefined;
+
   const definition = defineForm<{ key: ConfigEntityKey; queryKey: QueryKey }, T, ConfigSource>()({
+    result: (t) => ({
+      queryKey: t.queryKey,
+      queryFn: () => client.operations['config.read']({ key: t.key }),
+    }),
     id: 'config.editor',
     operation: 'config.apply',
     identity: (t) => [slot, configKeyId(t.key)],
@@ -736,7 +742,7 @@ export function useConfigFields<T extends object>(
     input: (_, v, base, _id, _preview, validate) => {
       const source = base.revision;
       const text = encode(source.content, v, source);
-      document = { base: source, text };
+
       return prepareDocument(
         { key: source.key, source, text, remove: false },
         defaultReason,
@@ -757,27 +763,8 @@ export function useConfigFields<T extends object>(
         }
       );
     },
-    answerIsRead: (applied) => Boolean(committedReadSet(applied)),
-    install: (cache, { queryKey }, applied) => {
-      if (!document) return;
-      const { base, text } = document;
-      const next = nextCommittedConfigSource(base, applied, text, defaultReason);
-      void cache.cancelQueries({ queryKey, exact: true });
-      cache.setQueryData<ConfigReadResult>(queryKey, (observed) => {
-        if (!observed || observed.currentRevisionId !== base.currentRevisionId || !next.readSet)
-          return undefined;
-        return {
-          ...observed,
-          currentRevisionId: applied.revisionId,
-          selectedRevision: next.selectedRevision,
-          document: tryParseObject(text) ?? observed.document,
-          readSet: next.readSet,
-        };
-      });
-    },
+
     // Switching documents drops the old query. A late save must still read the original key.
-    refresh: (cache, t) =>
-      fetchProjection(cache, t.queryKey, () => client.operations['config.read']({ key: t.key })),
   });
   const form = key
     ? changes.forms.bind(
@@ -790,7 +777,7 @@ export function useConfigFields<T extends object>(
   const current = form?.base ? { base: form.base.revision, value: form.values } : null;
   const own = form?.state;
   const changeState = form?.by ?? own;
-  const changeId = form?.key;
+
   const headChanged =
     latest &&
     current &&
@@ -862,7 +849,7 @@ export function useConfigFields<T extends object>(
   function discard() {
     if (!form || form.locked) return;
     form.discard();
-    if (changeId) changes.dismiss(changeId);
+    if (own) changes.dismiss(own);
     setReviewed(undefined);
     setData(undefined);
   }
@@ -952,57 +939,9 @@ export function useConfigFields<T extends object>(
     blocked,
     issue: effectiveIssue,
     changeState,
-    resultReadFailed: !!own && !!changes.forms.retryRead(own),
+    resultReadFailed: !!own && !!(own.awaitingRead && own.checkFailed),
     notice,
     discard,
     invalid: read.error instanceof InvalidConfigSource,
   };
-}
-
-function committedReadSet(applied: ConfigApplyResult) {
-  return !applied.replayed &&
-    applied.readSet &&
-    applied.readSet.expectedRevision === applied.revisionId
-    ? applied.readSet
-    : undefined;
-}
-
-export function nextCommittedConfigSource(
-  base: ConfigSource,
-  applied: ConfigApplyResult,
-  submittedText: string,
-  defaultReason: string
-): ConfigSource {
-  const { readSet: _staleReadSet, ...baseWithoutReadSet } = base;
-  const readSet = committedReadSet(applied);
-  return {
-    ...baseWithoutReadSet,
-    currentRevisionId: applied.revisionId,
-    ...(readSet ? { readSet } : {}),
-    selectedRevision: {
-      key: applied.key,
-      revisionId: applied.revisionId,
-      predecessorId: applied.predecessorId,
-      documentDigest: applied.documentDigest,
-      documentVersion: configDocumentVersion(applied.key.kind),
-      schemaVersion: configDocumentVersion(applied.key.kind),
-      origin: 'publication',
-      removed: applied.removed,
-      publishedAt: applied.publishedAt,
-      decisionId: applied.decisionId,
-      auditEventId: applied.auditEventId,
-      reason: defaultReason,
-    },
-    document: tryParseObject(submittedText) ?? base.document,
-    content: submittedText,
-    exists: !applied.removed,
-  };
-}
-
-function tryParseObject(text: string): Record<string, unknown> | null {
-  const errors: ParseError[] = [];
-  const parsed: unknown = parseJsonc(text, errors, { allowTrailingComma: true });
-  return errors.length === 0 && parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-    ? (parsed as Record<string, unknown>)
-    : null;
 }

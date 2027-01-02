@@ -145,12 +145,14 @@ export function VaultAction({
   label,
   disabled,
   children,
+  waiting,
   onConfirm,
   destructive = false,
 }: {
   label: string;
   disabled: boolean;
   children: ReactNode;
+  waiting?: ReactNode;
   onConfirm: () => void;
   destructive?: boolean;
 }) {
@@ -163,6 +165,7 @@ export function VaultAction({
       }
     >
       <Dialog title={`${label}?`}>
+        {disabled && waiting}
         <div className="flex flex-col gap-2 [overflow-wrap:anywhere]">{children}</div>
         <DialogFooter>
           <Button slot="close" variant="secondary">
@@ -214,6 +217,7 @@ export function VaultInventory({
   grants,
   agents,
   disabled,
+  waiting,
   withdrawalDisabled,
   vaultLocked = false,
   server,
@@ -235,6 +239,7 @@ export function VaultInventory({
   grants: readonly Grant[];
   agents: ReturnType<typeof useVaultAgents>;
   disabled: boolean;
+  waiting: ReactNode;
   withdrawalDisabled: (kind: 'secret' | 'grant', id: string) => boolean;
   vaultLocked?: boolean;
   delivery?: string;
@@ -317,6 +322,7 @@ export function VaultInventory({
                     Rotate
                   </Button>
                   <VaultAction
+                    waiting={waiting}
                     label="Create grant"
                     disabled={
                       disabled ||
@@ -343,6 +349,7 @@ export function VaultInventory({
                   </VaultAction>
                   {server ? (
                     <VaultAction
+                      waiting={waiting}
                       label="Revoke credential"
                       destructive
                       disabled={withdrawalDisabled('secret', reference.referenceId)}
@@ -428,6 +435,7 @@ export function VaultInventory({
                   <div className="flex flex-wrap gap-2">
                     {server || grant.lifetime === 'workspace' ? (
                       <VaultAction
+                        waiting={waiting}
                         label="Narrow grant"
                         disabled={disabled || vaultLocked || grantBlocked || !restricting}
                         onConfirm={() => onNarrow(grant.grantId)}
@@ -443,6 +451,7 @@ export function VaultInventory({
                     ) : null}
                     {server ? (
                       <VaultAction
+                        waiting={waiting}
                         label="Revoke grant"
                         destructive
                         disabled={withdrawalDisabled('grant', grant.grantId)}

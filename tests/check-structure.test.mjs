@@ -1503,6 +1503,85 @@ test('Web changes and their request identities go through the visit owner', () =
   }
 });
 
+test('Web write definitions leave proof of the result to the visit', () => {
+  const path = 'apps/web/src/screens/notes/data.ts';
+  const inspect = (body) =>
+    withTree({ [path]: body }, (root) => analyzeStructure(root).findings.D1);
+  const retired = [
+    ['readProjection', 'readProjection(cache, key);'],
+    ['fetchProjection', "import { fetchProjection as load } from './reads'; load(cache, key);"],
+    ['answerIsRead', 'defineForm()({ answerIsRead: true });'],
+    ['creates', 'const create = defineForm(); const spec = { creates: true }; create(spec);'],
+    ['refresh', 'const refresh = async () => {}; defineForm()({ refresh });'],
+    ['answerIsRead', "changes.send({ ['answerIsRead']: reply => !!reply });"],
+    ['refresh', 'const base = { refresh: update }; defineForm()({ ...base, result: key });'],
+  ];
+  for (const name of ['setQueryData', 'setQueriesData']) {
+    retired.push(
+      [name, `defineForm()({ related: cache => cache.${name}(key, value) });`],
+      [
+        name,
+        `function update() { cache.${name}(key, value); } changes.send({ confirmed: update });`,
+      ]
+    );
+  }
+  for (const [name, body] of retired) {
+    assert.ok(Object.hasOwn(inspect(body), `${path} :: ${name} :: web-change`), body);
+  }
+  const allowed = [
+    'cache.setQueryData(key, value); cache.setQueriesData(filter, update);',
+    'const refresh = () => cache.fetchQuery(options); refresh();',
+    'defineForm()({ result: key, related: () => cache.refetchQueries(filter) });',
+  ].join('\n');
+  assert.deepEqual(inspect(allowed), {});
+  const fixture = retired.map(([, body]) => body).join('\n');
+  withTree({ 'apps/web/src/screens/notes/data.test.ts': fixture }, (root) => {
+    assert.deepEqual(analyzeStructure(root).findings.D1, {});
+  });
+});
+
+// A-web-late-answer-D1
+test('only the visit decides whether a saved change belongs to the press that still waits', () => {
+  const page = 'apps/web/src/screens/notes/page.tsx';
+  const inspect = (body, path = page) =>
+    withTree({ [path]: body }, (root) => analyzeStructure(root).findings.D1);
+  const retired = [
+    ['completedRequestId', '<Composer completedRequestId={id} />;'],
+    ['completedRequestId', 'function Composer({ completedRequestId }) { clear(); }'],
+    ['completedRequestId', 'const props = { completedRequestId: id }; <Composer {...props} />;'],
+    ['confirmed-request', "const id = state?.phase === 'confirmed' ? state.requestId : undefined;"],
+    [
+      'confirmed-request',
+      "const id = state.phase === 'confirmed' && state.operation === kind ? state.requestId : null;",
+    ],
+    ['confirmed-request', "const id = state.phase !== 'confirmed' ? undefined : state.requestId;"],
+    [
+      'confirmed-request',
+      "const { phase, requestId } = state; const id = phase === 'confirmed' ? requestId : '';",
+    ],
+  ];
+  for (const [name, body] of retired) {
+    assert.deepEqual(Object.keys(inspect(body)), [`${page} :: ${name} :: web-change`], body);
+  }
+  const allowed = [
+    "const notice = state?.phase === 'confirmed' ? <p>Saved.</p> : null;",
+    "const status = state.phase === 'confirmed' ? 'success' : 'error';",
+    "if (state.phase === 'confirmed') show(state);",
+    "const refused = state.phase === 'refused' ? state.requestId : undefined;",
+    'const request = state.requestId;',
+  ].join('\n');
+  assert.deepEqual(inspect(allowed), {});
+  const fixture = retired.map(([, body]) => `{ ${body} }`).join('\n');
+  for (const path of [
+    'apps/web/src/app/sent-change.ts',
+    'apps/web/src/screens/notes/page.test.tsx',
+    'apps/web/src/test/page.tsx',
+  ]) {
+    const source = path.endsWith('.ts') ? fixture.replaceAll(/<Composer.*\/>;/g, '') : fixture;
+    assert.deepEqual(inspect(source, path), {}, path);
+  }
+});
+
 test('only the seven session commands bypass the visit owner, only in account/session.ts', () => {
   const session = 'apps/web/src/screens/account/session.ts';
   const page = 'apps/web/src/screens/account/page.tsx';

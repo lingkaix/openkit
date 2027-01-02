@@ -1,11 +1,12 @@
 import type { ConfigReadSet } from '@openkit/app-api-schemas';
 import { LightAppDefinitionExportSchema, type OperationOutput } from '@openkit/app-api-schemas';
+import type { CoreClient } from '@openkit/core-client';
 import { LightAppSchemaInputSchema } from '@openkit/protocol/retained';
 import type { QueryClient } from '@tanstack/react-query';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm, readProjection } from '../../app/change-form';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { changeKey, currentList, useSentChanges } from '../../app/sent-change';
 import { ActionButton, Button, Card, InlineAlert, TextField } from '../../primitives';
@@ -30,34 +31,40 @@ const definitions = (w: string) => ['light-app-definitions', w];
 const definitionKey = (w: string, id: string) => ['definition', w, id];
 async function refreshDefinitions(cache: QueryClient, target: Space | Entry) {
   const w = target.workspaceId;
-  const key = [...definitions(w), 'entryId' in target ? target.entryId : 'list'];
+  const kind = 'entryId' in target ? 'entry' : 'list';
   void cache.invalidateQueries({ queryKey: ['catalog', w] });
   void cache.invalidateQueries({
     queryKey: definitions(w),
-    predicate: (q) => q.queryKey[2] !== key[2],
+    predicate: (q) => q.queryKey[2] !== kind,
   });
-  return readProjection(cache, key);
 }
 const action = {
+  result: (t: Space | Entry) =>
+    'entryId' in t
+      ? [...definitions(t.workspaceId), 'entry', t.entryId]
+      : [...definitions(t.workspaceId), 'list'],
+  related: refreshDefinitions,
   refusal,
   home: (t: Space) => lightHome(t.workspaceId),
-  refresh: refreshDefinitions,
 };
 const entryIdentity = ({ workspaceId, entryId }: Entry) => [workspaceId, entryId];
 const appPath = ({ workspaceId, appId }: Instance) => ['app', workspaceId, appId];
 const liveAction = {
   ...action,
+  result: ({ workspaceId, appId }: Instance) => ({
+    all: [
+      ['light-apps', workspaceId, appId],
+      ['light-apps', workspaceId, appId, 'snapshots'],
+    ] as const,
+  }),
+  related: (cache: QueryClient, { workspaceId }: Instance) =>
+    Promise.all([
+      cache.invalidateQueries({ queryKey: ['generative-presentation', workspaceId] }),
+      cache.invalidateQueries({ queryKey: listKey(workspaceId) }),
+    ]),
   identity: appPath,
   things: (t: Instance) => [appPath(t)],
   labels: {},
-  refresh: (cache: QueryClient, { workspaceId, appId }: Instance) => {
-    void cache.invalidateQueries({ queryKey: ['generative-presentation', workspaceId] });
-    void cache.invalidateQueries({ queryKey: listKey(workspaceId) });
-    return Promise.all([
-      readProjection(cache, ['light-apps', workspaceId, appId]),
-      readProjection(cache, ['light-apps', workspaceId, appId, 'snapshots']),
-    ]);
-  },
 };
 const activate = defineForm<Instance & DefinitionParent, Empty, { app: number; schema: number }>()({
   ...liveAction,
@@ -120,12 +127,27 @@ const setPin = pinChoice(true),
   clearPin = pinChoice(false);
 const instantiate = defineForm<Selected, Empty, null>()({
   ...choice,
+  result: ({ workspaceId }) => ({
+    current(cache: QueryClient) {
+      const [page, ...others] = cache
+        .getQueryCache()
+        .findAll({ queryKey: listKey(workspaceId), type: 'active' })
+        .map((q) => q.queryKey);
+      return page
+        ? { all: [page, ...others] as const }
+        : {
+            queryKey: [...listKey(workspaceId), 1],
+            queryFn: (signal: AbortSignal, client: CoreClient) =>
+              client.operations['kernel.apps.list'](
+                { workspaceId, page: 1, perPage: 100 },
+                { signal }
+              ),
+          };
+    },
+  }),
+  risk: 'duplicate' as const,
   id: 'light-app.create',
-  refresh: (cache, t) => {
-    const queryKey = listKey(t.workspaceId);
-    const page = cache.getQueryCache().find({ queryKey, exact: false, type: 'active' });
-    return readProjection(cache, page?.queryKey ?? [...queryKey, 1]);
-  },
+
   operation: 'kernel.apps.instantiate',
   words: (t) => `a Light App was created from ${t.entryId}`,
   things: (t) => [['create', t.workspaceId, t.entryId]],
@@ -150,6 +172,7 @@ const upload = {
     v.entryId ? [definitionKey(workspaceId, v.entryId)] : [['definition-import', workspaceId]],
 };
 const importDefinition = defineForm<Space, ImportFields, ConfigReadSet>()({
+  risk: 'duplicate' as const,
   ...upload,
   id: 'light-app.import',
   dependsOn: { parent: ['entryId'] },
@@ -179,6 +202,7 @@ const importDefinition = defineForm<Space, ImportFields, ConfigReadSet>()({
 });
 type HistoryCheck = { file: File; data: OperationOutput<'catalog.light-app-export'> | null };
 const importHistory = defineForm<Space & { check?: HistoryCheck }, FileFields, ConfigReadSet>()({
+  risk: 'duplicate' as const,
   ...upload,
   id: 'light-app.history',
   operation: 'catalog.light-app-history-import',
@@ -261,7 +285,6 @@ export function LightAppDefinitions({
     retry: false,
   });
   const changes = useSentChanges(client);
-  const cache = useQueryClient();
   const imports = useImports(workspaceId, list.data?.readSet);
   const readBlocked = blocked || connection.checking || connection.failed;
   const writeBlocked = readBlocked || list.isFetching || !list.isSuccess;
@@ -305,20 +328,9 @@ export function LightAppDefinitions({
           .filter((s) => s.home === lightHome(workspaceId))
           .map((state) => (
             <ChangeStatus
-              key={state.requestId}
+              key={state.id}
               state={state}
               changes={changes}
-              refresh={() =>
-                cache.refetchQueries(
-                  {
-                    predicate: (q) =>
-                      ['light-app-definitions', 'light-apps'].includes(String(q.queryKey[0])) &&
-                      q.queryKey[1] === workspaceId,
-                    type: 'all',
-                  },
-                  { throwOnError: true }
-                )
-              }
               current={state.looked && currentList}
             />
           ))}
@@ -461,7 +473,7 @@ function DefinitionDetails({
   const [digest, setDigest] = useState<string | null>(null);
   const [download, setDownload] = useState<string | null>(null);
   const read = useQuery({
-    queryKey: ['light-app-definitions', workspaceId, entryId],
+    queryKey: ['light-app-definitions', workspaceId, 'entry', entryId],
     queryFn: () => client.operations['catalog.light-app-read']({ workspaceId, entryId }),
     retry: false,
   });

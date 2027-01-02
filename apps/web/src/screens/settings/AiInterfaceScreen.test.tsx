@@ -2277,6 +2277,28 @@ describe('Gateway deployment-admin workflow', () => {
     expect(client.operations['config.apply']).not.toHaveBeenCalled();
   });
 
+  it('keeps an inconclusive provider key save unanswered and clears the value', async () => {
+    const user = userEvent.setup();
+    const save = vi
+      .fn()
+      .mockRejectedValue(
+        await coreFailure(409, 'provider_api_key_recovery_required', 'Recovery is required.')
+      );
+    const client = makeClient({ operations: { 'vault.provider-api-key-set': save } });
+    const { queryClient } = renderScreen(client);
+    const field = await screen.findByLabelText('Provider API key');
+    await user.type(field, API_KEY);
+    await user.click(screen.getByRole('button', { name: 'Save or Replace API key' }));
+    expect(await screen.findByText(unknownOutcome.saveKey)).toBeVisible();
+    expect(field).toHaveValue('');
+    expect(document.body.textContent).not.toContain(API_KEY);
+    expect(JSON.stringify([readSentChanges(client), queryClient.getQueriesData({})])).not.toContain(
+      API_KEY
+    );
+    expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+    expect(save).toHaveBeenCalledOnce();
+  });
+
   it('submits a masked API key through vault.provider-api-key-set, clears immediately while pending, classifies dropped replies as uncertain, and never keeps it in query or rendered state', async () => {
     const user = userEvent.setup();
     let rejectPending!: (error: unknown) => void;
@@ -2617,8 +2639,6 @@ describe('Gateway deployment-admin workflow', () => {
       };
       let committedSecretRef: string | null = null;
       let holdPostCommitReads = true;
-      let skipRepeatHeadVerifyRead =
-        scenario === 'confirmed repeat from notice finishes only after post-commit read';
       let releaseOlderRead: (() => void) | null = null;
       let holdNextPreCommitRead = false;
       let postCommitReadCount = 0;
@@ -2644,10 +2664,6 @@ describe('Gateway deployment-admin workflow', () => {
             });
           }
           return keylessRead(key);
-        }
-        if (skipRepeatHeadVerifyRead) {
-          skipRepeatHeadVerifyRead = false;
-          return keyBackedRead(key);
         }
         postCommitReadCount += 1;
         const readId = postCommitReadCount;
@@ -4133,12 +4149,13 @@ describe('Unified Gateway acceptance', () => {
         }),
       },
     });
-    const { remountInSameSession } = renderScreen(client);
+    const { queryClient, remountInSameSession } = renderScreen(client);
 
     return {
       user,
       client,
       apply,
+      queryClient,
       remountInSameSession,
       removedRev,
       removeProvider: () => {
@@ -4146,48 +4163,63 @@ describe('Unified Gateway acceptance', () => {
       },
     };
   }
-  it('retries only the refused profile on the reviewed revision without starting login', async () => {
-    const { user, client, apply, removedRev, removeProvider } = await setupSubscription('refusal');
-    const idField = await screen.findByLabelText('Setup Provider id');
-    const slotField = screen.getByLabelText('Setup account slot');
-    const modelsField = screen.getByLabelText('Setup models');
-    await user.type(idField, 'codex-new');
-    await user.type(slotField, 'secondary');
-    await user.type(modelsField, 'gpt-5');
-    await user.click(screen.getByRole('button', { name: 'Add subscription Provider' }));
-    expect(await screen.findByText(/Slot creation: completed/)).toBeInTheDocument();
-    await screen.findByText(/Profile creation: The configuration changed. Load it again./);
-    expect(client.operations['provider-subscription.login-start']).not.toHaveBeenCalled();
-    expect(
-      screen.queryByRole('button', { name: 'Retry profile creation' })
-    ).not.toBeInTheDocument();
-    removeProvider();
-    await user.click(screen.getByRole('button', { name: 'Review current state' }));
-    expect(
-      await screen.findByText(
-        new RegExp(`Provider "codex-new" was previously removed at revision ${removedRev}`)
-      )
-    ).toBeVisible();
-    await user.click(
-      screen.getByRole('button', { name: 'Retry profile creation on reviewed revision' })
-    );
-    expect(await screen.findByText('Profile creation: completed')).toBeInTheDocument();
-    expect(screen.getByText(`Profile saved revision: ${REV_2}`)).toBeInTheDocument();
-    expect(screen.getByText('Device login: not started')).toBeInTheDocument();
-    expect(screen.getByText(/account card.*sign in if needed/i)).toBeVisible();
-    expect(apply.mock.calls[1]?.[0]?.expectedReadSet).toEqual(baseSet(removedRev));
-    expect(client.operations['provider-subscription.login-start']).not.toHaveBeenCalled();
-    expect(client.operations['provider-subscription.account-status']).not.toHaveBeenCalledWith(
-      expect.objectContaining({ accountSlotId: 'secondary' })
-    );
-    expect(idField).toHaveValue('codex-new');
-    expect(slotField).toHaveValue('secondary');
-    expect(modelsField).toHaveValue('gpt-5');
+  it.each(['immediately', 'after fresh diagnostics'])(
+    'retries only the refused profile on the reviewed revision without starting login (%s)',
+    async (when) => {
+      const { user, client, apply, removedRev, removeProvider, queryClient } =
+        await setupSubscription('refusal');
+      const idField = await screen.findByLabelText('Setup Provider id');
+      const slotField = screen.getByLabelText('Setup account slot');
+      const modelsField = screen.getByLabelText('Setup models');
+      await user.type(idField, 'codex-new');
+      await user.type(slotField, 'secondary');
+      await user.type(modelsField, 'gpt-5');
+      await user.click(screen.getByRole('button', { name: 'Add subscription Provider' }));
+      expect(await screen.findByText(/Slot creation: completed/)).toBeInTheDocument();
+      await screen.findByText(/Profile creation: The configuration changed. Load it again./);
+      expect(client.operations['provider-subscription.login-start']).not.toHaveBeenCalled();
+      expect(
+        screen.queryByRole('button', { name: 'Retry profile creation' })
+      ).not.toBeInTheDocument();
+      removeProvider();
+      await user.click(screen.getByRole('button', { name: 'Review current state' }));
+      expect(
+        await screen.findByText(
+          new RegExp(`Provider "codex-new" was previously removed at revision ${removedRev}`)
+        )
+      ).toBeVisible();
+      if (when === 'after fresh diagnostics') {
+        const reads = vi.mocked(client.operations['diagnostics.app']);
+        const count = reads.mock.calls.length;
+        await act(async () =>
+          queryClient.refetchQueries(
+            { queryKey: [...settingsKeys.aiInterface, 'diagnostics'], exact: true },
+            { throwOnError: true }
+          )
+        );
+        expect(reads.mock.calls.length).toBeGreaterThan(count);
+      }
+      await user.click(
+        screen.getByRole('button', { name: 'Retry profile creation on reviewed revision' })
+      );
+      expect(await screen.findByText('Profile creation: completed')).toBeInTheDocument();
+      expect(screen.getByText(`Profile saved revision: ${REV_2}`)).toBeInTheDocument();
+      expect(screen.getByText('Device login: not started')).toBeInTheDocument();
+      expect(screen.getByText(/account card.*sign in if needed/i)).toBeVisible();
+      expect(apply.mock.calls[1]?.[0]?.expectedReadSet).toEqual(baseSet(removedRev));
+      expect(client.operations['provider-subscription.login-start']).not.toHaveBeenCalled();
+      expect(client.operations['provider-subscription.account-status']).not.toHaveBeenCalledWith(
+        expect.objectContaining({ accountSlotId: 'secondary' })
+      );
+      expect(idField).toHaveValue('codex-new');
+      expect(slotField).toHaveValue('secondary');
+      expect(modelsField).toHaveValue('gpt-5');
 
-    expect(client.operations['provider-subscription.account-create']).toHaveBeenCalledOnce();
-    expect(apply).toHaveBeenCalledTimes(2);
-    expect(document.body).not.toHaveTextContent('private-canary');
-  });
+      expect(client.operations['provider-subscription.account-create']).toHaveBeenCalledOnce();
+      expect(apply).toHaveBeenCalledTimes(2);
+      expect(document.body).not.toHaveTextContent('private-canary');
+    }
+  );
   async function unansweredProfile() {
     const page = await setupSubscription('lost');
     const { user, client, apply } = page;
@@ -6069,6 +6101,55 @@ describe('Gateway dependency and routing completion', () => {
     expect(client.operations['provider-subscription.account-create']).toHaveBeenCalledTimes(1);
   });
 
+  // A-web-late-answer-D7
+  it('ends the wait for a guided setup read, and its late answer creates nothing', async () => {
+    const user = userEvent.setup();
+    const createdAccount = { ...CODEX_ACCOUNT, accountSlotId: 'secondary' };
+    const client = makeClient({
+      operations: {
+        'provider-subscription.account-create': vi.fn().mockResolvedValue(createdAccount),
+        'provider-subscription.account-status': vi.fn().mockResolvedValue(createdAccount),
+      },
+    });
+    const read = vi.mocked(client.operations['config.read']);
+    const answer = read.getMockImplementation()!;
+    const release = deferred<void>();
+    let held = true;
+    read.mockImplementation(async (input) => {
+      if (held && input.key.kind === 'provider' && input.key.instanceId === 'codex-new')
+        await release.promise;
+      return answer(input);
+    });
+    renderScreen(client);
+    await user.type(await screen.findByLabelText('Setup Provider id'), 'codex-new');
+    await user.type(screen.getByLabelText('Setup account slot'), 'secondary');
+    await user.type(screen.getByLabelText('Setup models'), 'gpt-5');
+    const add = screen.getByRole('button', { name: 'Add subscription Provider' });
+    await waitFor(() => expect(add).toBeEnabled());
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      fireEvent.click(add);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(31_000);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    const guided = within(document.getElementById('guided-subscription-setup')!);
+    expect(guided.getByText('Slot creation: completed')).toBeVisible();
+    const retry = await guided.findByRole('button', { name: 'Retry profile creation' });
+    expect(retry).toBeEnabled();
+    held = false;
+    await act(async () => release.resolve());
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(client.operations['config.apply']).not.toHaveBeenCalled();
+    await user.click(retry);
+    await waitFor(() => expect(client.operations['config.apply']).toHaveBeenCalledOnce());
+    expect(client.operations['provider-subscription.account-create']).toHaveBeenCalledOnce();
+  });
+
   it('keeps typed diagnostics denial visible and retries only that read', async () => {
     const user = userEvent.setup();
     const getDiagnostics = vi
@@ -6222,42 +6303,27 @@ describe('Round 2 Gateway dependency recovery', () => {
           ).toBeVisible();
       }
       expect(guided.getByText('Login observation: not started')).toBeVisible();
-      const observations = vi.mocked(client.operations['provider-subscription.account-status']);
-      expect(observations.mock.calls.map(([input]) => input.accountSlotId)).not.toContain(
-        'secondary'
-      );
+      // A refused sign-in reads the account again. That read is not the observation step above.
+      if (step !== 'Device login') {
+        const statusReads = vi.mocked(client.operations['provider-subscription.account-status']);
+        expect(statusReads.mock.calls.map(([input]) => input.accountSlotId)).not.toContain(
+          'secondary'
+        );
+      }
     }
   );
 
-  it.each([
-    { dependency: 'diagnostics', status: 500 },
-    { dependency: 'diagnostics', status: 403 },
-    { dependency: 'accounts', status: 403 },
-  ])(
-    'retains completed setup and exact failed-step retry after $dependency refresh fails with $status',
-    async ({ dependency, status }) => {
+  it.each([500, 403])(
+    'retains completed setup and exact failed-step retry after diagnostics refresh fails with %s',
+    async (status) => {
       const user = userEvent.setup();
       const getDiagnostics = vi
         .fn()
         .mockResolvedValueOnce(GATEWAY_DIAGNOSTICS)
-        .mockImplementation(() =>
-          dependency === 'diagnostics'
-            ? Promise.reject(new ApiCallError(status, 'private-diagnostics-refresh'))
-            : Promise.resolve(GATEWAY_DIAGNOSTICS)
-        );
-      let slotCreated = false;
-      const listAccounts = vi
+        .mockRejectedValue(new ApiCallError(status, 'private-diagnostics-refresh'));
+      const createAccount = vi
         .fn()
-        .mockImplementation(
-          ({ subscriptionProviderId: provider }: { subscriptionProviderId: string }) =>
-            dependency === 'accounts' && slotCreated
-              ? Promise.reject(new ApiCallError(403, 'private-account-list-refresh'))
-              : Promise.resolve({ accounts: provider === 'openai-codex' ? [CODEX_ACCOUNT] : [] })
-        );
-      const createAccount = vi.fn().mockImplementation(() => {
-        slotCreated = true;
-        return Promise.resolve({ ...CODEX_ACCOUNT, accountSlotId: 'secondary' });
-      });
+        .mockResolvedValue({ ...CODEX_ACCOUNT, accountSlotId: 'secondary' });
       const apply = vi
         .fn()
         .mockRejectedValue(await coreFailure(403, 'forbidden', 'private-profile-create'));
@@ -6265,7 +6331,6 @@ describe('Round 2 Gateway dependency recovery', () => {
         operations: {
           'diagnostics.app': getDiagnostics,
           'config.apply': apply,
-          'provider-subscription.account-list': listAccounts,
           'provider-subscription.account-create': createAccount,
         },
       });
@@ -6274,14 +6339,9 @@ describe('Round 2 Gateway dependency recovery', () => {
       await user.type(screen.getByLabelText('Setup account slot'), 'secondary');
       await user.type(screen.getByLabelText('Setup models'), 'gpt-5');
       await user.click(screen.getByRole('button', { name: 'Add subscription Provider' }));
-      const diagnosticsFailure =
-        dependency === 'diagnostics'
-          ? await screen.findByText(
-              status === 403
-                ? /Access denied: Gateway diagnostics/
-                : "Couldn't load Gateway diagnostics."
-            )
-          : await screen.findByText('Access denied');
+      const diagnosticsFailure = await screen.findByText(
+        status === 403 ? /Access denied: Gateway diagnostics/ : "Couldn't load Gateway diagnostics."
+      );
       await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
       const guided = document.getElementById('guided-subscription-setup') as HTMLElement;
       expect(within(guided).getByText('Slot creation: completed')).toBeInTheDocument();
@@ -6292,16 +6352,10 @@ describe('Round 2 Gateway dependency recovery', () => {
       expect(screen.queryByRole('button', { name: 'Review current state' })).toBeNull();
       expect(screen.getByRole('button', { name: 'Retry profile creation' })).toBeDisabled();
       getDiagnostics.mockResolvedValue(GATEWAY_DIAGNOSTICS);
-      listAccounts.mockImplementation(
-        ({ subscriptionProviderId: provider }: { subscriptionProviderId: string }) =>
-          Promise.resolve({ accounts: provider === 'openai-codex' ? [CODEX_ACCOUNT] : [] })
-      );
       await user.click(
-        dependency === 'diagnostics'
-          ? within(diagnosticsFailure.closest('[role="alert"]')!).getByRole('button', {
-              name: 'Try again',
-            })
-          : screen.getByRole('button', { name: 'Retry' })
+        within(diagnosticsFailure.closest('[role="alert"]')!).getByRole('button', {
+          name: 'Try again',
+        })
       );
       await waitFor(() =>
         expect(screen.getByRole('button', { name: 'Retry profile creation' })).toBeEnabled()
@@ -6317,10 +6371,58 @@ describe('Round 2 Gateway dependency recovery', () => {
       expect(apply.mock.calls[0]![0].text).toEqual(apply.mock.calls[1]![0].text);
       expect(apply.mock.calls[1]![0].requestId).not.toBe(apply.mock.calls[0]![0].requestId);
       expect(document.body.textContent).not.toMatch(
-        /private-diagnostics-refresh|private-profile-create|private-account-list-refresh/
+        /private-diagnostics-refresh|private-profile-create/
       );
     }
   );
+
+  it('goes on with the profile after the account list could not be read for a saved slot', async () => {
+    const user = userEvent.setup();
+    const createAccount = vi
+      .fn()
+      .mockResolvedValue({ ...CODEX_ACCOUNT, accountSlotId: 'secondary' });
+    const accounts = async ({
+      subscriptionProviderId: provider,
+    }: {
+      subscriptionProviderId: string;
+    }) => ({
+      accounts: provider === 'openai-codex' ? [CODEX_ACCOUNT] : [],
+    });
+    const listAccounts = vi.fn(async (input: { subscriptionProviderId: string }) => {
+      if (createAccount.mock.calls.length) throw new ApiCallError(403, 'private-account-list');
+      return accounts(input);
+    });
+    const apply = vi.fn(async ({ key }: { key: ConfigEntityKey }) => configApplyResult(key, REV_2));
+    const client = makeClient({
+      operations: {
+        'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
+        'config.apply': apply,
+        'provider-subscription.account-list': listAccounts,
+        'provider-subscription.account-create': createAccount,
+      },
+    });
+    renderScreen(client);
+    await user.type(await screen.findByLabelText('Setup Provider id'), 'codex-new');
+    await user.type(screen.getByLabelText('Setup account slot'), 'secondary');
+    await user.type(screen.getByLabelText('Setup models'), 'gpt-5');
+    await user.click(screen.getByRole('button', { name: 'Add subscription Provider' }));
+    const guided = within(document.getElementById('guided-subscription-setup') as HTMLElement);
+    expect(await guided.findByText('Slot creation: completed')).toBeVisible();
+    expect(await guided.findByText(/Profile creation: Access denied/)).toBeVisible();
+    expect(guided.queryByRole('button', { name: 'Retry slot creation' })).toBeNull();
+    expect(guided.getByRole('button', { name: 'Retry profile creation' })).toBeDisabled();
+    expect(apply).not.toHaveBeenCalled();
+    expect(document.body.textContent).not.toContain('private-account-list');
+
+    listAccounts.mockImplementation(accounts);
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    const retry = await screen.findByRole('button', { name: 'Retry profile creation' });
+    await waitFor(() => expect(retry).toBeEnabled());
+    await user.click(retry);
+    expect(await screen.findByText('Profile creation: completed')).toBeVisible();
+    expect(createAccount).toHaveBeenCalledTimes(1);
+    expect(apply).toHaveBeenCalledTimes(1);
+  });
 
   it('discloses affected tiers and preserves removal and read retry when the bound slot is initially absent', async () => {
     const user = userEvent.setup();

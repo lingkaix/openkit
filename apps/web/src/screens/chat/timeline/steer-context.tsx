@@ -10,8 +10,8 @@ import {
   type SteerNote,
 } from '../../../primitives/steer-context';
 import {
-  chatKeys,
-  refreshActiveTimeline,
+  conversationViews,
+  timelineResult,
   useConversationTargets,
   useCurrentWorkspaceId,
   useThreadDashboard,
@@ -103,25 +103,17 @@ export function SteerProvider({ mode, children }: { mode: 'chat' | 'task'; child
       }
     }
   }, [receipts, changes, home, snapshots]);
-  function look() {
-    if (!ownerId) return;
-    for (const queryKey of [
-      timelineKey(ownerId, threadId),
-      chatKeys.items(ownerId, threadId),
-      chatKeys.dashboard(ownerId, threadId),
-    ])
-      void queryClient.invalidateQueries({ queryKey });
-  }
   async function submit(note: SteerNote, key = draftKey) {
     if (!ownerId || live?.mode !== 'steer' || live.turnId !== note.turnId) return false;
     const result = await changes.send({
       key,
       home,
       operation: 'task.steer',
+      result: timelineResult(ownerId, threadId),
       words: 'the Worker received your note',
       context: key === draftKey ? { draft: { input: note.text } } : undefined,
       input: { workspaceId: ownerId, threadId, turnId: note.turnId, input: note.text },
-      settled: look,
+      related: conversationViews(ownerId, threadId),
     });
     return result?.phase === 'confirmed';
   }
@@ -136,19 +128,15 @@ export function SteerProvider({ mode, children }: { mode: 'chat' | 'task'; child
           active && !held(state) && state?.phase !== 'confirmed'
             ? (note) => void submit(note, key)
             : undefined,
-        status: state && (
-          <ChangeStatus
-            changes={changes}
-            state={state}
-            allowRepeat={active}
-            refresh={
-              ownerId ? () => refreshActiveTimeline(queryClient, ownerId, threadId) : undefined
-            }
-          />
-        ),
+        status: state && <ChangeStatus changes={changes} state={state} allowRepeat={active} />,
       };
     },
-    look,
+    look() {
+      if (!ownerId) return;
+      // A historical receipt has no live send to refresh its timeline windows.
+      for (const queryKey of conversationViews(ownerId, threadId))
+        void queryClient.invalidateQueries({ queryKey });
+    },
     pending: sent?.operation === 'task.steer' && sent.phase === 'sending',
     live,
     receipt,

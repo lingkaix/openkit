@@ -10,6 +10,7 @@ import {
   type MenuSection,
   NavRow,
 } from '../primitives';
+import { DialogDepth } from '../primitives/Dialog';
 import { useAccountCredentials, useAccountIdentity } from '../screens/account/session';
 import { workspaceOfferText } from '../screens/account/workspace-offer-label';
 import {
@@ -21,7 +22,7 @@ import {
 } from '../screens/chat/data';
 import { useHumanAttentionCount } from '../screens/workspace/data';
 import { useWorkspaceStore } from '../screens/workspace-store';
-import { NewGoalDialog, NewTaskDialog } from './StartWorkDialogs';
+import { NewGoalDialog, NewTaskDialog, StartWorkNotices } from './StartWorkDialogs';
 import { searchShortcutLabel, useSearchPalette, usesCommandKey } from './search/SearchPalette';
 import type { ThreadTypeFilter } from './sidebar/thread-tree';
 import { WorkspaceThreadTree } from './sidebar/WorkspaceThreadTree';
@@ -239,6 +240,7 @@ function WorkspaceGroups({ onStart }: { onStart: (request: StartRequest) => void
             }}
           />
         </div>
+        <StartWorkNotices workspaceId={workspace.id} />
         {expanded ? (
           <div id={bodyId}>
             <WorkspaceThreadTree
@@ -385,7 +387,7 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
     .map((id) => surfacesInGroup('primary').find((surface) => surface.id === id))
     .filter((surface): surface is Surface => Boolean(surface));
 
-  return (
+  const navigation = (
     <RouterProvider navigate={(path, options) => navigate(path, options)} useHref={useHref}>
       <nav
         className="flex h-full w-[240px] shrink-0 flex-col gap-0.5 border-r border-separator bg-sunken p-3"
@@ -540,4 +542,6 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
       </nav>
     </RouterProvider>
   );
+  // The phone drawer covers Work and can itself open a second dialog.
+  return onClose ? <DialogDepth value={1}>{navigation}</DialogDepth> : navigation;
 }

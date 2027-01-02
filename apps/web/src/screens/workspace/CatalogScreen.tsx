@@ -27,14 +27,14 @@ import {
 import { LightAppDefinitions } from './LightAppDefinitions';
 import { SharedMcpPanel } from './SharedMcpPanel';
 import { historyHome, SkillHistory, skillPath, versionPath } from './SkillHistory';
-import { catalogHome, refreshCatalog, WorkspaceMcpRules } from './WorkspaceMcpRules';
+import { catalogHome, catalogResult, WorkspaceMcpRules } from './WorkspaceMcpRules';
 
 type Workspace = { workspaceId: string };
 type Skill = Workspace & { skillId: string };
 type Proposal = Skill & { candidateId: string };
 type Empty = Record<string, never>;
 type Observed = { readSet: ConfigReadSet; current: string | null };
-const common = { home: catalogHome, refresh: refreshCatalog };
+const common = { result: catalogResult, home: catalogHome };
 const defaultPath = (t: Skill) => [...skillPath(t), 'default'];
 const candidatePath = (t: Proposal) => [...skillPath(t), 'candidate', t.candidateId];
 const select = defineForm<Skill & { digest: string }, Empty, Observed>()({
@@ -133,6 +133,7 @@ const skillImport = defineForm<
   Upload & { displayName: string; source: string; sourceSkillName: string },
   ConfigReadSet
 >()({
+  risk: 'duplicate' as const,
   ...common,
   id: 'catalog.skill-import',
   dependsOn: { source: ['selection'], sourceSkillName: ['selection'] },
@@ -161,6 +162,7 @@ const skillImport = defineForm<
   }),
 });
 const submit = defineForm<Skill, Upload & { summary: string }, Observed>()({
+  risk: 'duplicate' as const,
   ...common,
   id: 'catalog.skill-candidate-submit',
   operation: 'catalog.skill-candidate-submit',
@@ -181,6 +183,7 @@ const submit = defineForm<Skill, Upload & { summary: string }, Observed>()({
   }),
 });
 const pluginImport = defineForm<Workspace, Upload, ConfigReadSet>()({
+  risk: 'duplicate' as const,
   ...common,
   id: 'catalog.plugin-import',
   operation: 'catalog.plugin-import',
@@ -290,7 +293,7 @@ export function CatalogScreen() {
   const workspaces = useWorkspaces();
   const catalog = useWorkspaceCatalog(workspaceId);
   const changes = useSentChanges(useCoreClient());
-  const cache = useQueryClient();
+
   const { checking, failed: disconnected } = useConnection();
   const writeBlocked =
     checking ||
@@ -307,10 +310,9 @@ export function CatalogScreen() {
         .filter((state) => state.home === catalogHome({ workspaceId }))
         .map((state) => (
           <ChangeStatus
-            key={state.requestId}
+            key={state.id}
             changes={changes}
             state={state}
-            refresh={() => catalog.refetch({ throwOnError: true })}
             current={state.looked && catalog.isSuccess && currentList}
             refused={
               state.code === 'mcp_config_saved_activation_failed' ||
@@ -320,16 +322,7 @@ export function CatalogScreen() {
             }
           />
         ))}
-      <EarlierChanges
-        changes={changes}
-        home={historyHome(workspaceId)}
-        refresh={() =>
-          cache.refetchQueries(
-            { queryKey: ['skill-history', workspaceId], type: 'all' },
-            { throwOnError: true }
-          )
-        }
-      />
+      <EarlierChanges changes={changes} home={historyHome(workspaceId)} />
     </>
   );
   if (workspaces.isLoading || catalog.isLoading) {

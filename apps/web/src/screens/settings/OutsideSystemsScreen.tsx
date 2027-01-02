@@ -44,7 +44,7 @@ export function OutsideSystemsScreen() {
         {changes.unshown('connector-review').map((state) => {
           const { entryId, step } = state.context as { entryId: string; step: ActivationStepKey };
           return (
-            <section key={state.requestId}>
+            <section key={state.id}>
               <p>
                 {entryId} · {STEP_LABELS[step]}
               </p>

@@ -2,7 +2,7 @@ import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { ArtifactMediaTypeSchema, MAX_ARTIFACT_FILE_BYTES } from '@openkit/protocol';
 import type { QueryClient } from '@tanstack/react-query';
 import { useQuery } from '@tanstack/react-query';
-import { defineForm, readProjection } from '../../app/change-form';
+import { defineForm } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import type { ChangeSnapshot } from '../../app/sent-change';
 import { changeKey } from '../../app/sent-change';
@@ -347,30 +347,56 @@ export function assertFolderSource(
     });
 }
 
+export const artifactHome = (t: { workspaceId: string }) => changeKey('artifacts', t.workspaceId);
 const importPath = (t: { workspaceId: string }) => ['import', t.workspaceId];
 export const importArtifact = defineForm<
   { workspaceId: string },
   { title: string; mediaType: string; content: string; file: File | null },
   null
 >()({
+  result: (t) => artifactKeys.list(t.workspaceId),
+  risk: 'duplicate' as const,
   id: 'import',
+  home: artifactHome,
   identity: importPath,
   things: (t) => [importPath(t)],
   operation: 'artifact.import',
-  creates: true,
+
   words: 'the Artifact was imported',
   labels: { title: 'Title', mediaType: 'Media type', content: 'Content', file: 'File' },
   async input(t, { title, mediaType, content, file }) {
     if (!isArtifactImportMediaType(mediaType)) throw new Error('Choose a media type.');
     return { ...t, title, mediaType, ...(await prepareArtifactFile(file ?? new Blob([content]))) };
   },
-  refresh: (cache, t) => cache.invalidateQueries({ queryKey: artifactKeys.list(t.workspaceId) }),
 });
 type Introduction = { workspaceId: string; artifactId: string; version: number };
 const introductionPath = (t: Introduction) => ['introduce', t.workspaceId, t.artifactId];
 export const introduceArtifact = defineForm<Introduction, { threadId: string }, null>()({
+  result: ({ workspaceId, artifactId, version }, { threadId }, result, requestId) => {
+    if (!result || !requestId) return 'none';
+    const input = {
+      workspaceId,
+      artifactId,
+      expectedArtifactVersion: version,
+      threadId,
+      requestId,
+    };
+    return {
+      queryKey: ['artifact-introduction', workspaceId, threadId, result.turnId, requestId],
+      queryFn: async (signal, client) => {
+        const turn = await client.operations['turn.read'](
+          { workspaceId, threadId, turnId: result.turnId },
+          { signal }
+        );
+        if (!isAuthoritativeIntroduceItem({ result, turn, input }, requestId))
+          throw new Error('Missing introduction receipt');
+        return turn;
+      },
+    };
+  },
   id: 'introduce',
   operation: 'artifact.introduce',
+  home: artifactHome,
   identity: introductionPath,
   things: (t) => [introductionPath(t)],
   words: 'the Artifact was added to the conversation',
@@ -382,22 +408,6 @@ export const introduceArtifact = defineForm<Introduction, { threadId: string }, 
     threadId,
   }),
   reference: (t, v) => changeKey(v.threadId, String(t.version)),
-  followUp:
-    (result, { workspaceId, artifactId, version }, { threadId }, requestId, _cache, forms) =>
-    async () => {
-      const input = {
-        workspaceId,
-        artifactId,
-        expectedArtifactVersion: version,
-        threadId,
-        requestId,
-      };
-      const turn = await forms.readTurn({ workspaceId, threadId, turnId: result.turnId });
-      if (!isAuthoritativeIntroduceItem({ result, turn, input }, requestId))
-        throw new Error('Missing introduction receipt');
-    },
-  answerIsRead: true,
-  refresh: async () => {},
 });
 const folderPath = (t: ArtifactFolderInput) => [
   'folder',
@@ -406,8 +416,17 @@ const folderPath = (t: ArtifactFolderInput) => [
   String(t.artifactVersion),
 ];
 export const extractFolder = defineForm<ArtifactFolderInput, {}, null>()({
+  result: (t) => [
+    'artifact-folder',
+    t.workspaceId,
+    t.artifactId,
+    t.artifactVersion,
+    t.originalDigest,
+    0,
+  ],
   id: 'extract',
   operation: 'artifact.folder-extract',
+  home: artifactHome,
   identity: folderPath,
   things: (t) => [folderPath(t)],
   words: 'the ZIP was extracted',
@@ -419,8 +438,6 @@ export const extractFolder = defineForm<ArtifactFolderInput, {}, null>()({
     offset: 0,
   }),
   validate: (result, _id, t) => assertFolderSource(t, result),
-  answerIsRead: true,
-  refresh: async () => {},
 });
 
 type VersionTarget = { workspaceId: string; artifactId: string };
@@ -441,8 +458,15 @@ const versionInput = (t: VersionTarget, v: VersionFields, expectedArtifactVersio
   expectedArtifactVersion,
 });
 const versionForm = {
+  result: (t: VersionTarget) => artifactKeys.list(t.workspaceId),
+  related: (cache: QueryClient, { workspaceId, artifactId }: VersionTarget) =>
+    Promise.all([
+      cache.invalidateQueries({ queryKey: artifactKeys.versions(workspaceId, artifactId) }),
+      cache.invalidateQueries({ queryKey: goalKeys.artifact(workspaceId, artifactId) }),
+    ]),
   id: 'version',
   overwrites: true,
+  home: artifactHome,
   identity: versionPath,
   things: (t: VersionTarget) => [versionPath(t)],
   words: 'the new version was saved',
@@ -478,12 +502,6 @@ const versionForm = {
         code: 'recovery_required',
       });
   },
-  refresh: (cache: QueryClient, { workspaceId, artifactId }: VersionTarget) =>
-    Promise.all([
-      readProjection(cache, artifactKeys.list(workspaceId)),
-      cache.invalidateQueries({ queryKey: artifactKeys.versions(workspaceId, artifactId) }),
-      cache.invalidateQueries({ queryKey: goalKeys.artifact(workspaceId, artifactId) }),
-    ]),
 };
 const version = defineForm<VersionTarget, VersionFields, number>();
 export const publishText = version({

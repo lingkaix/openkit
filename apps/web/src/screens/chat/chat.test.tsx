@@ -14,15 +14,19 @@ import { focusManager, QueryClient, QueryClientProvider } from '@tanstack/react-
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
-import { MemoryRouter, useNavigate } from 'react-router-dom';
+import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
 import { deferred } from '../../test/deferred';
 import { coreFailure } from '../../test/operation-failure';
 import {
+  backToDraft,
+  holdDeadline,
   leaveChange,
+  leaveLabel,
   lookAgain,
+  pressPastDeadline,
   repeatChange,
   repeatLabel,
   unknownOutcome,
@@ -31,7 +35,7 @@ import { stopTheRun } from '../../test/stop-run';
 import { advanceAccountGeneration } from '../account/generation';
 import { useWorkspaceStore } from '../workspace-store';
 import { ORDINARY_DIFF, ORDINARY_DIFF_PATHS } from '../workspace-sync/__fixtures__/ordinary-diff';
-import { chatKeys, threadRouteState } from './data';
+import { chatKeys, threadRouteState, useThreads } from './data';
 
 const THREAD = {
   id: 'th_00000000-0000-70a0-9cde-4561f64881c6',
@@ -478,6 +482,27 @@ function OpenChatRoute({ path, state }: { path: string; state?: unknown }) {
       Open the other thread
     </button>
   );
+}
+
+/** The conversations a screen shows for one Workspace, whichever Workspace is current. */
+function ListedConversations({ workspaceId }: { workspaceId: string }) {
+  const threads = useThreads(workspaceId);
+  return (
+    <output data-testid="listed-conversations">{threads.data?.map((t) => t.id).join()}</output>
+  );
+}
+
+function OpenStarter() {
+  const navigate = useNavigate();
+  return (
+    <button type="button" onClick={() => navigate('/new')}>
+      Open the starter
+    </button>
+  );
+}
+
+function ShownLocation() {
+  return <output data-testid="shown-location">{useLocation().pathname}</output>;
 }
 
 /** Returns the Workspace group header in the sidebar after discovery settles (B2). */
@@ -1873,62 +1898,347 @@ describe('chat starter (board 01)', () => {
     expect(startTurn).not.toHaveBeenCalled();
   });
 
-  it('does not open a workspace A starter result after the current workspace switches to B', async () => {
+  // A-web-late-answer-P3
+  describe('a first message that its new conversation shows', () => {
+    const thread = { ...THREAD, id: 'th_00000000-0000-75c2-bada-0a01c17d153e' };
+    const message = () => screen.getByRole('textbox', { name: 'Message' });
+    const send = () => screen.getByRole('button', { name: 'Send message' });
+    const settle = () => act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+
+    async function openWith(user: ReturnType<typeof userEvent.setup>, submit: unknown) {
+      renderApp(
+        '/new',
+        makeClient(
+          {
+            'thread.create': vi.fn().mockResolvedValue(thread),
+            'thread.read': vi.fn().mockResolvedValue(thread),
+          },
+          { 'conversation.submit': submit }
+        ),
+        undefined,
+        undefined,
+        <OpenStarter />
+      );
+      await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'Story thread');
+      const bytes = new Uint8Array([1, 2, 3]);
+      const file = new File([bytes], 'story.bin', { type: 'application/octet-stream' });
+      Object.defineProperty(file, 'slice', {
+        value: () => ({ arrayBuffer: async () => bytes.buffer.slice(0) }),
+      });
+      await user.click(screen.getByRole('button', { name: 'Add artifact or upload attachment' }));
+      await user.upload(document.querySelector('input[type="file"]') as HTMLInputElement, file);
+      await user.keyboard('{Escape}');
+      await waitFor(() => expect(send()).toBeEnabled());
+    }
+
+    async function change(user: ReturnType<typeof userEvent.setup>, edit: string) {
+      if (edit === 'one edit') await user.type(message(), ' again');
+      if (edit === 'the same text typed again') {
+        await user.clear(message());
+        await user.type(message(), 'Story thread');
+      }
+    }
+
+    it.each(['an answer in time', 'nothing', 'one edit', 'the same text typed again'])(
+      'is used up there by its own success, and stays after an edit (%s)',
+      async (edit) => {
+        const user = userEvent.setup();
+        const answer = deferred<unknown>();
+        const submit = vi.fn().mockReturnValue(answer.promise);
+        await openWith(user, submit);
+        const passDeadline = holdDeadline();
+        await user.click(send());
+        await screen.findByRole('heading', { level: 1, name: THREAD.name });
+        await waitFor(() => expect(submit).toHaveBeenCalledOnce());
+        expect(message()).toHaveValue('Story thread');
+        expect(screen.getByText('story.bin')).toBeVisible();
+        if (edit !== 'an answer in time') {
+          await passDeadline();
+          await backToDraft(user);
+        }
+        await change(user, edit);
+        await act(async () => answer.resolve(STARTER_CHAT_MODE_RESPONSE));
+        await settle();
+        const kept = edit === 'one edit' || edit === 'the same text typed again';
+        expect(message()).toHaveValue(
+          edit === 'one edit' ? 'Story thread again' : kept ? 'Story thread' : ''
+        );
+        expect(screen.queryAllByText('story.bin')).toHaveLength(kept ? 1 : 0);
+        expect(submit).toHaveBeenCalledOnce();
+      }
+    );
+
+    it.each(['nothing', 'one edit', 'the same text typed again'])(
+      'leaves the start page when the conversation sends it after a refusal, and stays there after an edit (%s)',
+      async (edit) => {
+        const user = userEvent.setup();
+        const submit = vi
+          .fn()
+          .mockRejectedValueOnce(await coreFailure(409, 'agent_work_paused', 'Work is paused.'))
+          .mockResolvedValue(STARTER_CHAT_MODE_RESPONSE);
+        await openWith(user, submit);
+        await user.click(send());
+        await screen.findByRole('heading', { level: 1, name: THREAD.name });
+        await waitFor(() => expect(submit).toHaveBeenCalledOnce());
+        await waitFor(() => expect(message()).toBeEnabled());
+        expect(message()).toHaveValue('Story thread');
+        expect(screen.getByText('story.bin')).toBeVisible();
+        await change(user, edit);
+        await user.click(send());
+        await waitFor(() => expect(submit).toHaveBeenCalledTimes(2));
+        expect(submit.mock.calls[1]![0].requestId).not.toBe(submit.mock.calls[0]![0].requestId);
+        await waitFor(() => expect(message()).toHaveValue(''));
+        expect(screen.queryByText('story.bin')).toBeNull();
+        await user.click(screen.getByRole('button', { name: 'Open the starter' }));
+        await screen.findByRole('heading', { name: 'What can we get done?' });
+        await settle();
+        expect(message()).toHaveValue(edit === 'nothing' ? '' : 'Story thread');
+        expect(screen.queryAllByText('story.bin')).toHaveLength(edit === 'nothing' ? 0 : 1);
+        expect(submit).toHaveBeenCalledTimes(2);
+      }
+    );
+  });
+
+  it('keeps the Thread list and the second send usable when the first message arrives late', async () => {
     const user = userEvent.setup();
-    const started = deferred<typeof STARTER_CHAT_MODE_RESPONSE>();
+    const first = deferred<typeof CHAT_MODE_RESPONSE>();
+    const second = deferred<typeof CHAT_MODE_RESPONSE>();
+    const submit = vi
+      .fn()
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+      .mockResolvedValue(CHAT_MODE_RESPONSE);
+    renderApp(
+      `/w/${THREAD.owner.workspaceId}/t/${THREAD.id}`,
+      makeClient(
+        { 'thread.list': vi.fn().mockResolvedValue({ items: [THREAD] }) },
+        { 'conversation.submit': submit }
+      ),
+      undefined,
+      threadRouteState('task')
+    );
+    const workspace = await workspaceSelectTrigger();
+    if (workspace.getAttribute('aria-expanded') !== 'true') await user.click(workspace);
+    const send = () => screen.getByRole('button', { name: 'Send message' });
+    await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'Same message');
+    await waitFor(() => expect(send()).toBeEnabled());
+    await pressPastDeadline(send());
+    await backToDraft(user);
+    const expireSecond = holdDeadline();
+    await user.click(send());
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(2));
+    const again = submit.mock.calls[1]![0];
+    expect(again.requestId).not.toBe(submit.mock.calls[0]![0].requestId);
+    expect(again).toEqual({ ...submit.mock.calls[0]![0], requestId: again.requestId });
+
+    await act(async () => first.resolve(CHAT_MODE_RESPONSE));
+    expect(await screen.findByText(/Waiting for response/)).toBeInTheDocument();
+    expect(screen.getByText('Sending')).toBeVisible();
+    await expireSecond();
+    expect(await screen.findByText(unknownOutcome.message)).toBeVisible();
+    await repeatChange(user);
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(3));
+    expect(submit.mock.calls[2]![0]).toEqual(again);
+    await waitFor(() => expect(screen.queryByText(unknownOutcome.message)).toBeNull());
+  });
+
+  // A-web-late-answer-D1
+  it.each([
+    'another text and a file',
+    'the same text typed again',
+    'the undo of a discarded draft',
+    'the sent text untouched',
+    'the change not left',
+  ])(
+    'keeps only what the person wrote after the press when a message arrives late (%s)',
+    async (kept) => {
+      const user = userEvent.setup();
+      const late = deferred<unknown>();
+      const submit = vi
+        .fn()
+        .mockReturnValueOnce(late.promise)
+        .mockReturnValue(new Promise(() => {}));
+      const path = `/w/${THREAD.owner.workspaceId}/t/${THREAD.id}`;
+      renderApp(
+        path,
+        makeClient({}, { 'conversation.submit': submit }),
+        undefined,
+        threadRouteState('task'),
+        <ShownLocation />
+      );
+      const message = () => screen.getByRole('textbox', { name: 'Message' });
+      const send = () => screen.getByRole('button', { name: 'Send message' });
+      const menu = () => screen.getByRole('button', { name: 'Add artifact or upload attachment' });
+      await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'First message');
+      await waitFor(() => expect(send()).toBeEnabled());
+      await pressPastDeadline(send());
+      await screen.findByText(unknownOutcome.message);
+      if (kept !== 'the change not left') await backToDraft(user);
+      if (kept === 'another text and a file') {
+        await user.clear(message());
+        await user.type(message(), 'Second message');
+        await user.click(menu());
+        await user.upload(
+          document.querySelector('input[type="file"]') as HTMLInputElement,
+          new File(['notes'], 'second.txt', { type: 'text/plain' })
+        );
+      }
+      if (kept === 'the same text typed again') {
+        await user.clear(message());
+        await user.type(message(), 'First message');
+      }
+      if (kept === 'the undo of a discarded draft') {
+        await user.click(menu());
+        await user.click(screen.getByRole('button', { name: 'Discard draft' }));
+      }
+
+      await act(async () =>
+        late.resolve({
+          ...CHAT_MODE_RESPONSE,
+          receivingThreadId: 'th_00000000-0000-75c2-bada-0a01c17d153e',
+        })
+      );
+      await waitFor(() => expect(screen.queryByText(unknownOutcome.message)).toBeNull());
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      });
+      expect(screen.getByTestId('shown-location')).toHaveTextContent(path);
+      if (kept === 'the undo of a discarded draft')
+        await user.click(screen.getByRole('button', { name: 'Undo' }));
+      expect(message()).toHaveValue(
+        kept === 'another text and a file'
+          ? 'Second message'
+          : kept === 'the sent text untouched' || kept === 'the change not left'
+            ? ''
+            : 'First message'
+      );
+      if (kept === 'another text and a file')
+        expect(screen.getByRole('button', { name: 'Remove file second.txt' })).toBeEnabled();
+      expect(submit).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  // A-web-late-answer-D8
+  it('warns before Leave it that another press could create a second conversation', async () => {
+    renderApp(
+      '/new',
+      makeClient({ 'thread.create': vi.fn().mockRejectedValue(new TypeError('Failed to fetch')) })
+    );
+    const user = userEvent.setup();
+    await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'Plan the launch');
+    const send = screen.getByRole('button', { name: 'Send message' });
+    await waitFor(() => expect(send).toBeEnabled());
+    await user.click(send);
+    expect(await screen.findByRole('button', { name: leaveLabel })).toBeEnabled();
+    expect(
+      screen.getByText('If the first request arrives, another press could create two.')
+    ).toBeVisible();
+  });
+
+  // A-web-late-answer-D2
+  it.each(['the wait ended', 'Leave it', 'another page'])(
+    'does not send the first message by itself when its conversation is created after %s',
+    async (when) => {
+      const user = userEvent.setup();
+      const late = deferred<typeof THREAD>();
+      const create = vi.fn().mockReturnValue(late.promise);
+      const submit = vi.fn().mockReturnValue(new Promise(() => {}));
+      renderApp(
+        '/new',
+        makeClient({ 'thread.create': create }, { 'conversation.submit': submit }),
+        undefined,
+        undefined,
+        <>
+          <ShownLocation />
+          <OpenChatRoute path="/needs-you" />
+          <OpenStarter />
+        </>
+      );
+      const send = () => screen.getByRole('button', { name: 'Send message' });
+      await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'Plan the launch');
+      await waitFor(() => expect(send()).toBeEnabled());
+      if (when === 'another page') {
+        await user.click(send());
+        await waitFor(() => expect(create).toHaveBeenCalledOnce());
+        await user.click(screen.getByRole('button', { name: 'Open the other thread' }));
+        expect(screen.getByTestId('shown-location')).toHaveTextContent('/needs-you');
+      } else {
+        await pressPastDeadline(send());
+        await screen.findByText(/^We don't know if the chat was created/);
+        if (when === 'Leave it') await leaveChange(user);
+      }
+      const place = screen.getByTestId('shown-location').textContent;
+      await act(async () =>
+        late.resolve({ ...THREAD, id: 'th_00000000-0000-75c2-bada-0a01c17d153e' })
+      );
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      });
+      expect(submit).not.toHaveBeenCalled();
+      expect(screen.getByTestId('shown-location').textContent).toBe(place);
+
+      if (when === 'another page')
+        await user.click(screen.getByRole('button', { name: 'Open the starter' }));
+      expect(await screen.findByText(/conversation was created/i)).toBeVisible();
+      expect(screen.getByText(/message was not sent/i)).toBeVisible();
+      expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('Plan the launch');
+      expect(create).toHaveBeenCalledOnce();
+    }
+  );
+
+  // A-web-late-answer-D2
+  it('neither sends nor opens anything when a conversation is created after the switch to another Workspace', async () => {
+    const user = userEvent.setup();
+    const pressedIn = 'ws_00000000-0000-7b10-9af8-12fd37a880e0';
+    const switchedTo = 'ws_00000000-0000-7ec6-8e33-a3b1d758efc6';
+    const threadId = 'th_00000000-0000-75c2-bada-0a01c17d153e';
     const created = deferred<typeof THREAD>();
     const createThread = vi.fn().mockReturnValue(created.promise);
     const getThread = vi.fn();
-    const submitConversation = vi.fn().mockReturnValue(started.promise);
+    const saved: (typeof THREAD)[] = [];
+    const listThreads = vi.fn(async (input: { workspaceId: string }) => ({
+      items: input.workspaceId === pressedIn ? [...saved] : [],
+    }));
+    const submitConversation = vi.fn().mockReturnValue(new Promise(() => {}));
     const client = makeClient(
-      { 'thread.create': createThread, 'thread.read': getThread },
+      { 'thread.create': createThread, 'thread.read': getThread, 'thread.list': listThreads },
       { 'conversation.submit': submitConversation }
     );
-    const queryClient = renderApp('/new', client);
-    const invalidateQueries = vi.spyOn(queryClient, 'invalidateQueries');
+    const queryClient = renderApp(
+      '/new',
+      client,
+      undefined,
+      undefined,
+      <ListedConversations workspaceId={pressedIn} />
+    );
+    const switchWorkspace = (currentWorkspaceId: string) =>
+      act(async () => useWorkspaceStore.setState({ currentWorkspaceId }));
 
     await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'Plan for A');
     await user.click(screen.getByRole('button', { name: 'Send message' }));
     await waitFor(() => expect(createThread).toHaveBeenCalledTimes(1));
-    act(() =>
-      useWorkspaceStore.setState({ currentWorkspaceId: 'ws_00000000-0000-7ec6-8e33-a3b1d758efc6' })
-    );
-    await act(async () => {
-      created.resolve({ ...THREAD, id: 'th_00000000-0000-75c2-bada-0a01c17d153e' });
-      await created.promise;
-    });
+    await switchWorkspace(switchedTo);
+    saved.push({ ...THREAD, id: threadId });
+    await act(async () => created.resolve({ ...THREAD, id: threadId }));
     await waitFor(() =>
-      expect(submitConversation).toHaveBeenCalledWith(
-        expect.objectContaining({
-          workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
-          threadId: 'th_00000000-0000-75c2-bada-0a01c17d153e',
-          ...{ input: 'Plan for A' },
-        })
-      )
+      expect(screen.getByTestId('listed-conversations')).toHaveTextContent(threadId)
     );
     await act(async () => {
-      started.resolve(STARTER_CHAT_MODE_RESPONSE);
-      await started.promise;
+      await new Promise((resolve) => setTimeout(resolve, 50));
     });
 
-    await waitFor(() =>
-      expect(invalidateQueries).toHaveBeenCalledWith({
-        queryKey: chatKeys.threads('ws_00000000-0000-7b10-9af8-12fd37a880e0'),
-      })
-    );
-    expect(invalidateQueries).not.toHaveBeenCalledWith({
-      queryKey: chatKeys.threads('ws_00000000-0000-7ec6-8e33-a3b1d758efc6'),
-    });
-    expect(screen.getByRole('heading', { name: 'What can we get done?' })).toBeInTheDocument();
+    expect(submitConversation).not.toHaveBeenCalled();
     expect(getThread).not.toHaveBeenCalled();
-    expect(
-      queryClient.getQueryData(
-        chatKeys.thread(
-          'ws_00000000-0000-7ec6-8e33-a3b1d758efc6',
-          'th_00000000-0000-75c2-bada-0a01c17d153e'
-        )
-      )
-    ).toBeUndefined();
+    expect(queryClient.getQueryData(chatKeys.thread(switchedTo, threadId))).toBeUndefined();
+    expect(screen.getByRole('heading', { name: 'What can we get done?' })).toBeInTheDocument();
+    expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('');
+
+    await switchWorkspace(pressedIn);
+    expect(await screen.findByText(/conversation was created/i)).toBeVisible();
+    expect(screen.getByText(/message was not sent/i)).toBeVisible();
+    expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('Plan for A');
+    expect(submitConversation).not.toHaveBeenCalled();
+    expect(createThread).toHaveBeenCalledTimes(1);
   });
 
   it('disables the composer with a reason when the runtime is unreachable', async () => {
@@ -3070,11 +3380,15 @@ describe('thread lifecycle and attribution (S7)', () => {
   it('keeps the current title until a new Save confirms the name after an unanswered rename', async () => {
     const user = userEvent.setup();
     const firstRename = deferred<typeof THREAD>();
+    const read = vi.fn().mockResolvedValue(THREAD);
     const updateThread = vi
       .fn()
       .mockReturnValueOnce(firstRename.promise)
-      .mockResolvedValueOnce({ ...THREAD, name: 'Market map' });
-    const read = vi.fn().mockResolvedValue(THREAD);
+      .mockImplementationOnce(async () => {
+        const renamed = { ...THREAD, name: 'Market map' };
+        read.mockResolvedValue(renamed);
+        return renamed;
+      });
     const client = makeClient({ 'thread.update': updateThread, 'thread.read': read });
 
     renderApp(
@@ -3132,8 +3446,13 @@ describe('thread lifecycle and attribution (S7)', () => {
   it('does not project an archive until Core returns the archived thread', async () => {
     const user = userEvent.setup();
     const archiveResult = deferred<typeof THREAD>();
-    const archiveThread = vi.fn().mockReturnValue(archiveResult.promise);
-    const client = makeClient({ 'thread.archive': archiveThread });
+    const read = vi.fn().mockResolvedValue(THREAD);
+    const archiveThread = vi.fn(async () => {
+      const archived = await archiveResult.promise;
+      read.mockResolvedValue(archived);
+      return archived;
+    });
+    const client = makeClient({ 'thread.archive': archiveThread, 'thread.read': read });
 
     renderApp(
       '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
@@ -3192,8 +3511,12 @@ describe('thread lifecycle and attribution (S7)', () => {
 
   it('does not project interruption until Core returns the interrupted turn', async () => {
     const user = userEvent.setup();
-    const interruptResult = deferred<Record<string, unknown>>();
-    const interruptTurn = vi.fn().mockReturnValue(interruptResult.promise);
+    const interruptResult = deferred<typeof ACTIVE_TURN>();
+    let turn = ACTIVE_TURN;
+    const interruptTurn = vi.fn(async () => {
+      turn = await interruptResult.promise;
+      return turn;
+    });
     const subscribeTurnEvents = vi.fn().mockReturnValue({
       [Symbol.asyncIterator]() {
         return { next: vi.fn().mockResolvedValue({ value: undefined, done: true }) };
@@ -3202,7 +3525,7 @@ describe('thread lifecycle and attribution (S7)', () => {
     const client = makeClient(
       { 'turn.interrupt': interruptTurn, subscribeTurnEvents },
       {
-        'thread.dashboard': vi.fn().mockResolvedValue({
+        'thread.dashboard': vi.fn(async () => ({
           pendingRequests: [
             {
               requestId: 'ap1',
@@ -3218,8 +3541,8 @@ describe('thread lifecycle and attribution (S7)', () => {
               disposition: null,
             },
           ],
-          turns: [ACTIVE_TURN],
-        }),
+          turns: [turn],
+        })),
       }
     );
 
@@ -3456,14 +3779,23 @@ describe('thread lifecycle and attribution (S7)', () => {
                 durationMs: 3_000,
               });
       let workspaceACallCount = 0;
-      const mutation = vi.fn((input: { workspaceId: string; requestId: string }) => {
-        if (input.workspaceId === 'ws_00000000-0000-7ec6-8e33-a3b1d758efc6')
-          return workspaceBRequest.promise;
-        workspaceACallCount += 1;
-        return workspaceACallCount === 1
-          ? workspaceARequest.promise
-          : Promise.resolve(workspaceAResult);
+      const settled = new Set<string>();
+      const mutation = vi.fn(async (input: { workspaceId: string; requestId: string }) => {
+        const result =
+          input.workspaceId === workspaceBThread.owner.workspaceId
+            ? await workspaceBRequest.promise
+            : ++workspaceACallCount === 1
+              ? await workspaceARequest.promise
+              : workspaceAResult;
+        settled.add(input.workspaceId);
+        return result;
       });
+      function thread(workspaceId: string) {
+        const second = workspaceId === workspaceBThread.owner.workspaceId;
+        if (command !== 'interrupt' && settled.has(workspaceId))
+          return second ? workspaceBResult : workspaceAResult;
+        return second ? workspaceBThread : THREAD;
+      }
       const subscribeTurnEvents = vi.fn().mockReturnValue({
         [Symbol.asyncIterator]() {
           return { next: vi.fn().mockResolvedValue({ value: undefined, done: true }) };
@@ -3478,39 +3810,28 @@ describe('thread lifecycle and attribution (S7)', () => {
       const client = makeClient(
         {
           [method]: mutation,
-          'thread.read': vi
-            .fn()
-            .mockImplementation(({ workspaceId }: { workspaceId: string; threadId?: string }) =>
-              Promise.resolve(
-                workspaceId === 'ws_00000000-0000-7ec6-8e33-a3b1d758efc6'
-                  ? workspaceBThread
-                  : THREAD
-              )
-            ),
-          'thread.list': vi.fn().mockImplementation(({ workspaceId }: { workspaceId: string }) =>
-            Promise.resolve({
-              items: [
-                workspaceId === 'ws_00000000-0000-7ec6-8e33-a3b1d758efc6'
-                  ? workspaceBThread
-                  : THREAD,
-              ],
-            })
+          'thread.read': vi.fn(async ({ workspaceId }: { workspaceId: string }) =>
+            thread(workspaceId)
           ),
+          'thread.list': vi.fn(async ({ workspaceId }: { workspaceId: string }) => ({
+            items: [thread(workspaceId)],
+          })),
           'thread.items': vi.fn().mockResolvedValue({ items: ITEMS, nextCursor: null }),
           subscribeTurnEvents,
         },
         {
-          'thread.dashboard': vi
-            .fn()
-            .mockImplementation(({ workspaceId }: { workspaceId: string; threadId?: string }) =>
-              Promise.resolve({
-                turns: [
-                  workspaceId === 'ws_00000000-0000-7ec6-8e33-a3b1d758efc6'
-                    ? workspaceBTurn
-                    : ACTIVE_TURN,
-                ],
-              })
-            ),
+          'thread.dashboard': vi.fn(async ({ workspaceId }: { workspaceId: string }) => {
+            const second = workspaceId === workspaceBThread.owner.workspaceId;
+            const turn =
+              command === 'interrupt' && settled.has(workspaceId)
+                ? second
+                  ? workspaceBResult
+                  : workspaceAResult
+                : second
+                  ? workspaceBTurn
+                  : ACTIVE_TURN;
+            return { turns: [turn] };
+          }),
         }
       );
 
@@ -3807,11 +4128,16 @@ describe('thread lifecycle and attribution (S7)', () => {
 
   it('keeps the active thread visible and retries the exact unanswered archive command', async () => {
     const user = userEvent.setup();
+    const read = vi.fn().mockResolvedValue(THREAD);
     const archiveThread = vi
       .fn()
       .mockRejectedValueOnce(new TypeError('Connection lost'))
-      .mockResolvedValueOnce({ ...THREAD, status: 'archived' });
-    const client = makeClient({ 'thread.archive': archiveThread });
+      .mockImplementationOnce(async () => {
+        const archived = { ...THREAD, status: 'archived' };
+        read.mockResolvedValue(archived);
+        return archived;
+      });
+    const client = makeClient({ 'thread.archive': archiveThread, 'thread.read': read });
 
     renderApp(
       '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
@@ -3848,10 +4174,14 @@ describe('thread lifecycle and attribution (S7)', () => {
       completedAt: '2026-07-21T00:00:03.000Z',
       durationMs: 3_000,
     });
+    let turn = ACTIVE_TURN;
     const interruptTurn = vi
       .fn()
       .mockRejectedValueOnce(new TypeError('Response lost'))
-      .mockResolvedValueOnce(interruptedTurn);
+      .mockImplementationOnce(async () => {
+        turn = interruptedTurn;
+        return turn;
+      });
     const subscribeTurnEvents = vi.fn().mockReturnValue({
       [Symbol.asyncIterator]() {
         return { next: vi.fn().mockResolvedValue({ value: undefined, done: true }) };
@@ -3860,7 +4190,7 @@ describe('thread lifecycle and attribution (S7)', () => {
     const client = makeClient(
       { 'turn.interrupt': interruptTurn, subscribeTurnEvents },
       {
-        'thread.dashboard': vi.fn().mockResolvedValue({
+        'thread.dashboard': vi.fn(async () => ({
           pendingRequests: [
             {
               requestId: 'ap1',
@@ -3876,8 +4206,8 @@ describe('thread lifecycle and attribution (S7)', () => {
               disposition: null,
             },
           ],
-          turns: [ACTIVE_TURN],
-        }),
+          turns: [turn],
+        })),
       }
     );
 
@@ -6205,6 +6535,13 @@ describe('mode entry and feedback (S8)', () => {
       turnId: 'tu_00000000-0000-7135-a7d9-4aa63b405497',
       text: 'Workspace B stays authoritative.',
     });
+    let accepted = false;
+    const sentItem = ItemSchema.parse({
+      ...ITEMS[0],
+      id: 'it_00000000-0000-7dc6-b838-1e3fce692666',
+      turnId: 'tu_00000000-0000-7135-a7d9-4aa63b405498',
+      text: 'Continue A',
+    });
     const client = makeClient(
       {
         'thread.read': vi
@@ -6228,7 +6565,9 @@ describe('mode entry and feedback (S8)', () => {
               items:
                 workspaceId === 'ws_00000000-0000-7ec6-8e33-a3b1d758efc6'
                   ? [workspaceBItem]
-                  : ITEMS,
+                  : accepted
+                    ? [...ITEMS, sentItem]
+                    : ITEMS,
               nextCursor: null,
             })
           ),
@@ -6239,7 +6578,12 @@ describe('mode entry and feedback (S8)', () => {
       '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       client
     );
-    const invalidateQueries = vi.spyOn(queryClient, 'invalidateQueries');
+    const reads = (op: 'thread.items' | 'thread.dashboard', workspaceId: string) =>
+      vi
+        .mocked(client.operations[op])
+        .mock.calls.filter(
+          ([input]) => input.workspaceId === workspaceId && input.threadId === THREAD.id
+        ).length;
 
     await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'Continue A');
     await user.click(screen.getByRole('button', { name: 'Send message' }));
@@ -6255,37 +6599,18 @@ describe('mode entry and feedback (S8)', () => {
 
     await switchToThread(user, 'Market research', 'Second workspace', 'Workspace B teardown');
     expect(await screen.findByText('Workspace B stays authoritative.')).toBeInTheDocument();
+    const a = 'ws_00000000-0000-7b10-9af8-12fd37a880e0';
+    const b = workspaceBThread.owner.workspaceId;
+    const itemsB = reads('thread.items', b);
+    const dashboardB = reads('thread.dashboard', b);
     await act(async () => {
+      accepted = true;
       started.resolve(CHAT_MODE_RESPONSE);
       await started.promise;
     });
 
-    await waitFor(() => {
-      expect(invalidateQueries).toHaveBeenCalledWith({
-        queryKey: chatKeys.items(
-          'ws_00000000-0000-7b10-9af8-12fd37a880e0',
-          'th_00000000-0000-70a0-9cde-4561f64881c6'
-        ),
-      });
-      expect(invalidateQueries).toHaveBeenCalledWith({
-        queryKey: chatKeys.dashboard(
-          'ws_00000000-0000-7b10-9af8-12fd37a880e0',
-          'th_00000000-0000-70a0-9cde-4561f64881c6'
-        ),
-      });
-    });
-    expect(invalidateQueries).not.toHaveBeenCalledWith({
-      queryKey: chatKeys.items(
-        'ws_00000000-0000-7ec6-8e33-a3b1d758efc6',
-        'th_00000000-0000-70a0-9cde-4561f64881c6'
-      ),
-    });
-    expect(invalidateQueries).not.toHaveBeenCalledWith({
-      queryKey: chatKeys.dashboard(
-        'ws_00000000-0000-7ec6-8e33-a3b1d758efc6',
-        'th_00000000-0000-70a0-9cde-4561f64881c6'
-      ),
-    });
+    expect(reads('thread.items', b)).toBe(itemsB);
+    expect(reads('thread.dashboard', b)).toBe(dashboardB);
     expect(
       queryClient.getQueryData(
         chatKeys.items(
@@ -6295,6 +6620,13 @@ describe('mode entry and feedback (S8)', () => {
       )
     ).toEqual([workspaceBItem]);
     expect(screen.queryByText("Couldn't send that message. Try again.")).not.toBeInTheDocument();
+
+    const itemsA = reads('thread.items', a);
+    await switchToThread(user, 'Second workspace', 'Market research', 'Competitive teardown');
+    expect(await screen.findByText('Continue A')).toBeInTheDocument();
+    expect(reads('thread.items', a)).toBeGreaterThan(itemsA);
+    expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('');
+    expect(submitConversation).toHaveBeenCalledOnce();
   });
 });
 

@@ -12,7 +12,9 @@ import {
 import { BrowserAccount, RequestNotSentError } from './account-visit';
 import { accountGeneration, advanceAccountGeneration, clearAccountStorage } from './generation';
 
-export const accountAdmissionKey = ['account', 'authorized-workspaces'] as const;
+import { startMembershipRead } from './leave-scope';
+
+export { accountAdmissionKey } from './leave-scope';
 
 /** Only this refusal opens the sign-in form. */
 export function isUnauthenticated(error: unknown): boolean {
@@ -144,6 +146,7 @@ export class AccountVisit {
 
   async workspaces(client: CoreClient, signal: AbortSignal) {
     try {
+      const accept = startMembershipRead();
       const result = await client.operations['workspace.list']({}, { signal });
       signal.throwIfAborted();
       const owner = result.items.find((row) => row.isOwner)?.ownerUserId;
@@ -157,6 +160,8 @@ export class AccountVisit {
             this.initialCaller = undefined;
           });
       }
+      signal.throwIfAborted();
+      accept(result.items);
       this.admitted = true;
       return result;
     } catch (error) {

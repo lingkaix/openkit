@@ -1,9 +1,11 @@
-import { type RenderOptions, render, screen, waitFor } from '@testing-library/react';
+import { onlineManager } from '@tanstack/react-query';
+import { act, type RenderOptions, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactElement } from 'react';
 import { expect, it } from 'vitest';
+import { deferred } from './deferred';
 import { coreFailure } from './operation-failure';
-import { leaveChange, leaveLabel, lookLabel } from './sent-change';
+import { holdDeadline, leaveChange, leaveLabel, lookLabel } from './sent-change';
 
 type User = ReturnType<typeof userEvent.setup>;
 type Call = readonly unknown[];
@@ -70,7 +72,15 @@ export interface FormCheck {
       check(): void;
     };
     calls: readonly Call[];
-    reject(error: Error): void;
+    write: {
+      getMockImplementation(): any;
+      mockImplementationOnce(answer: (...input: any[]) => any): unknown;
+      mockRejectedValueOnce(error: unknown): unknown;
+    };
+    /** The refusal this page explains by itself. */
+    refusal?: Error;
+    /** What this page says in its own words while a saved change cannot be read. */
+    ownNotice?: string;
     fill(pass: 1 | 2): Promise<void>;
     read(): object;
     press(): Promise<void>;
@@ -85,12 +95,79 @@ function request([input, options]: Call) {
   return { input: body, requestId };
 }
 
+/** An open dialog covers the page: what the person can do about the unanswered change stands inside it. */
+async function expectReachable() {
+  const leave = await screen.findByRole('button', { name: leaveLabel });
+  const dialog = screen.queryByRole('dialog');
+  // A-web-late-answer-P2
+  if (dialog) expect(dialog).toContainElement(leave);
+}
+
+async function expectOneLateNotice(own?: string) {
+  await waitFor(() => expect(lateNotices(own)).toHaveLength(1));
+  await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+  const notices = lateNotices(own);
+  expect(notices).toHaveLength(1);
+  // A change that locks a field of an open dialog is explained inside that dialog.
+  const dialog = screen.queryByRole('dialog');
+  if (dialog?.querySelector(':is(input,textarea,select):is(:disabled,[readonly])'))
+    expect(dialog).toContainElement(notices[0]!);
+  expect(within(notices[0]!).getByRole('button', { hidden: true })).toBeEnabled();
+}
+
+/** What the page says about a change that was saved after the person had left it. */
+function lateNotices(own?: string) {
+  return screen
+    .queryAllByText((text) => text === own || lateSave.test(text))
+    .map((text) => text.closest<HTMLElement>('[role="alert"],[role="status"]'))
+    .filter((notice) => notice !== null);
+}
+
+const lateSave = /^(The earlier change was saved|Saved)\./;
+
+/**
+ * The dialog of the change is closed: the place it was opened from explains the unanswered change
+ * once, offers the way on, and says once when the change is saved after all. That place is the
+ * page, or the named navigation drawer that is still open over it.
+ */
+export async function expectOpenerExplains(
+  user: User,
+  change: {
+    notice: string;
+    left: boolean;
+    save(): void;
+    drawer?: string;
+  }
+) {
+  const reachable = (shown: HTMLElement[]) => {
+    expect(shown).toHaveLength(1);
+    if (change.drawer)
+      expect(screen.getByRole('dialog', { name: change.drawer })).toContainElement(shown[0]!);
+    else expect(screen.queryByRole('dialog')).toBeNull();
+  };
+  reachable(await screen.findAllByText(change.notice));
+  const leave = screen.getByRole('button', { name: /^(Leave it|Back to draft)$/ });
+  expect(leave).toBeVisible();
+  expect(leave).toBeEnabled();
+  if (change.left) {
+    await user.click(leave);
+    await waitFor(() => expect(screen.queryByText(change.notice)).toBeNull());
+  }
+  await act(async () => change.save());
+  reachable(await screen.findAllByText(lateSave));
+  await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+  reachable(screen.getAllByText(lateSave));
+  expect(screen.queryByText(change.notice)).toBeNull();
+}
+
 export function checkForms(rows: FormCheck[], { revisit = false } = {}) {
   for (const { id, operation, open, oneField, secretOnly, compare } of rows) {
     const visits = 'lost reply and two page visits';
     const newer = 'lost reply with a newer version';
     const single = 'lost reply with one field changed';
-    const endings = ['refusal', 'lost reply'];
+    const left = 'late save';
+    const beside = 'late save and the refusal of the next press';
+    const endings = ['refusal', 'lost reply', left, beside];
     if (revisit && !secretOnly) endings.push(visits);
     if (compare && !oneField) endings.push(newer);
     if (oneField) endings.push(single);
@@ -101,11 +178,18 @@ export function checkForms(rows: FormCheck[], { revisit = false } = {}) {
         const page = await open(user, end === single);
         const read = page.request ?? request;
         const lost = end !== 'refusal';
-        page.reject(
-          lost
-            ? new TypeError('Failed to fetch')
-            : await coreFailure(403, 'forbidden', 'Access denied.')
-        );
+        const late = end === left || end === beside;
+        const refusal = page.refusal ?? (await coreFailure(403, 'forbidden', 'Access denied.'));
+        const saved = deferred<void>();
+        const save = page.write.getMockImplementation();
+        if (late)
+          page.write.mockImplementationOnce(async (...input) => {
+            await saved.promise;
+            const answer = await save?.(...input);
+            if (answer === undefined) throw Error('Missing saved answer for ' + id);
+            return answer;
+          });
+        else page.write.mockRejectedValueOnce(lost ? new TypeError('Failed to fetch') : refusal);
         async function send(pass: 1 | 2) {
           await page.fill(pass);
           const shown = page.read();
@@ -116,7 +200,10 @@ export function checkForms(rows: FormCheck[], { revisit = false } = {}) {
           expect(sent.input).toEqual(shown);
           return { id: sent.requestId, shown };
         }
+        const passDeadline = late ? holdDeadline() : undefined;
         const first = await send(1);
+        await passDeadline?.();
+        if (lost) await expectReachable();
         if (end === visits) {
           const visit = page.visit;
           if (!visit) throw Error('Missing page visit for ' + id);
@@ -158,8 +245,24 @@ export function checkForms(rows: FormCheck[], { revisit = false } = {}) {
             expect(page.calls).toHaveLength(1);
           }
         }
-        expect((await send(2)).id).not.toEqual(first.id);
-        expect(page.calls.length).toBe(2);
+        if (end === beside)
+          page.write.mockRejectedValueOnce(
+            await coreFailure(400, 'invalid_request', 'Invalid request.')
+          );
+        if (end !== left) {
+          expect((await send(2)).id).not.toEqual(first.id);
+          expect(page.calls.length).toBe(2);
+        }
+        if (!late) return;
+        // A-web-late-answer-P2: the late save has one notice of its own, while its read is owed and after.
+        onlineManager.setOnline(false);
+        try {
+          await act(async () => saved.resolve());
+          await expectOneLateNotice(page.ownNotice);
+        } finally {
+          await act(async () => onlineManager.setOnline(true));
+        }
+        await expectOneLateNotice(page.ownNotice);
       }
     );
   }

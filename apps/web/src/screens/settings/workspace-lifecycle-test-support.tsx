@@ -1,5 +1,5 @@
 import type { CoreClient, WorkspaceRecord } from '@openkit/core-client';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, QueryObserver } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { vi } from 'vitest';
@@ -92,6 +92,12 @@ export function renderSettings(
   });
   if (options?.admitted) {
     queryClient.setQueryData(accountAdmissionKey, { items: options.admitted });
+    // The signed-in app keeps reading this list for as long as it is open.
+    new QueryObserver(queryClient, {
+      queryKey: accountAdmissionKey,
+      queryFn: () => client.operations['workspace.list']({}),
+      staleTime: Number.POSITIVE_INFINITY,
+    }).subscribe(() => {});
   }
   const wrapper = ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={queryClient}>

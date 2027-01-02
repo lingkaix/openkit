@@ -1,11 +1,14 @@
 import type { CoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
+import { QueryClient } from '@tanstack/react-query';
 import { describe, expect, it, vi } from 'vitest';
 import { sentChanges } from '../../app/sent-change';
 import { coreFailure } from '../../test/operation-failure';
 import { sha256ArtifactFile } from '../artifacts/file-digest';
 import type { ConversationDraft } from './data';
 import { assertDraftFiles } from './file-drafts';
+
+import { timelineKey } from './timeline/window';
 
 vi.mock('../artifacts/file-digest', () => ({
   sha256ArtifactFile: vi.fn().mockResolvedValue(`sha256:${'a'.repeat(64)}`),
@@ -35,10 +38,14 @@ describe('client file drafts', () => {
       operations: { 'conversation.submit': submit },
       conversationFiles: { submit: transfer },
     } as unknown as CoreClient;
-    const changes = sentChanges(client);
+    const cache = new QueryClient();
+    const result = timelineKey(workspaceId, threadId);
+    const read = vi.fn(async () => ({ items: [] }));
+    const changes = sentChanges(client, cache);
     const state = await changes.send({
       operation: 'conversation.submit',
       key: 'draft',
+      result,
       words: 'Send',
       input: { workspaceId, threadId, ...draft },
     });
@@ -49,14 +56,15 @@ describe('client file drafts', () => {
     expect(first[0]).not.toHaveProperty('files');
     expect(transfer.mock.calls[0]![0]).toEqual(first[0]);
     expect(transfer.mock.calls[0]![1][0]).toBe(file);
-    const refresh = vi.fn();
-    await changes.look('draft', refresh);
-    expect(refresh).toHaveBeenCalledOnce();
+    await cache.fetchQuery({ queryKey: result, queryFn: read });
+    read.mockClear();
+    await changes.readAgain(changes.get('draft')!);
+    expect(read).toHaveBeenCalledOnce();
     expect(submit).toHaveBeenCalledOnce();
     expect(transfer).toHaveBeenCalledOnce();
-    expect((await changes.repeat('draft'))?.phase).toBe('unknown');
+    expect((await changes.repeat(changes.get('draft')!))?.phase).toBe('unknown');
     expect(submit.mock.calls[1]).toEqual(first);
-    expect((await changes.repeat('draft'))?.phase).toBe('confirmed');
+    expect((await changes.repeat(changes.get('draft')!))?.phase).toBe('confirmed');
     expect(submit.mock.calls[2]).toEqual(first);
     expect(sha256ArtifactFile).toHaveBeenCalledOnce();
     expect(transfer).toHaveBeenCalledOnce();

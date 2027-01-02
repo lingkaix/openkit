@@ -81,8 +81,8 @@ describe('workspace.my-invitation-accept and workspace.my-invitation-decline · 
 
   it('offers the joined Workspace even when another membership has the same name', async () => {
     const { operations, user, confirm } = await openInvitations();
-    await confirm('Accept');
     operations['workspace.my-invitation-list'].mockResolvedValue({ items: [accepted] });
+    await confirm('Accept');
     operations['workspace.list'].mockResolvedValue({
       items: [
         {
@@ -109,6 +109,9 @@ describe('workspace.my-invitation-accept and workspace.my-invitation-decline · 
     );
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(operations['workspace.my-invitation-accept']).not.toHaveBeenCalled();
+    operations['workspace.my-invitation-list'].mockResolvedValue({
+      items: [{ ...pending, revision: 24, effectiveStatus: 'declined' }],
+    });
     await confirm('Decline');
     expect(operations['workspace.my-invitation-decline']).toHaveBeenCalledExactlyOnceWith({
       invitationId: pending.invitationId,
@@ -176,6 +179,7 @@ describe('workspace.my-invitation-accept and workspace.my-invitation-decline · 
       await waitFor(() => expect(screen.getByRole('button', { name: 'Accept' })).toBeEnabled());
       await user.click(screen.getByRole('button', { name: 'Accept' }));
       expect(accept).toHaveBeenCalledTimes(1);
+      list.mockResolvedValue({ items: [accepted] });
       await user.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Confirm' }));
       expect(accept).toHaveBeenNthCalledWith(2, {
         invitationId: pending.invitationId,
@@ -186,13 +190,13 @@ describe('workspace.my-invitation-accept and workspace.my-invitation-decline · 
       expect(accept.mock.calls[1]?.[0].requestId).not.toBe(accept.mock.calls[0]?.[0].requestId);
       await screen.findByText('accepted');
       expect(screen.queryByRole('button', { name: /Open/ })).toBeNull();
-      list.mockResolvedValueOnce({ items: [accepted] });
+      const listReads = list.mock.calls.length;
       await user.click(screen.getByRole('button', { name: 'Refresh access' }));
       expect(
         await screen.findByRole('button', { name: `Open Research (${accepted.workspaceId})` })
       ).toBeVisible();
       expect(operations['workspace.list']).toHaveBeenCalled();
-      expect(list).toHaveBeenCalledTimes(3);
+      expect(list).toHaveBeenCalledTimes(listReads + 1);
     }
   );
 
@@ -315,6 +319,9 @@ describe('workspace.my-invitation-accept and workspace.my-invitation-decline · 
     await user.click(screen.getByRole('button', { name: 'Accept' }));
     const dialog = screen.getByRole('dialog');
     expect(dialog).toHaveTextContent(`Join ${offer} as a full member?`);
+    operations['workspace.my-invitation-list'].mockResolvedValue({
+      items: [{ ...accepted, workspaceName: 'Trail Team', inviterName: 'Ada Lovelace' }],
+    });
     await user.click(within(dialog).getByRole('button', { name: 'Confirm' }));
 
     expect(await screen.findByText('accepted')).toBeVisible();

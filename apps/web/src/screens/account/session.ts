@@ -12,7 +12,6 @@ import {
 } from './AccountScope';
 
 import { notSentMessage } from './account-visit';
-import { admitWorkspaceReads } from './leave-scope';
 
 export { accountAdmissionKey, isUnauthenticated } from './AccountScope';
 
@@ -70,14 +69,13 @@ function offerReusableAdmission(queryClient: QueryClient, result: AuthorizedWork
 export async function reuseAdmissionList(
   queryClient: QueryClient
 ): Promise<AuthorizedWorkspaceList | undefined> {
-  const state = queryClient.getQueryState(accountAdmissionKey);
-  if (state?.fetchStatus === 'fetching') {
-    await queryClient.refetchQueries(
-      { exact: true, queryKey: accountAdmissionKey },
-      { cancelRefetch: false, throwOnError: true }
-    );
-  }
-  const offered = reusableAdmission.get(queryClient);
+  const admission = queryClient.getQueryCache().find<AuthorizedWorkspaceList>({
+    queryKey: accountAdmissionKey,
+    exact: true,
+  });
+  // A disabled observer can still have a result read in flight. Join that exact fetch.
+  const joined = admission?.state.fetchStatus === 'fetching' ? await admission.promise : undefined;
+  const offered = joined ?? reusableAdmission.get(queryClient);
   const settled = queryClient.getQueryState(accountAdmissionKey);
   if (!offered || !settled) return undefined;
   if (settled.status !== 'success' || settled.fetchStatus !== 'idle' || settled.isInvalidated) {
@@ -217,8 +215,10 @@ export function useAccountAdmission(options?: {
       const result = await check(signal);
       // Reading the signal lets an account transition cancel this fetch before a late response commits.
       signal.throwIfAborted();
-      admitWorkspaceReads(result.items);
-      offerReusableAdmission(queryClient, result);
+      if (
+        queryClient.getQueryCache().find({ queryKey: accountAdmissionKey, exact: true })?.isActive()
+      )
+        offerReusableAdmission(queryClient, result);
       return result;
     },
     retry: false,

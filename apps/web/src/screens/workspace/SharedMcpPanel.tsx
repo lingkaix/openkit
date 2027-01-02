@@ -1,7 +1,7 @@
 import { ApiCallError } from '@openkit/core-client';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm, readProjection } from '../../app/change-form';
+import { defineForm } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import { changeKey, currentList, type Output, useSentChanges } from '../../app/sent-change';
 import { Button, Card, EmptyState, InlineAlert, ListRow, Skeleton } from '../../primitives';
@@ -23,6 +23,7 @@ function sharedChange(disabled: boolean) {
   const stop = disabled ? { alsoBlocks: (s: Server) => [binding(s)] } : {};
   return defineForm<Server, Record<string, never>, Supply['readSet']>()({
     ...stop,
+    result: (t) => sharedKey(t.workspaceId),
     id: disabled ? 'shared.disable' : 'shared.restore',
     operation: 'catalog.shared-mcp-set-disabled',
     labels: {},
@@ -37,7 +38,6 @@ function sharedChange(disabled: boolean) {
       disabled,
       expectedReadSet: base.revision,
     }),
-    refresh: (cache, t) => readProjection(cache, sharedKey(t.workspaceId)),
   });
 }
 const restore = sharedChange(false),
@@ -81,10 +81,9 @@ export function SharedMcpPanel({
       </Button>
       {states.map((state) => (
         <ChangeStatus
-          key={state.requestId}
+          key={state.id}
           changes={changes}
           state={state}
-          refresh={supply.refetch}
           current={state.looked && currentList}
         />
       ))}

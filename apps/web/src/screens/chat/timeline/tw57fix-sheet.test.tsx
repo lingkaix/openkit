@@ -4,7 +4,7 @@ import { act, cleanup, render, screen, waitFor, within } from '@testing-library/
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DisconnectedBanner } from '../../../app/DisconnectedBanner';
-import { repeatChange } from '../../../test/sent-change';
+import { repeatChange, unknownOutcome } from '../../../test/sent-change';
 import { plainApprovalEffect } from '../approval-effect';
 import { ThreadStream } from '../ThreadStream';
 import {
@@ -197,10 +197,15 @@ function mountSheet(
     open: () => {},
     close: () => {},
   };
-  const tree = (readOnly = false) => (
+  const tree = (readOnly = false, decisionId: string | null = ITEM) => (
     <Harness api={api} cache={cache}>
       <DisconnectedBanner />
-      <ThreadStream workspaceId={WS} threadId={THREAD} readOnly={readOnly} sheets={sheets} />
+      <ThreadStream
+        workspaceId={WS}
+        threadId={THREAD}
+        readOnly={readOnly}
+        sheets={{ ...sheets, decisionId }}
+      />
     </Harness>
   );
   return { cache, tree };
@@ -297,5 +302,23 @@ describe('TW57FIX sheet retry identity', () => {
     await repeatChange(userEvent, within(dialog));
     await waitFor(() => expect(respond).toHaveBeenCalledTimes(2));
     expect(respond.mock.calls[1]).toEqual(first);
+  });
+
+  // A-web-late-answer-P2
+  it('hands the unanswered approval to the page when the sheet closes', async () => {
+    const respond = vi.fn().mockRejectedValue(new TypeError('Response lost'));
+    const { tree } = mountSheet('approval', { 'approval.respond': respond });
+    const view = render(tree());
+    const dialog = within(await screen.findByRole('dialog', { name: 'Decision' }));
+    await userEvent.click(dialog.getByRole('button', { name: 'Approve' }));
+    await userEvent.click(dialog.getByRole('button', { name: 'Confirm approval' }));
+    await dialog.findByText(unknownOutcome.approval);
+    expect(screen.getAllByText(unknownOutcome.approval)).toHaveLength(1);
+    view.rerender(tree(false, null));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(await screen.findAllByText(unknownOutcome.approval)).toHaveLength(1);
+    await repeatChange(userEvent);
+    await waitFor(() => expect(respond).toHaveBeenCalledTimes(2));
+    expect(respond.mock.calls[1]).toEqual(respond.mock.calls[0]);
   });
 });

@@ -90,7 +90,8 @@ beforeEach(() => {
   });
   list.mockResolvedValue({ items: [] });
   create.mockImplementation((input) => {
-    const result = { ...set, candidateSetId: input.requestId };
+    const { requestId: candidateSetId, candidates } = input;
+    const result = { ...set, candidateSetId, candidates };
     list.mockResolvedValue({ items: [result] });
     read.mockResolvedValue(result);
     return Promise.resolve(result);
@@ -531,7 +532,7 @@ checkForms(
             fields: () => [screen.getByRole('button', { name: 'Remove version 1' })],
           },
           calls: create.mock.calls,
-          reject: (e) => create.mockRejectedValueOnce(e),
+          write: create,
           async after(lost) {
             if (!lost) {
               await user.click(await screen.findByRole('button', { name: 'Refresh comparisons' }));
@@ -584,7 +585,7 @@ checkForms(
             },
           },
           calls: select.mock.calls,
-          reject: (e) => select.mockRejectedValueOnce(e),
+          write: select,
           async after(lost) {
             if (!lost) {
               await user.click(await screen.findByRole('button', { name: 'Refresh comparisons' }));

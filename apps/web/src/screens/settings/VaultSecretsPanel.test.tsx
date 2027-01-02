@@ -118,6 +118,9 @@ describe('Vault secret administration', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Refresh inventory' }));
     expect(screen.getByRole('button', { name: 'Create grant' })).toBeDisabled();
     expect(screen.getByText(unknownOutcome.createGrant)).toBeVisible();
+    expect(
+      screen.getByText('If the first request arrives, another press could create two.')
+    ).toBeVisible();
     await leaveChange(userEvent.setup());
     await waitFor(() => expect(destination).toBeEnabled());
 
@@ -175,7 +178,7 @@ describe('Vault secret administration', () => {
 
     // Simulate a lost reply (even with secret-shaped error text) after Core already persisted the grant.
     operations['vault.grant-create'].mockRejectedValueOnce(new Error(`socket hang up ${SECRET}`));
-    operations['vault.grant-list'].mockResolvedValueOnce({
+    operations['vault.grant-list'].mockResolvedValue({
       items: [{ ...grant, handsOutSecretValue: false, valueDisclosure: null }, savedGrant],
     });
 
@@ -192,11 +195,18 @@ describe('Vault secret administration', () => {
     expect(screen.getByRole('button', { name: 'Create grant' })).toBeDisabled();
     const refreshButton = screen.getByRole('button', { name: 'Refresh inventory' });
     expect(refreshButton).toBeEnabled();
+    const inventoryReads = operations['vault.grant-list'].mock.calls.length;
     await userEvent.click(refreshButton);
 
+    await waitFor(() =>
+      expect(operations['vault.grant-list'].mock.calls.length).toBeGreaterThan(inventoryReads)
+    );
     await screen.findByText(/https:\/\/tools\.example\.test:8443/);
     expect(screen.getByRole('button', { name: 'Create grant' })).toBeDisabled();
     expect(screen.getByText(unknownOutcome.createGrant)).toBeVisible();
+    expect(
+      screen.getByText('If the first request arrives, another press could create two.')
+    ).toBeVisible();
     await leaveChange(userEvent.setup());
     await waitFor(() => expect(screen.getByRole('button', { name: 'Create grant' })).toBeEnabled());
     // Refreshing never replays the grant creation request.
@@ -791,8 +801,22 @@ describe('Vault secret administration', () => {
     );
   });
 
-  // KH #2: dialog shows withdrawal errors directly inside the dialog, distinguishing lost answer vs recovery_required.
-  it.each(['lost answer', 'recovery required'])(
+  it('warns that a replacement may arrive after a newer secret before leaving it', async () => {
+    const { operations } = setup();
+    const user = userEvent.setup();
+    const rotate = operations['vault.secret-rotate'];
+    rotate.mockRejectedValueOnce(new TypeError('Reply lost'));
+    await user.click(await screen.findByRole('button', { name: 'Rotate' }));
+    await user.type(screen.getByLabelText('Secret value'), SECRET);
+    await user.click(screen.getByRole('button', { name: 'Save replacement' }));
+    await user.click(await screen.findByRole('button', { name: 'Confirm' }));
+    await screen.findByText(unknownOutcome.replaceSecret);
+    expect(screen.getByText('The earlier change could still replace a newer one.')).toBeVisible();
+    await leaveChange(user);
+    expect(rotate).toHaveBeenCalledOnce();
+  });
+
+  it.each(['lost answer', 'recovery required', 'unknown storage outcome'])(
     'repeats the same emergency withdrawal after %s',
     async (outcome) => {
       const { operations } = setup();
@@ -804,7 +828,9 @@ describe('Vault secret administration', () => {
           : await coreFailure(
               409,
               'recovery_required',
-              'The credential is withdrawn, and no Worker gets it any more. A later step or the record of the withdrawal is missing.'
+              outcome === 'unknown storage outcome'
+                ? 'Nobody knows whether this change of the Vault was made. Inspect the inventory before a new request.'
+                : 'The credential is withdrawn, and no Worker gets it any more. A later step or the record of the withdrawal is missing.'
             )
       );
       await userEvent.click(await screen.findByRole('button', { name: 'Withdraw' }));
@@ -817,12 +843,9 @@ describe('Vault secret administration', () => {
       await screen.findByText(unknownOutcome.emergency);
       expect(dialog.getByRole('button', { name: 'Close' })).toBeEnabled();
       const original = structuredClone(withdraw.mock.calls[0]);
-      if (outcome === 'recovery required')
-        expect(
-          screen.getByText(
-            'The credential is withdrawn. A later step is not finished. Send the same again to finish it.'
-          )
-        ).toBeVisible();
+      expect(
+        dialog.queryByText(/The credential is withdrawn|A later step is not finished/i)
+      ).toBeNull();
       const ordinary = dialog.queryByRole('button', { name: /Emergency withdrawal/ });
       if (ordinary) expect(ordinary).toBeDisabled();
       expect(withdraw).toHaveBeenCalledOnce();

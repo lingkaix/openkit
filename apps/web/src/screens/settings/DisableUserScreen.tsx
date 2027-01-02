@@ -19,6 +19,7 @@ import { AccountLookup, type NamedAccount } from './AccountLookup';
 import { useRecipient } from './setting-forms';
 
 const disablePerson = defineForm<null, { target: NamedAccount | null }, null>()({
+  result: 'none',
   id: 'user.disable',
   operation: 'user.disable',
   labels: { target: 'Account' },
@@ -29,8 +30,6 @@ const disablePerson = defineForm<null, { target: NamedAccount | null }, null>()(
     if (!v.target) throw new Error('Choose an account.');
     return { targetUserId: v.target.userId };
   },
-  answerIsRead: true as const,
-  refresh: async () => {},
 });
 
 /** Disable one deliberately entered canonical user using session-derived administrator authority. */
@@ -59,7 +58,7 @@ export function DisableUserScreen() {
     useQueryClient()
   );
   const { target } = form.values;
-  const { key, state } = form;
+  const { state } = form;
   const recipient = useRecipient(client);
   const [confirmation, setConfirmation] = useState('');
   const [summary, setSummary] = useState<{
@@ -95,7 +94,7 @@ export function DisableUserScreen() {
             <Button
               variant="secondary"
               onPress={() => {
-                changes.dismiss(key);
+                if (state) changes.dismiss(state);
                 setSummary(undefined);
                 form.discard();
                 setConfirmation('');

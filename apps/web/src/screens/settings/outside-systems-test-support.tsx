@@ -319,6 +319,17 @@ export function turnedOn(version = DECLARATION_DIGEST, bindingRevision = 1) {
   };
 }
 
+function grantView(grantId: string, vaultReferenceId: string) {
+  return {
+    grantId,
+    vaultReferenceId,
+    ownerScope: 'server',
+    workspaceId: null,
+    lifetime: 'server',
+    status: 'active',
+  };
+}
+
 /**
  * A Server whose check, list, inspection and commands tell the same, before and after each command.
  * A case changes `server` to act as another administrator.
@@ -421,16 +432,12 @@ export function liveServer(authentication: 'none' | 'header') {
       }) => {
         const grantId = audience === 'workers' ? WORKERS_GRANT_ID : GRANT_ID;
         server.grants[grantId] = { referenceId, secretVersion: expectedVersion };
-        return {
-          grantId,
-          vaultReferenceId: referenceId,
-          ownerScope: 'server',
-          workspaceId: null,
-          lifetime: 'server',
-          status: 'active',
-        };
+        return grantView(grantId, referenceId);
       }
     ),
+    'vault.server-mcp-grant-list': vi.fn(async () => ({
+      items: Object.entries(server.grants).map(([id, grant]) => grantView(id, grant.referenceId)),
+    })),
     'administration.connector-select': vi.fn(
       async ({
         entryId,
@@ -480,14 +487,10 @@ export function setup(
       status: 'active',
       currentVersion: 1,
     }),
-    'vault.server-mcp-grant-create': vi.fn().mockResolvedValue({
-      grantId: GRANT_ID,
-      vaultReferenceId: SECRET_REF_ID,
-      ownerScope: 'server',
-      workspaceId: null,
-      lifetime: 'server',
-      status: 'active',
-    }),
+    'vault.server-mcp-grant-create': vi.fn().mockResolvedValue(grantView(GRANT_ID, SECRET_REF_ID)),
+    'vault.server-mcp-grant-list': vi
+      .fn()
+      .mockResolvedValue({ items: [grantView(GRANT_ID, SECRET_REF_ID)] }),
     'administration.connector-select': vi.fn().mockResolvedValue({ revision: 4 }),
     'administration.connector-disable': vi.fn().mockResolvedValue({ revision: 5 }),
     'action.search': vi.fn().mockResolvedValue({

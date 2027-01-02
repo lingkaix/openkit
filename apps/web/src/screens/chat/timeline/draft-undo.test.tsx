@@ -57,10 +57,12 @@ function Draft() {
         targetCatalog={targetCatalog}
         initialDraft={conversationDraft(state)}
         frozen={held(state)}
-        onDiscard={() => send.changes.dismiss(key)}
+        onDiscard={() => {
+          if (state) send.changes.dismiss(state);
+        }}
         onSubmit={(draft) => send.mutateAsync({ workspaceId, threadId, draft })}
       />
-      <ChangeStatus changes={send.changes} state={state} refresh={() => {}} />
+      <ChangeStatus changes={send.changes} state={state} />
     </>
   );
 }

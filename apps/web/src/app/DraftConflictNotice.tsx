@@ -23,7 +23,7 @@ export function DraftConflictNotice({
     readonly status: DraftConflictStatus;
     discard(): void;
     continueFromCurrent(): void;
-    refresh(): Promise<unknown>;
+    readAgain(): Promise<unknown>;
   };
   readonly onUseNewer?: () => void;
   readonly afterCancel?: () => void;
@@ -55,7 +55,7 @@ export function DraftConflictNotice({
             draft is kept below.
           </p>
           <div className="flex flex-wrap gap-2">
-            <Button size="sm" variant="secondary" onPress={() => void form.refresh()}>
+            <Button size="sm" variant="secondary" onPress={() => void form.readAgain()}>
               Refresh
             </Button>
             <ActionButton size="sm" isQuiet onPress={onCancel}>

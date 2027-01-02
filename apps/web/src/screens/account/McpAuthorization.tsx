@@ -70,7 +70,7 @@ function expiry(expires: string, days: string) {
 const consentForm = defineForm<Authorization, Choice, null>()({
   id: 'authorize-client',
   operation: 'mcp.oauth-approve',
-  answerIsRead: true,
+  result: 'none',
   words: (t) =>
     t.approve ? 'access was granted to the client' : 'access was denied to the client',
   refusal: 'OpenKit declined this decision. Check the connection request in your client.',
@@ -88,7 +88,6 @@ const consentForm = defineForm<Authorization, Choice, null>()({
       : { decision: 'deny' };
     return { resource, choice };
   },
-  refresh: async () => {},
 });
 
 function Decision({

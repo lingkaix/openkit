@@ -47,7 +47,7 @@ export function ChatStarter() {
   // Retry the read that prevented authorized Workspace resolution, never navigation with a null ID.
   const recentRead = workspaces.isError ? workspaces : navigation;
   const workspaceUnavailable = !workspaceId && workspaces.isSuccess;
-  const { state, changes, start, source } = useFirstMessage(workspaceId ?? '', {
+  const { state, changes, start, source, sources } = useFirstMessage(workspaceId ?? '', {
     task: false,
     listed: navigation.data,
   });
@@ -63,6 +63,7 @@ export function ChatStarter() {
 
       <ChangeStatus changes={changes} state={changes.get(voiceKey(workspaceId))} refused={null} />
       <SendFailure
+        sources={sources}
         state={state}
         changes={changes}
         onEdit={() =>
@@ -108,12 +109,8 @@ export function ChatStarter() {
           }
           initialDraft={draft}
           frozen={held(state) || !!state?.opening}
-          completedRequestId={
-            state?.phase === 'confirmed' && state.operation === 'conversation.submit'
-              ? state.requestId
-              : undefined
-          }
-          onDiscard={() => changes.dismiss(source)}
+          draftOwner={changes}
+          onDiscard={() => state && changes.dismiss(state)}
           voice={composerVoice({
             client,
             workspaceId,

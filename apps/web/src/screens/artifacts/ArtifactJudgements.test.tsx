@@ -158,7 +158,7 @@ checkForms(
             },
           },
           calls: add.mock.calls,
-          reject: (e) => add.mockRejectedValueOnce(e),
+          write: add,
           async after(lost) {
             if (!lost)
               await user.click(

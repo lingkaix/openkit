@@ -2,7 +2,6 @@ import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { readSentChanges } from '../../app/sent-change';
 import { deferred } from '../../test/deferred';
 import { coreFailure } from '../../test/operation-failure';
 import {
@@ -14,6 +13,7 @@ import {
   retryResultRead,
   unknownOutcome,
 } from '../../test/sent-change';
+import { advanceAccountGeneration } from '../account/generation';
 import { configKeyId, serverConfigKey, workspaceConfigKey } from './config-draft';
 
 import {
@@ -475,14 +475,16 @@ describe('Configuration settings', () => {
     const editor = await screen.findByRole('textbox', { name: 'Server runtime source' });
     fireEvent.change(editor, { target: { value: '{"schemaVersion":1,"defaults":{}}' } });
     await userEvent.click(screen.getByRole('button', { name: 'Save settings' }));
-    await waitFor(() => expect(queryClient.isMutating()).toBe(0));
-    expect(client.operations['config.read']).toHaveBeenCalledTimes(1);
+    // The save ends with a read of the stored settings. Edit after it, then read once more.
+    await waitFor(() => expect(client.operations['config.read']).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
     fireEvent.change(editor, {
       target: { value: '{"schemaVersion":1,"defaults":{"defaultAgentId":"codex"}}' },
     });
     await act(async () => {
-      await Promise.resolve();
+      await queryClient.invalidateQueries({ queryKey: ['settings', 'configuration', 'entity'] });
     });
+    expect(client.operations['config.read']).toHaveBeenCalledTimes(3);
     expect(editor).toHaveValue('{"schemaVersion":1,"defaults":{"defaultAgentId":"codex"}}');
     expect(screen.getByText('Unsaved')).toBeInTheDocument();
   });
@@ -502,19 +504,18 @@ describe('Configuration settings', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Save settings' }));
     await waitFor(() => expect(finish).toBeTypeOf('function'));
     unmount();
+    advanceAccountGeneration();
     queryClient.removeQueries({ queryKey: ['settings'] });
     const cacheKey = ['settings', 'configuration', 'entity', configKeyId(SERVER_KEY)];
     const current = readResponse(SERVER_KEY, REV_OTHER, { schemaVersion: 1 });
     queryClient.setQueryData(cacheKey, structuredClone(current));
+    const reads = vi.mocked(client.operations['config.read']).mock.calls.length;
     await act(async () => {
       finish(applyResponse(SERVER_KEY, REV_2));
+      await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    await waitFor(() =>
-      expect(readSentChanges(client)).toContainEqual(
-        expect.objectContaining({ operation: 'config.apply', phase: 'confirmed' })
-      )
-    );
     expect(queryClient.getQueryData(cacheKey)).toEqual(current);
+    expect(client.operations['config.read']).toHaveBeenCalledTimes(reads);
   });
 
   it('shows located extension warnings and activation horizons after saving valid settings', async () => {
@@ -916,92 +917,71 @@ describe('Configuration settings', () => {
     expect(client.operations['config.apply']).not.toHaveBeenCalled();
   });
 
-  it('uses the acknowledged revision for the next edit after a save', async () => {
-    const user = userEvent.setup();
-    const client = makeClient();
-    const apply = vi.mocked(client.operations['config.apply']);
-    const pending = deferred<Awaited<ReturnType<typeof apply>>>();
-    apply.mockReturnValueOnce(pending.promise);
-    renderScreen(client);
-    const editor = await screen.findByRole('textbox', { name: 'Server runtime source' });
-    const save = () => screen.getByRole('button', { name: 'Save settings' });
-    const submitted = '// Submitted\n{"schemaVersion":1}';
-    const later = '// Typed later\n{"schemaVersion":1}';
-    fireEvent.change(editor, { target: { value: submitted } });
-    await user.click(save());
-    await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
-    expect(save()).toBeDisabled();
-    await user.type(editor, 'early');
-    expect(editor).toHaveValue(submitted);
-    await act(async () => pending.resolve(applyResponse(SERVER_KEY, REV_ACK)));
-    await screen.findByText('Saved');
-    fireEvent.change(editor, { target: { value: later } });
-    expect(screen.getByRole('textbox', { name: 'Server runtime source' })).toHaveValue(later);
-    expect(screen.getByText('Unsaved')).toBeVisible();
-    await user.click(save());
-    await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
-    expect(apply.mock.calls.map(([{ text, expectedReadSet }]) => [text, expectedReadSet])).toEqual([
-      [submitted, { expectedRevision: REV_1, targetGeneration: TARGET_GEN, dependencies: [] }],
-      [later, { expectedRevision: REV_ACK, targetGeneration: TARGET_GEN, dependencies: [] }],
-    ]);
-  });
+  it.each(['new', 'old'])(
+    'waits for a fresh configuration read when Save returns the %s read set',
+    async (answer) => {
+      const user = userEvent.setup();
+      const client = makeClient();
+      const apply = vi.mocked(client.operations['config.apply']);
+      const read = vi.mocked(client.operations['config.read']);
+      const pending = deferred<Awaited<ReturnType<typeof read>>>();
+      const submitted = '{"schemaVersion":1}';
+      const current = { schemaVersion: 1, defaults: { defaultAgentId: 'reports' } };
+      const content = `${JSON.stringify(current, null, 2)}\n`;
+      apply.mockResolvedValueOnce({
+        ...applyResponse(SERVER_KEY, REV_ACK),
+        readSet: {
+          expectedRevision: answer === 'new' ? REV_ACK : REV_1,
+          targetGeneration: TARGET_GEN,
+          dependencies: [],
+        },
+      });
+      renderScreen(client);
+      const editor = () => screen.getByRole('textbox', { name: 'Server runtime source' });
+      const save = () => screen.getByRole('button', { name: 'Save settings' });
+      await screen.findByRole('textbox', { name: 'Server runtime source' });
+      fireEvent.change(editor(), { target: { value: submitted } });
+      const before = read.mock.calls.length;
+      read.mockReturnValueOnce(pending.promise);
+      await user.click(save());
+      await waitFor(() => expect(read.mock.calls.length).toBeGreaterThan(before));
+      expect(apply).toHaveBeenCalledOnce();
+      expect(save()).toBeDisabled();
+      await user.type(editor(), 'early');
+      expect(editor()).toHaveValue(submitted);
+      await act(async () => pending.reject(new TypeError('Private configuration detail')));
+      await screen.findByText(failedResultRead);
+      expect(screen.getByRole('alert')).toHaveTextContent(failedResultRead);
+      expect(screen.getByRole('button', { name: 'Try again' })).toBeEnabled();
+      expect(document.body.textContent).not.toContain('Private configuration detail');
+      for (const action of screen.queryAllByRole('button', { name: 'Save settings' }))
+        expect(action).toBeDisabled();
 
-  it('waits for a fresh configuration read when Save returns a stale read set', async () => {
-    const user = userEvent.setup();
-    const client = makeClient();
-    const apply = vi.mocked(client.operations['config.apply']);
-    const read = vi.mocked(client.operations['config.read']);
-    const pending = deferred<Awaited<ReturnType<typeof read>>>();
-    const submitted = '{"schemaVersion":1}';
-    const current = { schemaVersion: 1, defaults: { defaultAgentId: 'reports' } };
-    const content = `${JSON.stringify(current, null, 2)}\n`;
-    apply.mockResolvedValueOnce({
-      ...applyResponse(SERVER_KEY, REV_ACK),
-      readSet: { expectedRevision: REV_1, targetGeneration: TARGET_GEN, dependencies: [] },
-    });
-    renderScreen(client);
-    const editor = () => screen.getByRole('textbox', { name: 'Server runtime source' });
-    const save = () => screen.getByRole('button', { name: 'Save settings' });
-    await screen.findByRole('textbox', { name: 'Server runtime source' });
-    fireEvent.change(editor(), { target: { value: submitted } });
-    const before = read.mock.calls.length;
-    read.mockReturnValueOnce(pending.promise);
-    await user.click(save());
-    await waitFor(() => expect(read.mock.calls.length).toBeGreaterThan(before));
-    expect(apply).toHaveBeenCalledOnce();
-    expect(save()).toBeDisabled();
-    await act(async () => pending.reject(new TypeError('Private configuration detail')));
-    await screen.findByText(failedResultRead);
-    expect(screen.getByRole('alert')).toHaveTextContent(failedResultRead);
-    expect(screen.getByRole('button', { name: 'Try again' })).toBeEnabled();
-    expect(document.body.textContent).not.toContain('Private configuration detail');
-    for (const action of screen.queryAllByRole('button', { name: 'Save settings' }))
-      expect(action).toBeDisabled();
-
-    const attempts = read.mock.calls.length;
-    read.mockResolvedValue(readResponse(SERVER_KEY, REV_OTHER, current));
-    await retryResultRead(user);
-    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
-    expect(read.mock.calls.length).toBeGreaterThan(attempts);
-    expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ key: SERVER_KEY }));
-    expect(apply).toHaveBeenCalledOnce();
-    await waitFor(() => expect(editor()).toHaveValue(content));
-    const later = `${content}// Later edit`;
-    await user.type(editor(), '// Later edit');
-    expect(editor()).toHaveValue(later);
-    expect(save()).toBeEnabled();
-    await user.click(save());
-    await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
-    expect(
-      apply.mock.calls.map(([{ text, expectedReadSet }]) => [
-        text,
-        expectedReadSet.expectedRevision,
-      ])
-    ).toEqual([
-      [submitted, REV_1],
-      [later, REV_OTHER],
-    ]);
-  });
+      const attempts = read.mock.calls.length;
+      read.mockResolvedValue(readResponse(SERVER_KEY, REV_OTHER, current));
+      await retryResultRead(user);
+      await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+      expect(read.mock.calls.length).toBeGreaterThan(attempts);
+      expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ key: SERVER_KEY }));
+      expect(apply).toHaveBeenCalledOnce();
+      await waitFor(() => expect(editor()).toHaveValue(content));
+      const later = `${content}// Later edit`;
+      await user.type(editor(), '// Later edit');
+      expect(editor()).toHaveValue(later);
+      expect(save()).toBeEnabled();
+      await user.click(save());
+      await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+      expect(
+        apply.mock.calls.map(([{ text, expectedReadSet }]) => [
+          text,
+          expectedReadSet.expectedRevision,
+        ])
+      ).toEqual([
+        [submitted, REV_1],
+        [later, REV_OTHER],
+      ]);
+    }
+  );
 
   it('keeps a save without an answer apart from another setting', async () => {
     const user = userEvent.setup();

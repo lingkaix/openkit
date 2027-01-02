@@ -14,7 +14,7 @@ import { ChangeStatus } from '../../app/ChangeStatus';
 import { useCoreClient } from '../../app/core-client';
 import { changeKey, held, threadHome, useSentChanges } from '../../app/sent-change';
 import { ActionButton, InlineAlert } from '../../primitives';
-import { chatKeys, type ThreadItem, useConversationNavigation } from './data';
+import { chatKeys, navigationPages, type ThreadItem, useConversationNavigation } from './data';
 /** Server window for one thread.read-state call. Larger loaded sets are chunked. */
 export const READ_STATE_CHUNK = 200;
 
@@ -205,6 +205,17 @@ export function ThreadReadReceipts({
     if (!workspaceId) return;
     void changes.send({
       operation: 'thread.mark-read',
+      result: {
+        current: (cache) => ({
+          all: [
+            navigationPages(workspaceId),
+            ...cache
+              .getQueryCache()
+              .findAll({ queryKey: queryPrefix, type: 'active' })
+              .map((q) => q.queryKey),
+          ] as const,
+        }),
+      },
       home: threadHome(workspaceId, threadId),
       key,
       words: 'the messages were marked as read',
@@ -214,7 +225,6 @@ export function ThreadReadReceipts({
         failed.current = false;
         setDisplayFailed(false);
         onMarkAll?.();
-        void refresh().catch(() => {});
       },
     });
   }
@@ -289,7 +299,6 @@ export function ThreadReadReceipts({
         <ChangeStatus
           changes={changes}
           state={all}
-          refresh={refresh}
           current={<p>{countLabel ?? 'No new replies shown.'}</p>}
         />
         {displayFailed

@@ -2713,13 +2713,18 @@ checkForms(
       async open(user) {
         const url = textField(user, 'Repository URL');
         const branch = textField(user, 'Branch');
-        const { mounted, write, first } = await openRepository();
+        const { mounted, write, first, next } = await openRepository();
+        write.mockResolvedValue({
+          state: 'configured',
+          url: 'https://github.com/example/project.git',
+          revision: next.expectedRevision,
+          readSet: next,
+          active: true,
+        });
         return {
           visit: { mounted, fields: () => [url.field(), branch.field()] },
           calls: write.mock.calls,
-          reject(error) {
-            write.mockRejectedValue(error);
-          },
+          write,
           async fill(pass) {
             await url.fill(
               pass === 1

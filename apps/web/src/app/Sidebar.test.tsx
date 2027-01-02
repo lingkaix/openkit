@@ -454,6 +454,9 @@ describe('B2 Thread rows', () => {
       rows: { [WS]: rows },
       operations: {
         'conversation.submit': submit,
+        'thread.read': async (input: { threadId: string }) => ({
+          ...rows.find((row) => row.thread.id === input.threadId)!.thread,
+        }),
         'thread.update': update,
         'thread.archive': async (input: { threadId: string }) => {
           const target = rows.find((row) => row.thread.id === input.threadId)!;
@@ -710,6 +713,53 @@ describe('B2 top block, account and settings', () => {
     await waitFor(() =>
       expect(screen.getByLabelText('Location').textContent).toBe(`/w/${PERSONAL}/t/${CHAT}`)
     );
+  });
+
+  it('asks for the Personal Assistant again after the person left while its conversation was loading', async () => {
+    const reading = deferred<{ items: Row[] }>();
+    const personal = { items: [threadRow(CHAT, 'Assistant', 'chat', { thread: assistant })] };
+    const create = vi.fn().mockResolvedValue(assistant);
+    const navigation = vi.fn(async ({ workspaceId }: { workspaceId: string }) =>
+      workspaceId === PERSONAL && create.mock.calls.length === 1 ? reading.promise : personal
+    );
+    renderSidebar({ navigation, operations: { 'thread.create': create } });
+    const user = userEvent.setup();
+    const nav = within(await primaryNavigation());
+    await user.click(await nav.findByRole('button', { name: 'Personal Assistant' }));
+    await waitFor(() => expect(create).toHaveBeenCalledOnce());
+    await user.click(nav.getByRole('button', { name: 'Knowledge' }));
+    await act(async () => reading.resolve(personal));
+    expect(screen.getByLabelText('Location').textContent).toBe('/knowledge');
+    await user.click(nav.getByRole('button', { name: 'Personal Assistant' }));
+    await waitFor(() =>
+      expect(screen.getByLabelText('Location').textContent).toBe(`/w/${PERSONAL}/t/${CHAT}`)
+    );
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(create.mock.calls[1]![0].requestId).not.toBe(create.mock.calls[0]![0].requestId);
+  });
+
+  it('opens the Personal Assistant after its failed conversation read is tried again, without a second request', async () => {
+    let failing = true;
+    const create = vi.fn().mockResolvedValue(assistant);
+    const navigation = vi.fn(async ({ workspaceId }: { workspaceId: string }) => {
+      if (workspaceId === PERSONAL && create.mock.calls.length > 0 && failing)
+        throw new TypeError('Failed to fetch');
+      return { items: [] };
+    });
+    renderSidebar({ navigation, operations: { 'thread.create': create } });
+    const user = userEvent.setup();
+    const nav = within(await primaryNavigation());
+    await user.click(await nav.findByRole('button', { name: 'Personal Assistant' }));
+    const alert = (
+      await screen.findByText("The conversation was created, but couldn't be loaded yet.")
+    ).closest<HTMLElement>('[role="alert"]')!;
+    expect(screen.getByLabelText('Location').textContent).toBe('/assistant');
+    failing = false;
+    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+    await waitFor(() =>
+      expect(screen.getByLabelText('Location').textContent).toBe(`/w/${PERSONAL}/t/${CHAT}`)
+    );
+    expect(create).toHaveBeenCalledOnce();
   });
 
   it('opens New from its button and from ⌃N', async () => {

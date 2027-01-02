@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { advanceAccountGeneration } from '../screens/account/generation';
 import { deferred } from '../test/deferred';
 import { coreFailure } from '../test/operation-failure';
-import { defineForm, readProjection } from './change-form';
+import { defineForm } from './change-form';
 import { readSentChanges, sentChanges, threadActionKey } from './sent-change';
 
 afterEach(() => {
@@ -13,6 +13,7 @@ afterEach(() => {
 });
 
 const archive = {
+  result: ['threads', 'work'],
   operation: 'thread.archive',
   words: 'Archive',
   input: { workspaceId: 'work', threadId: 'thread' },
@@ -23,6 +24,9 @@ function page(command = vi.fn().mockRejectedValue(new TypeError())) {
   const client = {
     operations: {
       'thread.archive': command,
+      'vault.secret-emergency-revoke': command,
+      'vault.provider-api-key-set': command,
+      'workspace.archive': command,
       'vault.secret-revoke': command,
       'task.steer': command,
       'thread.update': command,
@@ -37,8 +41,52 @@ function page(command = vi.fn().mockRejectedValue(new TypeError())) {
       'administration.configuration-apply': command,
     },
   } as unknown as CoreClient;
-  return { client, command, changes: sentChanges(client) };
+  const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return { client, command, cache, changes: sentChanges(client, cache) };
 }
+
+function readAgain(changes: ReturnType<typeof sentChanges>, key: string) {
+  return changes.readAgain(changes.get(key)!);
+}
+
+it.each(['leave', 'repeat', 'readAgain', 'open', 'dismiss'] as const)(
+  'ignores %s from an earlier press or another visit',
+  async (action) => {
+    const here = page();
+    const { changes, cache, command } = here;
+    const foreign = page();
+    const read = vi.fn(async () => []);
+    const open = vi.fn().mockRejectedValue(new TypeError('Open failed'));
+    const press = { ...archive, followUp: action === 'open' ? () => open : undefined };
+    const offer = async (owner: ReturnType<typeof page>) => {
+      if (action === 'open' || action === 'dismiss')
+        owner.command.mockResolvedValueOnce({ id: 'thread' });
+      return (await owner.changes.send(press))!;
+    };
+    const previous = (await changes.send(archive))!;
+    expect(changes.leave(previous)).toBe(true);
+    // The other visit goes through the same steps, so only the visit tells the two changes apart.
+    foreign.changes.leave((await foreign.changes.send(archive))!);
+    const another = await offer(foreign);
+    const live = await offer(here);
+    expect(live.id).not.toBe(previous.id);
+    const count = command.mock.calls.length;
+    const opened = open.mock.calls.length;
+    await cache.fetchQuery({ queryKey: archive.result, queryFn: read });
+    read.mockClear();
+    if (action === 'open')
+      await vi.waitFor(() => expect(changes.get(archive.key)?.opening).toBe('failed'));
+    const current = changes.get(archive.key)!;
+    expect(current.id).toBe(live.id);
+    for (const stale of [previous, another]) {
+      await changes[action](stale);
+      expect(changes.get(archive.key)).toEqual(current);
+      expect(command).toHaveBeenCalledTimes(count);
+      expect(open).toHaveBeenCalledTimes(opened);
+      expect(read).not.toHaveBeenCalled();
+    }
+  }
+);
 
 it('reserves the draft and its target synchronously, leaving another draft and target free', async () => {
   const { changes, command } = page();
@@ -85,12 +133,158 @@ it.each([
   const { changes, command } = page();
   await changes.send(archive);
   command.mockRejectedValueOnce(await coreFailure(status, code, 'Unavailable.'));
-  await changes.repeat('draft');
+  await changes.repeat(changes.get('draft')!);
   expect(changes.get('draft')).toMatchObject({ phase: 'unknown', checkFailed: true });
   expect(command.mock.calls[1]).toEqual(command.mock.calls[0]);
 });
 
+it('counts a late refusal of the only send after its deadline', async () => {
+  vi.useFakeTimers();
+  const first = deferred<never>();
+  const { changes, command } = page(vi.fn().mockReturnValue(first.promise));
+  const press = changes.send(archive);
+  await vi.advanceTimersByTimeAsync(30_001);
+  const timedOut = await press;
+  expect(timedOut?.phase).toBe('unknown');
+  first.reject(await coreFailure(403, 'workspace_access_denied', 'Access denied.'));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(changes.read()).toMatchObject([
+    { requestId: timedOut!.requestId, phase: 'refused', reason: 'Access denied.' },
+  ]);
+  expect(command).toHaveBeenCalledOnce();
+});
+
+it.each([
+  ['original', 'saved', 'refused'],
+  ['repeat', 'saved', 'refused'],
+  ['original', 'refused', 'saved'],
+  ['repeat', 'refused', 'saved'],
+  ['original', 'refused', 'refused'],
+  ['repeat', 'refused', 'refused'],
+] as const)(
+  'counts both replies when the %s answers first (original %s, repeat %s)',
+  async (earlier, original, repeat) => {
+    vi.useFakeTimers();
+    const replies = { original: deferred<unknown>(), repeat: deferred<unknown>() };
+    const { changes, command } = page(
+      vi
+        .fn()
+        .mockReturnValueOnce(replies.original.promise)
+        .mockReturnValueOnce(replies.repeat.promise)
+    );
+    const press = changes.send(archive);
+    await vi.advanceTimersByTimeAsync(30_001);
+    const timedOut = await press;
+    expect(timedOut?.phase).toBe('unknown');
+    const first = structuredClone(command.mock.calls[0]);
+    expect(first).toEqual([{ ...archive.input, requestId: timedOut!.requestId }]);
+    const again = changes.repeat(changes.get(archive.key)!);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(command.mock.calls).toEqual([first, first]);
+    const later = earlier === 'original' ? 'repeat' : 'original';
+    const outcomes = { original, repeat };
+    for (const which of [earlier, later] as const) {
+      if (outcomes[which] === 'saved') replies[which].resolve({ id: archive.input.threadId });
+      else
+        replies[which].reject(await coreFailure(403, 'workspace_access_denied', 'Access denied.'));
+      await vi.advanceTimersByTimeAsync(0);
+      if (which === earlier && (earlier === 'repeat' || original === 'saved')) {
+        expect(changes.get(archive.key)?.phase).toBe(
+          outcomes[which] === 'saved' ? 'confirmed' : 'unknown'
+        );
+      }
+    }
+    await again;
+    const phase = original === 'saved' || repeat === 'saved' ? 'confirmed' : 'refused';
+    expect(changes.read()).toMatchObject([{ requestId: timedOut!.requestId, phase }]);
+    expect(command.mock.calls).toEqual([first, first]);
+  }
+);
+
+it.each([
+  ['earlier', 'saved', 'refused'],
+  ['newer', 'saved', 'refused'],
+  ['earlier', 'refused', 'saved'],
+  ['newer', 'refused', 'saved'],
+] as const)(
+  'keeps two presses separate when %s answers first after Leave (earlier %s, newer %s)',
+  async (first, earlier, newer) => {
+    vi.useFakeTimers();
+    const replies = { earlier: deferred<unknown>(), newer: deferred<unknown>() };
+    const { changes, command } = page(
+      vi
+        .fn()
+        .mockReturnValueOnce(replies.earlier.promise)
+        .mockReturnValueOnce(replies.newer.promise)
+    );
+    const press = () => changes.send({ ...archive, home: 'thread' });
+    const before = press();
+    await vi.advanceTimersByTimeAsync(30001);
+    const hidden = await before;
+    expect(hidden?.phase).toBe('unknown');
+    expect(changes.leave(hidden!)).toBe(true);
+    const after = press();
+    await vi.advanceTimersByTimeAsync(0);
+    const ids = command.mock.calls.map(([body]) => body.requestId);
+    expect(ids).toEqual([hidden!.requestId, expect.any(String)]);
+    expect(ids[1]).not.toBe(ids[0]);
+    const results = { earlier, newer };
+    let newerPhase = 'sending';
+    for (const name of [first, first === 'earlier' ? 'newer' : 'earlier'] as const) {
+      const saved = results[name] === 'saved';
+      if (saved) replies[name].resolve({ id: archive.input.threadId });
+      else
+        replies[name].reject(await coreFailure(403, 'workspace_access_denied', 'Access denied.'));
+      await vi.advanceTimersByTimeAsync(0);
+      if (name === 'newer') newerPhase = saved ? 'confirmed' : 'refused';
+      expect(changes.read().find((s) => s.requestId === ids[1])).toMatchObject({
+        phase: newerPhase,
+      });
+      if (earlier === 'saved' && (name === 'earlier' || first === 'earlier')) {
+        expect(changes.unshown('thread')).toContainEqual(
+          expect.objectContaining({ requestId: ids[0], phase: 'confirmed' })
+        );
+      }
+    }
+    await after;
+    expect(command).toHaveBeenCalledTimes(2);
+  }
+);
+
+it.each([
+  [
+    'vault.secret-emergency-revoke',
+    'recovery_required',
+    { workspaceId: 'work', referenceId: 'credential' },
+    'unknown',
+  ],
+  [
+    'vault.provider-api-key-set',
+    'provider_api_key_recovery_required',
+    { providerId: 'provider_demo', expectedSecretRef: null },
+    'unknown',
+  ],
+  ['workspace.archive', 'workspace_lifecycle_conflict', { workspaceId: 'work' }, 'unknown'],
+  [
+    'thread.update',
+    'workspace_lifecycle_conflict',
+    { ...archive.input, name: 'New name' },
+    'refused',
+  ],
+] as const)('classifies %s with %s by operation', async (operation, code, input, phase) => {
+  const { changes, command } = page(
+    vi.fn().mockRejectedValue(await coreFailure(409, code, 'Operation conflict.'))
+  );
+  const result = await changes.send(
+    { result: 'none', key: 'action', operation, input, words: 'the change was made' },
+    operation === 'vault.provider-api-key-set' ? crypto.randomUUID() : undefined
+  );
+  expect(command).toHaveBeenCalledOnce();
+  expect(result?.phase).toBe(phase);
+});
+
 const note = {
+  result: ['thread', 'work', 'thread'],
   key: 'draft',
   operation: 'task.steer',
   words: 'the Worker received your note',
@@ -100,19 +294,22 @@ const note = {
 it.each(['sending', 'unknown'] as const)(
   'keeps checking a note while delivery is %s',
   async (delivery) => {
-    const { changes } = page();
+    const { changes, cache } = page();
     const first = await changes.send(note);
     const read = deferred<void>();
-    const refresh = vi.fn(() => read.promise);
-    const checking = changes.look('draft', refresh);
+    const refresh = vi.fn().mockResolvedValue([]);
+    await cache.fetchQuery({ queryKey: note.result, queryFn: refresh });
+    refresh.mockClear().mockReturnValueOnce(read.promise);
+    const checking = readAgain(changes, 'draft');
+    await vi.waitFor(() => expect(refresh).toHaveBeenCalledOnce());
     changes.receipt('draft', first!.requestId, delivery, 'running');
     expect(changes.get('draft')?.phase).toBe('checking');
-    void changes.look('draft', refresh);
+    void readAgain(changes, 'draft');
     expect(refresh).toHaveBeenCalledOnce();
     read.reject(new TypeError());
     await checking;
     expect(changes.get('draft')).toMatchObject({ phase: 'unknown', checkFailed: true });
-    const next = changes.look('draft', refresh);
+    const next = readAgain(changes, 'draft');
     changes.receipt('draft', first!.requestId, 'accepted', 'running');
     await next;
     expect(changes.get('draft')?.phase).toBe('confirmed');
@@ -130,6 +327,7 @@ it('opens the confirmed result once on the current surface of its draft', async 
   const other = vi.fn();
   const close = changes.onResult('draft', 'conversation.submit', left);
   const sent = changes.send({
+    result: 'none',
     key: 'draft',
     targets: ['thread'],
     operation: 'conversation.submit',
@@ -148,7 +346,7 @@ it('opens the confirmed result once on the current surface of its draft', async 
   changes.onResult('draft', 'conversation.submit', current);
   read.resolve();
   await sent;
-  await changes.open('draft');
+  await changes.open(changes.get('draft')!);
   expect(open).toHaveBeenCalledOnce();
   expect(left).not.toHaveBeenCalled();
   expect(other).not.toHaveBeenCalled();
@@ -171,12 +369,14 @@ it('shares Thread status across archive and restore while leaving rename free', 
     home: 'thread',
   });
   await changes.send({
+    result: 'none',
     key: key('restore'),
     operation: 'thread.update',
     input: { ...archive.input, status: 'active' },
     words: 'the thread was restored',
   });
   await changes.send({
+    result: 'none',
     key: key('rename'),
     operation: 'thread.update',
     input: { ...archive.input, name: 'Next' },
@@ -195,6 +395,7 @@ it('shares Thread status across archive and restore while leaving rename free', 
   changes.leave(changes.get(key('archive'))!);
   command.mockRejectedValueOnce(await coreFailure(400, 'invalid_request', 'Invalid request.'));
   await changes.send({
+    result: 'none',
     key: key('restore'),
     operation: 'thread.update',
     input: { ...archive.input, status: 'active' },
@@ -221,8 +422,8 @@ it('takes one matching receipt during a repeat and keeps it after a late failure
   const confirmed = vi.fn();
   const first = await changes.send({ ...note, confirmed });
   command.mockReturnValueOnce(late.promise);
-  const repeating = changes.repeat('draft');
-  await changes.repeat('draft');
+  const repeating = changes.repeat(changes.get('draft')!);
+  await changes.repeat(changes.get('draft')!);
   changes.receipt('draft', 'other', 'accepted', 'running');
   changes.receipt('draft', first!.requestId, 'accepted', 'different');
   expect(confirmed).not.toHaveBeenCalled();
@@ -239,9 +440,9 @@ it('retries only opening after confirmation', async () => {
   const { changes, command } = page(vi.fn().mockResolvedValue({ id: 'thread' }));
   const open = vi.fn().mockRejectedValueOnce(new TypeError()).mockResolvedValue(undefined);
   await changes.send({ ...archive, followUp: () => open });
-  await changes.repeat('draft');
+  await changes.repeat(changes.get('draft')!);
   expect(changes.get('draft')).toMatchObject({ phase: 'confirmed', opening: 'failed' });
-  await changes.open('draft');
+  await changes.open(changes.get('draft')!);
   expect(open).toHaveBeenCalledTimes(2);
   expect(command).toHaveBeenCalledTimes(1);
 });
@@ -250,12 +451,14 @@ it('repeats creation under its own identity and submits one first message', asyn
   const { changes, command } = page();
   command.mockRejectedValueOnce(new TypeError()).mockResolvedValue({ id: 'thread' });
   await changes.send({
+    result: 'none',
     operation: 'thread.create',
     key: 'start',
     words: 'Start',
     input: { workspaceId: 'work', name: 'Task' },
     confirmed: (thread) => {
       void changes.send({
+        result: 'none',
         key: 'start',
         words: 'Send',
         operation: 'conversation.submit',
@@ -269,8 +472,8 @@ it('repeats creation under its own identity and submits one first message', asyn
       });
     },
   });
-  await changes.repeat('start');
-  await changes.repeat('start');
+  await changes.repeat(changes.get('start')!);
+  await changes.repeat(changes.get('start')!);
   expect(command).toHaveBeenCalledTimes(3);
   expect(command.mock.calls[1]).toEqual(command.mock.calls[0]);
   expect(command.mock.calls[2]![0].requestId).not.toBe(command.mock.calls[0]![0].requestId);
@@ -285,16 +488,18 @@ it('starts a new request only after leaving the unanswered one', async () => {
 });
 
 it('only reads for an operation without an exact repeat declaration', async () => {
-  const { changes, command } = page();
+  const { changes, command, cache } = page();
   await changes.send({
     ...archive,
     operation: 'thread.update',
     input: { ...archive.input, name: 'Next' },
   });
   expect(changes.get('draft')?.repeatable).toBe(false);
-  const refresh = vi.fn();
-  await changes.look('draft', refresh);
-  await changes.repeat('draft');
+  const refresh = vi.fn(async () => []);
+  await cache.fetchQuery({ queryKey: archive.result, queryFn: refresh });
+  refresh.mockClear();
+  await readAgain(changes, 'draft');
+  await changes.repeat(changes.get('draft')!);
   expect(refresh).toHaveBeenCalledOnce();
   expect(command).toHaveBeenCalledOnce();
   expect(changes.get('draft')?.phase).toBe('unknown');
@@ -324,7 +529,7 @@ it('warns before leaving while sending, unanswered and checking', async () => {
   expect(warned()).toBe(true);
   await pressing;
   expect(warned()).toBe(true);
-  const checking = changes.repeat('draft');
+  const checking = changes.repeat(changes.get('draft')!);
   expect(changes.get('draft')?.phase).toBe('checking');
   expect(warned()).toBe(true);
   await checking;
@@ -336,6 +541,7 @@ it('retains neither private input nor its error while reporting the result', asy
   const value = 'private-recording';
   const { changes, client } = page(vi.fn().mockRejectedValue(new Error(value)));
   const pressing = changes.send({
+    result: 'none',
     operation: 'composer.transcribe',
     key: 'mic',
     words: 'Transcribe',
@@ -371,7 +577,14 @@ it('reserves every reviewed target through preparation and publishes only the co
     };
   });
   const press = changes.send(
-    { key: 'editor', targets: ['provider'], operation: 'config.apply', words: 'Save', prepare },
+    {
+      result: ['provider', 'local'],
+      key: 'editor',
+      targets: ['provider'],
+      operation: 'config.apply',
+      words: 'Save',
+      prepare,
+    },
     secret
   );
   await changes.send({ ...archive, key: 'provider' });
@@ -387,7 +600,7 @@ it('reserves every reviewed target through preparation and publishes only the co
     })
   );
   expect(saved).toMatchObject({ phase: 'confirmed', revisions: [{ key, revisionId: 'revision' }] });
-  changes.dismiss('editor');
+  changes.dismiss(changes.get('editor')!);
   expect(changes.commitCount('provider')).toBe(1);
   expect(JSON.stringify(saved)).not.toContain(secret);
 });
@@ -395,6 +608,7 @@ it('reserves every reviewed target through preparation and publishes only the co
 it('keeps the redeem identity when the server returns an unknown outcome', async () => {
   const { changes, command } = page(vi.fn().mockResolvedValue({ outcome: 'unknown' }));
   const result = await changes.send({
+    result: 'none',
     key: 'quota',
     operation: 'provider-subscription.account-use-reset',
     words: 'Use reset',
@@ -403,7 +617,7 @@ it('keeps the redeem identity when the server returns an unknown outcome', async
   expect(result?.phase).toBe('unknown');
   expect(command.mock.calls[0]![0].redeemRequestId).toBe(result?.requestId);
   command.mockResolvedValueOnce({ outcome: 'reset' });
-  await changes.repeat('quota');
+  await changes.repeat(changes.get('quota')!);
   expect(command.mock.calls[1]).toEqual(command.mock.calls[0]);
   expect(changes.get('quota')?.phase).toBe('confirmed');
 });
@@ -415,7 +629,7 @@ it('keeps confirmation when the subsequent opening reaches its own deadline', as
   await vi.advanceTimersByTimeAsync(60_000);
   await press;
   expect(changes.get('draft')).toMatchObject({ phase: 'confirmed', opening: 'failed' });
-  await changes.repeat('draft');
+  await changes.repeat(changes.get('draft')!);
   expect(command).toHaveBeenCalledOnce();
 });
 
@@ -460,7 +674,7 @@ it.each(['open', 'closed', 'closed and refused', 'late after leaving'])(
     const definition = defineForm<string, { expiresAt: string }, null>()({
       id: 'issue',
       operation: 'token.create',
-      creates: true,
+      result: ['tokens'],
       words: 'the token was created',
       labels: { expiresAt: 'Expires' },
       identity: (workspace) => [workspace],
@@ -471,7 +685,6 @@ it.each(['open', 'closed', 'closed and refused', 'late after leaving'])(
         forMcpClient: false,
         expiresAt: values.expiresAt,
       }),
-      refresh: async () => {},
     });
     const expiresAt = '2099-01-01T00:00:00.000Z';
     const form = () =>
@@ -548,7 +761,7 @@ it.each(['confirmed', 'refused', 'lost'])(
       identity: (id) => [id],
       things: (id) => [[id]],
       input: (id) => ({ id }),
-      refresh: (cache) => readProjection(cache, channels),
+      result: channels,
     });
     const form = () =>
       changes.forms.bind(definition, 'channel', { revision: null, values: {} }, cache);
@@ -597,11 +810,18 @@ it('sends Vault material only in the live call for Workspace and server changes'
   const create = { workspaceId: 'work', secretKind: 'example' };
   const rotate = { referenceId: 'reference', expectedVersion: 1 };
   const first = changes.send(
-    { key: 'create', operation: 'vault.secret-create', words: 'saved', input: create },
+    {
+      result: 'none',
+      key: 'create',
+      operation: 'vault.secret-create',
+      words: 'saved',
+      input: create,
+    },
     value
   );
   const second = changes.send(
     {
+      result: 'none',
       key: 'rotate',
       operation: 'vault.server-mcp-secret-rotate',
       words: 'replaced',
@@ -616,8 +836,8 @@ it('sends Vault material only in the live call for Workspace and server changes'
     [{ ...rotate, material: value, requestId: rotated?.requestId }],
   ]);
   expect(JSON.stringify(changes.read())).not.toContain(value);
-  await changes.repeat('create');
-  await changes.repeat('rotate');
+  await changes.repeat(changes.get('create')!);
+  await changes.repeat(changes.get('rotate')!);
   expect(command).toHaveBeenCalledTimes(2);
 });
 
@@ -628,6 +848,7 @@ it('sends personal Vault replacement fields only in the live call', async () => 
   const fields = [{ id: 'document', type: 'file' as const, base64: 'dGVzdA==' }];
   const replacing = changes.send(
     {
+      result: 'none',
       key: 'item',
       words: 'replaced',
       operation: 'vault.user-secret-rotate',
@@ -643,7 +864,7 @@ it('sends personal Vault replacement fields only in the live call', async () => 
   });
   expect(JSON.stringify(changes.read())).not.toContain('dGVzdA==');
   expect(state?.phase).toBe('unknown');
-  await changes.repeat('item');
+  await changes.repeat(changes.get('item')!);
   expect(rotate).toHaveBeenCalledOnce();
 });
 
@@ -666,7 +887,7 @@ it('reports a refusal to the live caller only when that first change was refused
   await changes.send({ ...archive, refused });
   expect(refused.mock.calls).toEqual([[error], [error]]);
   await changes.send({ ...archive, refused });
-  await changes.repeat('draft');
+  await changes.repeat(changes.get('draft')!);
   expect(refused).toHaveBeenCalledTimes(2);
   expect(changes.get('draft')?.phase).toBe('unknown');
   expect(JSON.stringify(changes.read())).not.toContain('Private conflict detail');
@@ -682,7 +903,13 @@ const provider = () => ({
 });
 const createProvider = (changes: ReturnType<typeof page>['changes']) =>
   changes.send(
-    { operation: 'config.apply', key: 'provider', words: 'saved', input: provider() },
+    {
+      result: ['provider', 'local'],
+      operation: 'config.apply',
+      key: 'provider',
+      words: 'saved',
+      input: provider(),
+    },
     'first-input'
   );
 
@@ -695,10 +922,10 @@ it('repeats a provider creation only with a newly supplied key and the original 
   );
   const saved = await createProvider(changes);
   expect(saved).toMatchObject({ phase: 'unknown', requiresKey: true, repeatable: true });
-  await changes.repeat('provider');
+  await changes.repeat(changes.get('provider')!);
   expect(command).toHaveBeenCalledOnce();
   expect(JSON.stringify(changes.read())).not.toContain('first-input');
-  await changes.repeat('provider', 'first-input');
+  await changes.repeat(changes.get('provider')!, 'first-input');
   const sent = {
     ...provider(),
     requestId: saved?.requestId,
@@ -711,17 +938,21 @@ it('repeats a provider creation only with a newly supplied key and the original 
 
 it('takes no further key for a provider creation after the server said that the key is another one', async () => {
   const conflict = await coreFailure(409, 'idempotency_key_conflict', 'Different input');
-  const { changes, command } = page(
+  const { changes, command, cache } = page(
     vi.fn().mockRejectedValueOnce(new TypeError()).mockRejectedValueOnce(conflict)
   );
   await createProvider(changes);
-  await changes.repeat('provider', 'different-input');
+  await changes.repeat(changes.get('provider')!, 'different-input');
   const open = { phase: 'unknown', code: 'idempotency_key_conflict', repeatable: false };
   expect(changes.get('provider')).toMatchObject(open);
   // Reading the present state does not tell which key the first request carried.
-  await changes.look('provider', async () => undefined);
+  const read = vi.fn(async () => ({ configured: true }));
+  await cache.fetchQuery({ queryKey: ['provider', 'local'], queryFn: read });
+  read.mockClear();
+  await readAgain(changes, 'provider');
+  expect(read).toHaveBeenCalledOnce();
   expect(changes.get('provider')).toMatchObject(open);
-  await changes.repeat('provider', 'first-input');
+  await changes.repeat(changes.get('provider')!, 'first-input');
   expect(command.mock.calls.map(([input]) => input.initialProviderApiKey)).toEqual([
     'first-input',
     'different-input',
@@ -742,6 +973,7 @@ it('keeps a Sandbox deletion with an unknown result open without repeating it', 
     operations: { 'worker-environment.purge': purge },
   } as unknown as CoreClient);
   const state = await owner.send({
+    result: 'none',
     operation: 'worker-environment.purge',
     key: 'sandbox',
     words: 'deleted',
@@ -753,7 +985,7 @@ it('keeps a Sandbox deletion with an unknown result open without repeating it', 
     },
   });
   expect(state).toMatchObject({ phase: 'unknown', repeatable: false });
-  await owner.repeat('sandbox');
+  await owner.repeat(owner.get('sandbox')!);
   expect(purge).toHaveBeenCalledOnce();
 });
 it('uses one prepared file and request for an explicitly repeated Artifact import', async () => {
@@ -775,6 +1007,7 @@ it('uses one prepared file and request for an explicitly repeated Artifact impor
     byteLength: 3,
   }));
   const state = await owner.send({
+    result: 'none',
     key: 'file',
     operation: 'artifact.import',
     words: 'imported',
@@ -782,7 +1015,7 @@ it('uses one prepared file and request for an explicitly repeated Artifact impor
   });
   expect(upload).toHaveBeenCalledOnce();
   expect(state?.phase).toBe('unknown');
-  await owner.repeat('file');
+  await owner.repeat(owner.get('file')!);
   expect(prepare).toHaveBeenCalledOnce();
   expect(upload).toHaveBeenCalledTimes(2);
   for (const [metadata, body] of upload.mock.calls) {
@@ -802,11 +1035,12 @@ it('uses one prepared file and request for an explicitly repeated Artifact impor
 it.each([true, false])(
   'uses only the exact configuration candidate receipt after a lost answer (persisted %s)',
   async (persisted) => {
-    const { changes, command } = page();
+    const { changes, command, cache } = page();
     const key = 'configuration';
     const contentDigest = 'sha256:' + 'a'.repeat(64);
     const artifactId = 'ar_00000000-0000-7253-b8ba-33c62b659edd';
     await changes.send({
+      result: ['configuration'],
       key,
       operation: 'administration.configuration-apply',
       words: 'the configuration was applied',
@@ -829,7 +1063,15 @@ it.each([true, false])(
       candidate: { ...receipt.candidate, contentDigest: 'sha256:' + 'b'.repeat(64) },
     });
     expect(changes.get(key)?.phase).toBe('unknown');
-    await changes.look(key, () => changes.configurationReceipt(key, receipt));
+    const status = vi
+      .fn()
+      .mockResolvedValueOnce(null)
+      .mockImplementation(async () => {
+        changes.configurationReceipt(key, receipt);
+        return receipt;
+      });
+    await cache.fetchQuery({ queryKey: ['configuration'], queryFn: status });
+    await readAgain(changes, key);
     expect(changes.get(key)?.phase).toBe(persisted ? 'confirmed' : 'refused');
     expect(command).toHaveBeenCalledOnce();
   }
@@ -845,7 +1087,13 @@ it('gives withdrawal details only to the current view when the same request retu
   };
   const left = vi.fn();
   const close = changes.onResult(key, operation, left);
-  await changes.send({ key, operation, words: 'the credential was withdrawn', input });
+  await changes.send({
+    result: 'none',
+    key,
+    operation,
+    words: 'the credential was withdrawn',
+    input,
+  });
   close();
   const current = vi.fn();
   changes.onResult(key, operation, current);
@@ -858,7 +1106,7 @@ it('gives withdrawal details only to the current view when the same request retu
     providerRevocationUrl: null,
     keptByTurns: { turns: [], hiddenCount: 0, complete: true },
   });
-  await changes.repeat(key);
+  await changes.repeat(changes.get(key)!);
   expect(command).toHaveBeenCalledTimes(2);
   expect(left).not.toHaveBeenCalled();
   expect(current).toHaveBeenCalledExactlyOnceWith(

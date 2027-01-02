@@ -1,7 +1,7 @@
 import { ApiCallError } from '@openkit/core-client';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm, readProjection } from '../../app/change-form';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { currentList, useSentChanges } from '../../app/sent-change';
 import {
@@ -23,6 +23,9 @@ function when(at: string) {
 const QUERY_KEY = ['settings', 'my-admin-tokens'] as const;
 
 const chooseDefault = defineForm<string, Record<never, never>, null>()({
+  result: QUERY_KEY,
+  related: (cache) =>
+    Promise.all([cache.invalidateQueries({ queryKey: credentialsKey, exact: true })]),
   id: 'token.my-admin-default',
   operation: 'token.my-admin-default',
   identity: () => [],
@@ -31,11 +34,6 @@ const chooseDefault = defineForm<string, Record<never, never>, null>()({
   words: 'the default administrator token was changed',
   refusal: "Couldn't change the default server-admin token.",
   input: (tokenId) => ({ tokenId }),
-  refresh: (cache) =>
-    Promise.all([
-      readProjection(cache, QUERY_KEY),
-      cache.invalidateQueries({ queryKey: credentialsKey, exact: true }),
-    ]),
 });
 
 /** Signed-in user's redacted server-admin tokens and effective default selection. */
@@ -56,8 +54,6 @@ export function MyAdminAccessScreen() {
     void chooseForm(tokenId)
       .send?.()
       .then((result) => {
-        if (result?.phase === 'refused' || result?.phase === 'unknown')
-          void chooseDefault.refresh(queryClient, tokenId).catch(() => {});
         if (result?.status === 401)
           void queryClient.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
       });
@@ -77,12 +73,7 @@ export function MyAdminAccessScreen() {
         subtitle="Choose the default administrator token for your account. This does not grant an agent access."
       />
 
-      <ChangeStatus
-        changes={changes}
-        state={state}
-        refresh={() => listed.refetch()}
-        current={state?.looked ? currentList : null}
-      />
+      <ChangeStatus changes={changes} state={state} current={state?.looked ? currentList : null} />
       {listed.isLoading ? (
         <Skeleton lines={4} />
       ) : listed.isError && denied ? (

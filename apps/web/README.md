@@ -84,6 +84,8 @@ focused-growth/       one Playwright check of timeline scrolling, with its own c
 
 ## Commands
 
+The Web build checks the browser, service worker and Vite entry points and their imports; `pnpm typecheck` also checks every TypeScript file in `src/` and `test/`.
+
 - `pnpm --filter @openkit/web dev` starts Vite and sends `/api`, `/mcp` and OAuth discovery to `VITE_CORE_BASE_URL`, or to `http://localhost:3000` when it is not set. Start NanoCore first with `pnpm --filter @openkit/nanocore dev`.
 - `pnpm --filter @openkit/web build`
 - `pnpm --filter @openkit/web typecheck`

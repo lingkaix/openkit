@@ -1,4 +1,4 @@
-import type { ReactElement, ReactNode } from 'react';
+import { createContext, type ReactElement, type ReactNode, useContext } from 'react';
 import {
   Dialog as AriaDialog,
   Modal as AriaModal,
@@ -8,6 +8,9 @@ import {
 } from 'react-aria-components';
 import { ActionButton } from './ActionButton';
 import { Icon } from './Icon';
+
+/** Controls inside a dialog take precedence over the page it covers. */
+export const DialogDepth = createContext(0);
 
 /** Properties for the OpenKit dialog surface. */
 export interface DialogProps {
@@ -25,6 +28,7 @@ export interface DialogProps {
  * labelling and focus.
  */
 export function Dialog({ title, children, closeLabel }: DialogProps) {
+  const depth = useContext(DialogDepth);
   return (
     <AriaDialog className="flex min-h-full flex-col outline-none">
       <div className="flex items-start justify-between gap-4">
@@ -37,7 +41,9 @@ export function Dialog({ title, children, closeLabel }: DialogProps) {
           </ActionButton>
         ) : null}
       </div>
-      <div className="mt-4 flex flex-1 flex-col gap-3 text-sm text-fg">{children}</div>
+      <div className="mt-4 flex flex-1 flex-col gap-3 text-sm text-fg">
+        <DialogDepth value={depth + 1}>{children}</DialogDepth>
+      </div>
     </AriaDialog>
   );
 }

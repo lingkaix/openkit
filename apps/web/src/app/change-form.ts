@@ -1,16 +1,16 @@
 import type { CoreClient } from '@openkit/core-client';
-import { type QueryClient, QueryObserver } from '@tanstack/react-query';
-import { isObservedAccessDenied } from '../primitives/ObservedState';
+import type { QueryClient, QueryKey } from '@tanstack/react-query';
 import {
   type Baseline,
-  type FormRecord,
+  type Editor,
+  editFields,
+  equal,
   type Path,
+  present,
   type Rules,
-  transition,
-  viewOf,
+  type Submission,
 } from './form-transition';
 import type {
-  ChangeSnapshot,
   ConfigValidate,
   Input,
   Operation,
@@ -18,79 +18,71 @@ import type {
   Press,
   Preview,
   Secret,
+  SentChanges,
 } from './sent-change';
-
-export type Observation = { thing: Path; revision: unknown; values?: object; textOnly?: boolean };
-export type ReadSource = (cache: QueryClient, key: readonly unknown[]) => readonly Observation[];
-
-export type { Baseline } from './form-transition';
-
-const readMarker = Symbol('confirmed projection');
-const completedRead = { [readMarker]: true } as const;
-type Projection = typeof completedRead;
-
-type Completion<T, K extends Operation> =
-  | { creates: true; answerIsRead?: never }
-  | { answerIsRead: true }
-  | {
-      answerIsRead?(result: Output<K>): boolean;
-      refresh(
-        cache: QueryClient,
-        target: T
-      ): Promise<Projection | readonly [Projection, ...unknown[]]>;
-    };
-
-export type FormDefinition<T, V extends object, R, K extends Operation> = Rules<V> &
-  Completion<T, K> & {
-    id: string;
-    operation: K;
-    words: string | ((target: T, values: V, base: Baseline<V, R>) => string);
-    refusal?: string;
-    context?(target: T, values: V, base: Baseline<V, R>): unknown;
-    labels: Readonly<Record<keyof V, string>>;
-    identity(target: T): Path;
-    things(target: T, values: V, base: Baseline<V, R>): readonly Path[];
-    /** A stop can reserve a resource for ordinary actions without waiting for them. */
-    alsoBlocks?(target: T): readonly Path[];
-    verb?(target: T, values: V): string;
-    fixedId?: K extends 'administration.configuration-apply' | 'app-update.start'
-      ? (target: T, values: V) => Promise<string>
+export type ProjectionKey =
+  | QueryKey
+  | { queryKey: QueryKey; queryFn: (signal: AbortSignal, client: CoreClient) => Promise<unknown> };
+export type ReadSet =
+  | ProjectionKey
+  | { all: readonly [ProjectionKey, ...ProjectionKey[]] }
+  | 'none';
+/** A moving projection resolves its windows at the start of each read, never during render. */
+export type Result = ReadSet | { current(cache: QueryClient): ReadSet };
+export type Warning = 'duplicate' | 'replace';
+export type FormDefinition<T, V extends object, R, K extends Operation> = Rules<V> & {
+  result:
+    | Result
+    | { select(target: T, values: V, answer?: Output<K>, requestId?: string): Result }['select'];
+  risk?: Warning;
+  related?(cache: QueryClient, target: T): unknown;
+  /** Retained bytes that must be forgotten when their deletion is confirmed. */
+  forget?(target: T): readonly QueryKey[];
+  id: string;
+  operation: K;
+  words: string | ((target: T, values: V, base: Baseline<V, R>) => string);
+  refusal?: string;
+  context?(target: T, values: V, base: Baseline<V, R>): unknown;
+  labels: Readonly<Record<keyof V, string>>;
+  identity(target: T): Path;
+  things(target: T, values: V, base: Baseline<V, R>): readonly Path[];
+  /** A stop can reserve a resource for ordinary actions without waiting for them. */
+  alsoBlocks?(target: T): readonly Path[];
+  verb?(target: T, values: V): string;
+  fixedId?: K extends 'administration.configuration-apply' | 'app-update.start'
+    ? (target: T, values: V) => Promise<string>
+    : never;
+  home?(target: T): string;
+  reference?(target: T, values: V): string | undefined;
+  input(
+    target: T,
+    values: V,
+    base: Baseline<V, R>,
+    requestId: string,
+    preview: Preview,
+    validate: ConfigValidate
+  ): Input<K> | Promise<Input<K>>;
+  continuation?(
+    target: T,
+    values: V,
+    cache: QueryClient,
+    forms: ChangeForms
+  ): Press<K>['continuation'];
+  followUp?(
+    result: Output<K>,
+    target: T,
+    values: V,
+    requestId: string,
+    cache: QueryClient,
+    forms: ChangeForms
+  ): ReturnType<NonNullable<Press<K>['followUp']>>;
+  validate?(result: Output<K>, id: string, target: T, values: V, base: Baseline<V, R>): void;
+  duringSave?: K extends 'material.revision-save'
+    ? 'editable'
+    : K extends 'knowledge.notebook.update' | 'knowledge.notebook.create'
+      ? 'separate'
       : never;
-    /** An effect can be observed by a different form, for example the Material editor. */
-    observes?(target: T): Path;
-    reads?: ReadSource;
-    readFrom?(target: T): Path;
-    home?(target: T): string;
-    reference?(target: T, values: V): string | undefined;
-    input(
-      target: T,
-      values: V,
-      base: Baseline<V, R>,
-      requestId: string,
-      preview: Preview,
-      validate: ConfigValidate
-    ): Input<K> | Promise<Input<K>>;
-    refresh(cache: QueryClient, target: T): Promise<unknown>;
-    /** A consumed creation draft can start another, independent object immediately. */
-    creates?: true;
-
-    resultRevision?(result: Output<K>, target: T): R | undefined;
-    followUp?(
-      result: Output<K>,
-      target: T,
-      values: V,
-      requestId: string,
-      cache: QueryClient,
-      forms: ChangeForms
-    ): ReturnType<NonNullable<Press<K>['followUp']>>;
-    install?(cache: QueryClient, target: T, result: Output<K>): void;
-    validate?(result: Output<K>, id: string, target: T, values: V, base: Baseline<V, R>): void;
-    duringSave?: K extends 'material.revision-save'
-      ? 'editable'
-      : K extends 'knowledge.notebook.update' | 'knowledge.notebook.create'
-        ? 'separate'
-        : never;
-  };
+};
 
 export function defineForm<T, V extends object, R>() {
   type Static<K extends Operation> = FormDefinition<T, V, R, K> & {
@@ -106,91 +98,13 @@ export function defineForm<T, V extends object, R>() {
   return define;
 }
 
-/**
- * A projection can outlive the screen that requested the write. A missing,
- * disabled or paused query is not a read. Cancel any fetch that predates
- * confirmation before asking for a fresh result, including inactive queries.
- */
-export async function readProjection(
-  cache: QueryClient,
-  queryKey: readonly unknown[],
-  mode?: 'manual'
-) {
-  const filter = { queryKey, exact: true };
-  const query = cache.getQueryCache().find(filter);
-  if (!query) throw new Error('The view is not loaded.');
-  const before = query.state.dataUpdateCount;
-  // Recovery and guided login read only on demand. Keep that read observed even
-  // if the person leaves while the result is being checked.
-  const observer =
-    mode === 'manual'
-      ? new QueryObserver(cache, { ...query.options, queryKey: query.queryKey, enabled: false })
-      : undefined;
-  const release = observer?.subscribe(() => {});
-  try {
-    if (query.state.fetchStatus !== 'idle') await cache.cancelQueries(filter);
-    if (cache.getQueryCache().find(filter) !== query) throw new Error('The view changed.');
-    if (observer) {
-      query.invalidate();
-      await observer.refetch({ throwOnError: true });
-    } else {
-      await cache.invalidateQueries({ ...filter, refetchType: 'all' }, { throwOnError: true });
-    }
-    if (
-      cache.getQueryCache().find(filter) !== query ||
-      query.state.status !== 'success' ||
-      query.state.fetchStatus !== 'idle' ||
-      query.state.dataUpdateCount <= before
-    )
-      throw new Error('The view has not been refreshed.');
-    return completedRead;
-  } finally {
-    release?.();
-  }
-}
-
-// Documents can leave the cache on navigation. Notebook ranges also vary with the loaded page count.
-export async function fetchProjection(
-  cache: QueryClient,
-  queryKey: readonly unknown[],
-  queryFn: () => Promise<object>
-) {
-  await cache.cancelQueries({ queryKey, exact: true });
-  await cache.fetchQuery({ queryKey, staleTime: 0, retry: false, queryFn });
-  return completedRead;
-}
-
-export function overlap(left: readonly Path[], right: readonly Path[]) {
-  return left.some((a) =>
-    right.some((b) => a.slice(0, b.length).every((segment, i) => segment === b[i]))
-  );
-}
-
-export interface FormEvents {
-  lost(): void;
-  leave(): void;
-  confirmed(result: unknown, late: boolean): void;
-  refused(state: ChangeSnapshot): void;
-}
-
 export interface DirectReply<K extends Operation> {
   signal: AbortSignal;
   confirmed?(result: Output<K>, requestId: string): void;
   refused?(error: unknown): void;
 }
 
-type Port = {
-  readTurn: CoreClient['operations']['turn.read'];
-  state(key: string): ChangeSnapshot | undefined;
-  ended(): boolean;
-  changed(key?: string): void;
-  dispatch<K extends Operation>(
-    press: Press<K>,
-    secret: Secret<K> | undefined,
-    events: FormEvents,
-    direct?: DirectReply<K>
-  ): Promise<ChangeSnapshot | undefined>;
-};
+export type { Baseline } from './form-transition';
 
 /** Snapshots hold immutable file references. Browser file bytes never enter a copy operation. */
 export function freeze<T>(value: T): T {
@@ -201,109 +115,32 @@ export function freeze<T>(value: T): T {
   ) as T;
 }
 
-/** Visit-local adapter. The table owns the draft and all release decisions. */
+export type FormPress = {
+  submission: Submission<object, unknown>;
+  things: readonly Path[];
+  saved(answer: unknown, requestId: string): Result;
+  refused(id: number): void;
+  related(): unknown;
+};
+
+const staleCodes = new Set([
+  'revision_conflict',
+  'config_revision_conflict',
+  'automation_conflict',
+  'workspace_repository_unavailable',
+  'schema_stale',
+  'conflict',
+]);
+
+/** The editor owns the draft only. Every hold, including a peer's, comes from the visit. */
 export class ChangeForms {
-  private records = new Map<string, FormRecord<object, unknown>>();
-  private readOrder = 0;
-  private seen = new WeakMap<readonly unknown[], number>();
-  private newest = new Map<string, number>();
-  private watchers = new Map<QueryClient, Map<ReadSource, () => void>>();
-  private readonly port: Port;
-  constructor(port: Port) {
-    this.port = port;
-  }
-  readTurn(input: Parameters<Port['readTurn']>[0]) {
-    return this.port.readTurn(input);
+  private editors = new Map<string, Editor<object, unknown>>();
+  private readonly owner: SentChanges;
+  constructor(owner: SentChanges) {
+    this.owner = owner;
   }
   clear() {
-    this.records.clear();
-    this.newest.clear();
-    for (const sources of this.watchers.values()) for (const stop of sources.values()) stop();
-    this.watchers.clear();
-  }
-  private observe(from: string, revision: unknown, values?: object, textOnly = false) {
-    if (typeof revision === 'number') {
-      if ((this.newest.get(from) ?? -Infinity) >= revision) return false;
-      // The board query already notifies its readers. Do not publish a form
-      // update for every background read when no attempt changed.
-      this.newest.set(from, revision);
-      return false;
-    }
-    let changed = false;
-    for (const [key, record] of this.records) {
-      if (!record.pending?.some((p) => p.from === from)) continue;
-      const next = transition(
-        record,
-        {
-          kind: 'read',
-          from,
-          current: { revision, values: values ?? {} },
-          headOnly: values === undefined,
-          textOnly,
-        },
-        {}
-      );
-      if (next !== record) {
-        this.records.set(key, next);
-        changed = true;
-      }
-    }
-    return changed;
-  }
-  private observeCache(cache: QueryClient, reads: ReadSource, key: readonly unknown[]) {
-    let changed = false;
-    for (const { thing, revision, values, textOnly } of reads(cache, key))
-      if (this.observe(JSON.stringify(thing), revision, values, textOnly)) changed = true;
-    return changed;
-  }
-  private watch(cache: QueryClient, reads: ReadSource) {
-    let sources = this.watchers.get(cache);
-    if (!sources) {
-      sources = new Map();
-      this.watchers.set(cache, sources);
-    }
-    if (sources.has(reads) || this.port.ended()) return;
-    sources.set(
-      reads,
-      cache.getQueryCache().subscribe((event) => {
-        if (event.type !== 'updated' || event.action.type !== 'success') return;
-        const key = event.query.queryKey;
-        this.seen.set(key, ++this.readOrder);
-        if (this.observeCache(cache, reads, key)) this.port.changed();
-      })
-    );
-    for (const query of cache.getQueryCache().getAll())
-      this.observeCache(cache, reads, query.queryKey);
-  }
-  // Leave removes the dispatch entry. Its late read still belongs to the
-  // original home, including when a new press has reused the form key.
-  *awaitingReads() {
-    for (const record of this.records.values()) {
-      if (record.awaiting) yield record.awaiting.snapshot;
-    }
-  }
-  retryRead(state: ChangeSnapshot) {
-    const record = this.records.get(state.key);
-    const awaiting = record?.awaiting;
-    if (
-      (record?.reading === 'refresh-failed' || record?.reading === 'denied') &&
-      awaiting?.snapshot.requestId === state.requestId
-    )
-      return awaiting.retry;
-  }
-  readDenied(state: ChangeSnapshot) {
-    const record = this.records.get(state.key);
-    return record?.reading === 'denied' && record.awaiting?.snapshot.requestId === state.requestId;
-  }
-  private blocker(things: readonly Path[], except: string) {
-    for (const [key, record] of this.records) {
-      if (key === except) continue;
-      if (record.active && overlap(record.active.things, things)) return this.port.state(key);
-      if (record.awaiting && overlap(record.awaiting.attempt.things, things))
-        return record.awaiting.snapshot;
-      const pending = record.pending?.find((p) => !p.headSeen && overlap(p.attempt.things, things));
-      if (pending) return pending.snapshot;
-    }
+    this.editors.clear();
   }
   bind<T, V extends object, R, K extends Operation>(
     def: FormDefinition<T, V, R, K>,
@@ -311,220 +148,149 @@ export class ChangeForms {
     current: Baseline<V, R> | undefined,
     cache: QueryClient
   ) {
-    const identity = def.identity(target);
-    const key = JSON.stringify([def.id, ...identity]);
-    const source = def.observes ? JSON.stringify(def.observes(target)) : key;
-    if (def.reads) this.watch(cache, def.reads);
-    if (typeof current?.revision === 'number' && !this.port.ended())
-      this.observe(source, current.revision);
-    const older = (revision: unknown) =>
-      typeof revision === 'number' && revision < (this.newest.get(source) ?? revision);
-    const live = () => this.records.get(key) as FormRecord<V, R> | undefined;
-    const write = (next: FormRecord<V, R>) => {
-      if (!this.port.ended()) this.records.set(key, next as FormRecord<object, unknown>);
-    };
-    const record = transition<V, R>(live() ?? {}, { kind: 'bind', current: freeze(current) }, def);
-    write(record);
-    const shown = viewOf(record, def, false);
-    const things =
-      record.active?.things ?? (shown.base ? def.things(target, shown.values, shown.base) : []);
-    const blocker = () => this.blocker(things, key);
-    const by = blocker();
-    const state = this.port.state(key);
-    const stale = older(current?.revision);
-    const view = viewOf(record, def, !!by, stale);
-    const update = (event: Parameters<typeof transition<V, R>>[1], notify = false) => {
-      const before = live();
-      if (!before || this.port.ended()) return;
-      if (
-        (event.kind === 'press' ||
-          event.kind === 'edit' ||
-          event.kind === 'keep' ||
-          event.kind === 'take') &&
-        (stale || older(before.current?.revision))
-      )
-        return;
-      const next = transition(before, event, def, !!blocker());
-      if (next === before) return;
-      write(next);
-      if (notify) this.port.changed(key);
-      return next;
-    };
-    const refresh = () => def.refresh(cache, target);
-    let latestRead = 0;
-    const inspect = async (): Promise<void> => {
-      const awaiting = live()?.awaiting;
-      if (awaiting && awaiting.retry !== inspect) return awaiting.retry();
-      // A person may explicitly reload during a pending read. Only the replacement can settle it.
-      const read = ++latestRead;
-      const started = update({ kind: 'retry-read' });
-      // A previous attempt reading its result must not dismiss a newer refusal.
-      if (awaiting && started) this.port.changed();
-      try {
-        const result = await refresh();
-        if (read !== latestRead) return;
-        if (result && typeof result === 'object' && 'isError' in result && result.isError)
-          throw 'error' in result ? result.error : new Error();
-        if (awaiting) update({ kind: 'refreshed', awaiting });
-        else if (live()?.reading === started?.reading && !live()?.awaiting)
-          update({ kind: 'read-ended' });
-      } catch (error) {
-        if (
-          read === latestRead &&
-          live()?.reading === started?.reading &&
-          live()?.awaiting === awaiting
-        )
-          update({ kind: 'read-failed', denied: isObservedAccessDenied(error) });
-      }
-      if (!this.port.ended()) this.port.changed();
-    };
-    const send = (secret?: Secret<K>, direct?: DirectReply<K>) => {
-      if (direct?.signal.aborted) return Promise.resolve(undefined);
-      if (live() !== record || this.port.state(key) !== state || state?.opening)
-        return Promise.resolve(undefined);
-      const reserved = def.alsoBlocks ? [...things, ...def.alsoBlocks(target)] : things;
-      const attempt = update({ kind: 'press', things: freeze(reserved) })?.active;
-      if (!attempt) return Promise.resolve(undefined);
-      const started = this.readOrder;
-      const t = freeze(target);
-      const frozen = freeze(attempt.values);
-      const captured = attempt.base;
-      let last: ChangeSnapshot | undefined;
-      const events: FormEvents = {
-        lost: () => {
-          update({ kind: 'lost', attempt });
-        },
-        leave: () => {
-          last = this.port.state(key);
-          update({ kind: 'leave' });
-        },
-        refused: (answer) => {
-          const conflict =
-            answer.code === 'revision_conflict' ||
-            answer.code === 'config_revision_conflict' ||
-            answer.code === 'automation_conflict' ||
-            answer.code === 'workspace_repository_unavailable' ||
-            answer.code === 'schema_stale' ||
-            answer.code === 'conflict';
-          if (update({ kind: 'refused', attempt, conflict }) && def.overwrites && conflict)
-            void inspect();
-        },
-        confirmed: (response, late) => {
-          const result = response as Output<K>;
-          const revision = def.resultRevision?.(result, t);
-          const from = def.readFrom ? JSON.stringify(def.readFrom(t)) : source;
-          const snapshot =
-            late && last
-              ? {
-                  ...last,
-                  phase: 'confirmed' as const,
-                  repeatable: false,
-                  reason: undefined,
-                  context: undefined,
-                  checkFailed: false,
-                }
-              : this.port.state(key);
-          const complete = typeof def.answerIsRead === 'function' && def.answerIsRead(result);
-          const awaiting =
-            snapshot &&
-            revision === undefined &&
-            !def.creates &&
-            def.answerIsRead !== true &&
-            !complete
-              ? { attempt, snapshot, retry: inspect }
-              : undefined;
-          update({
-            kind: 'confirmed',
-            attempt,
-            awaiting,
-            receipt:
-              revision !== undefined && snapshot
-                ? {
-                    attempt,
-                    late,
-                    result: { revision: freeze(revision), values: frozen },
-                    checkValues: def.duringSave === 'editable',
-                    from,
-                    snapshot,
-                  }
-                : undefined,
-          });
-          def.install?.(cache, t, result);
-          // The read may have won the race with the reply. An unrelated old
-          // projection from before this press cannot prove a newer revision.
-          if (revision !== undefined && def.reads) {
-            for (const { queryKey } of cache.getQueryCache().getAll()) {
-              for (const seen of def.reads(cache, queryKey)) {
-                if (
-                  !seen.textOnly &&
-                  JSON.stringify(seen.thing) === from &&
-                  (seen.revision === revision || (this.seen.get(queryKey) ?? 0) > started)
-                )
-                  this.observe(from, seen.revision, seen.values);
-              }
-            }
-          }
-          if (awaiting) void inspect();
-          else if (!complete) void def.refresh(cache, t).catch(() => {});
-          if (late) this.port.changed();
-        },
+    const owner = this.owner;
+    owner.attach(cache);
+    const key = JSON.stringify([def.id, ...def.identity(target)]);
+    const editor = (this.editors.get(key) ?? { generation: 0 }) as Editor<V, R>;
+    if (!owner.ended) this.editors.set(key, editor as Editor<object, unknown>);
+    if (!equal(editor.current, current)) editor.current = freeze(current);
+    const bound = editor.current;
+    const derive = () => {
+      const own = owner.reservation(key);
+      const sent = own?.form?.submission as Submission<V, R> | undefined;
+      const displayed = present(editor, def, false, own?.state, sent);
+      const things = displayed.base ? def.things(target, displayed.values, displayed.base) : [];
+      const by = owner.blocking(things, key);
+      return {
+        view: by ? present(editor, def, true, own?.state, sent) : displayed,
+        by,
+        things,
+        sent,
+        own,
       };
-      return this.port.dispatch<K>(
+    };
+    const own = owner.reservation(key);
+    const state = owner.get(key);
+    const saved = editor.saved;
+    if (saved && !own && bound) {
+      if (
+        editor.draft?.during === saved.generation &&
+        equal(bound.revision, saved.revision) &&
+        (def.duringSave === 'separate' || equal(bound.values, saved.values))
+      )
+        editor.draft.base = bound;
+      editor.saved = undefined;
+    }
+    const { view, by, things } = derive();
+    const generation = editor.generation;
+    const matches = () =>
+      !owner.ended && editor.current === bound && generation === editor.generation;
+    const send = (secret?: Secret<K>, direct?: DirectReply<K>) => {
+      if (
+        !matches() ||
+        direct?.signal.aborted ||
+        derive().view.phase !== 'ready' ||
+        !view.base ||
+        state?.opening
+      )
+        return Promise.resolve(undefined);
+      const t = freeze(target);
+      const values = freeze(view.values);
+      const base = view.base;
+      const submit = ++editor.generation;
+      const submission = { values, base, generation: submit };
+      const result = (out?: Output<K>, id?: string) =>
+        typeof def.result === 'function' ? def.result(t, values, out, id) : def.result;
+      return owner.dispatch<K>(
         {
           key,
           operation: def.operation,
-          words: typeof def.words === 'function' ? def.words(t, frozen, captured) : def.words,
-          refusal: def.refusal,
-          context: def.context?.(t, frozen, captured),
+          words: typeof def.words === 'function' ? def.words(t, values, base) : def.words,
+          result: result(),
+          risk: def.risk,
           home: def.home?.(t),
-          followUp: def.followUp
-            ? (out) => def.followUp!(out, t, frozen, this.port.state(key)!.requestId, cache, this)
-            : undefined,
-          reference: def.reference?.(t, frozen),
-          verb: def.verb?.(t, frozen),
-          fixedId: (def.fixedId ? () => def.fixedId!(t, frozen) : undefined) as Press<K>['fixedId'],
+          refusal: def.refusal,
+          context: def.context?.(t, values, base),
+          verb: def.verb?.(t, values),
+          reference: def.reference?.(t, values),
+          fixedId: (def.fixedId ? () => def.fixedId!(t, values) : undefined) as Press<K>['fixedId'],
           prepare: async (id, preview, validate) =>
-            def.input(t, frozen, captured, id, preview, validate),
-          validate: def.validate
-            ? (out, id) => def.validate!(out, id, t, frozen, captured)
+            def.input(t, values, base, id, preview, validate),
+          validate: def.validate ? (out, id) => def.validate!(out, id, t, values, base) : undefined,
+          continuation: def.continuation?.(t, values, cache, this),
+          followUp: def.followUp
+            ? (out, id) => def.followUp!(out, t, values, id, cache, this)
             : undefined,
         },
         secret,
-        events,
+        {
+          submission,
+          things: freeze([...things, ...(def.alsoBlocks?.(t) ?? [])]),
+          related: () => def.related?.(cache, t),
+          saved: (response, requestId) => {
+            const answer = response as Output<K> | undefined;
+            for (const queryKey of def.forget?.(t) ?? []) cache.removeQueries({ queryKey });
+            if (editor.generation === submit) editor.draft = undefined;
+            if (def.duringSave && answer) {
+              const revision =
+                'revisionId' in Object(answer)
+                  ? (answer as Output<'material.revision-save'>).revisionId
+                  : (answer as Output<'knowledge.notebook.update'>).notebookRevision;
+              editor.saved = { revision, values, generation: submit };
+            }
+            return result(answer, requestId);
+          },
+          refused: (id) => {
+            if (editor.generation === submit && editor.draft && def.overwrites)
+              editor.draft.rejected = id;
+          },
+        },
         direct
       );
     };
+    const choose = (take?: V) => {
+      if (!matches() || !bound || !editor.draft || !view.differs || derive().view.locked) return;
+      editor.generation++;
+      editor.draft = { base: bound, edits: take ? freeze(take) : editor.draft.edits };
+      owner.edited(key);
+    };
     return {
       key,
-      state: state ?? record.awaiting?.snapshot,
+      state,
       by,
       ...view,
-      // For the comparison only. The transition owns the values to send.
-      written: Object.keys(record.draft?.edits ?? {}) as readonly string[],
+      written: Object.keys(editor.draft?.edits ?? {}) as readonly string[],
       send: view.phase === 'ready' && !state?.opening ? send : undefined,
       status: view.differs
         ? ('ready' as const)
-        : record.reading === 'loading'
-          ? ('loading' as const)
-          : ('refresh-failed' as const),
-      refresh: () =>
-        record.awaiting
-          ? record.awaiting.retry()
-          : record.conflict || view.behind
-            ? inspect()
-            : refresh(),
+        : state?.checkFailed
+          ? ('refresh-failed' as const)
+          : ('loading' as const),
+      readAgain: () => (state ? owner.readAgain(state) : Promise.resolve()),
       edit: (patch: Partial<V>) => {
-        update({ kind: 'edit', patch: freeze(patch) }, true);
+        if (owner.ended) return;
+        const latest = derive();
+        if (!latest.view.editable) return;
+        editFields(
+          def,
+          editor,
+          latest.view,
+          freeze(patch),
+          latest.own?.state.resurfaced ? undefined : latest.sent?.generation
+        );
+        owner.edited(key);
       },
       discard: () => {
-        update({ kind: 'discard' }, true);
+        if (owner.ended || derive().view.locked) return;
+        editor.generation++;
+        editor.draft = editor.saved = undefined;
+        owner.edited(key);
       },
-      takeCurrent: (values: V) => {
-        if (record === live()) update({ kind: 'take', values: freeze(values) }, true);
-      },
-      continueFromCurrent: () => {
-        if (record === live()) update({ kind: 'keep' }, true);
-      },
+      takeCurrent: choose,
+      continueFromCurrent: () => choose(),
     };
   }
+}
+export function revisionRefusal(code?: string) {
+  return code !== undefined && staleCodes.has(code);
 }

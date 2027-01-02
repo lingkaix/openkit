@@ -1,5 +1,5 @@
 import type { SuppressionConfirmationDetails } from '@openkit/app-api-schemas';
-import { type QueryClient, useQueryClient } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { Checkbox, CheckboxGroup } from 'react-aria-components';
 import { ChangeStatus } from '../../app/ChangeStatus';
@@ -31,25 +31,6 @@ import {
   workspaceKeys,
 } from './data';
 
-// Unmask returns the complete lifted records. Publish only the exact
-// suppression IDs, so a newer mask of the same page remains untouched.
-function installLifted(
-  cache: QueryClient,
-  { workspaceId }: { workspaceId: string },
-  { lifted }: { lifted: WorkspaceNotebookMask[] }
-) {
-  cache.setQueryData<{ masks: WorkspaceNotebookMask[] }>(
-    workspaceKeys.knowledgeMasks(workspaceId),
-    (current) =>
-      current && {
-        ...current,
-        masks: current.masks.map(
-          (mask) => lifted.find((row) => row.suppressionId === mask.suppressionId) ?? mask
-        ),
-      }
-  );
-}
-
 function useLifetime() {
   const ref = useRef(new AbortController());
   useLayoutEffect(() => {
@@ -61,6 +42,8 @@ function useLifetime() {
 }
 
 const maskPage = defineForm<{ workspaceId: string; pageId: string }, { reason: string }, string>()({
+  result: (t) => workspaceKeys.knowledge(t.workspaceId),
+  related: (cache, t) => refreshPublishedNotebook(cache, t.workspaceId),
   id: 'mask-page',
   operation: 'knowledge.notebook.mask',
   identity: (t) => [t.workspaceId, t.pageId],
@@ -76,7 +59,6 @@ const maskPage = defineForm<{ workspaceId: string; pageId: string }, { reason: s
     baseRevision: b.revision,
     reason: v.reason.trim(),
   }),
-  refresh: (cache, t) => refreshPublishedNotebook(cache, t.workspaceId),
 });
 
 const confirmMask = defineForm<
@@ -84,6 +66,8 @@ const confirmMask = defineForm<
   Record<never, never>,
   string
 >()({
+  result: (t) => workspaceKeys.knowledge(t.workspaceId),
+  related: (cache, t) => refreshPublishedNotebook(cache, t.workspaceId),
   id: 'confirm-mask',
   operation: 'knowledge.notebook.mask',
   identity: (t) => [t.workspaceId, t.pageId, t.digest],
@@ -100,7 +84,6 @@ const confirmMask = defineForm<
     reason: t.reason.trim(),
     confirmationDigest: t.digest,
   }),
-  refresh: (cache, t) => refreshPublishedNotebook(cache, t.workspaceId),
 });
 
 /** Formats one mask timestamp to match other Workspace rows while retaining the ISO timestamp in `dateTime`. */
@@ -247,7 +230,7 @@ export function MaskKnowledgePageModal({
                 isDisabled={held(waiting)}
                 onPress={() => {
                   setReview(undefined);
-                  owner.dismiss(form.key);
+                  form.state && owner.dismiss(form.state);
                 }}
               >
                 Back
@@ -261,12 +244,11 @@ export function MaskKnowledgePageModal({
         <ChangeStatus
           changes={owner}
           state={waiting}
-          refresh={action.refresh}
           refused={
             confirmation && waiting?.code === 'cascade_confirmation_required' ? false : undefined
           }
           afterLeave={() => {
-            owner.dismiss(form.key);
+            form.state && owner.dismiss(form.state);
             setReview(undefined);
           }}
         />
@@ -289,10 +271,11 @@ function groupMasksByLastRevision(masks: readonly WorkspaceNotebookMask[]): Rest
 }
 
 const liftMask = defineForm<{ workspaceId: string }, { pageIds: string[] }, string>()({
+  result: (t) => workspaceKeys.knowledge(t.workspaceId),
+  related: (cache, t) => refreshPublishedNotebook(cache, t.workspaceId),
   id: 'lift-mask',
   operation: 'knowledge.notebook.unmask',
-  answerIsRead: true,
-  install: installLifted,
+
   identity: (t) => [t.workspaceId],
   things: (t, v) => v.pageIds.map((id) => notebookPage(t.workspaceId, id + '.md')),
   editableTarget: true,
@@ -303,7 +286,6 @@ const liftMask = defineForm<{ workspaceId: string }, { pageIds: string[] }, stri
   context: (_, v) => v,
   input: (t, v) => ({ workspaceId: t.workspaceId, pageIds: v.pageIds }),
   refusal: "Couldn't lift the selected masks.",
-  refresh: (cache, t) => refreshPublishedNotebook(cache, t.workspaceId),
 });
 
 // The follow-on restore is a different action on the same selected pages.
@@ -313,10 +295,11 @@ const liftAndRestore = defineForm<
   Record<never, never>,
   string
 >()({
+  result: (t) => workspaceKeys.knowledge(t.workspaceId),
+  related: (cache, t) => refreshPublishedNotebook(cache, t.workspaceId),
   id: 'lift-and-restore',
   operation: 'knowledge.notebook.unmask',
-  answerIsRead: true,
-  install: installLifted,
+
   identity: (t) => [t.workspaceId],
   home: (t) => pageHome(t.workspaceId),
   things: (t) => t.pageIds.map((id) => notebookPage(t.workspaceId, id + '.md')),
@@ -326,7 +309,6 @@ const liftAndRestore = defineForm<
   context: (t) => ({ pageIds: t.pageIds }),
   input: (t) => ({ workspaceId: t.workspaceId, pageIds: t.pageIds }),
   refusal: "Couldn't lift the selected masks.",
-  refresh: (cache, t) => refreshPublishedNotebook(cache, t.workspaceId),
 });
 
 type Batch = LiftedPages & { first: string };
@@ -336,12 +318,10 @@ type RestoreContext = { batch: Batch; paths: string[]; fromRevision: string };
 // continues that same batch, using the revision in the reply.
 function LiftedStatus({
   state,
-  refresh,
   advance,
   blocked,
 }: {
   state: ChangeSnapshot;
-  refresh: () => ReturnType<typeof refreshPublishedNotebook>;
   blocked: boolean;
   advance: (batch: Batch, revision: string, count: number) => void;
 }) {
@@ -359,7 +339,6 @@ function LiftedStatus({
     <ChangeStatus
       state={state}
       changes={owner}
-      refresh={refresh}
       allowRepeat={!blocked}
       current={
         <p>
@@ -408,7 +387,9 @@ export function KnowledgeMasksPanel({
     queryClient
   );
   const liftState =
-    held(combinedAction.state) || combinedAction.state?.phase === 'refused'
+    held(combinedAction.state) ||
+    combinedAction.state?.awaitingRead ||
+    combinedAction.state?.phase === 'refused'
       ? combinedAction.state
       : lifting.state;
   const chosenIds = selectedIds.filter((id) => activeIdSet.has(id));
@@ -430,13 +411,16 @@ export function KnowledgeMasksPanel({
   const pending = owner
     .read()
     .filter(
-      (s) => s.home === pageHome(workspaceId) && s.verb === 'Restore lifted pages' && held(s)
+      (s) =>
+        s.home === pageHome(workspaceId) &&
+        s.verb === 'Restore lifted pages' &&
+        (held(s) || s.awaitingRead)
     );
   const busy = blocked || !lifting.editable || held(combinedAction.state);
   function updateSelection(pageIds: string[]) {
     setStatusMessage('');
     setErrorMessage('');
-    owner.dismiss(combinedAction.key);
+    combinedAction.state && owner.dismiss(combinedAction.state);
     lifting.edit({ pageIds });
   }
   function lift(combined: boolean) {
@@ -446,10 +430,10 @@ export function KnowledgeMasksPanel({
     setStatusMessage('');
     const press = combined ? combinedAction : lifting;
     const other = combined ? lifting : combinedAction;
-    if (other.state?.phase === 'refused') owner.dismiss(other.key);
+    if (other.state?.phase === 'refused') owner.dismiss(other.state);
     void press.send?.(undefined, {
       signal: lifetime.current.signal,
-      confirmed({ lifted }) {
+      async confirmed({ lifted }, requestId) {
         if (combined) lifting.discard();
         if (!combined || !lifted.length) {
           setStatusMessage(
@@ -459,6 +443,13 @@ export function KnowledgeMasksPanel({
           );
           return;
         }
+        // Restoring the same pages depends on the first write's notebook read.
+        const state = owner.get(press.key);
+        if (!state || state.requestId !== requestId) return;
+        if (state.awaitingRead) await owner.readAgain(state);
+        const current = owner.get(press.key);
+        if (lifetime.current.signal.aborted || current?.id !== state.id || current.awaitingRead)
+          return;
         advance(
           { remaining: groupMasksByLastRevision(lifted), present: [], restored: 0, combined },
           notebookRevision,
@@ -573,6 +564,7 @@ export function KnowledgeMasksPanel({
     !restorableLiftedMasks.length &&
     !pending.length &&
     !held(liftState) &&
+    !liftState?.awaitingRead &&
     !statusMessage &&
     !errorMessage
   )
@@ -587,18 +579,11 @@ export function KnowledgeMasksPanel({
       ) : null}
       {errorMessage && <InlineAlert message={errorMessage} />}
       {pending.map((state) => (
-        <LiftedStatus
-          key={state.requestId}
-          state={state}
-          refresh={() => refreshPublishedNotebook(queryClient, workspaceId)}
-          blocked={blocked}
-          advance={advance}
-        />
+        <LiftedStatus key={state.id} state={state} blocked={blocked} advance={advance} />
       ))}
       <ChangeStatus
         state={liftState}
         changes={owner}
-        refresh={lifting.refresh}
         current={
           <p>
             You sent: {liftState?.verb} · {selectedIds.join(', ')}

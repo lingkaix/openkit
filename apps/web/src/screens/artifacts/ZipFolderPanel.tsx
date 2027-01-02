@@ -53,7 +53,6 @@ export function ZipFolderPanel(props: { source: ArtifactFolderInput; disabled: b
       <ChangeStatus
         changes={changes}
         state={state}
-        refresh={() => folder.refetch()}
         current={
           state?.looked &&
           folder.isSuccess && (

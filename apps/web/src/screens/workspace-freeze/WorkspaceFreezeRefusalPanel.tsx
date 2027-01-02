@@ -5,7 +5,7 @@ import { ChangeStatus } from '../../app/ChangeStatus';
 import { useCoreClient } from '../../app/core-client';
 import { held, threadHome, useSentChanges } from '../../app/sent-change';
 import { Button, Card, Eyebrow, InlineAlert } from '../../primitives';
-import { decisionKey, useInterruptTurn } from '../chat/data';
+import { conversationViews, dashboardResult, decisionKey, useInterruptTurn } from '../chat/data';
 import { useGoalBlocker } from '../goal/data';
 import {
   cancelledWithoutListAccess,
@@ -109,7 +109,7 @@ function CancelAdmission({
   const changes = useSentChanges(useCoreClient());
   // This panel may be the first visit to the queue. Register Recovery's read
   // without fetching the list before a result needs verification.
-  const admissions = useSchedulerAdmissions(action.input.workspaceId, { enabled: false });
+  useSchedulerAdmissions(action.input.workspaceId, { enabled: false });
   const form = changes.forms.bind(
     cancelScheduledWork,
     action.input,
@@ -127,9 +127,10 @@ function CancelAdmission({
         {workspaceQuickActionLabel(action)}
       </Button>
       <ChangeStatus
+        allowCheck={false}
         changes={changes}
         state={form.state}
-        readError={admissions.kind === 'denied' ? cancelledWithoutListAccess : undefined}
+        deniedReadError={cancelledWithoutListAccess}
       />
     </div>
   );
@@ -148,6 +149,7 @@ function CancelGoal({
         {workspaceQuickActionLabel(action)}
       </Button>
       <ChangeStatus
+        allowCheck={false}
         changes={changes}
         state={state}
         current={
@@ -203,6 +205,8 @@ function OtherAction({
               key,
               home: threadHome(workspaceId, threadId),
               operation: 'pending-request.withdraw',
+              result: dashboardResult(workspaceId, threadId),
+              related: conversationViews(workspaceId, threadId),
               words: 'the request was withdrawn',
               input: { workspaceId, threadId, pendingRequestId },
             }),
@@ -228,6 +232,7 @@ function OtherAction({
         {label}
       </Button>
       <ChangeStatus
+        allowCheck={false}
         changes={changes}
         state={state}
         allowRepeat={state?.operation === action.operationId}

@@ -58,7 +58,7 @@ const channelRows: FormCheck[] = [
           fields: () => [place.field()],
         },
         calls: page.core.open.mock.calls,
-        reject: (e) => page.core.open.mockRejectedValueOnce(e),
+        write: page.core.open,
         fill: (pass) => place.fill(pass === 1 ? 'north' : 'south'),
         read: () => ({
           connection: mailer.id,
@@ -93,7 +93,7 @@ const channelRows: FormCheck[] = [
           fields: () => [name.field()],
         },
         calls: page.core.add.mock.calls,
-        reject: (e) => page.core.add.mockRejectedValueOnce(e),
+        write: page.core.add,
         fill: (pass) => name.fill(pass === 1 ? 'North' : 'South'),
         read: () => ({
           name: name.read(),
@@ -142,7 +142,7 @@ const channelRows: FormCheck[] = [
           fields: () => [address.field()],
         },
         calls: page.core.update.mock.calls,
-        reject: (e) => page.core.update.mockRejectedValueOnce(e),
+        write: page.core.update,
         fill: (pass) => address.fill(pass === 1 ? 'room-1' : 'room-2'),
         read: () => ({
           id: open.id,
@@ -196,7 +196,7 @@ const channelRows: FormCheck[] = [
           fields: () => [...choices.map(toggle)],
         },
         calls: page.core.update.mock.calls,
-        reject: (e) => page.core.update.mockRejectedValueOnce(e),
+        write: page.core.update,
         async fill(pass) {
           for (const c of choices) {
             const checked = pass === 1 || c[0] === BETA;
@@ -254,7 +254,7 @@ const channelRows: FormCheck[] = [
           fields: () => [name.field(), enabled()],
         },
         calls: page.core.change.mock.calls,
-        reject: (e) => page.core.change.mockRejectedValueOnce(e),
+        write: page.core.change,
         async fill(pass) {
           await name.fill(pass === 1 ? 'Line one' : 'Line two');
           if (oneField) {
@@ -312,7 +312,7 @@ const channelRows: FormCheck[] = [
           fields: () => [limit.field()],
         },
         calls: page.core.pairPropose.mock.calls,
-        reject: (e) => page.core.pairPropose.mockRejectedValueOnce(e),
+        write: page.core.pairPropose,
         fill: (pass) => limit.fill(pass === 1 ? '5' : '8'),
         read: () => ({
           workspaceId: ALPHA,
@@ -359,7 +359,7 @@ function grantRow(shared: boolean, narrow: boolean): FormCheck {
           ],
         },
         calls: write.mock.calls,
-        reject: (e) => write.mockRejectedValueOnce(e),
+        write: write,
         async fill(pass) {
           await expiry.fill(pass === 1 ? '2097-01-01T00:00:00.000Z' : '2096-01-01T00:00:00.000Z');
           if (oneField && pass === 2) {
@@ -467,7 +467,7 @@ const provider: FormCheck = {
         ],
       },
       calls: apply.mock.calls,
-      reject: (e) => apply.mockRejectedValueOnce(e),
+      write: apply,
       async fill(pass) {
         const name = pass === 1 ? 'maps' : 'rivers';
         if (oneField && pass === 2) {
@@ -574,7 +574,7 @@ function subscriptionSlot(create: boolean): FormCheck {
           fields: () => [name.field(), ...(slot ? [slot.field()] : [])],
         },
         calls: write.mock.calls,
-        reject: (e) => write.mockRejectedValueOnce(e),
+        write: write,
         async fill(pass) {
           if (slot && (pass === 1 || !oneField)) await slot.fill(pass === 1 ? 'north' : 'south');
           if (slot && oneField) expect(slot.read()).toBe('north');
@@ -638,7 +638,7 @@ const compared: FormCheck[] = [
         },
         visit: { mounted, fields: () => [input()] },
         calls: write.mock.calls,
-        reject: (e) => write.mockRejectedValueOnce(e),
+        write: write,
         async fill(pass) {
           await waitFor(() => expect(input()).toBeEnabled());
           expect(input().checked).toBe(pass === 2);
@@ -688,7 +688,7 @@ const compared: FormCheck[] = [
         },
         visit: { mounted, fields: () => [name.field()] },
         calls: write.mock.calls,
-        reject: (e) => write.mockRejectedValueOnce(e),
+        write: write,
         fill: (pass) => name.fill(pass === 1 ? 'Survey' : 'Research'),
         read: () => ({ workspaceId: lifecycle.WORKSPACE_ID, name: name.read() }),
         press: () => user.click(screen.getByRole('button', { name: 'Save changes' })),
@@ -726,7 +726,7 @@ const compared: FormCheck[] = [
         },
         visit: { mounted, fields: () => [field()] },
         calls: write.mock.calls,
-        reject: (e) => write.mockRejectedValueOnce(e),
+        write: write,
         async fill(pass) {
           const value = (pass === 1 ? '// North' : '// South') + '\n{"schemaVersion":1}';
           await waitFor(() => expect(field().readOnly).toBe(false));
@@ -814,7 +814,7 @@ function personalRow(kind: 'edit' | 'replace' | 'add' | 'share'): FormCheck {
           ],
         },
         calls: write.mock.calls,
-        reject: (e) => write.mockRejectedValueOnce(e),
+        write: write,
         async fill(pass) {
           if (kind === 'edit' || kind === 'add') await name.fill(pass === 1 ? 'Map' : 'Survey');
           if (share)
@@ -883,7 +883,11 @@ function hostRow(enroll: boolean): FormCheck {
     operation,
     oneField: true,
     async open(user, oneField) {
-      const write = vi.fn().mockRejectedValue(new TypeError('Lost reply'));
+      const write = vi
+        .fn()
+        .mockResolvedValue(
+          enroll ? { identityId: 'host-2', targetSlot: 'A' } : { record: { slot: 'B' } }
+        );
       const mounted = hosts.visit({ ...(enroll ? { tokens: [] } : {}), [operation]: write });
       const start = () => hosts.press(enroll ? 'Enroll a Host' : 'Issue a new Token');
       await start();
@@ -909,7 +913,7 @@ function hostRow(enroll: boolean): FormCheck {
           ],
         },
         calls: write.mock.calls,
-        reject: (e) => write.mockRejectedValueOnce(e),
+        write: write,
         async fill(pass) {
           if (enroll) await name.fill(pass === 1 ? 'host-2' : 'host-3');
           if (oneField) {
@@ -980,7 +984,7 @@ const extraRows: FormCheck[] = [
           fields: () => [grace()],
         },
         calls: write.mock.calls,
-        reject: (e) => write.mockRejectedValueOnce(e),
+        write: write,
         async fill(pass) {
           if (grace().checked !== (pass === 1)) await user.click(grace());
           expect(grace().checked).toBe(pass === 1);
@@ -997,7 +1001,10 @@ const extraRows: FormCheck[] = [
     id: 'administration.conversation-submit',
     operation: 'administration.conversation-submit',
     async open(user) {
-      const write = vi.fn().mockRejectedValue(new TypeError('Lost reply'));
+      const write = vi.fn().mockResolvedValue({
+        receivingWorkspaceId: admin.PROJECT.id,
+        receivingThreadId: admin.ADMIN_THREAD.id,
+      });
       useWorkspaceStore.setState({ currentWorkspaceId: admin.PROJECT.id, selectionUserKey: null });
       const mounted = admin.renderScreen(
         admin.makeClient({ 'administration.conversation-submit': write })
@@ -1007,7 +1014,7 @@ const extraRows: FormCheck[] = [
       return {
         visit: { mounted, fields: () => [input.field()] },
         calls: write.mock.calls,
-        reject: (e) => write.mockRejectedValueOnce(e),
+        write: write,
         fill: (pass) => input.fill(pass === 1 ? 'Review schedule' : 'Review connections'),
         read: () => ({ input: input.read() }),
         press: () => user.click(screen.getByRole('button', { name: 'Send to administration' })),
@@ -1032,7 +1039,7 @@ const extraRows: FormCheck[] = [
           fields: () => [name.field(), confirmed.field()],
         },
         calls: write.mock.calls,
-        reject: (e) => write.mockRejectedValueOnce(e),
+        write: write,
         async fill(pass) {
           const text = pass === 1 ? 'Robin' : 'Morgan';
           lookup.mockResolvedValueOnce({
@@ -1060,7 +1067,7 @@ const extraRows: FormCheck[] = [
     id: 'local-ai.enable',
     operation: 'local-ai.enable',
     async open(user) {
-      const write = vi.fn().mockRejectedValue(new TypeError('Lost reply'));
+      const write = vi.fn().mockResolvedValue({ backends: [] });
       const client = makeClient({
         operations: {
           'local-ai.enable': write,
@@ -1087,7 +1094,7 @@ const extraRows: FormCheck[] = [
       return {
         visit: { mounted, fields: () => [accepted(), picker(/Local LLM model/)] },
         calls: write.mock.calls,
-        reject: (e) => write.mockRejectedValueOnce(e),
+        write: write,
         async fill(pass) {
           await choose(user, /Local LLM model/, pass === 1 ? 'Qwen3 1.7B' : 'Qwen3 0.6B');
           if (!accepted().checked) await user.click(accepted());
@@ -1132,7 +1139,7 @@ const extraRows: FormCheck[] = [
           ],
         },
         calls: write.mock.calls,
-        reject: (e) => write.mockRejectedValueOnce(e),
+        write: write,
         async fill(pass) {
           await destination.fill(
             pass === 1 ? 'https://north.example.test' : 'https://south.example.test'
@@ -1195,7 +1202,7 @@ function rotationRow(shared: boolean): FormCheck {
       const transient = shared ? server.CANARY : workspace.SECRET;
       return {
         calls: write.mock.calls,
-        reject: (e) => write.mockRejectedValueOnce(e),
+        write: write,
         async fill(pass) {
           if (shared && pass === 2) {
             const cancel = screen.getByRole('button', { name: 'Cancel shared MCP replacement' });
@@ -1284,7 +1291,7 @@ const updates: FormCheck[] = [
           fields: () => [choice(MY_GRANT), choice(MY_OTHER_GRANT)],
         },
         calls: write.mock.calls,
-        reject: (e) => write.mockRejectedValueOnce(e),
+        write: write,
         async fill(pass) {
           if (!screen.queryByRole('dialog'))
             await page.user.click(await screen.findByRole('button', { name: /^Accept pair:/ }));
@@ -1322,7 +1329,7 @@ const updates: FormCheck[] = [
           fields: () => [kind.field()],
         },
         calls: write.mock.calls,
-        reject: (e) => write.mockRejectedValueOnce(e),
+        write: write,
         async fill(pass) {
           await kind.fill(pass === 1 ? 'first-kind' : 'second-kind');
           const value = screen.getByLabelText('Secret value');
@@ -1359,7 +1366,9 @@ const updates: FormCheck[] = [
         admin.projectThreads()
       );
       const { prepare } = mounted;
-      prepare.mockReset().mockRejectedValue(new TypeError('Lost reply'));
+      prepare
+        .mockReset()
+        .mockResolvedValue({ workspaceId: admin.QUICK_CHAT.id, turnId: admin.secondTurnId });
       const prompt = textField(user, 'Successor Turn prompt');
       return {
         visit: {
@@ -1367,7 +1376,7 @@ const updates: FormCheck[] = [
           fields: () => [prompt.field(), screen.getByLabelText('Activation impact')],
         },
         calls: prepare.mock.calls,
-        reject: (e) => prepare.mockRejectedValueOnce(e),
+        write: prepare,
         async fill(pass) {
           if (pass === 2 && !oneField) {
             await user.click(screen.getByLabelText('Activation impact'));
@@ -1429,7 +1438,7 @@ const updates: FormCheck[] = [
           fields: () => [tag.field(), digest.field(), commit.field(), current.field()],
         },
         calls: write.mock.calls,
-        reject: (e) => write.mockRejectedValueOnce(e),
+        write: write,
         async fill(pass) {
           await tag.fill(pass === 1 ? 'v0.1.0' : 'v0.1.1');
           if (pass === 2 && oneField) {
@@ -1476,7 +1485,7 @@ const updates: FormCheck[] = [
           fields: () => [slot.field(), profile.field(), models.field(), picker(subscription)],
         },
         calls: write.mock.calls,
-        reject: (e) => write.mockRejectedValueOnce(e),
+        write: write,
         async fill(pass) {
           if (!oneField && pass === 2) await choose(user, subscription, 'xAI');
           await profile.fill(pass === 1 || oneField ? 'first-profile' : 'second-profile');
@@ -1505,7 +1514,7 @@ const updates: FormCheck[] = [
     operation: 'token.create',
     oneField: true,
     async open(user, oneField) {
-      const write = vi.fn().mockRejectedValue(new TypeError('Lost reply'));
+      const write = vi.fn().mockResolvedValue({ token: tokens.RAW_TOKEN, record: tokens.RECORD });
       const client = tokens.makeClient({ 'token.create': write });
       const mounted = tokens.renderScreen(client);
       const open = async () => {
@@ -1523,7 +1532,7 @@ const updates: FormCheck[] = [
           fields: () => [checked(admin), checked(follow), checked(mcp), picker(/Expires in/)],
         },
         calls: write.mock.calls,
-        reject: (e) => write.mockRejectedValueOnce(e),
+        write: write,
         async fill(pass) {
           if (!screen.queryByRole('button', { name: 'Review access' })) await open();
           if (pass === 2 && !oneField) await user.click(checked(mcp));

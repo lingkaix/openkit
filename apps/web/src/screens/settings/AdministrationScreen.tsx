@@ -21,10 +21,10 @@ import {
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { compareCodeUnits, isRecord, isSealedTurnTerminal } from '@openkit/protocol';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { type FormEvent, useEffect, useMemo, useState } from 'react';
+import { type FormEvent, type ReactNode, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
-import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
-import { defineForm, readProjection } from '../../app/change-form';
+import { ChangeStatus, DialogHolds, EarlierChanges } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { changeKey, held, useChangeResult, useSentChanges } from '../../app/sent-change';
 import {
@@ -79,16 +79,17 @@ const adminMessage = defineForm<
   { input: string },
   null
 >()({
+  result: 'none',
   id: 'administration.conversation-submit',
   operation: 'administration.conversation-submit',
-  creates: true,
+
   words: 'the administration message was sent',
   refusal: "Couldn't send that administration request.",
   identity: (t) => [t.workspace, t.threadId ?? ''],
   things: (t) => [['administration', t.workspace, t.threadId ?? '']],
   labels: { input: 'Administration message' },
   input: ({ threadId }, { input }) => ({ input: input.trim(), ...(threadId ? { threadId } : {}) }),
-  refresh: async () => {},
+
   followUp:
     ({ receivingWorkspaceId, receivingThreadId }, _t, _v, _id, cache) =>
     async () => {
@@ -112,6 +113,7 @@ const purgeEnvironment = defineForm<
   Record<never, never>,
   null
 >()({
+  result: (t) => chatKeys.workerEnvironments(t.workspaceId),
   id: 'worker-environment.purge',
   operation: 'worker-environment.purge',
   words: 'the Sandbox was deleted',
@@ -127,7 +129,6 @@ const purgeEnvironment = defineForm<
       expectedRevision: t.expectedRevision,
     }),
   }),
-  refresh: (cache, t) => readProjection(cache, chatKeys.workerEnvironments(t.workspaceId)),
 });
 const administrationKeys = {
   access: ['settings', 'administration', 'access'] as const,
@@ -160,10 +161,9 @@ type PrepValues = {
 };
 const preparationHome = (t: PrepTarget) => changeKey('environment-preparation', t.thread);
 const preparationScope = {
+  result: (t: PrepTarget) => chatKeys.items(t.workspaceId, t.thread),
   identity: (t: PrepTarget) => [t.workspaceId, t.thread, t.workspace],
   home: preparationHome,
-  refresh: (cache: import('@tanstack/react-query').QueryClient, t: PrepTarget) =>
-    readProjection(cache, chatKeys.items(t.workspaceId, t.thread)),
 };
 const prepareEnvironment = defineForm<
   PrepTarget & { request: PrepareInput | null },
@@ -210,6 +210,11 @@ const recoverEnvironment = defineForm<
   input: (t) => ({ administrationThreadId: t.thread, recoverFrom: t.candidate.recoverFrom }),
 });
 const activateEnvironment = defineForm<PreparedCandidate, Record<never, never>, null>()({
+  result: ['settings', 'administration', 'agent-configs'],
+  related: (cache, t) => {
+    if (t.details.replaceNow) resetWorkerEnvironments(cache, t.details.replaceNow.workspaceId);
+    return cache.invalidateQueries({ queryKey: ['settings', 'administration', 'agent-config'] });
+  },
   id: 'worker-environment.activate',
   operation: 'worker-environment.activate',
   home: () => 'administration',
@@ -228,14 +233,6 @@ const activateEnvironment = defineForm<PreparedCandidate, Record<never, never>, 
     resolvedCandidate,
     confirmation: activationConfirmation,
   }),
-  install: (cache, _, result) => {
-    if (result.replaceNow) resetWorkerEnvironments(cache, result.replaceNow.workspaceId);
-  },
-  refresh: (cache) =>
-    Promise.all([
-      readProjection(cache, ['settings', 'administration', 'agent-configs']),
-      cache.invalidateQueries({ queryKey: ['settings', 'administration', 'agent-config'] }),
-    ]),
 });
 type ActivationResult = Awaited<
   ReturnType<CoreClient['operations']['worker-environment.activate']>
@@ -564,7 +561,6 @@ export function AdministrationScreen() {
                 <ChangeStatus
                   changes={changes}
                   state={conversation}
-                  refresh={() => privateThreads.refetch()}
                   openingError="The message was sent. Couldn't refresh the conversation."
                 />
                 {profile.state === 'error' ? (
@@ -601,11 +597,7 @@ export function AdministrationScreen() {
             </>
           ) : null}
 
-          <EarlierChanges
-            changes={changes}
-            home="administration"
-            refresh={() => administrationItems.refetch()}
-          />
+          <EarlierChanges changes={changes} home="administration" />
           {threadCandidates.data?.configuration && quickChat && threadId ? (
             <AdministrationConfigurationReview
               key={`${quickChat.id}:${threadId}:${threadCandidates.data.configuration.candidate.artifactId}:${threadCandidates.data.configuration.candidate.artifactVersion}:${threadCandidates.data.configuration.candidate.contentDigest}`}
@@ -730,6 +722,11 @@ function WorkerEnvironmentSection({
       staleAfterMs: 5 * 60_000,
     }
   );
+  function inspect(storageRef?: string) {
+    if (!storageRef || !workspaceId || !administrationVisible) return;
+    if (inspectedStorageRef === storageRef) void status.refetch();
+    else setInspectedStorageRef(storageRef);
+  }
   const statusRetained = status.kind === 'observed' && status.retained;
   const shownStatus = status.kind === 'observed' ? status.data : undefined;
   useEffect(() => {
@@ -796,14 +793,10 @@ function WorkerEnvironmentSection({
                       environment.state !== 'idle' ||
                       (shownStatus?.storage.state === 'unknown' &&
                         inspectedStorageRef === environment.storageRef) ||
-                      held(purgeForm(environment).state)
+                      !purgeForm(environment).send
                     }
-                    onInspect={() => {
-                      if (administrationVisible) {
-                        if (inspectedStorageRef === environment.storageRef) void status.refetch();
-                        else setInspectedStorageRef(environment.storageRef);
-                      }
-                    }}
+                    onInspect={() => inspect(environment.storageRef)}
+                    purgeNotice={<DialogHolds changes={changes} form={purgeForm(environment)} />}
                     onPurge={() => purge(environment)}
                   />
                 ))}
@@ -826,22 +819,10 @@ function WorkerEnvironmentSection({
             .filter((s) => s.home === purgeHome)
             .map((s) => (
               <ChangeStatus
-                key={s.key}
+                key={s.id}
                 changes={changes}
                 state={s}
-                refresh={async () => {
-                  if (!workspaceId || !s.reference) return;
-                  const storageRef = s.reference;
-                  const fresh = await client.operations['worker-environment.status']({
-                    workspaceId,
-                    storageRef,
-                  });
-                  queryClient.setQueryData(
-                    ['settings', 'administration', 'worker-environment-status', storageRef],
-                    fresh
-                  );
-                  setInspectedStorageRef(storageRef);
-                }}
+                onInspect={() => inspect(s.reference)}
               />
             ))}
           {result ? <PurgeResult outcome={result} /> : null}
@@ -1284,7 +1265,7 @@ function EnvironmentPreparation({
               reply. Once that conversation has started, Prepare candidate becomes available.
             </p>
           ) : null}
-          <ChangeStatus changes={changes} state={prepare} refresh={refreshPreparation} />
+          <ChangeStatus changes={changes} state={prepare} sources="home" />
           {currentAttempt &&
           recovery === null &&
           prepare?.operation === 'worker-environment.recover' ? (
@@ -1464,6 +1445,7 @@ function PreparedCandidateReview({
         </div>
         <Modal trigger={<Button isDisabled={blocked}>Review activation</Button>}>
           <Dialog title="Activate prepared candidate?">
+            <DialogHolds changes={changes} form={activation} />
             {hidden ? (
               <p>{timelineCopy.hiddenCandidate}</p>
             ) : (
@@ -1500,16 +1482,7 @@ function PreparedCandidateReview({
         </Modal>
       </div>
       {hidden ? null : <CandidateFacts candidate={candidate} compact />}
-      <ChangeStatus
-        changes={changes}
-        state={state}
-        refresh={() =>
-          queryClient.invalidateQueries(
-            { queryKey: ['settings', 'administration', 'agent-config'] },
-            { throwOnError: true }
-          )
-        }
-      />
+      <ChangeStatus changes={changes} state={state} />
       {activated && !hidden ? <ActivationResultCard result={activated} /> : null}
     </div>
   );
@@ -1639,12 +1612,14 @@ function ActivationResultCard({ result }: { result: ActivationResult }) {
 function EnvironmentRow({
   environment,
   onInspect,
+  purgeNotice,
   onPurge,
   pending,
   purgeBlocked,
 }: {
   environment: WorkerEnvironmentSummary;
   onInspect: () => void;
+  purgeNotice: ReactNode;
   onPurge: () => void;
   pending: boolean;
   purgeBlocked: boolean;
@@ -1675,6 +1650,7 @@ function EnvironmentRow({
           }
         >
           <Dialog title="Delete this Sandbox?">
+            {purgeNotice}
             <p>
               This deletes the complete Sandbox and its stored files. This action cannot be undone.
             </p>
@@ -1688,7 +1664,12 @@ function EnvironmentRow({
               <Button slot="close" variant="secondary">
                 Cancel
               </Button>
-              <Button slot="close" variant="negative" onPress={onPurge}>
+              <Button
+                slot="close"
+                variant="negative"
+                isDisabled={pending || purgeBlocked}
+                onPress={onPurge}
+              >
                 Delete environment
               </Button>
             </DialogFooter>

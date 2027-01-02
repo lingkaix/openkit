@@ -1,7 +1,7 @@
 import { ApiCallError } from '@openkit/core-client';
 import { useQueryClient } from '@tanstack/react-query';
 import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
-import { defineForm, readProjection } from '../../app/change-form';
+import { defineForm } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import { held, useSentChanges } from '../../app/sent-change';
 import {
@@ -30,6 +30,7 @@ function vaultRequestError(error: unknown) {
 
 function vaultAccess(operation: 'vault.lock' | 'vault.unlock') {
   return defineForm<null, Record<never, never>, null>()({
+    result: ['settings', 'vault-admin'],
     id: operation,
     operation,
     labels: {},
@@ -38,7 +39,6 @@ function vaultAccess(operation: 'vault.lock' | 'vault.unlock') {
     things: () => [['vault-access']],
     home: () => 'vault-access',
     input: () => ({}),
-    refresh: (cache) => readProjection(cache, ['settings', 'vault-admin']),
   });
 }
 const lockVault = vaultAccess('vault.lock');
@@ -50,7 +50,7 @@ export function VaultAdminScreen() {
   const changes = useSentChanges(client);
   const cache = useQueryClient();
   const operation = changes.read().findLast((s) => s.home === 'vault-access');
-  const retryResult = operation && changes.forms.retryRead(operation);
+  const retryResult = operation && operation.awaitingRead && operation.checkFailed;
   const pending = operation?.phase === 'sending';
   const base = { values: {}, revision: null };
   const lock = changes.forms.bind(lockVault, null, base, cache);
@@ -96,8 +96,9 @@ export function VaultAdminScreen() {
       <ChangeStatus
         changes={changes}
         state={operation}
-        readError={
-          operation && changes.forms.readDenied(operation)
+        sources="home"
+        deniedReadError={
+          operation && operation.denied
             ? (operation.operation === 'vault.lock'
                 ? 'The Vault was locked.'
                 : 'The Vault was unlocked.') + " Couldn't read the latest state. Check your access."
@@ -111,7 +112,6 @@ export function VaultAdminScreen() {
             <InlineAlert message="Too many failed attempts. Wait a few minutes, then try again." />
           ) : undefined
         }
-        refresh={() => status.refetch()}
         current={
           operation?.looked && vault && !statusRetained ? <p>Vault status: {vault.state}.</p> : null
         }

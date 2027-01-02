@@ -15,7 +15,6 @@ import {
   isSealedTurnTerminal,
   type ReasoningEffort,
   UserInputQuestionsSchema,
-  workspaceIdForOwner,
 } from '@openkit/protocol';
 import {
   hashKey,
@@ -52,7 +51,7 @@ import {
 } from '../../primitives';
 import { useAccountChanging } from '../account/AccountScope';
 import { accountGeneration } from '../account/generation';
-import { admitWorkspaceReads } from '../account/leave-scope';
+import { workspaceListKeys } from '../account/leave-scope';
 import { reuseAdmissionList } from '../account/session';
 import { useWorkspaceStore } from '../workspace-store';
 import { availableApprovalEffect, settledRequestText } from './approval-effect';
@@ -91,8 +90,7 @@ export type ThreadItem = ListThreadItemsResponse['items'][number];
  * centralized so each command retains its exact owner and invalidates precisely.
  */
 export const chatKeys = {
-  workspaces: ['workspaces'] as const,
-  workspaceSummaries: ['workspaces', 'summaries'] as const,
+  ...workspaceListKeys,
   threads: (workspaceId: string) => ['threads', workspaceId] as const,
   navigation: (workspaceId: string) => ['threads', workspaceId, 'navigation'] as const,
   thread: (workspaceId: string, threadId: string) => ['thread', workspaceId, threadId] as const,
@@ -419,7 +417,6 @@ export function commitDiscoveredWorkspaces(
   if (workspaceDiscoveryEpoch.get(queryClient) !== epoch) {
     throw new DOMException('The operation was aborted.', 'AbortError');
   }
-  admitWorkspaceReads(items);
   queryClient.setQueryData(chatKeys.workspaceSummaries, items);
   return items.map((entry) => entry.workspace);
 }
@@ -428,26 +425,29 @@ export function commitDiscoveredWorkspaces(
 export function useWorkspaces() {
   const check = useWorkspaceCheck();
   const changing = useAccountChanging();
-  return useQuery({
+  const list = useQuery({
     queryKey: chatKeys.workspaces,
     enabled: !changing,
     // A late personal-only list must not stay fresh and suppress the next account's read.
     staleTime: 0,
     queryFn: async ({ signal, client: discoveryClient }) => {
       const epoch = beginWorkspaceDiscovery(discoveryClient);
-      try {
-        const admitted = await reuseAdmissionList(discoveryClient);
-        const rows = admitted ?? (await check(signal));
-        return commitDiscoveredWorkspaces(discoveryClient, signal, epoch, rows.items);
-      } catch (error) {
-        const previous = discoveryClient.getQueryData<WorkspaceAdmission['workspace'][]>(
-          chatKeys.workspaces
-        );
-        if (previous && error instanceof TypeError) return previous;
-        throw error;
-      }
+      const admitted = await reuseAdmissionList(discoveryClient);
+      const rows = admitted ?? (await check(signal));
+      return commitDiscoveredWorkspaces(discoveryClient, signal, epoch, rows.items);
     },
   });
+  // Keep mounted work visible offline. The cache must still record a failed discovery,
+  // otherwise a previous list could release a creation before its new row was read.
+  return list.data && list.error instanceof TypeError
+    ? {
+        ...list,
+        isError: false as const,
+        isSuccess: true as const,
+        status: 'success' as const,
+        error: null,
+      }
+    : list;
 }
 
 /**
@@ -677,10 +677,14 @@ function nextNavigationCursor(
   return nextCursor;
 }
 
+export function navigationPages(workspaceId: string) {
+  return [...chatKeys.navigation(workspaceId), 'pages'] as const;
+}
+
 /** Options for one Workspace's conversation.navigation read. Shared by the hook and Needs you. */
 export function conversationNavigationQuery(client: CoreClient, workspaceId: string | null) {
   return {
-    queryKey: [...chatKeys.navigation(workspaceId ?? ''), 'pages'],
+    queryKey: navigationPages(workspaceId ?? ''),
     initialPageParam: undefined as string | undefined,
     queryFn: async ({ pageParam, signal }: { pageParam: unknown; signal: AbortSignal }) => {
       signal.throwIfAborted();
@@ -1459,12 +1463,42 @@ export function conversationDraft(state?: ChangeSnapshot) {
   return (state?.context as { draft?: ConversationDraft } | undefined)?.draft;
 }
 
-/** The displayed catch-up window can differ from the anchor in the address. */
-export function refreshActiveTimeline(cache: QueryClient, workspaceId: string, threadId: string) {
-  return cache.refetchQueries(
-    { queryKey: timelineKey(workspaceId, threadId), type: 'active' },
-    { throwOnError: true }
-  );
+export function threadListResult(workspaceId: string) {
+  return {
+    queryKey: chatKeys.threads(workspaceId),
+    queryFn: async (signal: AbortSignal, client: CoreClient) =>
+      (await client.operations['thread.list']({ workspaceId }, { signal })).items,
+  };
+}
+export function dashboardResult(workspaceId: string, threadId: string) {
+  return {
+    queryKey: chatKeys.dashboard(workspaceId, threadId),
+    queryFn: (_signal: AbortSignal, client: CoreClient) =>
+      readThreadDashboard(client, workspaceId, threadId),
+  };
+}
+/** Refresh the windows visible now, even when the person moved since the original press. */
+export function conversationViews(workspaceId: string, threadId: string) {
+  return [
+    timelineKey(workspaceId, threadId),
+    ['thread-timeline-items', workspaceId, threadId],
+    chatKeys.items(workspaceId, threadId),
+    chatKeys.dashboard(workspaceId, threadId),
+  ] as const;
+}
+export function timelineResult(workspaceId: string, threadId: string) {
+  return { current: (cache: QueryClient) => conversationRead(cache, workspaceId, threadId) };
+}
+function conversationRead(cache: QueryClient, workspaceId: string, threadId: string) {
+  const [first, ...rest] = cache
+    .getQueryCache()
+    .findAll({ queryKey: timelineKey(workspaceId, threadId), type: 'active' })
+    .map((q) => q.queryKey);
+  if (first) return { all: [first, ...rest] as const };
+  const items = chatKeys.items(workspaceId, threadId);
+  return cache.getQueryState(items)?.data !== undefined
+    ? items
+    : dashboardResult(workspaceId, threadId);
 }
 
 export function useSendTurn() {
@@ -1481,8 +1515,12 @@ export function useSendTurn() {
     const { workspaceId, threadId, draft } = input;
     const key = composerDraftKey(workspaceId, threadId);
     const open = options?.open;
+    const result = timelineResult(workspaceId, threadId);
     const state = await changes.send({
       operation: 'conversation.submit',
+      result,
+      related: conversationViews(workspaceId, threadId),
+      home: threadHome(workspaceId, threadId),
       key: options?.source ?? key,
       targets: options?.source ? [key] : [],
       words: 'your message arrived',
@@ -1505,15 +1543,17 @@ export function useSendTurn() {
             { timeout: 15_000 }
           );
         }
-        void queryClient.invalidateQueries({
-          queryKey: chatKeys.items(response.receivingWorkspaceId, response.receivingThreadId),
-        });
-        void queryClient.invalidateQueries({
-          queryKey: timelineKey(response.receivingWorkspaceId, response.receivingThreadId),
-        });
-        void queryClient.invalidateQueries({
-          queryKey: chatKeys.dashboard(response.receivingWorkspaceId, response.receivingThreadId),
-        });
+        if (
+          workspaceId !== response.receivingWorkspaceId ||
+          threadId !== response.receivingThreadId
+        ) {
+          void queryClient.invalidateQueries({
+            queryKey: chatKeys.items(response.receivingWorkspaceId, response.receivingThreadId),
+          });
+          void queryClient.invalidateQueries({
+            queryKey: chatKeys.dashboard(response.receivingWorkspaceId, response.receivingThreadId),
+          });
+        }
         resetWorkerEnvironments(queryClient, response.receivingWorkspaceId);
         void queryClient.invalidateQueries({
           queryKey: chatKeys.threads(response.receivingWorkspaceId),
@@ -1529,38 +1569,39 @@ export function useSendTurn() {
   };
 }
 
-type Origin = { workspaceId: string; draft: ConversationDraft; visibility?: 'workspace' };
 export function useCreateThread() {
   const changes = useSentChanges(useCoreClient());
-  const cache = useQueryClient();
   const [data, setData] = useState<Thread>();
   const [status, setStatus] = useState('idle');
   function mutate(
-    input: Origin,
-    source = composerDraftKey(input.workspaceId, 'starter'),
-    created?: (id: string) => void
+    input: { workspaceId: string; draft: ConversationDraft; visibility?: 'workspace' },
+    creation?: string
   ) {
     const { workspaceId, draft, visibility } = input;
     const name = draft.input.trim().split('\n', 1)[0]?.trim().slice(0, 60) || 'Task';
     setStatus('pending');
     void changes.send({
-      key: source,
+      key: creation ?? composerDraftKey(workspaceId, 'starter'),
       words: visibility ? 'the Task was created' : 'the chat was created',
       refusal: visibility ? "Couldn't create this Task." : "Couldn't start this conversation.",
       operation: 'thread.create',
+      risk: 'duplicate',
+      result: threadListResult(workspaceId),
       input: { workspaceId, name, ...(visibility ? { visibility } : {}) },
       context: input,
-      confirmed: (thread) => {
-        setData(thread);
-        created?.(thread.id);
-      },
-      settled: (state) => {
-        setStatus(state.phase);
-        void cache.invalidateQueries({ queryKey: chatKeys.threads(workspaceId) });
-      },
+      confirmed: setData,
+      settled: (answer) => setStatus(answer.phase),
+      continuation: creation
+        ? { skipped: 'The conversation was created. Your message was not sent.' }
+        : undefined,
     });
   }
   return { data, status, mutate };
+}
+
+export function firstMessageSources(workspaceId: string, task: boolean) {
+  const source = composerDraftKey(workspaceId, task ? 'new-task' : 'starter');
+  return [changeKey('create-thread', source), source] as const;
 }
 
 /** Creation and the first message are independent. A known origin survives a refused message. */
@@ -1571,20 +1612,15 @@ export function useFirstMessage(
     | { task: false; listed?: readonly { thread: { id: string } }[] }
 ) {
   const { task } = surface;
+  const create = useCreateThread();
   const client = useCoreClient();
   const navigate = useNavigate();
-  const source = composerDraftKey(workspaceId, task ? 'new-task' : 'starter');
-  const create = useCreateThread();
+  const sources = firstMessageSources(workspaceId, task);
+  const [creation, source] = sources;
   const send = useSendTurn();
   const { changes } = send;
-  const state = changes.get(source);
-  const active = useRef(source);
-  useLayoutEffect(() => {
-    active.current = source;
-    return () => {
-      active.current = '';
-    };
-  }, [source]);
+  const state = changes.read().findLast((s) => sources.includes(s.key));
+  const active = !surface.task || surface.open;
   const origin = useRef<{ source: string; threadId: string } | null>(null);
   useLayoutEffect(() => {
     if (state?.operation !== 'conversation.submit') return;
@@ -1593,7 +1629,7 @@ export function useFirstMessage(
   }, [source, state]);
   useChangeResult(
     changes,
-    !surface.task || surface.open ? source : undefined,
+    active ? source : undefined,
     'conversation.submit',
     ({ destination }) => {
       if (!destination?.activity) return;
@@ -1603,58 +1639,59 @@ export function useFirstMessage(
       });
     }
   );
-  function start(draft: ConversationDraft) {
-    const first = (threadId: string) => {
-      const immediate =
-        active.current === source &&
-        !surface.task &&
-        !surface.listed?.some((row) => row.thread.id === threadId);
-      const pending = send.mutateAsync(
-        { workspaceId, threadId, draft },
-        {
-          source,
-          open: immediate
-            ? undefined
-            : async ({ receivingWorkspaceId, receivingThreadId }) => {
-                const response = await client.operations['conversation.navigation']({
-                  workspaceId: receivingWorkspaceId,
-                });
-                const row = response.items.find((item) => item.thread.id === receivingThreadId);
-                if (!row) throw new Error('Conversation not listed.');
-                return { receivingWorkspaceId, receivingThreadId, activity: row.activity };
-              },
-        }
-      );
-      if (immediate)
-        navigate(threadPath(workspaceId, threadId), {
-          state: {
-            submissionRequestId: changes.get(composerDraftKey(workspaceId, threadId))?.requestId,
-            threadActivity: 'chat',
-          },
-        });
-      void pending.catch(() => {});
-    };
-    const id = origin.current?.source === source ? origin.current.threadId : undefined;
-    if (id) first(id);
-    else
-      create.mutate(
-        { workspaceId, draft, ...(task ? { visibility: 'workspace' as const } : {}) },
+  function first(threadId: string, draft: ConversationDraft) {
+    const immediate = !surface.task && !surface.listed?.some((row) => row.thread.id === threadId);
+    const pending = send.mutateAsync(
+      { workspaceId, threadId, draft },
+      {
         source,
-        first
-      );
+        open: immediate
+          ? undefined
+          : async ({ receivingWorkspaceId, receivingThreadId }) => {
+              const response = await client.operations['conversation.navigation']({
+                workspaceId: receivingWorkspaceId,
+              });
+              const row = response.items.find((item) => item.thread.id === receivingThreadId);
+              if (!row) throw new Error('Conversation not listed.');
+              return { receivingWorkspaceId, receivingThreadId, activity: row.activity };
+            },
+      }
+    );
+    if (immediate)
+      navigate(threadPath(workspaceId, threadId), {
+        state: {
+          submissionRequestId: changes.get(composerDraftKey(workspaceId, threadId))?.requestId,
+          threadActivity: 'chat',
+        },
+      });
+    void pending.catch(() => {});
   }
-  return { state, changes, start, source };
+  useChangeResult(changes, active ? creation : undefined, 'thread.create', (answer) => {
+    const draft = conversationDraft(answer);
+    if (answer.destination && draft) first(answer.destination.receivingThreadId, draft);
+  });
+  function start(draft: ConversationDraft) {
+    if (!task) changes.identifyDraft(source, draft);
+    const id = origin.current?.source === source ? origin.current.threadId : undefined;
+    if (id) return first(id, draft);
+    create.mutate(
+      { workspaceId, draft, ...(task ? { visibility: 'workspace' as const } : {}) },
+      creation
+    );
+  }
+  return { state, changes, start, source, sources };
 }
 
 function useThreadAction(action: 'rename' | 'restore' | 'archive') {
   const changes = useSentChanges(useCoreClient());
-  const queryClient = useQueryClient();
   const key = (workspaceId: string, threadId: string) =>
     threadActionKey(action, workspaceId, threadId);
   function mutate(input: Address & { name?: string }) {
     const { workspaceId, threadId } = input;
     void changes.send({
       key: key(workspaceId, threadId),
+      home: threadHome(workspaceId, threadId),
+      reference: workspaceId,
       words:
         action === 'archive'
           ? 'the thread was archived'
@@ -1664,14 +1701,12 @@ function useThreadAction(action: 'rename' | 'restore' | 'archive') {
       refusal: `Couldn't ${action} this thread.`,
       operation: action === 'archive' ? 'thread.archive' : 'thread.update',
       input: action === 'restore' ? { ...input, status: 'active' as const } : input,
-      confirmed: (thread) => {
-        const id = workspaceIdForOwner(thread.owner);
-        queryClient.setQueryData(chatKeys.thread(id, thread.id), thread);
-        queryClient.setQueryData<Thread[]>(chatKeys.threads(id), (threads) =>
-          threads?.map((row) => (row.id === thread.id ? thread : row))
-        );
-        void queryClient.invalidateQueries({ queryKey: chatKeys.navigation(id) });
+      result: {
+        queryKey: chatKeys.thread(workspaceId, threadId),
+        queryFn: (signal, client) =>
+          client.operations['thread.read']({ workspaceId, threadId }, { signal }),
       },
+      related: [chatKeys.threads(workspaceId)],
     });
   }
   return {
@@ -1692,7 +1727,6 @@ export function useArchiveThread() {
 
 export function useInterruptTurn() {
   const changes = useSentChanges(useCoreClient());
-  const queryClient = useQueryClient();
   const key = (workspaceId: string, threadId: string, turnId: string) =>
     changeKey('stop', workspaceId, threadId, turnId);
   function mutate(input: Address & { turnId: string }) {
@@ -1702,21 +1736,8 @@ export function useInterruptTurn() {
       words: 'the run was stopped',
       operation: 'turn.interrupt',
       input,
-      confirmed: (turn) => {
-        const workspaceId = workspaceIdForOwner(turn.owner);
-        queryClient.setQueryData<Awaited<ReturnType<CoreClient['operations']['thread.dashboard']>>>(
-          chatKeys.dashboard(workspaceId, turn.threadId),
-          (dashboard) =>
-            dashboard
-              ? {
-                  ...dashboard,
-                  turns: dashboard.turns.map((candidate) =>
-                    candidate.id === turn.id ? turn : candidate
-                  ),
-                }
-              : dashboard
-        );
-      },
+      result: dashboardResult(input.workspaceId, input.threadId),
+      related: conversationViews(input.workspaceId, input.threadId),
     });
   }
   return {
@@ -2010,17 +2031,27 @@ export function usePendingRequestDecision(
             kind: 'stale',
             message: 'This request is no longer current. Refresh to check its status.',
           });
-        void refresh().catch(() => {});
-        for (const queryKey of [
-          chatKeys.navigation(workspaceId),
-          chatKeys.items(workspaceId, threadId),
-          timelineKey(workspaceId, threadId),
-          ['thread-timeline-items', workspaceId, threadId],
-        ])
+
+        for (const queryKey of [['attention', workspaceId], chatKeys.navigation(workspaceId)])
           void cache.invalidateQueries({ queryKey });
       };
       const spec = {
         key,
+        related: conversationViews(workspaceId, threadId),
+        result: {
+          current: (cache: QueryClient) => ({
+            all: [
+              dashboardResult(workspaceId, threadId),
+              ...cache
+                .getQueryCache()
+                .findAll({
+                  queryKey: ['settings', 'vault-grant-requests', workspaceId, threadId],
+                  type: 'active',
+                })
+                .map((q) => q.queryKey),
+            ] as const,
+          }),
+        },
         home: threadHome(workspaceId, threadId),
         settled,
         context:

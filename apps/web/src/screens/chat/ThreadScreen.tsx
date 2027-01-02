@@ -1,8 +1,7 @@
-import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { usePersistentNavigation } from '../../app/AppShell';
-import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
+import { ChangeStatus, DialogHolds, EarlierChanges } from '../../app/ChangeStatus';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { held, threadHome } from '../../app/sent-change';
 import {
@@ -33,7 +32,6 @@ import {
 import { MissingModel } from './ChatStarter';
 import {
   conversationDraft,
-  refreshActiveTimeline,
   threadPath,
   threadRouteState,
   useArchiveThread,
@@ -201,7 +199,6 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
   // items poll. A running Turn stays on the event stream. Terminal Turns do not poll.
   const waitingTurn = dashboard.data?.turns.some((turn) => turn.status === 'pending');
   const client = useCoreClient();
-  const queryClient = useQueryClient();
   const explicitAnchor = anchorFromSearch(location.search);
   const openingProfile = selectAgentProfile({
     entryPath: thread.data?.entryPath,
@@ -254,11 +251,13 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
   const renameState = rename.state(workspaceId ?? '', threadId);
   const archiveState = archive.state(workspaceId ?? '', threadId);
   const interruptState = interrupt.state(workspaceId ?? '', threadId, activeTurn?.id ?? '');
+  const archivePending = !!archiveState && !!archive.changes.reservation(archiveState.key);
+  const interruptPending = !!interruptState && !!interrupt.changes.reservation(interruptState.key);
   useEffect(() => {
     if (
-      submission?.phase !== 'confirmed' ||
+      !submission?.completionId ||
       !location.state?.submissionRequestId ||
-      location.state.submissionRequestId !== submission.requestId
+      location.state.submissionRequestId !== submission.completionId
     )
       return;
     const received = submission.destination;
@@ -429,7 +428,8 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
     ? {
         turnId: activeTurn.id,
         label: timelineCopy.stopRun,
-        pending: held(interruptState),
+        pending: interruptPending,
+        notice: interruptState && <DialogHolds changes={interrupt.changes} form={interruptState} />,
         offline: disconnected,
         consequence: timelineCopy.stopConsequence,
         waitReason: `${timelineCopy.stopping} ${timelineCopy.waitForStop}`,
@@ -495,7 +495,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                     isQuiet
                     isDisabled={held(renameState)}
                     onPress={() => {
-                      if (renameState) rename.changes.dismiss(renameState.key);
+                      if (renameState) rename.changes.dismiss(renameState);
                       setRenameDrafts((drafts) => drafts.filter((draft) => draft !== renameDraft));
                       moreButtonRef.current?.focus();
                     }}
@@ -523,16 +523,14 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
               <ChangeStatus
                 changes={rename.changes}
                 state={renameState}
-                refresh={thread.refetch}
                 current={<p>Current name: {title}</p>}
               />
             </div>
           </div>
-          <ChangeStatus changes={archive.changes} state={archiveState} refresh={thread.refetch} />
+          <ChangeStatus changes={archive.changes} state={archiveState} />
           <ChangeStatus
             changes={interrupt.changes}
             state={interruptState}
-            refresh={dashboard.refetch}
             refused={
               <InlineAlert
                 message={timelineCopy.stopFailed}
@@ -601,7 +599,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                   emptyTitle={record ? 'No work recorded yet.' : undefined}
                   panelHost={panelHost}
                   mode={mode}
-                  stopPending={held(interruptState)}
+                  stopPending={interruptPending}
                   onOpen={(href) =>
                     navigate(href, {
                       replace: historyModeForHref(location.pathname, href) === 'replace',
@@ -631,7 +629,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                           id: 'archive',
                           label: 'Archive thread',
                           icon: 'archive',
-                          isDisabled: held(archiveState) || thread.data?.status === 'archived',
+                          isDisabled: archivePending || thread.data?.status === 'archived',
                         },
                         {
                           id: 'inspect',
@@ -650,7 +648,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                       ]}
                       onAction={(key) => {
                         if (key === 'rename') {
-                          if (renameState) rename.changes.dismiss(renameState.key);
+                          if (renameState) rename.changes.dismiss(renameState);
                           setRenameDrafts((drafts) => [
                             ...drafts.filter(
                               (draft) =>
@@ -684,15 +682,9 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                 refused={null}
               />
               <SendFailure
+                conversationVisible
                 changes={send.changes}
                 state={submission}
-                refresh={() =>
-                  Promise.all([
-                    dashboard.refetch({ throwOnError: true }),
-                    targets.refetch({ throwOnError: true }),
-                    refreshActiveTimeline(queryClient, workspaceId, threadId),
-                  ])
-                }
                 onEdit={focusComposerMessage}
               />
               {hasCandidateInput && unfinishedSubmission ? (
@@ -738,14 +730,12 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                   }
                   frozen={held(submission)}
                   isSubmitting={submission?.phase === 'sending'}
-                  onDiscard={() => send.changes.dismiss(draftKey)}
+                  onDiscard={() => submission && send.changes.dismiss(submission)}
                   lastAdmittedEffort={
                     dashboard.data?.turns.findLast((turn) => turn.reasoningEffort !== undefined)
                       ?.reasoningEffort
                   }
-                  completedRequestId={
-                    submission?.phase === 'confirmed' ? submission.requestId : undefined
-                  }
+                  draftOwner={send.changes}
                   targetCatalog={
                     taskDefaultTarget && targets.data
                       ? { ...targets.data, defaultTargetRef: taskDefaultTarget.targetRef }
@@ -790,6 +780,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
       {supportsCascadePreview ? (
         <Modal isOpen={archiveConfirmOpen} onOpenChange={setArchiveConfirmOpen}>
           <Dialog title="Archive thread">
+            {archiveState && <DialogHolds changes={archive.changes} form={archiveState} />}
             <p>Archive this conversation? Waiting requests in it will close.</p>
             <CascadeImpactList
               action="thread.archive"
@@ -804,7 +795,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
               </Button>
               <Button
                 variant="negative"
-                isDisabled={!workspaceId || held(archiveState)}
+                isDisabled={!workspaceId || archivePending}
                 onPress={() => {
                   archive.mutate({
                     workspaceId: workspaceId ?? '',

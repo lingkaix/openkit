@@ -529,7 +529,6 @@ function ExactArtifactReview({
           <ChangeStatus
             changes={changes}
             state={decide}
-            refresh={onRefresh}
             current={
               <>
                 <p>You sent: {verdicts.find(([name]) => name === decide?.reference)?.[1]}.</p>
@@ -670,7 +669,6 @@ function ExactArtifactReview({
           <ChangeStatus
             changes={changes}
             state={select}
-            refresh={onRefresh}
             allowRepeat={!writeBlocked && !candidateUnavailable}
             current={
               select?.looked &&

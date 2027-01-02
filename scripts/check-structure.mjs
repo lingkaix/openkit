@@ -457,6 +457,93 @@ function isProduction(name) {
   return true;
 }
 
+// Only the visit can say a result is current. Follow file-local declarations
+// from a form or direct press, leaving independent query updates alone.
+function checkResultOwnership(source, member, report) {
+  if (!/defineForm|\.send\b|readProjection|fetchProjection|FormDefinition/.test(source.text))
+    return;
+  const scopes = new Map();
+  const calls = [];
+  const retired = new Set(['answerIsRead', 'creates', 'refresh', 'install']);
+  const updates = new Set(['setQueryData', 'setQueriesData']);
+  const names = new Set(['readProjection', 'fetchProjection']);
+  function field(node) {
+    return node && ts.isComputedPropertyName(node)
+      ? literalText(unwrap(node.expression))
+      : propText(node);
+  }
+  function index(node) {
+    if (ts.isTypeNode(node)) return;
+    if (
+      ts.isVariableDeclaration(node) ||
+      ts.isFunctionDeclaration(node) ||
+      ts.isImportSpecifier(node) ||
+      ts.isBindingElement(node)
+    ) {
+      let scope = node.parent;
+      while (scope && !opensScope(scope) && !ts.isSourceFile(scope)) scope = scope.parent;
+      if (!scopes.has(scope)) scopes.set(scope, new Map());
+      scopes.get(scope).set(propText(node.name), node);
+    }
+    if (ts.isCallExpression(node)) calls.push(node);
+    if (ts.isIdentifier(node) && names.has(node.text)) report(node, node.text);
+    ts.forEachChild(node, index);
+  }
+  index(source);
+  function local(node) {
+    if (!ts.isIdentifier(node)) return;
+    for (let scope = node.parent; scope; scope = scope.parent) {
+      const declaration = scopes.get(scope)?.get(node.text);
+      if (declaration) return declaration;
+    }
+  }
+  function origin(node, seen = new Set()) {
+    const value = unwrap(node);
+    if (!value || seen.has(value)) return;
+    seen.add(value);
+    if (ts.isCallExpression(value)) return origin(value.expression, seen);
+    const d = local(value);
+    if (d?.initializer) return origin(d.initializer, seen);
+    return field(d?.propertyName) ?? member(value) ?? propText(value);
+  }
+  const visited = new Set();
+  function inspect(node, definition) {
+    node = unwrap(node);
+    if (!node || ts.isTypeNode(node) || visited.has(node)) return;
+    visited.add(node);
+    if (ts.isIdentifier(node)) {
+      const d = local(node);
+      if (d?.initializer) inspect(d.initializer, definition);
+      if (d?.body) inspect(d.body, false);
+      if (updates.has(field(d?.propertyName ?? d?.name)))
+        report(node, field(d.propertyName ?? d.name));
+      return;
+    }
+    if (updates.has(member(node))) report(node, member(node));
+    if (definition && ts.isObjectLiteralExpression(node)) {
+      for (const item of node.properties) {
+        if (ts.isSpreadAssignment(item)) inspect(item.expression, true);
+        else {
+          const name = field(item.name);
+          if (retired.has(name)) report(item, name);
+          inspect(item.initializer ?? item.body ?? item.name, false);
+        }
+      }
+      return;
+    }
+    if (ts.isPropertyAccessExpression(node)) inspect(node.expression, false);
+    else
+      ts.forEachChild(node, (child) =>
+        inspect(child, definition && ts.isConditionalExpression(node))
+      );
+  }
+  for (const call of calls) {
+    const kind = origin(call.expression);
+    if (kind === 'defineForm' || kind === 'send' || kind === 'bind')
+      inspect(call.arguments[0], true);
+  }
+}
+
 // Read the same operation table the Web uses. Count references so assigning a
 // command to a callback cannot turn it into an untracked write.
 function checkWebChanges(sources, findings) {
@@ -518,8 +605,34 @@ function checkWebChanges(sources, findings) {
         site(rel, lineOf(source, node), 1, 'Use apps/web/src/app/sent-change.ts')
       );
     }
+    checkResultOwnership(source, member, report);
     function visit(node) {
       if (ts.isTypeNode(node)) return;
+      // A saved notice is not a live completion. Only the owner may derive one.
+      if (ts.isIdentifier(node) && node.text === 'completedRequestId') report(node, node.text);
+      if (ts.isConditionalExpression(node)) {
+        const field = (node) => (ts.isIdentifier(node) ? node.text : member(node));
+        function confirmed(condition) {
+          const test = unwrap(condition);
+          if (!ts.isBinaryExpression(test)) return false;
+          if (
+            [ts.SyntaxKind.AmpersandAmpersandToken, ts.SyntaxKind.BarBarToken].includes(
+              test.operatorToken.kind
+            )
+          )
+            return confirmed(test.left) || confirmed(test.right);
+          const operands = [unwrap(test.left), unwrap(test.right)];
+          return (
+            operands.some((operand) => literalText(operand) === 'confirmed') &&
+            operands.some((operand) => field(operand) === 'phase')
+          );
+        }
+        if (
+          [node.whenTrue, node.whenFalse].some((branch) => field(unwrap(branch)) === 'requestId') &&
+          confirmed(node.condition)
+        )
+          report(node, 'confirmed-request');
+      }
       if (ts.isIdentifier(node) && node.text === 'createRequestId' && !isTypeOnlyPosition(node))
         report(node, node.text);
       if (ts.isBindingElement(node) && propText(node.propertyName ?? node.name) === 'operations')

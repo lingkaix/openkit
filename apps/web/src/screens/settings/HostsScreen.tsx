@@ -1,12 +1,11 @@
 import type { NanoHostTransportTokenRecord, OperationOutput } from '@openkit/app-api-schemas';
 import { ApiCallError } from '@openkit/core-client';
-import { type QueryClient, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { type ReactNode, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
-import { defineForm, readProjection } from '../../app/change-form';
+import { ChangeStatus, DialogHolds, EarlierChanges } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
-import { BlockedBy } from '../../app/DraftConflictNotice';
 import { currentList, held, useChangeResult, useSentChanges } from '../../app/sent-change';
 import {
   Button,
@@ -55,38 +54,29 @@ type Action =
   | { kind: 'decommission' }
   | { kind: 'fence'; expectedRevision: number };
 
+const HOSTS_KEY = ['settings', 'hosts'] as const;
 const hostScope = {
+  result: (t: { hostId: string }) => ({ all: [credentialsKey, [...HOSTS_KEY, t.hostId]] as const }),
   home: () => 'hosts',
   reference: (t: { hostId: string }) => t.hostId,
   identity: (t: { hostId: string }) => [t.hostId],
   things: (t: { hostId: string }) => [['host', t.hostId]],
   labels: {},
-  refresh: (cache: QueryClient, t: { hostId: string }) =>
-    Promise.all([
-      readProjection(cache, credentialsKey),
-      cache.invalidateQueries(
-        { queryKey: [...HOSTS_KEY, t.hostId], exact: true },
-        { throwOnError: true }
-      ),
-    ]),
 };
 const enrollHost = defineForm<null, TokenChoice & { hostId: string }, null>()({
+  result: { all: [credentialsKey, HOSTS_KEY] },
+  risk: 'duplicate' as const,
   identity: () => [],
   home: () => 'host-enrolment',
   id: 'nanohost.enroll',
   operation: 'nanohost.enroll',
-  creates: true,
+
   editableTarget: true,
   labels: { ...tokenLabels, hostId: 'Name of the Host' },
   reference: (_, v) => v.hostId.trim(),
   things: (_, v) => [['host', v.hostId.trim()]],
   words: (_, v) => `Host ${v.hostId.trim()} was enrolled`,
   input: (_, v) => tokenInput(v.hostId.trim(), v),
-  refresh: async (cache) =>
-    Promise.all([
-      cache.invalidateQueries({ queryKey: credentialsKey, exact: true }, { throwOnError: true }),
-      cache.invalidateQueries({ queryKey: HOSTS_KEY }, { throwOnError: true }),
-    ]),
 });
 const issueHostToken = defineForm<{ hostId: string }, TokenChoice, null>()({
   ...hostScope,
@@ -101,6 +91,7 @@ const rotateHostToken = defineForm<
   Record<never, never>,
   null
 >()({
+  risk: 'replace' as const,
   ...hostScope,
   id: 'nanohost.token-rotate',
   operation: 'nanohost.token-rotate',
@@ -150,7 +141,7 @@ const fenceHost = defineForm<
     machineCannotRunAgain: true,
   }),
 });
-const HOSTS_KEY = ['settings', 'hosts'] as const;
+
 const DAY_MS = 86_400_000;
 const LIFETIMES = [30, 90, 365].map((days) => ({ id: String(days), label: `${days} days` }));
 const HOST_STATE: Record<HostFacts['state'], { tone: StatusTone; label: string }> = {
@@ -211,7 +202,8 @@ export function HostsScreen() {
               hint="A Host gets its first Token when you enroll it, so it cannot appear here before."
             />
           ) : null}
-          <EarlierChanges changes={changes} home="hosts" refresh={() => inventory.refetch()} />
+          <EarlierChanges changes={changes} home="hosts" />
+          <EarlierChanges changes={changes} home="host-enrolment" />
           {hostIds.map((hostId) => (
             <HostCard
               key={hostId}
@@ -246,7 +238,7 @@ function EnrollHost({ isCurrent }: { isCurrent: boolean }) {
   );
   const state = form.state;
   const [notice, setNotice] = useState('');
-  const refresh = form.refresh;
+
   const isBusy = !isCurrent || connection.failed || held(state);
   return (
     <section
@@ -258,12 +250,7 @@ function EnrollHost({ isCurrent }: { isCurrent: boolean }) {
         For a new Host, or for one that was signed out. First name it as nanohost.identityId in the
         server configuration and restart NanoCore.
       </p>
-      <ChangeStatus
-        changes={changes}
-        state={state}
-        refresh={refresh}
-        current={state?.looked ? currentList : null}
-      />
+      <ChangeStatus changes={changes} state={state} current={state?.looked ? currentList : null} />
       {notice ? <InlineAlert variant="positive" message={notice} /> : null}
       <Modal
         isOpen={isOpen}
@@ -282,19 +269,16 @@ function EnrollHost({ isCurrent }: { isCurrent: boolean }) {
           onConfirm={() => {
             setOpen(false);
             setNotice('');
-            void form
-              .send?.(undefined, {
-                signal: recipient(),
-                confirmed: (result) =>
-                  setNotice(
-                    `NanoCore enrolled ${result.identityId} and wrote its Token into the credential file of slot ${result.targetSlot}. Start openkit-nanohost.service on its machine.`
-                  ),
-              })
-              .then((s) => {
-                if (s && s.phase !== 'confirmed') void refresh().catch(() => {});
-              });
+            void form.send?.(undefined, {
+              signal: recipient(),
+              confirmed: (result) =>
+                setNotice(
+                  `NanoCore enrolled ${result.identityId} and wrote its Token into the credential file of slot ${result.targetSlot}. Start openkit-nanohost.service on its machine.`
+                ),
+            });
           }}
         >
+          <DialogHolds changes={changes} form={form} />
           <p>
             Type the name of the Host from nanohost.identityId in the server configuration. NanoCore
             checks that it matches and writes the first Token into a credential file of the Host
@@ -307,7 +291,6 @@ function EnrollHost({ isCurrent }: { isCurrent: boolean }) {
             onChange={(hostId) => form.edit({ hostId })}
             isRequired
           />
-          <BlockedBy change={form.by} />
         </TokenDialog>
       </Modal>
     </section>
@@ -346,11 +329,6 @@ function HostCard({
   );
   const states = changes.read().filter((s) => s.home === 'hosts' && s.reference === hostId);
   const [notice, setNotice] = useState('');
-  const refresh = () =>
-    Promise.all([
-      cache.invalidateQueries({ queryKey: credentialsKey, exact: true }, { throwOnError: true }),
-      cache.invalidateQueries({ queryKey: hostKey, exact: true }, { throwOnError: true }),
-    ]);
   useChangeResult(
     changes,
     states.find((s) => s.operation === 'nanohost.fence')?.key,
@@ -365,6 +343,14 @@ function HostCard({
     !facts && read.error instanceof ApiCallError && read.error.code === 'not_found';
   const unavailable = !isCurrent || connection.failed || read.isFetching || read.isRefetchError;
   const isBusy = unavailable || states.some(held);
+  const tokenReads = states.filter(
+    (s) =>
+      s.awaitingRead && s.operation !== 'nanohost.decommission' && s.operation !== 'nanohost.fence'
+  );
+  const signOutReads = states.filter(
+    (s) => s.awaitingRead && s.operation === 'nanohost.decommission'
+  );
+  const fenceReads = states.filter((s) => s.awaitingRead && s.operation === 'nanohost.fence');
   const stopBusy = (operation: 'nanohost.decommission' | 'nanohost.fence') =>
     unavailable || states.some((s) => s.operation === operation && held(s));
   const dialogBusy = (name: string) =>
@@ -397,17 +383,13 @@ function HostCard({
     switch (action.kind) {
       case 'issue': {
         const { targetSlot } = issue.values;
-        void issue
-          .send?.(undefined, {
-            signal: recipient(),
-            confirmed: ({ record }) =>
-              setNotice(
-                `NanoCore wrote a new Token for ${record.ownerNanoHostIdentityId} into the credential file of slot ${targetSlot}. It is valid until ${localTime(record.expiresAt)}. ${NEXT_CONNECTION}`
-              ),
-          })
-          .then((s) => {
-            if (s && s.phase !== 'confirmed') void refresh().catch(() => {});
-          });
+        void issue.send?.(undefined, {
+          signal: recipient(),
+          confirmed: ({ record }) =>
+            setNotice(
+              `NanoCore wrote a new Token for ${record.ownerNanoHostIdentityId} into the credential file of slot ${targetSlot}. It is valid until ${localTime(record.expiresAt)}. ${NEXT_CONNECTION}`
+            ),
+        });
         break;
       }
       case 'rotate':
@@ -421,9 +403,6 @@ function HostCard({
                 `NanoCore wrote the new Token into the credential file of slot ${targetSlot}. It is valid until ${localTime(record.expiresAt)}, like the old one.${until ? ` The old Token works until ${localTime(until)}.` : ''} ${NEXT_CONNECTION}`
               );
             },
-          })
-          .then((s) => {
-            if (s && s.phase !== 'confirmed') void refresh().catch(() => {});
           });
         break;
       case 'abort':
@@ -441,9 +420,6 @@ function HostCard({
                   : `The new Token is ended. The old Token does not work either: ${why}. Issue a new Token.`
               );
             },
-          })
-          .then((s) => {
-            if (s && s.phase !== 'confirmed') void refresh().catch(() => {});
           });
         break;
       case 'decommission':
@@ -455,18 +431,12 @@ function HostCard({
               setNotice(
                 `This Host is signed out. NanoCore ended ${countOf(revokedTokenCount, 'Token', 'Tokens')} and cleared both credential files. ${AFTER_DECOMMISSION}`
               ),
-          })
-          .then((s) => {
-            if (s && s.phase !== 'confirmed') void refresh().catch(() => {});
           });
         break;
       case 'fence':
         void changes.forms
           .bind(fenceHost, { hostId, ...action }, { values: {}, revision: null }, cache)
-          .send?.()
-          .then((s) => {
-            if (s && s.phase !== 'confirmed') void refresh().catch(() => {});
-          });
+          .send?.();
     }
   };
 
@@ -492,7 +462,7 @@ function HostCard({
           .filter((s) => s.operation !== 'nanohost.enroll')
           .map((state) => (
             <ChangeStatus
-              key={state.key}
+              key={state.id}
               changes={changes}
               state={state}
               current={
@@ -503,7 +473,6 @@ function HostCard({
                   </p>
                 ) : null
               }
-              refresh={refresh}
               refused={
                 state?.code === 'revision_conflict' ? (
                   <InlineAlert
@@ -556,6 +525,7 @@ function HostCard({
                       `abort:${tokenId}`,
                       'Keep the old Token',
                       <Dialog title="Keep the old Token?">
+                        <DialogHolds changes={changes} states={tokenReads} />
                         <p>
                           The new Token ends now and NanoCore clears its credential file. The old
                           Token stays until it expires, unless somebody ended it.
@@ -563,7 +533,7 @@ function HostCard({
                         <Confirm
                           label="End the new Token"
                           variant="negative"
-                          isDisabled={isBusy}
+                          isDisabled={isBusy || tokenReads.length > 0}
                           onPress={() => send({ kind: 'abort', tokenId })}
                         />
                       </Dialog>
@@ -574,6 +544,7 @@ function HostCard({
                       `rotate:${tokenId}`,
                       'Replace Token',
                       <Dialog title="Replace this Token?">
+                        <DialogHolds changes={changes} states={tokenReads} />
                         <p>
                           NanoCore writes a new Token into the other credential file. The old Token
                           works for 24 more hours, so the Host can change over without an
@@ -586,7 +557,7 @@ function HostCard({
                         </p>
                         <Confirm
                           label="Replace Token"
-                          isDisabled={isBusy}
+                          isDisabled={isBusy || tokenReads.length > 0}
                           onPress={() => send({ kind: 'rotate', tokenId })}
                         />
                       </Dialog>
@@ -612,7 +583,7 @@ function HostCard({
                     A Token that the file has now is overwritten there, but it stays valid until it
                     expires: end it in Credentials when nobody needs it.
                   </p>
-                  <BlockedBy change={issue.by} />
+                  <DialogHolds changes={changes} form={issue} />
                   {neverConnected ? (
                     <p>
                       NanoCore checks that the server configuration names this Host before writing
@@ -636,6 +607,7 @@ function HostCard({
                   'decommission',
                   'Sign out',
                   <Dialog title="Sign this Host out?">
+                    <DialogHolds changes={changes} states={signOutReads} />
                     <p>
                       All Tokens of this Host end now, its connection closes, and NanoCore clears
                       both credential files. Runs on this Host are interrupted.
@@ -644,7 +616,7 @@ function HostCard({
                     <Confirm
                       label="Sign the Host out"
                       variant="negative"
-                      isDisabled={stopBusy('nanohost.decommission')}
+                      isDisabled={stopBusy('nanohost.decommission') || signOutReads.length > 0}
                       onPress={() => send({ kind: 'decommission' })}
                     />
                   </Dialog>
@@ -662,7 +634,8 @@ function HostCard({
                 <EndForGood
                   key={facts.expectedRevision}
                   facts={facts}
-                  isBusy={stopBusy('nanohost.fence')}
+                  notice={<DialogHolds changes={changes} states={fenceReads} />}
+                  isBusy={stopBusy('nanohost.fence') || fenceReads.length > 0}
                   onSend={send}
                 />,
                 facts.refusal !== null
@@ -778,17 +751,20 @@ function TokenDialog({
 
 /** The decision belongs to the facts that it shows. New facts make a new dialog, without the word given before. */
 function EndForGood({
+  notice,
   facts,
   isBusy,
   onSend,
 }: {
   facts: HostFacts;
+  notice: ReactNode;
   isBusy: boolean;
   onSend: (action: Action) => void;
 }) {
   const [cannotRunAgain, setCannotRunAgain] = useState(false);
   return (
     <Dialog title="End this Host for good?">
+      {notice}
       <p className="break-all font-mono">{facts.hostId}</p>
       {facts.notice ? <InlineAlert variant="notice" message={facts.notice} /> : null}
       <p>

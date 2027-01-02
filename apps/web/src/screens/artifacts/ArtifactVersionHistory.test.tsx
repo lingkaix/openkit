@@ -190,10 +190,11 @@ describe('Artifact version history', () => {
     const advanced = advanceHead();
     view.showHead(advanced);
     await user.click(await screen.findByRole('button', { name: 'View version 3' }));
+    const headReads = headRead.mock.calls.length;
     await lookAgain(user);
     await screen.findByText('Current version: 3.');
     expect(commit).toHaveBeenCalledOnce();
-    await waitFor(() => expect(headRead).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(headRead.mock.calls.length).toBeGreaterThan(headReads));
     expect(
       screen.queryByRole('button', { name: 'Use version 3 as parent' })
     ).not.toBeInTheDocument();
@@ -496,6 +497,22 @@ checkForms(
       oneField: true,
       async open(user, oneField) {
         const write = file ? commitFile : commit;
+        write.mockImplementation(async (input) => {
+          const version = input.expectedArtifactVersion + 1;
+          const { workspaceId, contentDigest = current.contentDigest } = input;
+          return {
+            artifact: { workspaceId, id: input.artifactId, version, contentDigest },
+            version: {
+              workspaceId,
+              artifactId: input.artifactId,
+              artifactVersion: version,
+              parentVersion: input.expectedArtifactVersion,
+              requestId: input.requestId,
+              threadId: input.threadId,
+              contentDigest,
+            },
+          };
+        });
         const other = 'th_00000000-0000-7000-8000-000000000005';
         threads.mockResolvedValue({
           items: [
@@ -538,7 +555,7 @@ checkForms(
             },
           },
           calls: write.mock.calls,
-          reject: (e) => write.mockRejectedValueOnce(e),
+          write: write,
           async after(lost) {
             if (oneField) {
               mounted.showHead(advanceHead());

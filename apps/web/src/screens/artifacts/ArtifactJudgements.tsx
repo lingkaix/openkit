@@ -178,7 +178,6 @@ export function JudgementCommandStatus(props: {
       changes={changes}
       state={state}
       allowRepeat={!props.disabled}
-      refresh={props.refresh}
       current={
         <>
           <p>You sent: {label}.</p>

@@ -1,11 +1,12 @@
-import type { CoreClient } from '@openkit/core-client';
+import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ReactNode } from 'react';
+import { type ReactNode, useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { deferred } from '../../test/deferred';
+import { failedResultRead, retryResultRead } from '../../test/sent-change';
 import { chatKeys, type ThreadItem, useConversationNavigation } from './data';
 import {
   ThreadReadReceipts,
@@ -107,6 +108,23 @@ function intersections() {
 function Body({ id }: { id: string }) {
   const ref = useDisplayedMessageBody(id);
   return <div ref={ref} data-item-id={id} />;
+}
+function Conversation({ arrive, receipts }: { arrive: () => void; receipts: () => ReactNode }) {
+  const [, setCount] = useState(0);
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => {
+          arrive();
+          setCount((count) => count + 1);
+        }}
+      >
+        A new reply arrives
+      </button>
+      {receipts()}
+    </>
+  );
 }
 function UnreadProbe({ items }: { items: ThreadItem[] }) {
   const { unreadIds: ids } = useThreadUnreadIds(WS, THREAD, USER, items, false);
@@ -444,11 +462,17 @@ describe('thread-level banner truth and bounded mutations', () => {
       expect(input).toEqual({ workspaceId: WS, threadId: THREAD, itemIds: [items[1]!.id] });
   });
 
-  it('bulk Mark read omits itemIds and still invalidates read-state and navigation after bounded ACK', async () => {
-    const f = fixture(messages(3));
-    const invalidate = vi.spyOn(f.queryClient, 'invalidateQueries');
+  it('bulk Mark read omits itemIds and reads the shown messages and the navigation again after the answer', async () => {
+    const items = messages(3);
+    const shown = { currentUnread: items.length };
+    const f = fixture(items, shown);
+    const ack = deferred<{ scope: 'thread'; acknowledgedCount: number }>();
+    f.mark.mockImplementationOnce(() => ack.promise);
     f.mount(f.receipts());
     await screen.findByRole('button', { name: /Mark read/i });
+    await settled(f.queryClient);
+    f.read.mockClear();
+    f.navigation.mockClear();
     await userEvent.setup().click(screen.getByRole('button', { name: /Mark read/i }));
     await waitFor(() => expect(f.mark).toHaveBeenCalledTimes(1));
     expect(f.mark).toHaveBeenCalledWith(
@@ -456,10 +480,41 @@ describe('thread-level banner truth and bounded mutations', () => {
       { requestId: expect.any(String) }
     );
     expect(f.mark.mock.calls[0]![0]).not.toHaveProperty('itemIds');
-    await waitFor(() => {
-      const reads = invalidate.mock.calls.map(([filters]) => filters);
-      expect(reads).toContainEqual({ queryKey: ['thread-read-state', WS, THREAD, USER] });
-      expect(reads).toContainEqual({ queryKey: chatKeys.navigation(WS) });
-    });
+    await settled(f.queryClient);
+    expect(f.read).not.toHaveBeenCalled();
+    expect(f.navigation).not.toHaveBeenCalled();
+    f.unread.clear();
+    shown.currentUnread = 0;
+    await act(async () => ack.resolve({ scope: 'thread', acknowledgedCount: items.length }));
+    await waitFor(() => expect(f.navigation).toHaveBeenCalled());
+    await waitFor(() => expect(f.read).toHaveBeenCalled());
+    assertBoundedCalls(f.read, items);
+    await waitFor(() => expect(screen.queryByRole('button', { name: /Mark read/i })).toBeNull());
+  });
+
+  // A-web-late-answer-D5
+  it('reads the messages shown now when Mark read was saved but the messages of that time are gone', async () => {
+    const user = userEvent.setup();
+    const items = messages(2);
+    const ids = items.map((item) => item.id);
+    const f = fixture(items);
+    const reply = items.pop()!;
+    // The earlier window leaves the memory as soon as nothing shows it.
+    f.queryClient.setDefaultOptions({ queries: { retry: false, gcTime: 0 } });
+    f.mount(<Conversation arrive={() => items.push(reply)} receipts={f.receipts} />);
+    const mark = () => screen.getByRole('button', { name: 'Mark read' });
+    await screen.findByRole('button', { name: 'Mark read' });
+    await settled(f.queryClient);
+    f.read.mockRejectedValueOnce(new ApiCallError(503, 'Unavailable'));
+    await user.click(mark());
+    await screen.findByText(failedResultRead);
+    await user.click(screen.getByRole('button', { name: 'A new reply arrives' }));
+    await settled(f.queryClient);
+    f.read.mockClear();
+    if (screen.queryByText(failedResultRead)) await retryResultRead(user);
+    await waitFor(() => expect(screen.queryByText(failedResultRead)).toBeNull());
+    for (const [input] of f.read.mock.calls) expect(input.itemIds).toEqual(ids);
+    await user.click(mark());
+    await waitFor(() => expect(f.mark).toHaveBeenCalledTimes(2));
   });
 });

@@ -22,12 +22,16 @@ it.each(['unchanged', 'edited', 'retyped', 'refused', 'pending'])(
       artifactFiles: { import: upload },
     } as unknown as CoreClient);
     const cache = new QueryClient();
-    const refresh = vi.fn(async () => {});
+    let uploaded = false;
+    const list = vi.fn(async () => ({ items: uploaded ? ['item'] : [] }));
+    const key = ['artifacts', 'ws'];
+    await cache.fetchQuery({ queryKey: key, queryFn: list });
+    list.mockClear();
     const opened = vi.fn();
     const blank = { title: '', file: null as File | null };
     const definition = {
       id: 'test.import',
-      creates: true,
+      result: key,
       operation: 'artifact.import',
       words: 'the Artifact was imported',
       labels: { title: 'Title', file: 'File' },
@@ -41,7 +45,6 @@ it.each(['unchanged', 'edited', 'retyped', 'refused', 'pending'])(
         byteLength: 3,
         contentDigest: 'a'.repeat(64),
       }),
-      refresh,
     } as const;
     const file = new File(['abc'], 'test.txt');
     const form = () =>
@@ -68,10 +71,12 @@ it.each(['unchanged', 'edited', 'retyped', 'refused', 'pending'])(
       upload.mockReturnValueOnce(new Promise(() => {}));
       void form().send!();
     }
-    refresh.mockClear();
+    list.mockClear();
+    uploaded = true;
     answer.resolve({ artifactId: 'item', artifactVersion: 1 });
     await vi.advanceTimersByTimeAsync(0);
-    expect(refresh).toHaveBeenCalledOnce();
+    expect(list).toHaveBeenCalledOnce();
+    expect(cache.getQueryData(key)).toEqual({ items: ['item'] });
     expect(opened).not.toHaveBeenCalled();
     expect(form().values.file).toBe(version === 'unchanged' ? null : file);
     expect(form().values.title).toBe(
@@ -85,9 +90,10 @@ it.each(['unchanged', 'edited', 'retyped', 'refused', 'pending'])(
 import { rangeCorrection } from '../screens/artifacts/judgement-data';
 import { goalForms, settingsValues } from '../screens/goal/data';
 import { materialKeys, materialSave } from '../screens/material/data';
-import { defineForm, overlap, readProjection } from './change-form';
+import { defineForm } from './change-form';
+import { overlap } from './form-transition';
 
-it('accepts a definition by default only when its refresh returns the read', () => {
+it('requires an explicit result and rejects the former completion flags', () => {
   const define = defineForm<string, Record<string, never>, null>();
   const operation: 'channel.confirm' = 'channel.confirm';
   const fields = {
@@ -99,24 +105,19 @@ it('accepts a definition by default only when its refresh returns the read', () 
     things: (id: string) => [[id]],
     input: (id: string) => ({ id }),
   };
-  function read(cache: QueryClient) {
-    return readProjection(cache, ['channels']);
-  }
-  async function startOnly(cache: QueryClient) {
-    void readProjection(cache, ['channels']);
-  }
-  // @ts-expect-error A confirmation needs the result of the read.
-  define({ ...fields, refresh: async () => {} });
-  const missing = { refresh: startOnly };
-  // @ts-expect-error Starting the read without returning it loses a failure.
-  define({ ...fields, ...missing });
-  const answerIsRead = (channel: { state: string }) => channel.state === 'open';
-  // @ts-expect-error When the answer is incomplete, the form still needs a read.
-  define({ ...fields, answerIsRead, refresh: async () => {} });
-
-  define({ ...fields, refresh: read });
-  define({ ...fields, creates: true, refresh: async () => {} });
-  define({ ...fields, answerIsRead: true, refresh: async () => {} });
+  // @ts-expect-error A definition must select its result.
+  define(fields);
+  // @ts-expect-error A composite read must name at least one key.
+  define({ ...fields, result: { all: [] } });
+  // @ts-expect-error A reply is not a read.
+  define({ ...fields, result: ['channels'], answerIsRead: true });
+  // @ts-expect-error Creation does not determine which read counts.
+  define({ ...fields, result: ['channels'], creates: true });
+  // @ts-expect-error A callback cannot decide that a read finished.
+  define({ ...fields, result: ['channels'], refresh: async () => {} });
+  define({ ...fields, result: ['channels'] });
+  define({ ...fields, result: { all: [['channels'], ['pairs']] } });
+  define({ ...fields, result: 'none' });
 });
 
 const card = { workspaceId: 'ws', threadId: 'thread', goalId: 'goal', cardId: 'first' };
@@ -183,7 +184,7 @@ it('keeps a form editable while its typed name is held by another change', async
   };
   const definition = {
     id: 'test.create-slot',
-    creates: true,
+    result: ['accounts'],
     operation: 'provider-subscription.account-create',
     words: 'the account slot was created',
     labels: { name: 'Account slot' },
@@ -195,7 +196,6 @@ it('keeps a form editable while its typed name is held by another change', async
       accountSlotId: values.name,
       expectedReadSet,
     }),
-    refresh: async () => {},
   } as const;
   const initial = { revision: null, values: { name: '' } };
   const form = (place: string) => changes.forms.bind(definition, place, initial, cache);
@@ -316,21 +316,29 @@ it.each(['r2', 'r3'])(
         revision === undefined ? undefined : { revision, values: { content } },
         cache
       );
-    const readHead = (revision: string | null) => {
-      const at = '2026-10-01T00:00:00.000Z';
-      cache.setQueryData(materialKeys.material('ws', 'm'), {
-        material: {
-          workspaceId: 'ws',
-          materialId: 'm',
-          title: 'Notes',
-          kind: 'markdown',
-          currentRevisionId: revision,
-          sensitivity: 'internal',
-          createdAt: at,
-          updatedAt: at,
+    const next = deferred<void>();
+    let saved = false;
+    const readHead = () =>
+      cache.fetchQuery({
+        queryKey: materialKeys.material('ws', 'm'),
+        queryFn: async () => {
+          const revision = saved ? head : null;
+          if (revision) await next.promise;
+          const at = '2026-10-01T00:00:00.000Z';
+          return {
+            material: {
+              workspaceId: 'ws',
+              materialId: 'm',
+              title: 'Notes',
+              kind: 'markdown',
+              currentRevisionId: revision,
+              sensitivity: 'internal',
+              createdAt: at,
+              updatedAt: at,
+            },
+          };
         },
       });
-    };
     const correction = () =>
       forms.bind(
         rangeCorrection,
@@ -339,8 +347,9 @@ it.each(['r2', 'r3'])(
         cache
       );
     expect(form(undefined).send).toBeUndefined();
-    readHead(null);
+    await readHead();
     form(null).edit({ content: 'sent' });
+    saved = true;
     expect((await form(null).send!())?.phase).toBe('confirmed');
     expect(write.mock.calls[0][0].expectedRevisionId).toBeNull();
     expect(form(null).send).toBeUndefined();
@@ -351,21 +360,26 @@ it.each(['r2', 'r3'])(
     const content = head === 'r2' ? 'sent' : 'elsewhere';
     form(head, content);
     expect(correction().send).toBeUndefined();
-    readHead(head);
+    const latest = readHead();
+    next.resolve();
+    await latest;
     expect(correction().send).toBeDefined();
-    cache.setQueryData(materialKeys.revision('ws', 'm', head), {
-      revision: {
-        workspaceId: 'ws',
-        materialId: 'm',
-        revisionId: head,
-        parentRevisionId: head === 'r2' ? null : 'r2',
-        mediaType: 'text/markdown',
-        contentDigest: 'sha256:' + 'a'.repeat(64),
-        authorId: 'usr_00000000-0000-7000-8000-000000000001',
-        createdAt: '2026-10-01T00:00:00.000Z',
-        content,
-        judgements: [],
-      },
+    await cache.fetchQuery({
+      queryKey: materialKeys.revision('ws', 'm', head),
+      queryFn: async () => ({
+        revision: {
+          workspaceId: 'ws',
+          materialId: 'm',
+          revisionId: head,
+          parentRevisionId: head === 'r2' ? null : 'r2',
+          mediaType: 'text/markdown',
+          contentDigest: 'sha256:' + 'a'.repeat(64),
+          authorId: 'usr_00000000-0000-7000-8000-000000000001',
+          createdAt: '2026-10-01T00:00:00.000Z',
+          content,
+          judgements: [],
+        },
+      }),
     });
     if (head === 'r3') {
       const newer = form('r3', 'elsewhere');

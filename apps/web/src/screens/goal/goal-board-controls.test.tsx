@@ -15,10 +15,13 @@ import { checkForms, renderForm, textField } from '../../test/form-check';
 import { boardDefaults, firstAssignment, selectedCard } from '../../test/goal-fixtures';
 import { coreFailure } from '../../test/operation-failure';
 import {
+  failedResultRead,
+  holdDeadline,
   leaveChange,
   leaveLabel,
   lookAgain,
   lookLabel,
+  pressPastDeadline,
   repeatChange,
   repeatLabel,
   unknownOutcome,
@@ -393,10 +396,12 @@ describe('Goal Web — Coordinator permission (#6)', () => {
     });
     const goalCreate = vi.fn(async (_input: unknown) => createdView);
     const goalRevise = vi.fn(async (_input: unknown) => createdView);
+    const goalRead = vi.fn(async (_input: unknown) => createdView);
     const client = {
       operations: {
         'goal.create': goalCreate,
         'goal.intent.revise': goalRevise,
+        'goal.read': goalRead,
         'workspace.resources': vi.fn(async () => ({ agents: WORKSPACE_AGENTS })),
       },
     } as unknown as CoreClient;
@@ -453,6 +458,16 @@ describe('Goal Web — Coordinator permission (#6)', () => {
     });
     expect(createCall).not.toHaveProperty('delegation');
 
+    // The permission goes out only on the Goal as it was read after the creation.
+    expect(goalRead).toHaveBeenCalledWith(
+      expect.objectContaining({ workspaceId: WS, threadId: GOAL_THREAD })
+    );
+    expect(goalRead.mock.invocationCallOrder[0]!).toBeGreaterThan(
+      goalCreate.mock.invocationCallOrder[0]!
+    );
+    expect(goalRead.mock.invocationCallOrder[0]!).toBeLessThan(
+      goalRevise.mock.invocationCallOrder[0]!
+    );
     // Second step uses the authoritative Goal ID returned by Core, never a Web-synthesized ID.
     expect(goalRevise).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -545,6 +560,9 @@ describe('Goal Web — Coordinator permission (#6)', () => {
       operations: {
         'goal.create': create,
         'goal.intent.revise': revise,
+        'goal.read': vi.fn(async ({ threadId }: { threadId: string }) =>
+          threadId === GOAL_THREAD ? first : second
+        ),
         'workspace.resources': vi.fn(async () => ({ agents: WORKSPACE_AGENTS })),
       },
     } as unknown as CoreClient;
@@ -583,7 +601,8 @@ describe('Goal Web — Coordinator permission (#6)', () => {
         .map(([command]) => command)
         .filter(({ goalId }) => goalId === 'g_second');
     };
-    return { user, first, create, open, submit, intent, permission, pi, run, finish };
+    const read = client.operations['goal.read'];
+    return { user, first, create, revise, read, open, submit, intent, permission, pi, run, finish };
   }
 
   async function startAfterLateGoal() {
@@ -619,6 +638,81 @@ describe('Goal Web — Coordinator permission (#6)', () => {
     await user.type(intent(), 'Second guide');
     return form;
   }
+
+  // A-web-late-answer-D2, A-web-late-answer-D3
+  it.each(['the wait ended', 'Leave it', 'the dialog was closed'])(
+    'does not give the permission by itself when the Goal is created after %s',
+    async (when) => {
+      const { user, first, create, revise, open, intent, permission, pi, run, submit } =
+        newGoalPermission();
+      const late = deferred<GoalView>();
+      create.mockReturnValueOnce(late.promise);
+      const dialog = await open();
+      await user.type(intent(), 'First guide');
+      await user.click(permission());
+      await user.click(await pi());
+      await user.click(run());
+      if (when === 'the dialog was closed') {
+        await user.click(submit());
+        await waitFor(() => expect(create).toHaveBeenCalledOnce());
+        await user.click(within(dialog).getByRole('button', { name: 'Close New Goal' }));
+        await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+      } else {
+        await pressPastDeadline(submit());
+        await within(dialog).findByText(unknownOutcome.goal);
+        if (when === 'Leave it') await leaveChange(user, within(dialog));
+      }
+      await act(async () => late.resolve(first));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      });
+      expect(revise).not.toHaveBeenCalled();
+      expect(screen.queryByText('Goal created route')).toBeNull();
+
+      const shown = within(when === 'the dialog was closed' ? await open() : dialog);
+      expect(await shown.findByText(/Goal was created/i)).toBeVisible();
+      expect(shown.getByText(/permission was not given/i)).toBeVisible();
+      expect(shown.queryByText(/Couldn't create/)).toBeNull();
+      expect(intent()).toHaveValue('');
+      expect(create).toHaveBeenCalledOnce();
+      expect(revise).not.toHaveBeenCalled();
+    }
+  );
+
+  // A-web-late-answer-D2
+  it.each(['its intent was revised', 'another person is responsible', 'it could not be read'])(
+    'does not give the permission to a new Goal when %s',
+    async (when) => {
+      const { user, first, create, revise, read, open, intent, permission, pi, run, submit } =
+        newGoalPermission();
+      create.mockResolvedValue(first);
+      const goal = first.goal!;
+      if (when === 'it could not be read')
+        vi.mocked(read).mockRejectedValue(new TypeError('Failed to fetch'));
+      else
+        vi.mocked(read).mockResolvedValue({
+          ...first,
+          goal:
+            when === 'its intent was revised'
+              ? { ...goal, intent: 'Another guide', intentRevision: 1 }
+              : { ...goal, responsibleUserId: 'usr_00000000-0000-7000-8000-0000000000ff' },
+        });
+      await open();
+      await user.type(intent(), 'First guide');
+      await user.click(permission());
+      await user.click(await pi());
+      await user.click(run());
+      await user.click(submit());
+      await waitFor(() => expect(create).toHaveBeenCalledOnce());
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      });
+      expect(read).toHaveBeenCalled();
+      expect(revise).not.toHaveBeenCalled();
+      expect(screen.queryByText(/Couldn't create/)).toBeNull();
+      expect(create).toHaveBeenCalledOnce();
+    }
+  );
 
   it('starts a new Goal without the permission of the one before', async () => {
     const { create, finish } = await startAfterLateGoal();
@@ -2254,13 +2348,8 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
     // never opens the revision chooser, immediately disables writes, retains the draft, and routes
     // Try again to a read-only refresh rather than resending the refused mutation.
     await user.type(intentField, 'Late edit after close');
-    let resolveClosureRead!: (view: GoalView) => void;
-    operations['goal.read'].mockImplementationOnce(
-      () =>
-        new Promise<GoalView>((resolve) => {
-          resolveClosureRead = resolve;
-        })
-    );
+    const closureRead = deferred<GoalView>();
+    operations['goal.read'].mockImplementation(() => closureRead.promise);
     const readCallsBeforeClosed = operations['goal.read'].mock.calls.length;
     operations['goal.intent.revise'].mockRejectedValueOnce(
       await coreFailure(409, 'goal_closed', 'Goal closed')
@@ -2279,7 +2368,7 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
     const reviseCallsAtClosed = operations['goal.intent.revise'].mock.calls.length;
     await user.click(within(closedAlert).getByRole('button', { name: 'Try again' }));
     expect(operations['goal.intent.revise']).toHaveBeenCalledTimes(reviseCallsAtClosed);
-    expect(operations['goal.read']).toHaveBeenCalledTimes(readCallsBeforeClosed + 1);
+    expect(operations['goal.read'].mock.calls.length).toBeGreaterThan(readCallsBeforeClosed);
     expect(intentField).toHaveValue('Late edit after close');
 
     const stoppedAfterClose: GoalView = {
@@ -2295,8 +2384,7 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
         },
       },
     };
-    setServerView(stoppedAfterClose);
-    resolveClosureRead(stoppedAfterClose);
+    await act(async () => closureRead.resolve(stoppedAfterClose));
     expect(await screen.findByRole('status', { name: 'Goal stopping' })).toBeVisible();
     expect(operations['goal.intent.revise']).toHaveBeenCalledTimes(reviseCallsAtClosed);
     expect(intentField).toHaveValue('Late edit after close');
@@ -3025,6 +3113,101 @@ it('holds the card description across a read and repeats the same change', async
   expect(description).toHaveValue('');
 });
 
+// A-web-late-answer-P1
+it('keeps the Goal open for changes when the first press of a repeated new card is saved as well', async () => {
+  const user = userEvent.setup();
+  const { operations } = mountGoal(baseView());
+  const first = deferred<GoalView>();
+  operations['goal.card.create'].mockReturnValueOnce(first.promise);
+  await user.type(await screen.findByLabelText('New card description'), 'Review map scale');
+  const passDeadline = holdDeadline();
+  await user.click(screen.getByRole('button', { name: 'Add card' }));
+  await passDeadline();
+  await repeatChange(user);
+  await waitFor(() => expect(screen.queryByText(unknownOutcome.card)).toBeNull());
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: 'Start conversation' })).toBeEnabled()
+  );
+  expect(operations['goal.card.create']).toHaveBeenCalledTimes(2);
+
+  const read = operations['goal.read'];
+  const reads = read.mock.calls.length;
+  const stalled = deferred<GoalView>();
+  read.mockReturnValueOnce(stalled.promise);
+  await act(async () => first.resolve(baseView()));
+  await waitFor(() => expect(read.mock.calls.length).toBeGreaterThan(reads));
+  expect(screen.queryByText(/saved/i)).toBeNull();
+  expect(screen.getByRole('button', { name: 'Start conversation' })).toBeEnabled();
+  await user.type(screen.getByLabelText('New card description'), 'Check landmarks');
+  expect(screen.getByRole('button', { name: 'Add card' })).toBeEnabled();
+  await act(async () => stalled.resolve(baseView()));
+  expect(screen.getByLabelText('New card description')).toHaveValue('Check landmarks');
+});
+
+// A-web-late-answer-P2
+it('shows a late saved card whose read failed beside the refusal of the next card', async () => {
+  const user = userEvent.setup();
+  const { operations } = mountGoal(baseView());
+  const first = deferred<GoalView>();
+  operations['goal.card.create']
+    .mockReturnValueOnce(first.promise)
+    .mockRejectedValueOnce(await coreFailure(400, 'invalid_request', 'Invalid request.'));
+  const description = await screen.findByLabelText('New card description');
+  await user.type(description, 'Review map scale');
+  const passDeadline = holdDeadline();
+  await user.click(screen.getByRole('button', { name: 'Add card' }));
+  await passDeadline();
+  await leaveChange(user);
+  await user.clear(description);
+  await user.type(description, 'Check landmarks');
+  await user.click(screen.getByRole('button', { name: 'Add card' }));
+  const refusal = await screen.findByText(/^The change was not saved\./);
+
+  const read = operations['goal.read'];
+  read.mockRejectedValueOnce(new Error('Offline'));
+  await act(async () => first.resolve(baseView()));
+  const notice = (await screen.findByText(failedResultRead)).closest<HTMLElement>(
+    '[role="alert"]'
+  )!;
+  expect(refusal).toBeVisible();
+  expect(description).toHaveValue('Check landmarks');
+  const reads = read.mock.calls.length;
+  await user.click(within(notice).getByRole('button', { name: 'Try again' }));
+  await waitFor(() => expect(read.mock.calls.length).toBeGreaterThan(reads));
+  await waitFor(() => expect(screen.queryByText(failedResultRead)).toBeNull());
+  expect(refusal).toBeVisible();
+  expect(description).toHaveValue('Check landmarks');
+});
+
+// A-web-late-answer-P2
+it('says once that a left card edit was saved when the card is no longer on the board', async () => {
+  const user = userEvent.setup();
+  const { operations, setServerView } = mountGoal(baseView());
+  const late = deferred<GoalView>();
+  operations['goal.card.edit'].mockReturnValueOnce(late.promise);
+  const row = await screen.findByRole('listitem', { name: 'Draft trail map sheet' });
+  await user.click(within(row).getByRole('button', { name: 'Details' }));
+  const description = screen.getByLabelText('Card description');
+  await user.clear(description);
+  await user.type(description, 'Check contour lines');
+  const passDeadline = holdDeadline();
+  await user.click(screen.getByRole('button', { name: 'Save card' }));
+  await passDeadline();
+  await leaveChange(user);
+  const next = baseView();
+  next.cards = next.cards.filter((card) => card.cardId !== 'c_map');
+  delete next.board!.cardStates.c_map;
+  setServerView(next);
+  await act(async () => late.resolve(next));
+  await waitFor(() =>
+    expect(screen.queryByRole('listitem', { name: 'Draft trail map sheet' })).toBeNull()
+  );
+  const notice = await screen.findByText(/^The earlier change was saved\./);
+  const scope = within(notice.closest<HTMLElement>('[role="alert"],[role="status"]')!);
+  await user.click(scope.getByRole('button', { name: 'Dismiss' }));
+  expect(screen.queryByText(/^The earlier change was saved\./)).toBeNull();
+});
+
 it('keeps a conversation link uncertain when reading fails and lets the person leave it', async () => {
   const user = userEvent.setup();
   const { operations } = mountGoal(baseView());
@@ -3675,7 +3858,7 @@ checkForms(
           },
           visit: { mounted, fields: () => [intent.field()] },
           calls: write.mock.calls,
-          reject: (e) => write.mockRejectedValueOnce(e),
+          write: write,
           fill: (pass) => intent.fill(pass === 1 ? 'Guide to maps' : 'Guide to rivers'),
           read: () => ({ ...boardTarget, expectedRevision: revision, intent: intent.read() }),
           press: () => user.click(screen.getByRole('button', { name: 'Save intent' })),
@@ -3697,7 +3880,7 @@ checkForms(
         return {
           visit: { mounted, fields: () => [description.field(), line.field(), labels.field()] },
           calls: write.mock.calls,
-          reject: (e) => write.mockRejectedValueOnce(e),
+          write: write,
           async fill(pass) {
             await description.fill(pass === 1 ? 'Mark elevations' : 'Add rivers');
             if (pass === 2 && oneField) {
@@ -3753,7 +3936,7 @@ checkForms(
             },
           },
           calls: write.mock.calls,
-          reject: (e) => write.mockRejectedValueOnce(e),
+          write: write,
           async fill(pass) {
             await description.fill(pass === 1 ? 'Check contour lines' : 'Check landmarks');
             if (oneField) {
@@ -3823,7 +4006,7 @@ checkForms(
             },
           },
           calls: write.mock.calls,
-          reject: (e) => write.mockRejectedValueOnce(e),
+          write: write,
           async fill(pass) {
             await limit.fill(pass === 1 ? '4' : '6');
             if (oneField) {

@@ -1,11 +1,12 @@
 import type { OperationOutput } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { defineForm, readProjection } from '../../app/change-form';
+import { defineForm } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import type { ChangeSnapshot } from '../../app/sent-change';
 import { useSentChanges } from '../../app/sent-change';
-import { materialContent, materialKeys, materialRead } from '../material/data';
+import { materialContent, materialHome, materialKeys } from '../material/data';
+import { artifactHome } from './data';
 
 /** App API judgement projection returned on Artifact review and candidate-set reads. */
 export type EvaluationJudgement =
@@ -113,7 +114,20 @@ type CorrectionFields = {
   replacementText: string;
 };
 export const rangeCorrection = defineForm<CorrectionTarget, CorrectionFields, string>()({
+  result: (t) => materialKeys.material(t.workspaceId, t.materialId),
+  related: async (cache, { workspaceId, materialId, revisionId }) => {
+    return Promise.all([
+      cache.invalidateQueries({
+        queryKey: materialKeys.revision(workspaceId, materialId, revisionId),
+      }),
+      cache.invalidateQueries({ queryKey: materialKeys.revisions(workspaceId, materialId) }),
+
+      cache.invalidateQueries({ queryKey: materialKeys.list(workspaceId) }),
+      cache.invalidateQueries({ queryKey: ['thread-material', workspaceId] }),
+    ]);
+  },
   id: 'correction',
+  home: materialHome,
   operation: 'material.range-correct',
   words: 'your correction was saved',
   labels: { range: 'Range', note: 'Correction note', replacementText: 'Replacement text' },
@@ -147,24 +161,6 @@ export const rangeCorrection = defineForm<CorrectionTarget, CorrectionFields, st
         (record.choice.outcome !== 'apply' ||
           record.choice.resultingRevision.materialId === t.materialId)
     );
-  },
-  readFrom: materialContent,
-  reads: materialRead,
-  resultRevision: ({ judgement }) =>
-    judgement.kind === 'correct' && judgement.choice.outcome === 'apply'
-      ? judgement.choice.resultingRevision.revisionId
-      : undefined,
-  async refresh(cache, { workspaceId, materialId, revisionId }) {
-    return Promise.all([
-      readProjection(cache, materialKeys.material(workspaceId, materialId)),
-      cache.invalidateQueries({
-        queryKey: materialKeys.revision(workspaceId, materialId, revisionId),
-      }),
-      cache.invalidateQueries({ queryKey: materialKeys.revisions(workspaceId, materialId) }),
-
-      cache.invalidateQueries({ queryKey: materialKeys.list(workspaceId) }),
-      cache.invalidateQueries({ queryKey: ['thread-material', workspaceId] }),
-    ]);
   },
 });
 export function useCorrection(workspaceId: string, materialId: string, revisionId: string) {
@@ -235,9 +231,16 @@ function assessmentInput(
   };
 }
 const judgement = defineForm<Assessment, RatingFields, null>()({
+  result: ({ workspaceId, target }) =>
+    target?.kind === 'artifact-version'
+      ? ['artifact-reviews', workspaceId, target.artifactId]
+      : target?.kind === 'material-range'
+        ? materialKeys.revision(workspaceId, target.materialId, target.revisionId)
+        : 'none',
   id: 'assess',
+  home: (t) => (t.material ? materialHome(t) : artifactHome(t)),
   operation: 'evaluation.judgement-add',
-  answerIsRead: true,
+
   words: 'your assessment was recorded',
   identity: assessmentPath,
   things: (t) => [assessmentPath(t)],
@@ -267,17 +270,6 @@ const judgement = defineForm<Assessment, RatingFields, null>()({
           record.choice.upperBound === input.judgement.choice.upperBound
       );
   },
-  refresh(cache, { workspaceId, target }) {
-    if (target?.kind === 'artifact-version')
-      return cache.invalidateQueries({
-        queryKey: ['artifact-reviews', workspaceId, target.artifactId],
-      });
-    if (target?.kind === 'material-range')
-      return cache.invalidateQueries({
-        queryKey: materialKeys.revision(workspaceId, target.materialId, target.revisionId),
-      });
-    return Promise.resolve();
-  },
 });
 export function useJudgement(
   workspaceId: string,
@@ -303,6 +295,6 @@ export function useJudgement(
     refused,
     locked: assessment.locked || refused,
     assess: (kind: Assessment['kind']) => void bind(kind).send?.(),
-    reset: () => changes.dismiss(assessment.key),
+    reset: () => assessment.state && changes.dismiss(assessment.state),
   };
 }

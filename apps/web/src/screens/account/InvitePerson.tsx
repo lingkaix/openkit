@@ -2,7 +2,7 @@ import { ApiCallError } from '@openkit/core-client';
 import { useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useLayoutEffect, useRef, useState } from 'react';
 import { Checkbox, CheckboxGroup } from 'react-aria-components';
-import { ChangeStatus } from '../../app/ChangeStatus';
+import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
 import { CopyText } from '../../app/CopyText';
 import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
@@ -37,25 +37,28 @@ type Problem =
   | { kind: 'link'; key: string; requestId: string };
 
 const registration = defineForm<string, { workspaces: string[] }, null>()({
+  result: 'none',
+  risk: 'duplicate' as const,
   id: 'invitation-setup',
   operation: 'user.registration-invite',
-  answerIsRead: true,
+
   identity: () => [],
   things: () => [['invitation-setup']],
   labels: { workspaces: 'Workspaces' },
   words: 'the setup code was created',
   refusal: 'Check the email address and whether this person already has an account.',
   input: (expiresAt) => ({ expiresAt }),
-  refresh: async () => {},
 });
 const makeLink = defineForm<
   { workspace: Workspace; expiresAt: string },
   Record<never, never>,
   null
 >()({
+  result: (t) => memberManagementKeys.invitations(t.workspace.id),
+  risk: 'duplicate' as const,
   id: 'invitation-link-create',
   operation: 'workspace.invitation-create',
-  answerIsRead: true,
+
   identity: (t) => [t.workspace.id],
   things: (t) => [['invitation-link', t.workspace.id]],
   labels: {},
@@ -66,8 +69,6 @@ const makeLink = defineForm<
   words: (t) => 'the link for ' + t.workspace.name + ' was created',
   refusal: 'Check the Workspace and the invitation details.',
   input: ({ workspace, expiresAt }) => ({ workspaceId: workspace.id, delivery: 'link', expiresAt }),
-  refresh: (cache, t) =>
-    cache.invalidateQueries({ queryKey: memberManagementKeys.invitations(t.workspace.id) }),
 });
 const ready = { revision: null, values: {} };
 
@@ -209,19 +210,42 @@ function CopyInvitation({
 /** Mount the one-time result only inside the dialog. Neither the command nor its answer enters a cache. */
 export function InvitePerson(source: Source) {
   const member = 'workspace' in source;
+  const changes = useSentChanges(useCoreClient());
   const title = member ? 'Copy a link' : 'Invite a person';
-  return (
-    <Modal
-      trigger={
-        <Button variant="secondary" isDisabled={member ? source.disabled : !!source.checkAccess}>
-          {title}
-        </Button>
+  const includesWorkspace = (id: unknown) =>
+    member ? source.workspace.id === id : source.workspaces.some((w) => w.workspace.id === id);
+  const notices = (
+    <EarlierChanges
+      changes={changes}
+      home={(s) =>
+        (!member && s.operation === 'user.registration-invite') ||
+        (s.home === 'invitation-links' && includesWorkspace(s.reference)) ||
+        (s.operation === 'workspace.invitation-revoke' && includesWorkspace(s.context))
       }
-    >
-      <Dialog title={title} closeLabel="Close invitation">
-        <InvitationForm {...source} />
-      </Dialog>
-    </Modal>
+      saved={(s) => {
+        if (s.link)
+          return `The invitation link for ${s.verb} was created. In Members, withdraw it or use Copy a link to make another.`;
+        if (s.operation === 'user.registration-invite')
+          return 'The setup code was created. Use Invite a person to make another.';
+      }}
+    />
+  );
+  return (
+    <>
+      <Modal
+        trigger={
+          <Button variant="secondary" isDisabled={member ? source.disabled : !!source.checkAccess}>
+            {title}
+          </Button>
+        }
+      >
+        <Dialog title={title} closeLabel="Close invitation">
+          {notices}
+          <InvitationForm {...source} />
+        </Dialog>
+      </Modal>
+      {notices}
+    </>
   );
 }
 
@@ -541,7 +565,7 @@ function InvitationForm(source: Source) {
     >
       {unresolvedSetup && <ChangeStatus changes={changes} state={draft.state} />}
       {pendingLinks.map((s) => (
-        <LinkOutcome key={s.key} state={s} blocked={blocked} />
+        <LinkOutcome key={s.id} state={s} blocked={blocked} />
       ))}
       {member ? (
         <p>
@@ -645,7 +669,7 @@ function LinkOutcome({
   const id = state.reference!;
   const list = invitationList(client, id);
   const current = useQuery({ ...list, enabled: false });
-  const check = () => cache.fetchQuery({ ...list, staleTime: 0 });
+
   const issued = state.link;
   if (!issued)
     return (
@@ -653,7 +677,6 @@ function LinkOutcome({
         changes={changes}
         state={state}
         afterLeave={afterLeave}
-        refresh={check}
         allowRepeat={
           !blocked && typeof state.context === 'string' && Date.now() < Date.parse(state.context)
         }
@@ -665,7 +688,7 @@ function LinkOutcome({
       (item) => item.invitationId === issued.invitationId && item.revision >= issued.revision
     ) ?? issued;
   const withdraw = changes.forms.bind(
-    revokeInvitation,
+    { ...revokeInvitation, context: (t) => t.workspaceId },
     {
       workspaceId: id,
       invitationId: invitation.invitationId,
@@ -677,7 +700,7 @@ function LinkOutcome({
   const status = invitation.effectiveStatus;
   return (
     <>
-      <ChangeStatus changes={changes} state={withdraw.state} refresh={check} />
+      <ChangeStatus changes={changes} state={withdraw.state} />
       {status === 'accepted' ? (
         <p>Someone joined with this link.</p>
       ) : status === 'pending' ? (
@@ -694,7 +717,7 @@ function LinkOutcome({
                   result.data.items.some((item) => item.invitationId === issued.invitationId) &&
                   changes.get(withdraw.key) === withdraw.state
                 )
-                  changes.dismiss(withdraw.key);
+                  withdraw.state && changes.dismiss(withdraw.state);
               }}
             >
               Check link

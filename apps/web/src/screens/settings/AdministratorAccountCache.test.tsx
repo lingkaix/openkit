@@ -496,6 +496,7 @@ it('signs out while a caller read is outstanding and starts with fresh notices a
   const state = await sentChanges(client).send({
     operation: 'conversation.submit',
     key: 'draft',
+    result: 'none',
     words: 'Send',
     input: { workspaceId: WORKSPACE, threadId: THREAD, ...draft },
     context: { draft },

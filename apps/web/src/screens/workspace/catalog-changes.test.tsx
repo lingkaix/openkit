@@ -11,6 +11,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { deferred } from '../../test/deferred';
+import { coreFailure } from '../../test/operation-failure';
 import { CatalogScreen } from './CatalogScreen';
 
 vi.mock('../../app/core-client', async (original) => ({
@@ -639,7 +640,7 @@ const forms: FormCheck[] = drafts.map(({ id, operation, label, names, values, up
   compare: label === rules,
   async open(user) {
     const { write, cache, catalog, reads, mounted } = mount();
-    const send = write(operation);
+    const send = write(operation).mockResolvedValue({ revision: 8 });
     await screen.findByText('research');
     const auto = upload && !label.startsWith('Import definition');
     let next = false;
@@ -657,7 +658,7 @@ const forms: FormCheck[] = drafts.map(({ id, operation, label, names, values, up
     };
     return {
       calls: send.mock.calls,
-      reject: (error) => send.mockRejectedValue(error),
+      write: send,
       async fill(pass) {
         if (pass === 2) {
           expect(inputs(names).map((input) => input.value)).toEqual(values);
@@ -785,6 +786,34 @@ it.each(['enable', 'rules', 'shared restore'])(
     ]);
     expect(send.mock.calls[1]![0].requestId).not.toEqual(send.mock.calls[0]![0].requestId);
     expect(screen.getByText(notice)).toBeVisible();
+  }
+);
+
+it.each(['mcp_config_saved_activation_failed', 'mcp_config_saved_activation_unknown'])(
+  'keeps the saved configuration and runtime warning through a denied catalog read (%s)',
+  async (code) => {
+    const user = userEvent.setup();
+    const { write, reads } = mount();
+    const save = write('catalog.mcp-binding');
+    save.mockRejectedValueOnce(await coreFailure(409, code, 'Check the running version.'));
+    await screen.findByText('research');
+    const pending = deferred<never>();
+    const list = reads['catalog.read'];
+    const before = list.mock.calls.length;
+    list.mockReturnValueOnce(pending.promise);
+    await press(user, 'Disable');
+    const warning =
+      'The MCP configuration was saved. Check runtime status before making another change. This version may not be active.';
+    expect(await screen.findByText(warning)).toBeVisible();
+    await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(before));
+    expect(button('Disable')).toBeDisabled();
+    expect(save).toHaveBeenCalledOnce();
+    pending.reject(await coreFailure(403, 'workspace_access_denied', 'Access denied.'));
+    expect(await screen.findByText(failedResultRead + ' Check your access.')).toBeVisible();
+    expect(screen.getByText(warning)).toBeVisible();
+    expect(screen.queryByText(unknown('echo was disabled'))).toBeNull();
+    expect(button('Disable')).toBeDisabled();
+    expect(save).toHaveBeenCalledOnce();
   }
 );
 

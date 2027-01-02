@@ -24,7 +24,13 @@ import { AppRoutes } from '../../app/routes';
 import { SURFACES } from '../../app/surfaces';
 import { deferred } from '../../test/deferred';
 import { coreFailure } from '../../test/operation-failure';
-import { leaveChange, lookAgain, repeatLabel, unknownOutcome } from '../../test/sent-change';
+import {
+  holdDeadline,
+  leaveChange,
+  lookAgain,
+  repeatLabel,
+  unknownOutcome,
+} from '../../test/sent-change';
 import { TurnChangesPanel } from '../chat/timeline/TurnChangesPanel';
 import { useWorkspaceStore } from '../workspace-store';
 import { ORDINARY_DIFF, ORDINARY_DIFF_PATHS } from './__fixtures__/ordinary-diff';
@@ -908,6 +914,42 @@ describe('Workspace changes', () => {
     await leaveChange(user, region);
     expect(region.queryByText(unknownOutcome.recovery)).toBeNull();
     expect(decide).toHaveBeenCalledOnce();
+  });
+
+  // A-web-late-answer-P2
+  it('says once that a left recovery decision was saved, while its read is owed and after', async () => {
+    const user = userEvent.setup();
+    const late = deferred<unknown>();
+    const list = vi.fn().mockResolvedValue({ items: [RECOVERY_RECORD, RECOVERY_RECORD_B] });
+    renderApp(
+      '/workspace-changes',
+      makeClient({
+        'sync.reconciliation-list': list,
+        'sync.recovery-decide': vi.fn().mockReturnValue(late.promise),
+      })
+    );
+    const region = within(await screen.findByRole('region', { name: 'Recovery' }));
+    const resume = await region.findByRole('button', {
+      name: `Resume collection ${RECOVERY_RECORD.id}`,
+    });
+    const passDeadline = holdDeadline();
+    await user.click(resume);
+    await passDeadline();
+    await leaveChange(user, region);
+    const read = deferred<unknown>();
+    list.mockReturnValue(read.promise);
+    await act(async () => late.resolve({ reconciliationRecord: RECOVERED_RECORD }));
+    expect(await screen.findAllByText(/^(The earlier change was saved|Saved)\./)).toHaveLength(1);
+    await act(async () => read.resolve({ items: [RECOVERED_RECORD, RECOVERY_RECORD_B] }));
+    await region.findByText('Recovered', { exact: true });
+    const notices = screen.getAllByText(/^(The earlier change was saved|Saved)\./);
+    expect(notices).toHaveLength(1);
+    await user.click(
+      within(notices[0]!.closest<HTMLElement>('[role="alert"],[role="status"]')!).getByRole(
+        'button'
+      )
+    );
+    expect(screen.queryByText(/^(The earlier change was saved|Saved)\./)).toBeNull();
   });
 
   it('submits one recovery decision and refetches authoritative rows', async () => {

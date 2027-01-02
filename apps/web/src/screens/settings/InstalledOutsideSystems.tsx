@@ -2,7 +2,7 @@ import { ApiCallError } from '@openkit/core-client';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm, readProjection } from '../../app/change-form';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { useSentChanges } from '../../app/sent-change';
 import {
@@ -30,13 +30,7 @@ export function useInstalledOutsideSystems() {
     staleTime: 0,
     retry: false,
     refetchOnWindowFocus: false,
-    queryFn: async () => {
-      try {
-        return await client.operations['administration.connector-list']({});
-      } catch {
-        return null;
-      }
-    },
+    queryFn: () => client.operations['administration.connector-list']({}),
   });
 }
 
@@ -52,6 +46,7 @@ const disableConnector = defineForm<
   Record<never, never>,
   ConnectorInspectOutput['readSet']
 >()({
+  result: ['settings', 'outside-systems', 'connector-list'],
   id: 'administration.connector-disable',
   operation: 'administration.connector-disable',
   home: () => 'connector-disable',
@@ -66,7 +61,6 @@ const disableConnector = defineForm<
     entryId,
     expectedReadSet: base.revision,
   }),
-  refresh: (cache) => readProjection(cache, ['settings', 'outside-systems', 'connector-list']),
 });
 
 /** Inspect an outside system on the Server, or turn it off. Independent of a review. */
@@ -210,11 +204,10 @@ export function InstalledOutsideSystems({
           const reviewed = state.context as { target: string; revision: string | null } | undefined;
           return (
             <ChangeStatus
-              key={state.requestId}
+              key={state.id}
               changes={changes}
               state={state}
               allowRepeat={!connection.failed && !!reviewed}
-              refresh={reviewed ? () => handleInspectInstalled(reviewed.target) : undefined}
               current={
                 reviewed ? (
                   <p>

@@ -6,9 +6,9 @@ import { ApiCallError } from '@openkit/core-client';
 import type { OpenKitAccessTokenScope } from '@openkit/protocol/retained';
 import { useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
-import { ChangeStatus } from '../../app/ChangeStatus';
+import { ChangeStatus, DialogHolds } from '../../app/ChangeStatus';
 import { CopyText } from '../../app/CopyText';
-import { defineForm, readProjection } from '../../app/change-form';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { type ChangeSnapshot, currentList, held, useSentChanges } from '../../app/sent-change';
 import {
@@ -78,14 +78,12 @@ type KeyResult = { userId: string; name: string; requestId: string };
 const accessKey = 'credentials';
 const recordKey = 'credentials.record';
 const refreshCredentials = (cache: ReturnType<typeof useQueryClient>) =>
-  Promise.all([
-    readProjection(cache, QUERY_KEY),
-    cache.invalidateQueries({ queryKey: ['settings', 'my-admin-tokens'] }),
-  ]);
+  Promise.all([cache.invalidateQueries({ queryKey: ['settings', 'my-admin-tokens'] })]);
 const access = {
+  result: QUERY_KEY,
+  related: refreshCredentials,
   home: () => accessKey,
   refusal: 'OpenKit refused the change. Check the token and its access.',
-  refresh: refreshCredentials,
 };
 const initialToken: TokenDraft = {
   client: 'ordinary',
@@ -96,10 +94,11 @@ const initialToken: TokenDraft = {
   owner: null,
 };
 const issueToken = defineForm<string, TokenDraft, null>()({
+  risk: 'duplicate' as const,
   ...access,
   id: 'token.create',
   operation: 'token.create',
-  creates: true,
+
   words: 'the token was created',
   identity: (user) => [user],
   things: (user, v) => [['issue-token', v.owner?.userId ?? user, v.scope]],
@@ -124,6 +123,7 @@ const issueToken = defineForm<string, TokenDraft, null>()({
   },
 });
 const rotateToken = defineForm<string, { grace: boolean }, null>()({
+  risk: 'replace' as const,
   ...access,
   id: 'token.rotate',
   operation: 'token.rotate',
@@ -149,6 +149,8 @@ const delegateToken = defineForm<
 });
 type RevokeTarget = { kind: InboundCredentialRecord['kind']; id: string; name?: string | null };
 const endCredential = defineForm<RevokeTarget, Record<never, never>, null>()({
+  result: QUERY_KEY,
+  related: refreshCredentials,
   id: 'credential.revoke',
   operation: 'credential.revoke',
   labels: {},
@@ -164,7 +166,6 @@ const endCredential = defineForm<RevokeTarget, Record<never, never>, null>()({
         ? `the key ${t.name} was ended`
         : `the connection for ${t.name} was revoked`,
   input: ({ kind, id }) => ({ kind, id }),
-  refresh: refreshCredentials,
 });
 function credentialChange(changes: ReturnType<typeof useSentChanges>, home: string) {
   return changes.read().findLast((s) => s.home === home);
@@ -269,14 +270,13 @@ export function AccessTokensScreen() {
       ) : null}
       {writes.map((change) => (
         <ChangeStatus
-          key={change.key}
+          key={change.id}
           changes={changes}
           state={
             change.home === recordKey && change.phase === 'refused' && inventory.data
               ? undefined
               : change
           }
-          refresh={() => inventory.refetch()}
           current={
             change.context === 'extension-key' ? (
               <p>Its program may still use it.</p>
@@ -384,8 +384,9 @@ function Credentials({
     unavailable ||
     changes.read().some((s) => (s.home === accessKey || s.home === recordKey) && held(s));
   const empty = { values: {}, revision: null };
-  const cannotEnd = ({ kind, id }: InboundCredentialRecord) =>
-    unavailable || !changes.forms.bind(endCredential, { kind, id }, empty, cache).send;
+  const revocation = ({ kind, id }: InboundCredentialRecord) =>
+    changes.forms.bind(endCredential, { kind, id }, empty, cache);
+  const cannotEnd = (item: InboundCredentialRecord) => unavailable || !revocation(item).send;
   const delegation = (item: Token, enabled: boolean) =>
     changes.forms.bind(
       delegateToken,
@@ -529,10 +530,19 @@ function Credentials({
       ? selection
       : undefined;
   if (selection && !selected) select(undefined);
+  const confirmation =
+    selected &&
+    (selected.kind === 'revoke'
+      ? revocation(selected.item)
+      : selected.kind === 'delegation'
+        ? delegation(selected.item, selected.enabled)
+        : selected.kind === 'rotate'
+          ? rotation
+          : create);
   return (
     <>
       {issued ? <CopyOnce issued={issued} onClose={() => setIssued(undefined)} /> : null}
-      {selected ? (
+      {selected && confirmation ? (
         <Modal
           isOpen
           onOpenChange={(open) => {
@@ -552,6 +562,7 @@ function Credentials({
                     : 'Revoke token?'
             }
           >
+            <DialogHolds form={confirmation} changes={changes} />
             {selected.kind === 'create' ? (
               <>
                 <p>
@@ -596,6 +607,7 @@ function Credentials({
                       working immediately.
                     </p>
                     <Switch
+                      isDisabled={!rotation.editable}
                       isSelected={rotation.values.grace}
                       onChange={(grace) => rotation.edit({ grace })}
                     >
@@ -616,7 +628,7 @@ function Credentials({
               </Button>
               <Button
                 variant={selected.kind === 'revoke' ? 'negative' : 'accent'}
-                isDisabled={disabled(selected)}
+                isDisabled={disabled(selected) || !confirmation.send}
                 onPress={() => {
                   select(undefined);
                   write(selected);
