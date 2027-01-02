@@ -238,6 +238,11 @@ test('configuration publication refuses retired publishers, copied review schema
     [`${core}/catalog/supply-catalog-sql.ts`, 'current.revisionCount !== input.expectedRevision'],
     [`${core}/llm/provider-subscription-sql.ts`, 'expectedRevisionId: currentHeadId'],
     ['apps/web/src/screens/settings/outside-systems-model.ts', 'state.observedCatalogRevision + 1'],
+    ['packages/config-schema/src/catalog.ts', 'GatewayConfigSchema.parse(raw)'],
+    ['packages/config-schema/src/gateway.ts', 'function addLogicalRouteGraphIssues() {}'],
+    ['packages/config-schema/src/catalog.ts', 'ModelPresetsConfigSchema.parse(raw)'],
+    [`${core}/config/configuration-candidate.ts`, 'GatewayLogicalModelSchema.parse(raw)'],
+    [`${core}/config/configuration-candidate.ts`, 'modelMetadata: ProviderModelMetadataSchema'],
   ])
     assert.equal(checkWorkspaceConfigFileText(path, source).length, 1, path);
   assert.deepEqual(

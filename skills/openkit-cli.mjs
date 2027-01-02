@@ -11,6 +11,7 @@ import { PROTOCOL_VERSION, RequestIdSchema } from '@openkit/protocol';
 import { Agent, EnvHttpProxyAgent, fetch as undiciFetch } from 'undici';
 
 import packageMetadata from '../package.json' with { type: 'json' };
+import { runModelsCatalogCommand } from './openkit-model-catalog.mjs';
 import { describeOperation, operationCatalog, searchOperations } from './openkit-operations.mjs';
 import {
   createDefaultOpenKitCredentialStore,
@@ -35,6 +36,8 @@ const COMMAND_USAGE = Object.freeze({
   'ops search': 'openkit ops search <query> [--schema]',
   'ops describe': 'openkit ops describe <operation-id> [--schema]',
   'ops call': 'openkit ops call <operation-id> --input - [--credential <name>]',
+  models: 'openkit models <catalog>',
+  'models catalog': 'openkit models catalog --input - [--credential <name>]',
 });
 
 /** Typed local failure projected through the CLI error envelope. */
@@ -144,12 +147,27 @@ async function dispatch(argv, env, state) {
   if (destination !== undefined) {
     argv = argv.slice(0, -2);
   }
-  if (destination !== undefined && argv[0] !== 'doctor' && argv[1] !== 'call') {
+  if (
+    destination !== undefined &&
+    argv[0] !== 'doctor' &&
+    !(argv[0] === 'ops' && argv[1] === 'call') &&
+    !(argv[0] === 'models' && argv[1] === 'catalog')
+  ) {
     throw usageFailure();
   }
   if (argv.length === 1 && argv[0] === 'doctor') {
     state.command = 'doctor';
     return doctor(env, state, destination);
+  }
+  if (
+    argv[0] === 'models' &&
+    argv[1] === 'catalog' &&
+    argv.length === 4 &&
+    argv[2] === '--input' &&
+    argv[3] === '-'
+  ) {
+    state.command = 'models.catalog';
+    return runModelsCatalog(env, state, destination);
   }
   if (argv[0] !== 'ops') {
     throw usageFailure();
@@ -387,6 +405,35 @@ async function observeLatestRelease(runningTag) {
   } catch {
     return unknown;
   }
+}
+
+/**
+ * Previews or applies team model catalog facts from models.dev or a local JSON file through public Core config operations.
+ *
+ * @param {NodeJS.ProcessEnv} env Process environment.
+ * @param {{requestId?: string, sentRequestId?: string, destination?: string, endpoint?: string, secrets: string[]}} state Envelope context.
+ * @param {string} [destination] Explicit named credential selection.
+ * @returns {Promise<unknown>} Preview or apply payload.
+ */
+async function runModelsCatalog(env, state, destination) {
+  const rawInput = await readStdinObject();
+  const endpoint = resolveEndpoint(env);
+  const credentialStore = createDefaultOpenKitCredentialStore();
+  const credential = resolveCredential({ endpoint, env, store: credentialStore, destination });
+  if (credential) {
+    state.secrets.push(credential.token);
+  }
+  state.destination = destination;
+  state.endpoint = endpoint;
+  const client = createClient(endpoint, credential);
+  return runModelsCatalogCommand({
+    rawInput,
+    client,
+    state,
+    fail: (code, message, exitCode, details) => {
+      throw new CliFailure(code, message, exitCode, details);
+    },
+  });
 }
 
 /**
@@ -997,6 +1044,9 @@ function commandName(argv) {
   }
   if (argv[0] === 'ops' && ['search', 'describe', 'call'].includes(argv[1])) {
     return `ops.${argv[1]}`;
+  }
+  if (argv[0] === 'models' && argv[1] === 'catalog') {
+    return 'models.catalog';
   }
   return 'ops.search';
 }

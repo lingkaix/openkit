@@ -1468,4 +1468,241 @@ describe('Configuration apply, runtime administration, and Policy worker-side pa
       await isolatedCore.stop();
     }
   }, 120_000);
+
+  it('round-trips configured provider cost.tiers through administration proposal, apply, restart, and export while refusing unknown nested fields', async () => {
+    const providerKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'provider' as const,
+      instanceId: 'provider_stand_in',
+    };
+    const isolatedRoot = await copyRoot(team.dataRoot);
+    const isolatedCore = await startCore({ dataRoot: isolatedRoot, mode: 'server' });
+    const configuredTiers = [
+      { inputTokensAbove: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      { inputTokensAbove: 272_000, input: 4, output: 15, cacheRead: 0.2, cacheWrite: 5 },
+    ];
+    const configuredCost = {
+      input: 2,
+      output: 10,
+      cache_read: 0.1,
+      cache_write: 2.5,
+      tiers: configuredTiers,
+    };
+
+    try {
+      const headBefore = await readStandingConfig(
+        isolatedCore,
+        team.administrator.session,
+        providerKey
+      );
+      const modelId = ((headBefore.document?.models as string[] | undefined) ?? [])[0]!;
+
+      // 1. Unknown nested provider metadata and unknown nested gateway routing keys are refused by proposal validation.
+      let rejectedProviderToolResult: Record<string, unknown> | undefined;
+      let rejectedGatewayToolResult: Record<string, unknown> | undefined;
+      const priorAnswer = provider.answer;
+      provider.answer = (request) => {
+        // biome-ignore lint/suspicious/noExplicitAny: Tool replies follow the administration schema.
+        const result = lastToolResult(request) as any;
+        if (!result) {
+          return {
+            toolCalls: [
+              {
+                name: 'administration_configuration_read',
+                arguments: { targetFamily: 'provider', targetId: 'provider_stand_in' },
+              },
+            ],
+          };
+        }
+        if (result.code) {
+          rejectedProviderToolResult = result;
+          return { text: 'Provider proposal refused as expected.' };
+        }
+        return {
+          toolCalls: [
+            {
+              name: 'administration_configuration_propose',
+              arguments: {
+                targetFamily: 'provider',
+                targetId: 'provider_stand_in',
+                expectedRevision: result.expectedRevision,
+                readSet: result.readSet,
+                changes: {
+                  modelMetadata: {
+                    [modelId]: {
+                      limit: { context: 64_000 },
+                      cost: { ...configuredCost, extraField: 99 },
+                    },
+                  },
+                },
+              },
+            },
+          ],
+        };
+      };
+      try {
+        ok(
+          await isolatedCore.call(
+            'administration.conversation-submit',
+            { input: 'Reject unknown nested metadata key.' },
+            team.administrator.session
+          )
+        );
+      } finally {
+        provider.answer = priorAnswer;
+      }
+      expect(rejectedProviderToolResult?.code).toBeTruthy();
+      expect(rejectedProviderToolResult?.candidate).toBeUndefined();
+
+      provider.answer = (request) => {
+        // biome-ignore lint/suspicious/noExplicitAny: Tool replies follow the administration schema.
+        const result = lastToolResult(request) as any;
+        if (!result) {
+          return {
+            toolCalls: [
+              {
+                name: 'administration_configuration_read',
+                arguments: { targetFamily: 'gateway', targetId: 'gateway' },
+              },
+            ],
+          };
+        }
+        if (result.code) {
+          rejectedGatewayToolResult = result;
+          return { text: 'Gateway proposal refused as expected.' };
+        }
+        const logicalModels = (result.configuration?.logicalModels ?? []) as Array<
+          Record<string, unknown>
+        >;
+        return {
+          toolCalls: [
+            {
+              name: 'administration_configuration_propose',
+              arguments: {
+                targetFamily: 'gateway',
+                targetId: 'gateway',
+                expectedRevision: result.expectedRevision,
+                readSet: result.readSet,
+                changes: {
+                  logicalModels: logicalModels.map((model, index) =>
+                    index === 0
+                      ? { ...model, routing: { strategy: 'order', futureStrategy: 'refused' } }
+                      : model
+                  ),
+                },
+              },
+            },
+          ],
+        };
+      };
+      try {
+        ok(
+          await isolatedCore.call(
+            'administration.conversation-submit',
+            { input: 'Reject unknown nested gateway routing key.' },
+            team.administrator.session
+          )
+        );
+      } finally {
+        provider.answer = priorAnswer;
+      }
+      expect(rejectedGatewayToolResult?.code).toBeTruthy();
+      expect(rejectedGatewayToolResult?.candidate).toBeUndefined();
+
+      // 2. Valid complete cost.tiers (including explicit zero) proposes, applies, survives restart, and exports intact.
+      // biome-ignore lint/suspicious/noExplicitAny: Tool replies follow the administration schema.
+      let validProposal: any;
+      provider.answer = (request) => {
+        // biome-ignore lint/suspicious/noExplicitAny: Tool replies follow the administration schema.
+        const result = lastToolResult(request) as any;
+        if (!result) {
+          return {
+            toolCalls: [
+              {
+                name: 'administration_configuration_read',
+                arguments: { targetFamily: 'provider', targetId: 'provider_stand_in' },
+              },
+            ],
+          };
+        }
+        if (result.candidate) {
+          validProposal = result;
+          return { text: 'Provider tier metadata candidate is ready.' };
+        }
+        return {
+          toolCalls: [
+            {
+              name: 'administration_configuration_propose',
+              arguments: {
+                targetFamily: 'provider',
+                targetId: 'provider_stand_in',
+                expectedRevision: result.expectedRevision,
+                readSet: result.readSet,
+                changes: {
+                  modelMetadata: {
+                    [modelId]: {
+                      limit: { context: 1_000_000, output: 128_000 },
+                      cost: configuredCost,
+                    },
+                  },
+                },
+              },
+            },
+          ],
+        };
+      };
+      try {
+        ok(
+          await isolatedCore.call(
+            'administration.conversation-submit',
+            { input: 'Add complete tiered model pricing.' },
+            team.administrator.session
+          )
+        );
+      } finally {
+        provider.answer = priorAnswer;
+      }
+      expect(validProposal?.candidate).toBeDefined();
+
+      const applied = ok(
+        await isolatedCore.call(
+          'administration.configuration-apply',
+          {
+            candidate: validProposal.candidate,
+            confirmation: validProposal.confirmation,
+          },
+          team.administrator.session,
+          randomUUID()
+        )
+      );
+      expect(applied).toMatchObject({ persisted: true, reload: 'applied' });
+    } finally {
+      await isolatedCore.stop();
+    }
+
+    const restartedCore = await startCore({ dataRoot: isolatedRoot, mode: 'server' });
+    try {
+      const readAfterRestart = await readStandingConfig(
+        restartedCore,
+        team.administrator.session,
+        providerKey
+      );
+      const modelId = ((readAfterRestart.document?.models as string[] | undefined) ?? [])[0]!;
+      const restartedMetadata =
+        (readAfterRestart.document?.modelMetadata as
+          | Record<string, { cost?: unknown }>
+          | undefined) ?? {};
+      expect(restartedMetadata[modelId]?.cost).toEqual(configuredCost);
+
+      const exported = ok(
+        await restartedCore.call('config.export', { key: providerKey }, team.administrator.session)
+      );
+      expect(JSON.parse(exported.text as string).modelMetadata[modelId].cost).toEqual(
+        configuredCost
+      );
+    } finally {
+      await restartedCore.stop();
+    }
+  }, 120_000);
 });

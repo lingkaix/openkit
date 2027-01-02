@@ -1,6 +1,7 @@
 // Gateway route layers §§1, 4. The marked chat format is independent of transcription.
 import { expect, it } from 'vitest';
-import { GATEWAY_MAX_NESTED_PLAN_ENTRIES, GatewayConfigSchema } from './gateway.js';
+import { GatewayConfigV1Schema } from './config-kinds.js';
+import { GATEWAY_MAX_NESTED_PLAN_ENTRIES } from './gateway.js';
 import {
   AuthoredConfigRequiredFeaturesSchema,
   listRequiredFeatureDefinitions,
@@ -29,17 +30,22 @@ it('registers routing for the Gateway reader alone and requires the marker even 
     expect.objectContaining({ id: feature, status: 'active' })
   );
   expect(AuthoredConfigRequiredFeaturesSchema.safeParse([feature]).success).toBe(false);
-  expect(GatewayConfigSchema.safeParse({ schemaVersion: 1 }).success).toBe(false);
+  expect(GatewayConfigV1Schema.safeParse({ schemaVersion: 1 }).success).toBe(false);
   expect(
-    GatewayConfigSchema.safeParse({ ...document(), requiredFeatures: [feature, 'gateway.future'] })
-      .success
+    GatewayConfigV1Schema.safeParse({
+      ...document(),
+      requiredFeatures: [feature, 'gateway.future'],
+    }).success
   ).toBe(false);
-  expect(GatewayConfigSchema.parse(document())).toMatchObject({ enabled: true, logicalModels: [] });
+  expect(GatewayConfigV1Schema.parse(document())).toMatchObject({
+    enabled: true,
+    logicalModels: [],
+  });
 });
 
 it('retains an empty logical route as a valid default and title binding', () => {
   expect(
-    GatewayConfigSchema.parse({
+    GatewayConfigV1Schema.parse({
       ...document(model('empty', [])),
       defaultLogicalModelId: 'empty',
       titleLogicalModelId: 'empty',
@@ -60,20 +66,20 @@ it('requires a speech route list and keeps failover independent of layered chat 
     routing: { autoFailover: false },
     routes: [direct, { ...direct, id: 'second' }],
   };
-  expect(GatewayConfigSchema.parse({ ...chat, transcription }).transcription).toEqual(
+  expect(GatewayConfigV1Schema.parse({ ...chat, transcription }).transcription).toEqual(
     transcription
   );
   expect(
-    GatewayConfigSchema.parse({ ...chat, transcription: { routes: [direct] } }).transcription
+    GatewayConfigV1Schema.parse({ ...chat, transcription: { routes: [direct] } }).transcription
       ?.routes
   ).toEqual([direct]);
-  const bare = GatewayConfigSchema.safeParse({ ...chat, transcription: direct });
+  const bare = GatewayConfigV1Schema.safeParse({ ...chat, transcription: direct });
   expect(bare.success).toBe(false);
   expect(bare.error?.issues).toContainEqual(
     expect.objectContaining({ code: 'invalid_type', path: ['transcription', 'routes'] })
   );
   expect(
-    GatewayConfigSchema.safeParse({ ...chat, transcription: { routes: [link] } }).success
+    GatewayConfigV1Schema.safeParse({ ...chat, transcription: { routes: [link] } }).success
   ).toBe(false);
 });
 
@@ -107,8 +113,8 @@ it.each([
   ],
   ['duplicate sibling ids', model('root', [link, { ...direct, id: 'via' }]), pool],
 ] as const)('admits the direct manual choice but rejects %s', (_name, root, child) => {
-  const valid = GatewayConfigSchema.safeParse(document(parent, pool));
-  const invalid = GatewayConfigSchema.safeParse(document(root, child));
+  const valid = GatewayConfigV1Schema.safeParse(document(parent, pool));
+  const invalid = GatewayConfigV1Schema.safeParse(document(root, child));
   expect({ admitted: valid.success, refused: !invalid.success }).toEqual({
     admitted: true,
     refused: true,
@@ -129,7 +135,7 @@ it('accepts a nested plan of 256 entries, refuses 257 naming the model and limit
     );
 
   // Direct-only model with 257 concrete routes stays valid (migrated flat files stay valid).
-  const flat257 = GatewayConfigSchema.safeParse(document(flat('flat-257', 257)));
+  const flat257 = GatewayConfigV1Schema.safeParse(document(flat('flat-257', 257)));
   expect(flat257.success).toBe(true);
 
   // Nested model referencing 128-leaf pool twice = exactly 256 expanded entries (repeated counted).
@@ -138,7 +144,7 @@ it('accepts a nested plan of 256 entries, refuses 257 naming the model and limit
     { id: 'first', logicalModelId: 'pool-128' },
     { id: 'second', logicalModelId: 'pool-128' },
   ]);
-  expect(GatewayConfigSchema.safeParse(document(ok256, pool128)).success).toBe(true);
+  expect(GatewayConfigV1Schema.safeParse(document(ok256, pool128)).success).toBe(true);
 
   // Non-default nested model expanding to 257 entries is refused naming the model and 256.
   const bad257 = model('nested-257', [
@@ -146,7 +152,7 @@ it('accepts a nested plan of 256 entries, refuses 257 naming the model and limit
     { id: 'second', logicalModelId: 'pool-128' },
     { id: 'extra', providerProfileId: 'profile', providerModel: 'extra' },
   ]);
-  const refused = GatewayConfigSchema.safeParse(document(ok256, bad257, pool128));
+  const refused = GatewayConfigV1Schema.safeParse(document(ok256, bad257, pool128));
   expect(refused.success).toBe(false);
   expect(
     refused.error?.issues.some(
@@ -168,7 +174,7 @@ it('refuses a 40-level doubling nested graph quickly without expanding it and ke
     )
   );
   const startedAt = performance.now();
-  const parsed = GatewayConfigSchema.safeParse({
+  const parsed = GatewayConfigV1Schema.safeParse({
     schemaVersion: 1,
     enabled: true,
     requiredFeatures: [feature],
@@ -185,7 +191,7 @@ it('refuses a 40-level doubling nested graph quickly without expanding it and ke
   ).toBe(true);
 
   // Cycles retain only their cycle refusal message and do not add a nested-plan limit issue.
-  const cycle = GatewayConfigSchema.safeParse(
+  const cycle = GatewayConfigV1Schema.safeParse(
     document(
       model('cyc-a', [{ id: 'to-b', logicalModelId: 'cyc-b' }]),
       model('cyc-b', [{ id: 'to-a', logicalModelId: 'cyc-a' }])
@@ -211,7 +217,7 @@ it('refuses a doubling nested graph whose leaf logical model has routes: [] with
     )
   );
   const startedAt = performance.now();
-  const parsed = GatewayConfigSchema.safeParse({
+  const parsed = GatewayConfigV1Schema.safeParse({
     schemaVersion: 1,
     enabled: true,
     requiredFeatures: [feature],
@@ -230,7 +236,7 @@ it('refuses a doubling nested graph whose leaf logical model has routes: [] with
 
 it('accepts routes: "preset" on pro, core, flash, and lite and refuses "shipped", non-preset IDs, unknown strings, and manual pick', () => {
   for (const tierId of ['pro', 'core', 'flash', 'lite'] as const) {
-    const ok = GatewayConfigSchema.safeParse(
+    const ok = GatewayConfigV1Schema.safeParse(
       document({
         id: tierId,
         displayName: tierId,
@@ -242,7 +248,7 @@ it('accepts routes: "preset" on pro, core, flash, and lite and refuses "shipped"
     expect(ok.success, `expected routes: "preset" to pass for ${tierId}`).toBe(true);
   }
 
-  const legacyShipped = GatewayConfigSchema.safeParse(
+  const legacyShipped = GatewayConfigV1Schema.safeParse(
     document({
       id: 'core',
       displayName: 'Core',
@@ -260,7 +266,7 @@ it('accepts routes: "preset" on pro, core, flash, and lite and refuses "shipped"
     )
   ).toBe(true);
 
-  const wrongId = GatewayConfigSchema.safeParse(
+  const wrongId = GatewayConfigV1Schema.safeParse(
     document({
       id: 'custom',
       displayName: 'Custom',
@@ -275,7 +281,7 @@ it('accepts routes: "preset" on pro, core, flash, and lite and refuses "shipped"
     )
   ).toBe(true);
 
-  const unknownString = GatewayConfigSchema.safeParse(
+  const unknownString = GatewayConfigV1Schema.safeParse(
     document({
       id: 'core',
       displayName: 'Core',
@@ -285,7 +291,7 @@ it('accepts routes: "preset" on pro, core, flash, and lite and refuses "shipped"
   );
   expect(unknownString.success).toBe(false);
 
-  const withPick = GatewayConfigSchema.safeParse(
+  const withPick = GatewayConfigV1Schema.safeParse(
     document({
       id: 'core',
       displayName: 'Core',
@@ -311,7 +317,7 @@ it('accepts routes: "preset" on pro, core, flash, and lite and refuses "shipped"
       routes: 'preset',
     },
   ];
-  const bounded = GatewayConfigSchema.safeParse({
+  const bounded = GatewayConfigV1Schema.safeParse({
     schemaVersion: 1,
     enabled: true,
     requiredFeatures: [feature],

@@ -35,7 +35,12 @@ function administratorCliFixture(t) {
   copyFileSync('package.json', join(root, 'package.json'));
   symlinkSync(resolve('node_modules'), join(root, 'node_modules'), 'dir');
   symlinkSync(resolve('apps'), join(root, 'apps'), 'dir');
-  for (const file of ['openkit-cli.mjs', 'openkit-operations.mjs', 'openkit-secrets.mjs'])
+  for (const file of [
+    'openkit-cli.mjs',
+    'openkit-model-catalog.mjs',
+    'openkit-operations.mjs',
+    'openkit-secrets.mjs',
+  ])
     symlinkSync(resolve('skills', file), join(root, 'skills', file));
   return root;
 }

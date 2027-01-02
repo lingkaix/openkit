@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import {
   AgentConfigV2Schema,
   type ConfigEntityKey,
-  GatewayConfigSchema,
+  GatewayConfigV1Schema,
   ProviderConfigV2Schema,
   WorkspaceSettingsConfigV2Schema,
 } from '@openkit/config-schema';
@@ -222,7 +222,7 @@ describe('Wave 2 Runner Finding 2: off-Main pinned Turn config lookup by (key, r
       key: gatewayKey,
       origin: 'shipped-defaults',
       document: gatewayKindDescriptor.parseDocument(
-        GatewayConfigSchema.parse({
+        GatewayConfigV1Schema.parse({
           schemaVersion: 1,
           requiredFeatures: ['gateway.routing.v1'],
           enabled: true,

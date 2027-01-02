@@ -14,7 +14,7 @@ import {
   GATEWAY_PRESET_TIER_IDS,
   type GatewayConfig,
   type ModelPresetsConfig,
-  ModelPresetsConfigSchema,
+  ModelPresetsConfigV1Schema,
   type ProviderProfile,
 } from '@openkit/config-schema';
 import { createCoreClient } from '@openkit/core-client';
@@ -205,7 +205,7 @@ describe('supplied model-presets.jsonc data file', () => {
     expect(templatePath).not.toBeNull();
     const rawText = readSuppliedModelPresetsTemplate();
     const presets = parseModelPresetsFromText(rawText, templatePath!)!;
-    expect(ModelPresetsConfigSchema.safeParse(presets).success).toBe(true);
+    expect(ModelPresetsConfigV1Schema.safeParse(presets).success).toBe(true);
 
     const gatewayRaw = parse(
       readFileSync(
@@ -518,7 +518,7 @@ describe('edited cross-key subscription priority and presetEntries status', () =
       null,
       2
     );
-    expect(ModelPresetsConfigSchema.safeParse(JSON.parse(invertedPrefixed)).success).toBe(false);
+    expect(ModelPresetsConfigV1Schema.safeParse(JSON.parse(invertedPrefixed)).success).toBe(false);
     const beforeInverted = await standing.client.operations['config.read']({
       key: MODEL_PRESETS_KEY,
     });

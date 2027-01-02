@@ -66,7 +66,7 @@ import {
   ModelPresetTiersSchema,
   SUBSCRIPTION_PAID_VENDOR_PAIRS,
 } from './model-presets.js';
-import { LocalBackendIdSchema, ProviderKindSchema } from './provider.js';
+import { LocalBackendIdSchema, ModelCostTierSchema, ProviderKindSchema } from './provider.js';
 import { StaticProviderAccessShapeSchema } from './provider-access-shapes.js';
 import {
   ProviderSubscriptionAccountSlotIdSchema,
@@ -401,6 +401,12 @@ export const GatewayConfigV1Schema = z.preprocess(
   z
     .object({
       schemaVersion: z.literal(RETAINED_FORMAT_VERSION),
+      enabled: z.boolean().default(true),
+      defaultLogicalModelId: z.string().min(1).optional(),
+      titleLogicalModelId: z.string().min(1).optional(),
+      logicalModels: z.array(StrictGatewayLogicalModelSchema).default([]),
+      providerAccessShapes: z.array(StaticProviderAccessShapeSchema).optional(),
+      transcription: StrictGatewayTranscriptionSchema.optional(),
       requiredFeatures: authoredConfigRequiredFeaturesSchema([GATEWAY_ROUTING_FEATURE]).superRefine(
         (features, ctx) => {
           if (!features.includes(GATEWAY_ROUTING_FEATURE)) {
@@ -412,12 +418,6 @@ export const GatewayConfigV1Schema = z.preprocess(
         }
       ),
       extensions: ClosedAuthorityExtensionEnvelopeSchema.optional(),
-      enabled: z.boolean().default(true),
-      defaultLogicalModelId: z.string().min(1).optional(),
-      titleLogicalModelId: z.string().min(1).optional(),
-      logicalModels: z.array(StrictGatewayLogicalModelSchema).default([]),
-      providerAccessShapes: z.array(StaticProviderAccessShapeSchema).optional(),
-      transcription: StrictGatewayTranscriptionSchema.optional(),
     })
     .strict()
     .superRefine((value, ctx) => {
@@ -547,6 +547,9 @@ export const GatewayConfigV1Schema = z.preprocess(
 );
 
 export type GatewayConfigV1 = z.infer<typeof GatewayConfigV1Schema>;
+export type GatewayConfig = GatewayConfigV1;
+export type GatewayLogicalModel = GatewayConfigV1['logicalModels'][number];
+export type GatewayTranscription = NonNullable<GatewayConfigV1['transcription']>;
 
 // ---------------------------------------------------------------------------
 // 3. model-presets/default (v1, descriptive extension)
@@ -600,6 +603,7 @@ export const ModelPresetsConfigV1Schema = z.preprocess(
 );
 
 export type ModelPresetsConfigV1 = z.infer<typeof ModelPresetsConfigV1Schema>;
+export type ModelPresetsConfig = ModelPresetsConfigV1;
 
 // ---------------------------------------------------------------------------
 // 4. model-catalog/default (v1, descriptive extension)
@@ -628,6 +632,7 @@ export const StrictModelMetadataEntrySchema = z
         cache_write: z.number().finite().nonnegative().optional(),
         input: z.number().finite().nonnegative().optional(),
         output: z.number().finite().nonnegative().optional(),
+        tiers: z.array(ModelCostTierSchema).optional(),
       })
       .strict()
       .optional(),

@@ -88,6 +88,20 @@ export const ProviderReasoningOptionSchema = z.discriminatedUnion('type', [
 /** One authored reasoning control; catalog-only values do not extend the Core vocabulary. */
 export type ProviderReasoningOption = z.infer<typeof ProviderReasoningOptionSchema>;
 
+/** One complete context-window pricing tier in USD per million tokens (D13). */
+export const ModelCostTierSchema = z
+  .object({
+    inputTokensAbove: z.number().int().nonnegative(),
+    input: z.number().finite().nonnegative(),
+    output: z.number().finite().nonnegative(),
+    cacheRead: z.number().finite().nonnegative(),
+    cacheWrite: z.number().finite().nonnegative(),
+  })
+  .strict();
+
+/** One complete context-window pricing tier. */
+export type ModelCostTier = z.infer<typeof ModelCostTierSchema>;
+
 /** One models.dev-shaped Provider model metadata entry. */
 export const ProviderModelMetadataEntrySchema = z
   .object({
@@ -100,6 +114,7 @@ export const ProviderModelMetadataEntrySchema = z
         cache_write: z.number().finite().nonnegative().optional(),
         input: z.number().finite().nonnegative().optional(),
         output: z.number().finite().nonnegative().optional(),
+        tiers: z.array(ModelCostTierSchema).optional(),
       })
       .strip()
       .optional(),

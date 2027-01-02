@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { GatewayConfigSchema } from './gateway.js';
+import { GatewayConfigV1Schema } from './config-kinds.js';
 import {
   DELEGATED_REFRESH_MATERIAL_KEYS,
   requireDelegatedRefreshMaterial,
@@ -70,7 +70,7 @@ describe('Provider access-shape delegated refresh intent', () => {
       providerAccessShapes: [staticShape],
       requiredFeatures: ['gateway.routing.v1'],
     });
-    expect(JSON.stringify(GatewayConfigSchema.parse(JSON.parse(v1)))).toBe(v1);
+    expect(JSON.stringify(GatewayConfigV1Schema.parse(JSON.parse(v1)))).toBe(v1);
     expect(JSON.stringify(StaticProviderAccessShapeSchema.parse(staticShape))).toBe(
       JSON.stringify(staticShape)
     );

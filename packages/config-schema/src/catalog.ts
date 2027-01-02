@@ -18,11 +18,9 @@ import {
   WorkspaceDataSourcesConfigV2Schema,
   WorkspaceSettingsConfigV2Schema,
 } from './config-kinds.js';
-import { GatewayConfigSchema } from './gateway.js';
 import { InternalRoleProfilesConfigWriteSchema } from './internal-role.js';
 import { WorkspaceMcpServerCatalogSchema } from './mcp-catalog.js';
 import { ModelCatalogSchema } from './model-catalog.js';
-import { ModelPresetsConfigSchema } from './model-presets.js';
 import type { ConfigCatalogKind } from './policy.js';
 import { AuthoredProviderProfileSchema } from './provider.js';
 import { OpenKitConfigSchema } from './server.js';
@@ -57,7 +55,7 @@ export function getConfigSchemaCatalog(): ConfigSchemaCatalogEntry[] {
     {
       kind: 'model-preset',
       title: 'OpenKit default model presets',
-      schema: z.toJSONSchema(ModelPresetsConfigSchema) as Record<string, unknown>,
+      schema: z.toJSONSchema(ModelPresetsConfigV1Schema) as Record<string, unknown>,
     },
     {
       kind: 'server',
@@ -72,7 +70,7 @@ export function getConfigSchemaCatalog(): ConfigSchemaCatalogEntry[] {
     {
       kind: 'gateway',
       title: 'OpenKit Gateway config',
-      schema: z.toJSONSchema(GatewayConfigSchema) as Record<string, unknown>,
+      schema: z.toJSONSchema(GatewayConfigV1Schema) as Record<string, unknown>,
     },
     {
       kind: 'internal-role',

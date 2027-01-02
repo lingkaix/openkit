@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import {
   AgentConfigV2Schema,
   type ConfigEntityKey,
-  GatewayConfigSchema,
+  GatewayConfigV1Schema,
   ProviderConfigV2Schema,
   parseWorkspaceDataSourceCatalog,
   UserPreferencesConfigV1Schema,
@@ -271,7 +271,7 @@ async function setupPinnedRunnerFixture(options?: { readonly hostInitiallyOnline
     key: gatewayKey,
     origin: 'shipped-defaults',
     document: gatewayKindDescriptor.parseDocument(
-      GatewayConfigSchema.parse({
+      GatewayConfigV1Schema.parse({
         schemaVersion: 1,
         requiredFeatures: ['gateway.routing.v1'],
         enabled: true,

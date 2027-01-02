@@ -3,7 +3,6 @@
 // Within any tier, a subscription entry must appear before its paired paid vendor entry for the same model.
 {
   "schemaVersion": 1,
-  "requiredFeatures": [],
   "tiers": {
     "pro": [
       { "provider": "openai-codex", "model": "gpt-6.3-astra" },
@@ -46,6 +45,5 @@
       { "provider": "openrouter", "model": "anthropic/claude-haiku-5.5" },
       { "provider": "openrouter", "model": "google/gemini-3.1-flash-lite" }
     ]
-  },
-  "extensions": {}
+  }
 }

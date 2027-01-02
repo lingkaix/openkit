@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { type ModelPresetsConfig, ModelPresetsConfigSchema } from '@openkit/config-schema';
+import { type ModelPresetsConfig, ModelPresetsConfigV1Schema } from '@openkit/config-schema';
 import { readRetainedV1 } from '@openkit/protocol';
 import {
   getNodeValue,
@@ -215,9 +215,9 @@ export function parseModelPresetsFromText(
 ): ModelPresetsConfig | null {
   if (content === null) return null;
   const raw = parseModelPresetsJsonc(content, sourcePath);
-  let parsed: ReturnType<typeof ModelPresetsConfigSchema.safeParse>;
+  let parsed: ReturnType<typeof ModelPresetsConfigV1Schema.safeParse>;
   try {
-    parsed = readRetainedV1(raw, (record) => ModelPresetsConfigSchema.safeParse(record));
+    parsed = readRetainedV1(raw, (record) => ModelPresetsConfigV1Schema.safeParse(record));
   } catch (cause) {
     throw new ModelPresetsJsoncError(
       'invalid_model_presets_config',

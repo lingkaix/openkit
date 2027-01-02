@@ -26,12 +26,13 @@ export const DELETED_SUBMIT_GENERATION_SYMBOLS = Object.freeze([
 const RETIRED_CONFIG_MODULE =
   /^apps\/nanocore\/src\/config\/(?:runtime-config-files|runtime-config-file-ops|config-service|config-view-cache)\.ts$/u;
 const RETIRED_CONFIG_SYMBOL =
-  /\b(?:runtime\.(?:file-list|file-read|file-create|file-update|file-delete|reload|validate)|RuntimeConfigFileService|S2ConfigService|readConfigTreeSync|fileWorkerReadConfigTree|loadRuntimeConfig|loadRuntimeConfigFromTree|prepareReloadCandidate|bindNanoHostTransportFence|nanoHostTransportFenced|nanoHostRestartRequired|openKitConfigPath|modelPresetsConfigPath|loadProviderProfiles|loadModelCatalog|parseOpenKitConfigWithDiagnosticsFromText|providerCredentialHandoverRequired|providerCredentialBinding|agentSummary|redactSourcePath|(?:read|require)ProviderSubscriptionAccountRecordFromDisk|parseProviderSubscriptionAccountRecord|applyTextConfigChangeInTx|removeProviderProfileInCoreTx|removeProviderProfileAtomic|ConfigReadSetPayloadSchema|ConfigReadSetDependencyPayloadSchema|checkReviewedPolicy|retainedCurrentWorkerEnvConfigSchema|retainedLegacyWorkerEnvConfigSchema|retainedWorkerEnvConfigSchema|isLegacyWorkerEnvConfigShape|RetainedLegacyWorkerEnvironmentConfigurationSchema|isLegacyWorkerEnvironmentConfiguration)\b/u;
+  /\b(?:runtime\.(?:file-list|file-read|file-create|file-update|file-delete|reload|validate)|RuntimeConfigFileService|S2ConfigService|readConfigTreeSync|fileWorkerReadConfigTree|loadRuntimeConfig|loadRuntimeConfigFromTree|prepareReloadCandidate|bindNanoHostTransportFence|nanoHostTransportFenced|nanoHostRestartRequired|openKitConfigPath|modelPresetsConfigPath|loadProviderProfiles|loadModelCatalog|parseOpenKitConfigWithDiagnosticsFromText|providerCredentialHandoverRequired|providerCredentialBinding|agentSummary|redactSourcePath|(?:read|require)ProviderSubscriptionAccountRecordFromDisk|parseProviderSubscriptionAccountRecord|applyTextConfigChangeInTx|removeProviderProfileInCoreTx|removeProviderProfileAtomic|ConfigReadSetPayloadSchema|ConfigReadSetDependencyPayloadSchema|checkReviewedPolicy|retainedCurrentWorkerEnvConfigSchema|retainedLegacyWorkerEnvConfigSchema|retainedWorkerEnvConfigSchema|isLegacyWorkerEnvConfigShape|RetainedLegacyWorkerEnvironmentConfigurationSchema|isLegacyWorkerEnvironmentConfiguration|GatewayConfigSchema|GatewayLogicalModelSchema|addLogicalRouteGraphIssues|ModelPresetsConfigSchema)\b/u;
 const RETIRED_CONFIG_RPC =
   /['"`](?:config-list|config-read|config-read-tree|config-save|config-delete)['"`]/u;
 
 const retiredBundleBases = /\bexpectedRevisions\b/u;
 const retiredPublicationChecks = new Map([
+  ['apps/nanocore/src/config/configuration-candidate.ts', /\bProviderModelMetadataSchema\b/u],
   ['apps/nanocore/src/config/config-bundle.ts', retiredBundleBases],
   ['apps/nanocore/src/catalog/supply-storage.ts', /\bhasConfigurationAuthority:\s*true\b/u],
   ['apps/nanocore/src/generative-kernel/light-app-operations.ts', /\bauthorizeSupply\b/u],

@@ -3,14 +3,18 @@ import {
   AgentConfigV2Schema,
   ConfigEntityKeySchema,
   LocalAiBackendConfigV1Schema,
+  ModelCatalogConfigV1Schema,
   ModelPresetsConfigV1Schema,
   ProviderConfigV2Schema,
   ServerRuntimeConfigV1Schema,
+  StrictModelMetadataEntrySchema,
   SupplyCatalogConfigV2Schema,
   UserPreferencesConfigV1Schema,
   WorkspaceDataSourcesConfigV2Schema,
   WorkspaceSettingsConfigV2Schema,
 } from './config-kinds.js';
+import { ModelCatalogSchema } from './model-catalog.js';
+import { ProviderProfileSchema } from './provider.js';
 import {
   formatSubscriptionInstanceId,
   parseSubscriptionInstanceId,
@@ -265,5 +269,93 @@ describe('S2 config kind schemas and keys', () => {
         },
       })
     ).toThrow(/unknown version digest/i);
+  });
+
+  it('validates complete cost.tiers with explicit zero across standing and runtime schemas and refuses incomplete or extra tier fields', () => {
+    const completeTiers = [
+      {
+        inputTokensAbove: 0,
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+      },
+      {
+        inputTokensAbove: 272_000,
+        input: 4,
+        output: 15,
+        cacheRead: 0.2,
+        cacheWrite: 5,
+      },
+    ];
+    const metadataEntry = {
+      limit: { context: 1_000_000, output: 128_000 },
+      cost: {
+        input: 2,
+        output: 10,
+        cache_read: 0.1,
+        cache_write: 2.5,
+        tiers: completeTiers,
+      },
+    };
+
+    expect(StrictModelMetadataEntrySchema.parse(metadataEntry).cost).toEqual(metadataEntry.cost);
+    expect(StrictModelMetadataEntrySchema.parse({ cost: { tiers: [] } }).cost).toEqual({
+      tiers: [],
+    });
+
+    const standingCatalog = ModelCatalogConfigV1Schema.parse({
+      schemaVersion: 1,
+      providers: {
+        openai: { models: { 'gpt-6.2-sol': metadataEntry } },
+      },
+    });
+    expect(standingCatalog.providers.openai?.models['gpt-6.2-sol']?.cost).toEqual(
+      metadataEntry.cost
+    );
+
+    const runtimeCatalog = ModelCatalogSchema.parse(standingCatalog);
+    expect(runtimeCatalog.providers.openai?.models['gpt-6.2-sol']?.cost).toEqual(
+      metadataEntry.cost
+    );
+
+    const standingProvider = ProviderConfigV2Schema.parse({
+      schemaVersion: 2,
+      id: 'openai',
+      kind: 'direct',
+      displayName: 'OpenAI',
+      models: ['gpt-6.2-sol'],
+      modelMetadata: { 'gpt-6.2-sol': metadataEntry },
+      credentialSource: { kind: 'none' },
+    });
+    expect(standingProvider.modelMetadata?.['gpt-6.2-sol']?.cost).toEqual(metadataEntry.cost);
+
+    const runtimeProfile = ProviderProfileSchema.parse({
+      id: 'openai',
+      kind: 'direct',
+      displayName: 'OpenAI',
+      models: ['gpt-6.2-sol'],
+      modelMetadata: { 'gpt-6.2-sol': metadataEntry },
+    });
+    expect(runtimeProfile.modelMetadata?.['gpt-6.2-sol']?.cost).toEqual(metadataEntry.cost);
+
+    for (const invalidTier of [
+      { inputTokensAbove: 200_000, input: 4, output: 12, cacheRead: 1 },
+      { inputTokensAbove: -1, input: 4, output: 12, cacheRead: 1, cacheWrite: 5 },
+      { inputTokensAbove: 100.5, input: 4, output: 12, cacheRead: 1, cacheWrite: 5 },
+      { inputTokensAbove: 200_000, input: -0.1, output: 12, cacheRead: 1, cacheWrite: 5 },
+      {
+        inputTokensAbove: 200_000,
+        input: 4,
+        output: 12,
+        cacheRead: 1,
+        cacheWrite: 5,
+        extra: true,
+      },
+    ]) {
+      expect(
+        StrictModelMetadataEntrySchema.safeParse({ cost: { tiers: [invalidTier] } }).success
+      ).toBe(false);
+    }
   });
 });

@@ -13,7 +13,7 @@ import {
   ModelPresetsConfigV1Schema,
   ModelPresetTiersSchema,
   ProviderConfigV2Schema,
-  ProviderModelMetadataSchema,
+  StrictModelMetadataEntrySchema,
 } from '@openkit/config-schema';
 import { PolicyDocumentV1Schema, ValidatedPolicyEditSchema } from '@openkit/protocol';
 import { z } from 'zod';
@@ -73,7 +73,7 @@ const changeSchemas = {
     displayName: z.string().min(1).optional(),
     models: z.array(z.string().min(1)).min(1).optional(),
     defaultModel: z.string().min(1).optional(),
-    modelMetadata: ProviderModelMetadataSchema.optional(),
+    modelMetadata: z.record(z.string().min(1), StrictModelMetadataEntrySchema).optional(),
   }),
   gateway: z.strictObject({
     logicalModels: GatewayConfigV1Schema.out.shape.logicalModels.unwrap().optional(),
