@@ -1,4 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { buffer } from 'node:stream/consumers';
+import { zstdDecompressSync } from 'node:zlib';
+import { extract } from 'tar-stream';
+import { expect } from 'vitest';
 import { type Caller, type Core, ok, type Person, type Reply } from './core-process.js';
 
 /** The bytes of the imported file, which Core keeps in a file of their own. */
@@ -65,6 +69,30 @@ export async function downloadFile(
     { method: 'GET' },
     caller
   );
+}
+
+/** Downloads an export of a Workspace as an administrator does. Gives the text of each file by its path. */
+export async function readExport(
+  core: Core,
+  workspaceId: string,
+  exportId: string,
+  caller: Caller
+): Promise<ReadonlyMap<string, string>> {
+  const archive = await core.send(
+    `/api/app/workspaces/${workspaceId}/exports/${exportId}/archive`,
+    { method: 'GET' },
+    caller
+  );
+  expect(archive.status).toBe(200);
+  const entries = extract();
+  entries.end(zstdDecompressSync(await archive.arrayBuffer()));
+  const files = new Map<string, string>();
+  for await (const entry of entries) {
+    const { name } = entry.header;
+    expect(files.has(name), `${name} is in the export twice`).toBe(false);
+    files.set(name, (await buffer(entry)).toString('utf8'));
+  }
+  return files;
 }
 
 /** Writes one complete Knowledge or Memory page with one body. */

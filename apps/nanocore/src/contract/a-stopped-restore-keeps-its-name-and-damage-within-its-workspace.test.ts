@@ -388,10 +388,24 @@ afterEach(async () => {
 
 afterAll(disposeCores);
 
+/** No restore has this key and version for this caller. */
+const NOT_FOUND = { status: 404, body: { code: 'not_found' } };
+/** Core keeps the Workspace closed until a person has looked at its restore folder. */
+const HELD = { status: 409, body: { code: 'recovery_required' } };
+
 describe('the name of a stopped restore', () => {
+  /** One stopped restore for the two cases that only ask for its name and change nothing. */
+  let blocked: Awaited<ReturnType<typeof stopRestoreOn>>;
+  beforeAll(async () => {
+    blocked = await stopRestoreOn(workspaceA, BACKUP_A);
+    // `afterEach` would open the damaged slot after the first case, and the second case needs it closed.
+    closedPaths.splice(closedPaths.indexOf(blocked.slot), 1);
+  }, 180_000);
+  afterAll(() => blocked?.repair());
+
   it('is given by inspect, finish and abandon when an administrator brings its own key with a stale version', async () => {
     // A-POL-75, A-POL-76
-    const { core, selection, input } = await stopRestoreOn(workspaceA, BACKUP_A);
+    const { core, selection, input } = blocked;
     const staleVersions = [
       selection.w7Revision + 1,
       ...(selection.w7Revision > 1 ? [selection.w7Revision - 1] : []),
@@ -403,7 +417,7 @@ describe('the name of a stopped restore', () => {
       };
       for (const step of RECOVERY_STEPS) {
         const reply = await recover(core, workspaceA, step, staleSelection);
-        expect(reply.status, `${step} at revision ${w7Revision}`).toBe(404);
+        expect(reply, `${step} at revision ${w7Revision}`).toMatchObject(NOT_FOUND);
         expect(reply.body?.message, `${step} at revision ${w7Revision}`).toContain(input.requestId);
       }
     }
@@ -416,7 +430,7 @@ describe('the name of a stopped restore', () => {
 
   it('is never given by inspect, finish or abandon for an unrelated key of the same Workspace', async () => {
     // A-POL-75, A-POL-76
-    const { core, selection, input } = await stopRestoreOn(workspaceA, BACKUP_A);
+    const { core, selection, input } = blocked;
     const unrelatedKeys: readonly WorkspaceRestoreAttemptSelection[] = [
       {
         kind: 'attempt',
@@ -437,7 +451,7 @@ describe('the name of a stopped restore', () => {
     for (const wrong of unrelatedKeys) {
       for (const step of RECOVERY_STEPS) {
         const reply = await recover(core, workspaceA, step, wrong);
-        expect(reply.status, `${step} for ${wrong.restoreOriginalKey}`).toBe(404);
+        expect(reply, `${step} for ${wrong.restoreOriginalKey}`).toMatchObject(NOT_FOUND);
         expect(reply.raw, `${step} leaked stopped request ID`).not.toContain(input.requestId);
         expect(reply.raw, `${step} leaked stopped key`).not.toContain(selection.restoreOriginalKey);
       }
@@ -480,7 +494,7 @@ describe('the name of a stopped restore', () => {
         };
         for (const step of RECOVERY_STEPS) {
           const reply = await recover(core, targetWorkspace, step, crossSelection);
-          expect(reply.status, `${step} on ${targetWorkspace}`).toBe(404);
+          expect(reply, `${step} on ${targetWorkspace}`).toMatchObject(NOT_FOUND);
           expect(reply.raw, `${step} leaked Workspace A stopped request`).not.toContain(
             first.input.requestId
           );
@@ -553,7 +567,11 @@ describe('the name of a stopped restore', () => {
       for (const candidate of [selection, staleSelection]) {
         for (const step of RECOVERY_STEPS) {
           const reply = await recover(core, workspaceA, step, candidate, formerAdmin);
-          expect([401, 403], `${step}: ${reply.raw}`).toContain(reply.status);
+          expect(reply, step).toMatchObject(
+            formerAdmin === temporaryBearer
+              ? { status: 401, body: { code: 'core.auth.unauthenticated' } }
+              : { status: 403, body: { code: 'deployment_admin_required' } }
+          );
           expect(reply.raw).not.toContain(input.requestId);
           expect(reply.raw).not.toContain(selection.restoreOriginalKey);
         }
@@ -605,7 +623,7 @@ describe('the name of a stopped restore', () => {
       };
       for (const step of RECOVERY_STEPS) {
         const reply = await recover(second.core, workspaceA, step, firstKeyWithWrongVersion);
-        expect(reply.status, `${step} at revision ${w7Revision}`).toBe(404);
+        expect(reply, `${step} at revision ${w7Revision}`).toMatchObject(NOT_FOUND);
         expect(reply.raw, `${step} named successor restore`).not.toContain(second.input.requestId);
         expect(reply.raw, `${step} leaked successor key`).not.toContain(
           second.selection.restoreOriginalKey
@@ -620,6 +638,18 @@ describe('the name of a stopped restore', () => {
 });
 
 describe('a restart with a damaged restore folder in one Workspace', () => {
+  /** Stopped roots that no Core opens again. Each case damages its own copy. */
+  let interrupted: Awaited<ReturnType<typeof interruptBothRestores>>;
+  let completed: { root: string; selection: WorkspaceRestoreAttemptSelection };
+  beforeAll(async () => {
+    interrupted = await interruptBothRestores('predecessor', 'predecessor');
+    const core = await start(await copyRoot(archivedRoot));
+    const input = await restoreInput(core, workspaceA, BACKUP_A);
+    const { attempt } = ok(await call(core, 'workspace.backup-restore', input));
+    completed = { root: core.dataRoot, selection: selectAttempt(attempt) };
+    await core.stop();
+  }, 240_000);
+
   it.each([
     'unreadable-workspace-restore-folder',
     'file-at-numeric-restore-slot',
@@ -628,12 +658,10 @@ describe('a restart with a damaged restore folder in one Workspace', () => {
     'holds Workspace A for inspection without changing its bytes while the server accepts requests and Workspace B is recovered and usable (%s)',
     async (damageKind) => {
       // A-FLT-64, A-FLT-65, A-FLT-68
-      const { dataRoot, first: stoppedA } = await interruptBothRestores(
-        'predecessor',
-        'predecessor'
-      );
+      const stoppedA = interrupted.first;
+      const dataRoot = await copyRoot(interrupted.dataRoot);
       const wsRestoreA = restoreDirOf(dataRoot, workspaceA);
-      const slotA = stoppedA.slot;
+      const slotA = join(wsRestoreA, String(stoppedA.revision));
 
       if (damageKind === 'file-at-numeric-restore-slot') {
         await rm(slotA, { recursive: true, force: true });
@@ -674,7 +702,7 @@ describe('a restart with a damaged restore folder in one Workspace', () => {
           { workspaceId: workspaceA },
           team.owner.session
         );
-        expect(heldReply.status, `${operation} on held Workspace A`).toBe(409);
+        expect(heldReply, `${operation} on held Workspace A`).toMatchObject(HELD);
       }
 
       // Workspace A can be inspected, reports quarantined/unreadable state, and refuses finish or abandon without recording an action.
@@ -695,8 +723,9 @@ describe('a restart with a damaged restore folder in one Workspace', () => {
         },
       });
       const attemptA = selectAttempt(inspectedA.attempt);
-      expect((await recover(core, workspaceA, 'finish', attemptA)).status).toBe(409);
-      expect((await recover(core, workspaceA, 'abandon', attemptA)).status).toBe(409);
+      for (const step of ['finish', 'abandon'] as const) {
+        expect(await recover(core, workspaceA, step, attemptA), step).toMatchObject(HELD);
+      }
       expect(await auditOf(core, 'workspace.recovery-finish')).toEqual([]);
       expect(await auditOf(core, 'workspace.recovery-abandon')).toEqual([]);
 
@@ -736,15 +765,10 @@ describe('a restart with a damaged restore folder in one Workspace', () => {
     'holds Workspace A across restart when an unexplained regular file (%s) remains in its restore folder after a completed restore while Workspace B works',
     async (postRestoreDamage) => {
       // A-FLT-64, A-FLT-68
-      let core = await start(await copyRoot(archivedRoot));
-      const { attempt } = ok(
-        await call(core, 'workspace.backup-restore', await restoreInput(core, workspaceA, BACKUP_A))
-      );
-      const selectionA = selectAttempt(attempt);
-      await core.stop();
-
-      const wsRestoreA = restoreDirOf(core.dataRoot, workspaceA);
-      await mkdir(join(core.dataRoot, 'workspaces', '.restore'), { recursive: true, mode: 0o700 });
+      const selectionA = completed.selection;
+      const dataRoot = await copyRoot(completed.root);
+      const wsRestoreA = restoreDirOf(dataRoot, workspaceA);
+      await mkdir(join(dataRoot, 'workspaces', '.restore'), { recursive: true, mode: 0o700 });
       if (postRestoreDamage === 'file-at-numeric-restore-slot') {
         await mkdir(wsRestoreA, { recursive: true, mode: 0o700 });
         await writeFile(
@@ -756,19 +780,18 @@ describe('a restart with a damaged restore folder in one Workspace', () => {
         await writeFile(wsRestoreA, 'unexpected-workspace-restore-file-after-restore');
       }
 
-      const livePathA = join(core.dataRoot, 'workspaces', workspaceA);
+      const livePathA = join(dataRoot, 'workspaces', workspaceA);
       const beforeLiveA = await snapshotPath(livePathA);
       const beforeRestoreA = await snapshotPath(wsRestoreA);
 
-      core = await start(core.dataRoot);
+      const core = await start(dataRoot);
 
-      expect(
-        (await call(core, 'thread.list', { workspaceId: workspaceA }, team.owner.session)).status
-      ).toBe(409);
+      const held = await call(core, 'thread.list', { workspaceId: workspaceA }, team.owner.session);
+      expect(held).toMatchObject(HELD);
       const inspectedA = ok(await recover(core, workspaceA, 'inspect', selectionA));
       expect(inspectedA.attempt.w7Revision).toBe(selectionA.w7Revision);
-      expect(['quarantined', 'pending']).toContain(inspectedA.disposition);
-      expect((await recover(core, workspaceA, 'finish', selectionA)).status).toBe(409);
+      expect(inspectedA.disposition).toBe('quarantined');
+      expect(await recover(core, workspaceA, 'finish', selectionA)).toMatchObject(HELD);
 
       ok(await call(core, 'workspace.unarchive', { workspaceId: workspaceB }, team.owner.session));
       expect(await threadNames(core, workspaceB)).toEqual(expect.arrayContaining([EARLIER, LATER]));

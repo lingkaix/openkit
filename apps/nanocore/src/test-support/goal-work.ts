@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout } from 'node:timers/promises';
 import { expect } from 'vitest';
-import { ok, type Person, type Reply, startCore } from './core-process.js';
+import { type CoreStart, ok, type Person, type Reply, startCore } from './core-process.js';
 import { recordOf } from './goals.js';
 import type { ModelProvider, ModelReply, ModelRequest } from './model-provider-stub.js';
 import {
@@ -183,8 +183,9 @@ export async function openGoal(
     core: () => core,
     /** Loses Core at once, or starts it again on the same Data Root. */
     crash: () => core.kill(),
-    restart: async () => {
-      core = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    restart: async (start: Pick<CoreStart, 'daysLater'> = {}) => {
+      const { dataRoot } = core;
+      core = await startCore({ ...start, dataRoot, mode: 'server', identified: true });
     },
     host,
     address,

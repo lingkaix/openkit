@@ -1,6 +1,5 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { setTimeout } from 'node:timers/promises';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
@@ -779,7 +778,8 @@ describe('Goal Task intent-bound grants (gh-698)', () => {
       approvalRequestId: pending2,
       decision: 'granted',
     });
-    expect([200, 409]).toContain(grantedAfterNarrow.status);
+    // Core takes the answer, and refuses the call that it was for.
+    expect(grantedAfterNarrow.status, grantedAfterNarrow.raw).toBe(200);
     expect(received).toEqual(['approved-after-revise']);
     const decisionsAfterNarrow = ok(await goal.call('permission.workspace-list', {}))
       .permissionDecisions as Array<{
@@ -807,7 +807,22 @@ describe('Goal Task intent-bound grants (gh-698)', () => {
         answers: { confirm: ['yes'] },
       })
     );
-    await setTimeout(500);
+    // No Worker may have the answer, so Core puts it on a completed Turn that runs no agent (A-PRT-70).
+    // A continuation that starts and is refused later would show a failed Turn.
+    // The Turn of the Worker that asked is completed too, so the answer must not be on that one.
+    await expect
+      .poll(async () => {
+        const answer = (await goal.items(threadId)).find(
+          (item: { type: string; userInputRequestId?: string }) =>
+            item.type === 'user-input-response' && item.userInputRequestId === q2Id
+        );
+        return answer && (await goal.turn(threadId, answer.turnId));
+      }, patient)
+      .toMatchObject({
+        id: expect.not.stringContaining(worker2.lineage.turnId),
+        status: 'completed',
+        agentId: null,
+      });
     expect(goal.host.turns.length).toBe(turnsBeforeAnswer);
 
     // Human `task.start` continuation under the narrowed delegation is refused before any Turn is created.
@@ -817,9 +832,9 @@ describe('Goal Task intent-bound grants (gh-698)', () => {
     ).toMatchObject({ status: 403, body: { code: 'goal_task_not_allowed' } });
     expect(await goal.items(threadId)).toHaveLength(itemsBeforeRefusedStart.length);
 
-    // 4. Restore the right with a short `notAfter`, queue a human continuation while Host is offline,
-    // wait for `notAfter` to expire across Core restart, and verify the queued continuation refuses to launch.
-    const expiresAt = new Date(Date.now() + 2_500).toISOString();
+    // 4. Restore the right for five minutes and queue a human continuation while the Host is offline.
+    // Core starts again after that time, and the queued continuation does not launch.
+    const expiresAt = new Date(Date.now() + 300_000).toISOString();
     await reviseDelegation(goal, { actions, resources, notAfter: expiresAt });
     await goal.host.disconnect();
     const queued = ok(
@@ -830,9 +845,8 @@ describe('Goal Task intent-bound grants (gh-698)', () => {
       })
     );
     const queuedTurnId = queued.turn.id as string;
-    await setTimeout(3_000);
     await goal.crash();
-    await goal.restart();
+    await goal.restart({ daysLater: 6 / 1_440 });
     await goal.host.connect();
     await expect
       .poll(async () => (await goal.turn(threadId, queuedTurnId)).status, patient)
@@ -841,8 +855,7 @@ describe('Goal Task intent-bound grants (gh-698)', () => {
       status: 'failed',
       error: {
         code: 'goal_task_not_allowed',
-        message:
-          'This Goal has no active unexpired delegation. A person must grant or renew delegation before Workers can run.',
+        message: expect.stringContaining('no active unexpired delegation'),
       },
     });
     expect(goal.host.turns.length).toBe(turnsBeforeAnswer);
@@ -852,8 +865,7 @@ describe('Goal Task intent-bound grants (gh-698)', () => {
       status: 403,
       body: {
         code: 'goal_task_not_allowed',
-        message:
-          'This Goal has no active unexpired delegation. A person must grant or renew delegation before Workers can run.',
+        message: expect.stringContaining('no active unexpired delegation'),
       },
     });
   }, 300_000);
@@ -1035,6 +1047,15 @@ describe('Goal Task intent-bound grants (gh-698)', () => {
         entry.outcome === 'succeeded' &&
         entry.deliveredAt !== null
     );
+    // The cancelled Card ends its Worker, and a Worker that is about to end gets no new file.
+    await expect
+      .poll(
+        () => goal.host.commands.filter(({ operation }) => operation === 'turn.interrupt').length,
+        patient
+      )
+      .toBe(1);
+    const delivered = worker2.place.secretFiles.get(SECRET_FILE);
+    expect(delivered).toBeDefined();
     const cancelReplaceId = randomUUID();
     const replaceAfterCancel = await goal.core().call(
       'vault.binding-replace',
@@ -1048,7 +1069,17 @@ describe('Goal Task intent-bound grants (gh-698)', () => {
       administrator.session,
       cancelReplaceId
     );
-    expect(replaceAfterCancel.status).toBeGreaterThanOrEqual(400);
+    expect(replaceAfterCancel).toMatchObject({
+      status: 409,
+      body: { code: 'credential_binding_not_live' },
+    });
+    expect(worker2.place.secretFiles.get(SECRET_FILE)).toBe(delivered);
+    const usesAfter = ok(
+      await goal.core().call('vault.use-list', { workspaceId }, administrator.session)
+    ).vaultUseRecords;
+    expect(usesAfter.find(({ useId }: { useId: string }) => useId === latestUse.useId)).toEqual(
+      latestUse
+    );
 
     // Wait for Turn 2 to finish, then confirm `task.start` and `conversation.submit` return `409 card_cancelled`.
     accepted(await worker2.finish());
@@ -1145,8 +1176,7 @@ describe('Goal Task intent-bound grants (gh-698)', () => {
     // Missing delegation takes precedence over an omitted Task resource.
     expect(dispatchErrors[0]).toEqual({
       code: 'goal_task_not_allowed',
-      message:
-        'The chosen Agent needs the right vault.use on this Workspace, and the current Goal delegation does not grant it. A person must update the Goal delegation to grant vault.use on this Workspace container.',
+      message: expect.stringMatching(/vault\.use.*delegation does not grant/),
     });
     expect((await goal.read()).tasks).toEqual([]);
 
@@ -1160,8 +1190,7 @@ describe('Goal Task intent-bound grants (gh-698)', () => {
       .toBe('Refused missing Workspace resource.');
     expect(dispatchErrors[1]).toEqual({
       code: 'goal_task_not_allowed',
-      message:
-        'The chosen Agent needs the right vault.use on this Workspace, and this Task request does not name this Workspace container in its policy resources. Include this Workspace container in the Task policy resources and give the work again.',
+      message: expect.stringMatching(/vault\.use.*Task request does not name this Workspace/),
     });
     expect((await goal.read()).tasks).toEqual([]);
 

@@ -92,9 +92,8 @@ it('refuses a stale provider reference without disclosing the current one', asyn
   const request = { providerId: 'openai', apiKey, expectedSecretRef: null };
   const operation = 'vault.provider-api-key-set';
   const denied = await core.call(operation, request, team.member.session);
-  expect(denied.status).toBe(403);
+  expect(denied).toMatchObject({ status: 403, body: { code: 'deployment_admin_required' } });
   expect(JSON.stringify(denied.body)).not.toContain(secretRef);
-  expect(denied.body.code).not.toBe('provider_api_key_reference_changed');
   const conflict = await core.call(operation, request, administrator);
   expect(conflict.status).toBe(409);
   expect(conflict.body).toMatchObject({
@@ -106,12 +105,62 @@ it('refuses a stale provider reference without disclosing the current one', asyn
   await core.stop();
 }, 120_000);
 
-async function refused(core: Core, actor: Caller, catalogOnly = false, statuses = [403]) {
-  const calls = supplyCommands(team.workspaceId);
-  for (const { id, input } of calls) {
-    if (catalogOnly && !id.startsWith('catalog.')) continue;
+/**
+ * Each supply command, with the answer to an administrator whose input names a stale revision or an absent target.
+ * The list stands here and not in the Policy code, so a command that loses its protection is missed there.
+ */
+const ANSWER_AFTER_ADMISSION: Readonly<Record<string, readonly [status: number, code: string]>> = {
+  'administration.connector-disable': [409, 'conflict'],
+  'administration.connector-remove': [409, 'conflict'],
+  'administration.connector-select': [409, 'conflict'],
+  'administration.connector-stage': [409, 'conflict'],
+  'administration.mcp-discovery-preview': [409, 'conflict'],
+  'administration.server-mcp-create': [409, 'conflict'],
+  'administration.server-mcp-remove': [409, 'conflict'],
+  'administration.server-mcp-select-version': [409, 'conflict'],
+  'administration.server-mcp-stage-version': [409, 'conflict'],
+  'administration.server-mcp-update-binding': [404, 'not_found'],
+  'catalog.light-app-history-import': [400, 'validation_failed'],
+  'catalog.light-app-import': [409, 'revision_conflict'],
+  'catalog.light-app-pin': [404, 'not_found'],
+  'catalog.light-app-select': [404, 'not_found'],
+  'catalog.mcp-binding': [409, 'conflict'],
+  'catalog.mcp-create': [409, 'conflict'],
+  'catalog.mcp-remove': [409, 'conflict'],
+  'catalog.mcp-select': [409, 'conflict'],
+  'catalog.mcp-stage-version': [409, 'conflict'],
+  'catalog.plugin-import': [409, 'conflict'],
+  'catalog.skill-import': [409, 'conflict'],
+  'catalog.skill-pin': [409, 'conflict'],
+  'catalog.skill-purge': [409, 'conflict'],
+  'catalog.skill-remove': [409, 'conflict'],
+  'catalog.skill-select': [409, 'conflict'],
+  'vault.provider-api-key-set': [409, 'provider_api_key_reference_changed'],
+};
+
+function everySupplyCommand(workspaceId: string) {
+  const commands = supplyCommands(workspaceId);
+  expect(commands.map(({ id }) => id).sort()).toEqual(Object.keys(ANSWER_AFTER_ADMISSION).sort());
+  return commands;
+}
+
+const needsAdministrator = (id: string) =>
+  id.startsWith('catalog.') ? 'workspace_access_denied' : 'deployment_admin_required';
+
+/** Every supply command gives this refusal. */
+async function refused(core: Core, actor: Caller, codeOf: (id: string) => string) {
+  for (const { id, input } of everySupplyCommand(team.workspaceId)) {
+    const { status, body } = await core.call(id, input, actor);
+    expect.soft([status, body?.code], id).toEqual([403, codeOf(id)]);
+  }
+}
+
+/** Every command that changes the catalog of a Workspace gives this refusal. */
+async function refusedInCatalog(core: Core, actor: Caller, status: number, code: string) {
+  for (const { id, input } of everySupplyCommand(team.workspaceId)) {
+    if (!id.startsWith('catalog.')) continue;
     const reply = await core.call(id, input, actor);
-    expect.soft(statuses, `${id} ${reply.body?.code}`).toContain(reply.status);
+    expect.soft([reply.status, reply.body?.code], id).toEqual([status, code]);
   }
 }
 
@@ -122,15 +171,19 @@ it('requires current administrator authority for every supply command', async ()
   await placeVaultKey(dataRoot);
   const core = await startCore({ dataRoot, mode: 'server' });
   const before = await supplyState(core);
-  for (const person of [owner, member]) await refused(core, person.session);
+  for (const person of [owner, member]) await refused(core, person.session, needsAdministrator);
   for (const scope of ['user', 'workspace', 'workspace-readonly'] as const) {
     const issued = await issueToken(core, administrator, owner, {
       scope,
       workspaceIds: scope === 'user' ? [] : [workspaceId],
     });
-    await refused(core, { authorization: `Bearer ${issued.token}` });
+    await refused(core, { authorization: `Bearer ${issued.token}` }, needsAdministrator);
   }
-  await refused(core, { authorization: `Bearer ${team.setup.token}` });
+  await refused(
+    core,
+    { authorization: `Bearer ${team.setup.token}` },
+    () => 'workspace_access_denied'
+  );
   expect(await supplyState(core)).toEqual(before);
   await core.stop();
 }, 180_000);
@@ -197,7 +250,7 @@ it.each(['revoked', 'expired'])(
     expect(repeated.status).toBe(403);
     expect(repeated.body.code).toBe('workspace_access_denied');
     expect(repeated.raw).not.toContain(saved.version.digest);
-    await refused(core, elevatedSession);
+    await refused(core, elevatedSession, needsAdministrator);
     expect(await supplyState(core)).toEqual(before);
     await core.stop();
   },
@@ -294,7 +347,7 @@ it('keeps the Workspace lifecycle check for a signed-in administrator', async ()
   expect(ok(await core.call('workspace.archive', { workspaceId }, owner.session)).state).toBe(
     'archived'
   );
-  await refused(core, administrator.session, true, [403, 409]);
+  await refusedInCatalog(core, administrator.session, 409, 'workspace_frozen');
   await core.stop();
 }, 120_000);
 
@@ -333,7 +386,7 @@ it('keeps a Server Policy prohibition on Workspace configuration for an administ
   ]);
   const core = await startCore({ dataRoot, mode: 'server' });
   const before = await supplyState(core);
-  await refused(core, administrator.session, true);
+  await refusedInCatalog(core, administrator.session, 403, 'workspace_access_denied');
   expect(await supplyState(core)).toEqual(before);
   await core.stop();
 }, 120_000);
@@ -341,11 +394,9 @@ it('keeps a Server Policy prohibition on Workspace configuration for an administ
 // A-POL-60, A-POL-61, A-POL-74. A stale catalog revision or a missing target exercises
 // domain validation past admission without requiring a running external service.
 async function admitted(core: Core, workspaceId: string, caller: Caller) {
-  for (const { id, input } of supplyCommands(workspaceId)) {
-    const reply = await core.call(id, input, caller);
-    const outcome = reply.status === 200 ? 'ok' : reply.body?.code;
-    expect.soft([200, 400, 404, 409, 422], `${id} ${outcome}`).toContain(reply.status);
-    expect.soft(outcome, id).not.toBe('invalid_request');
+  for (const { id, input } of everySupplyCommand(workspaceId)) {
+    const { status, body } = await core.call(id, input, caller);
+    expect.soft([status, body?.code], id).toEqual(ANSWER_AFTER_ADMISSION[id]);
   }
   const inspect = await core.call(
     'administration.connector-inspect',
@@ -2216,7 +2267,10 @@ it('refuses single and bundled catalog reviews after only Server Policy advances
     caller
   );
   expect(single).toMatchObject({ status: 409, body: { code: 'config_read_set_conflict' } });
-  expect((await callBound(restarted, 'config.bundle-apply', command, caller)).status).toBe(409);
+  expect(await callBound(restarted, 'config.bundle-apply', command, caller)).toMatchObject({
+    status: 409,
+    body: { code: 'conflict' },
+  });
   expect((await readStandingConfig(restarted, caller, key)).currentRevisionId).toBe(
     held.currentRevisionId
   );
@@ -2433,7 +2487,10 @@ it('enforces technical config.list parity when a current administrator has a Ser
     { scopeKind: 'workspace', ownerId: workspaceId, kind: 'workspace.data-sources' },
     administrator.session
   );
-  expect(explicitTechnical.status).toBe(403);
+  expect(explicitTechnical).toMatchObject({
+    status: 403,
+    body: { code: 'workspace_access_denied' },
+  });
 
   // Unfiltered Workspace config.list must not disclose technical kinds refused by explicit technical list.
   const unfiltered = await core.call(
@@ -2441,14 +2498,10 @@ it('enforces technical config.list parity when a current administrator has a Ser
     { scopeKind: 'workspace', ownerId: workspaceId },
     administrator.session
   );
-  if (unfiltered.status === 200) {
-    const slots = (
-      unfiltered.body.items as Array<{ key: { kind: string; instanceId: string } }>
-    ).map((item) => `${item.key.kind}/${item.key.instanceId}`);
-    expect(slots).toEqual(['workspace.settings/default']);
-  } else {
-    expect(unfiltered.status).toBe(403);
-  }
+  const slots = (ok(unfiltered).items as { key: { kind: string; instanceId: string } }[]).map(
+    ({ key }) => `${key.kind}/${key.instanceId}`
+  );
+  expect(slots).toEqual(['workspace.settings/default']);
   await core.stop();
 }, 120_000);
 

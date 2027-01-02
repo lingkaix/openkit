@@ -1,11 +1,8 @@
 // openkit-test-platform: posix
 
 import { randomUUID } from 'node:crypto';
-import { buffer } from 'node:stream/consumers';
-import { zstdDecompressSync } from 'node:zlib';
 import type { AuditEvent, CapabilityCall, UsageRecord } from '@openkit/protocol';
 import { allocateEntityId } from '@openkit/protocol';
-import { extract } from 'tar-stream';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { findActionReceiptOffMain } from '../capability/usage-ledger.js';
 import { getGate } from '../history/gate.js';
@@ -43,6 +40,7 @@ import {
   issueToken,
 } from '../test-support/outside-agent.js';
 import { openOperator, placeVaultKey, registerTool } from '../test-support/stored-credentials.js';
+import { readExport } from '../test-support/workspace-content.js';
 import { invalidateSession } from '../vault/vault-storage.js';
 
 /*
@@ -1443,18 +1441,9 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         team.administrator.session
       )
     );
-    const archive = await core.send(
-      `/api/app/workspaces/${team.workspaceId}/exports/${exportId}/archive`,
-      { method: 'GET' },
-      team.administrator.session
-    );
-    expect(archive.status).toBe(200);
-    const entries = extract();
-    entries.end(zstdDecompressSync(await archive.arrayBuffer()));
+    const files = await readExport(core, team.workspaceId, exportId, team.administrator.session);
     let exportedCallsFile = '';
-    for await (const entry of entries) {
-      const path = entry.header.name;
-      const text = (await buffer(entry)).toString('utf8');
+    for (const [path, text] of files) {
       expect(text, path).not.toContain(smallCanary);
       expect(text, path).not.toContain('big-canary-');
       expect(text, path).not.toContain('personActions');

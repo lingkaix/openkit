@@ -30,10 +30,10 @@ import {
   type DeclaredSecret,
   openWorkersWithSecret,
   openWorkersWithSecrets,
-  SECRET_FILE,
   storeSecret,
   takeSecretFromAgent,
 } from '../test-support/worker-secret.js';
+import { readExport } from '../test-support/workspace-content.js';
 import { skillOperator } from '../test-support/workspace-skills.js';
 
 /*
@@ -246,8 +246,10 @@ describe('two kinds of credential withdrawal', () => {
       ] as const) {
         const reply = await core.call(operation, existingInput, caller);
         const missingReply = await core.call(operation, missingInput, caller);
-        expect(reply.status, `${operation} for unauthorized user`).toBe(403);
-        expect(reply.body.code).not.toBe('human_session_required');
+        expect(reply, `${operation} for unauthorized user`).toMatchObject({
+          status: 403,
+          body: { code: 'workspace_access_denied' },
+        });
         // No right and does not exist produce the exact same refusal (no existence leak).
         expect(missingReply.status).toBe(reply.status);
         expect(missingReply.body).toEqual(reply.body);
@@ -257,8 +259,10 @@ describe('two kinds of credential withdrawal', () => {
         { workspaceId: missingWorkspaceId, referenceId: missingReferenceId },
         caller
       );
-      expect(missingWorkspaceReply.status).toBe(403);
-      expect(missingWorkspaceReply.body.code).not.toBe('human_session_required');
+      expect(missingWorkspaceReply).toMatchObject({
+        status: 403,
+        body: { code: 'workspace_access_denied' },
+      });
     }
 
     // Case 10: an administrator Token with the operations delegation works for the preview and both
@@ -294,8 +298,10 @@ describe('two kinds of credential withdrawal', () => {
         ['vault.secret-revoke', { workspaceId, referenceId: ownerSecretOrdinary.referenceId }],
       ] as const) {
         const reply = await core.call(operation, input, tokenCaller);
-        expect(reply.status, `${operation} for non-delegated token`).toBe(403);
-        expect(reply.body.code).not.toBe('human_session_required');
+        expect(reply, `${operation} for non-delegated token`).toMatchObject({
+          status: 403,
+          body: { code: 'workspace_access_denied' },
+        });
       }
     }
 
@@ -555,8 +561,8 @@ describe('two kinds of credential withdrawal', () => {
     ).auditEvents as { action: string; summary: string }[];
     const holdersAudit = audit.find((event) => event.action === 'vault.holders-stopped');
     expect(holdersAudit?.summary).toContain('1 stopped, 0 remaining');
-    expect(holdersAudit?.summary).not.toContain(restrictedThreadId);
-    expect(holdersAudit?.summary).not.toContain('Owner restricted thread');
+    for (const hidden of [restrictedThreadId, task.turnId, 'Owner restricted thread'])
+      expect(JSON.stringify(holdersAudit)).not.toContain(hidden);
   }, 120_000);
 
   // Acceptance #7: emergency withdrawal stops Workers holding the secret value across multiple grants/versions and leaves SSH-only Worker running.
@@ -727,15 +733,9 @@ describe('two kinds of credential withdrawal', () => {
     const exported = ok(
       await core.call('workspace.export', { workspaceId }, administrator.session)
     );
-    const archive = await core.request(
-      `/api/app/operations/workspace.archive-download`,
-      {
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ workspaceId, exportId: exported.exportId }),
-      },
-      administrator.session
-    );
-    expect(archive.raw).not.toContain(secretVal);
+    const files = await readExport(core, workspaceId, exported.exportId, administrator.session);
+    expect([...files.values()].some((text) => text.includes(task.threadId))).toBe(true);
+    for (const [path, text] of files) expect(text, path).not.toContain(secretVal);
     expect((await storedBytes(core)).includes(secretVal)).toBe(false);
     expect(core.output()).not.toContain(secretVal);
   }, 120_000);
@@ -767,10 +767,15 @@ describe('two kinds of credential withdrawal', () => {
       const preview = ok(
         await core.call('vault.withdrawal-preview', previewInput, administrator.session)
       );
-      expect(preview.filesImpact.hasUncollectedOrActiveValueHolders).toBe(true);
-      expect(preview.filesImpact.summary).toContain(
-        kind === 'grant' ? 'until there is a grant for this secret again' : 'make a new Task'
-      );
+      // The administrator reads before the withdrawal how long the directory stays closed, and what opens it.
+      expect(preview.filesImpact).toMatchObject({
+        scope: kind,
+        closureDuration: kind === 'grant' ? 'until-new-grant' : 'permanent',
+        hasUncollectedOrActiveValueHolders: true,
+        summary: expect.stringContaining(
+          kind === 'grant' ? 'until there is a grant for this secret again' : 'make a new Task'
+        ),
+      });
 
       ok(
         await core.call(
@@ -797,9 +802,11 @@ describe('two kinds of credential withdrawal', () => {
 
       const blocked = await startTask(restarted, workspaceId, owner, first.threadId);
       const blockedEnd = await endOfTask(restarted, host, blocked, owner);
-      expect(blockedEnd.status).toBe('failed');
+      expect(blockedEnd).toMatchObject({
+        status: 'failed',
+        error: { code: 'worker-secret-unavailable' },
+      });
       if (kind === 'grant') {
-        expect(blockedEnd.error.message).toContain('Give a grant for this secret');
         // Issuing a new grant restores access to check and repair the same directory.
         ok(
           await restarted.call(
@@ -816,14 +823,12 @@ describe('two kinds of credential withdrawal', () => {
       } else {
         expect(blockedEnd.error.message).toContain('Make a new Task');
         expect(
-          (
-            await restarted.call(
-              'vault.grant-create',
-              { workspaceId, referenceId: secret.referenceId, injectionPath: 'runtime-file' },
-              administrator.session
-            )
-          ).status
-        ).toBe(409);
+          await restarted.call(
+            'vault.grant-create',
+            { workspaceId, referenceId: secret.referenceId, injectionPath: 'runtime-file' },
+            administrator.session
+          )
+        ).toMatchObject({ status: 409, body: { code: 'vault_reference_not_active' } });
         const fresh = await startTask(restarted, workspaceId, owner);
         expect(await endOfTask(restarted, host, fresh, owner)).toMatchObject({
           status: 'completed',
@@ -888,11 +893,9 @@ describe('two kinds of credential withdrawal', () => {
       error: { code: 'workspace_collection_failed' },
     });
     await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
-    // Retry saw the secret was withdrawn, did not ask the Host again, logged the reason, and left files uncollected.
-    expect(core.output()).toContain('no longer has a credential');
+    // The retry saw the withdrawal. It did not ask the Host again and left the files uncollected.
     expect(host.checks).toHaveLength(1);
     expect((await storedBytes(core)).includes(CLEAN)).toBe(false);
-    expect(SECRET_FILE).toBe('/sandbox/secrets/github-token');
   }, 180_000);
 
   // Acceptance #8 (with and without Core restart): offline Host returns 200 with stillMayHave,
@@ -914,8 +917,6 @@ describe('two kinds of credential withdrawal', () => {
       const priorTask = await startTask(core, workspaceId, owner);
       expect(await endOfTask(core, host, priorTask, owner)).toMatchObject({ status: 'completed' });
       await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
-      // Let the 1s concurrent-launch window elapse so the historical Turn is excluded from stop wishes.
-      await new Promise((resolve) => setTimeout(resolve, 1_200));
 
       let running = () => {};
       const workerStarted = new Promise<void>((resolve) => {

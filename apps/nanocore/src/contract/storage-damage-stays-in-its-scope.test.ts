@@ -85,16 +85,25 @@ const SERVER_KNOWLEDGE_FAULTS = [
   ['emptied', empty],
 ] as const;
 
+const CLOSED = { status: 409, body: { code: 'recovery_required' } };
+
+/** Only a file that is not there reads as absent. Every other failure ends the case. */
+const readIfPresent = (path: string) =>
+  readFile(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return undefined;
+    throw error;
+  });
+
 /** Nobody reads the affected Workspace, and no reply presents it as an empty one. */
-async function expectClosed(core: Core, reads = content): Promise<void> {
+async function expectClosed(core: Core, reads: readonly ContentRead[]): Promise<void> {
   const { owner, administrator, workspaceId } = team;
   for (const { session } of [owner, administrator]) {
     for (const { name, operation, input } of reads) {
       const reply = await core.call(operation, input, session);
-      expect(reply.status, `${name}: ${reply.raw}`).toBeGreaterThanOrEqual(400);
+      expect(reply, name).toMatchObject(CLOSED);
     }
     const written = await core.call('thread.create', { workspaceId, name: 'Late' }, session);
-    expect(written.status, written.raw).toBeGreaterThanOrEqual(400);
+    expect(written).toMatchObject(CLOSED);
   }
 }
 
@@ -141,32 +150,37 @@ describe('storage that is lost or unreadable', () => {
     'closes only its own Workspace when the Workspace database is %s, and keeps what remains',
     async (fault, harm) => {
       // A-FLT-62, A-FLT-64, A-STO-120
-      const dataRoot = await copyRoot(team.dataRoot);
-      const paths = await databases(dataRoot, join('workspaces', team.workspaceId));
+      const { workspaceId, owner } = team;
+      let core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
+      const { dataRoot } = core;
+      const reads = [...content, ...(await writeKnowledge(core, workspaceId, owner))];
+      await core.stop();
+      const paths = await databases(dataRoot, join('workspaces', workspaceId));
       const originals = await Promise.all(paths.map((path) => readFile(path)));
       for (const path of paths) await harm(path);
-      const harmed = await Promise.all(paths.map((path) => readFile(path).catch(() => undefined)));
+      const harmed = await Promise.all(paths.map((path) => readIfPresent(path)));
 
-      let core = await startCore({ dataRoot, mode: 'server' });
       for (const round of ['First', 'Second']) {
-        await expectClosed(core);
+        core = await startCore({ dataRoot, mode: 'server' });
+        await expectClosed(core, reads);
         await expectOtherWorks(core, `${round} after the fault`);
         await core.stop();
         for (const [index, path] of paths.entries()) {
-          const now = await readFile(path).catch(() => undefined);
+          const now = await readIfPresent(path);
           expect(now?.equals(harmed[index]!) ?? now, relative(dataRoot, path)).toBe(
             fault === 'damaged' ? true : undefined
           );
         }
-        core = await startCore({ dataRoot, mode: 'server' });
       }
 
       // A person who puts the original bytes back has the original content.
-      await core.stop();
       for (const [index, path] of paths.entries()) await writeFile(path, originals[index]!);
       core = await startCore({ dataRoot, mode: 'server' });
-      for (const { name, operation, input, marker } of content)
-        expect((await core.call(operation, input, team.owner.session)).raw, name).toContain(marker);
+      for (const { name, operation, input, marker } of reads) {
+        const reply = await core.call(operation, input, owner.session);
+        ok(reply);
+        expect(reply.raw, name).toContain(marker);
+      }
     }
   );
 
@@ -212,26 +226,6 @@ describe('storage that is lost or unreadable', () => {
     }
   );
 
-  it('closes the Knowledge of a Workspace with its damaged database, and gives it back with the original bytes', async () => {
-    // A-FLT-62, A-FLT-64, A-STO-120
-    const { workspaceId, owner } = team;
-    let core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
-    const { dataRoot } = core;
-    const knowledge = await writeKnowledge(core, workspaceId, owner);
-    await core.stop();
-    const paths = await databases(dataRoot, join('workspaces', workspaceId));
-    const originals = await Promise.all(paths.map((path) => readFile(path)));
-    for (const path of paths) await damage(path);
-
-    core = await startCore({ dataRoot, mode: 'server' });
-    await expectClosed(core, knowledge);
-    await core.stop();
-    for (const [index, path] of paths.entries()) await writeFile(path, originals[index]!);
-    core = await startCore({ dataRoot, mode: 'server' });
-    for (const { name, operation, input, marker } of knowledge)
-      expect((await core.call(operation, input, owner.session)).raw, name).toContain(marker);
-  });
-
   it.each(FAULTS)(
     'closes only the Memory of its own User when the User database is %s, and keeps what remains',
     async (fault, harm) => {
@@ -244,18 +238,20 @@ describe('storage that is lost or unreadable', () => {
       const paths = await databases(dataRoot, join('users', owner.userId));
       const originals = await Promise.all(paths.map((path) => readFile(path)));
       for (const path of paths) await harm(path);
-      const harmed = await Promise.all(paths.map((path) => readFile(path).catch(() => undefined)));
+      const harmed = await Promise.all(paths.map((path) => readIfPresent(path)));
 
       for (const round of ['second', 'third']) {
         core = await startCore({ dataRoot, mode: 'server' });
-        for (const [name, { status, raw }] of await useMemory(core, owner, round))
-          expect(status, `${name}: ${raw}`).toBeGreaterThanOrEqual(400);
+        for (const [name, reply] of await useMemory(core, owner, round))
+          expect(reply, name).toMatchObject(
+            fault === 'damaged' ? CLOSED : { status: 503, body: { code: 'recovery_required' } }
+          );
         for (const [name, { status, raw }] of await useMemory(core, member, round))
           expect(status, `${name}: ${raw}`).toBe(200);
         await expectOtherWorks(core, `${round} after the fault`);
         await core.stop();
         for (const [index, path] of paths.entries()) {
-          const now = await readFile(path).catch(() => undefined);
+          const now = await readIfPresent(path);
           expect(now?.equals(harmed[index]!) ?? now, relative(dataRoot, path)).toBe(
             fault === 'damaged' ? true : undefined
           );
@@ -274,14 +270,18 @@ describe('storage that is lost or unreadable', () => {
 
   it.each(FAULTS)(
     'stops the start of the whole deployment when the Control Kernel database is %s',
-    async (_fault, harm) => {
+    async (fault, harm) => {
       // A-FLT-66, A-FLT-64, A-IDN-16
       const dataRoot = await copyRoot(team.dataRoot);
       const paths = await databases(dataRoot, join('server', 'db'));
       for (const path of paths) await harm(path);
+      const harmed = await Promise.all(paths.map((path) => readIfPresent(path)));
       await expect(startCore({ dataRoot, mode: 'server' })).rejects.toThrow(
-        'Core did not become healthy'
+        fault === 'damaged'
+          ? 'Core database is damaged, and Core did not change it.'
+          : 'Core database is missing from an existing deployment, and Core created no new one.'
       );
+      expect(await Promise.all(paths.map((path) => readIfPresent(path)))).toEqual(harmed);
       const names = await readdir(join(dataRoot, 'workspaces'));
       expect(names).toEqual(expect.arrayContaining([team.workspaceId, otherId]));
     }
@@ -370,7 +370,7 @@ describe('storage that is lost or unreadable', () => {
       const paths = await databases(dataRoot, join('server', 'knowledge'));
       const originals = await Promise.all(paths.map((path) => readFile(path)));
       for (const path of paths) await harm(path);
-      const harmed = await Promise.all(paths.map((path) => readFile(path).catch(() => undefined)));
+      const harmed = await Promise.all(paths.map((path) => readIfPresent(path)));
 
       for (const round of ['First', 'Second']) {
         core = await startCore({ dataRoot, mode: 'server' });
@@ -412,7 +412,7 @@ describe('storage that is lost or unreadable', () => {
 
         // The harmed file is never replaced with an empty database.
         for (const [index, path] of paths.entries()) {
-          const now = await readFile(path).catch(() => undefined);
+          const now = await readIfPresent(path);
           if (fault === 'missing') {
             expect(now, relative(dataRoot, path)).toBeUndefined();
           } else {

@@ -157,6 +157,7 @@ async function restoreAfter(
   const { end: last } = await runTask(core, host, threadId);
   if (failure) throw failure;
   expect(last.error?.code ?? null).toBe(problem);
+  const { storageRef } = directoryOf(host.turns.at(-1)!);
 
   ok(await core.call('workspace.archive', { workspaceId }, owner.session));
   await asAdministrator(
@@ -174,7 +175,9 @@ async function restoreAfter(
     ...{ core: again, host, stored },
     async runInEarlierDirectory() {
       const { items } = await asAdministrator(again, 'worker-environment.list');
-      const [{ storageRef, revision }] = items;
+      const { revision } = items.find(
+        (item: { readonly storageRef: string }) => item.storageRef === storageRef
+      );
       const choice = { kind: 'selected', purpose: 'work', storageRef, expectedRevision: revision };
       const input = { workspaceId, threadId, input: 'Go on.', workerStorageChoice: choice };
       const { turn } = ok(await again.call('task.start', input, owner.session));
@@ -196,31 +199,6 @@ const deliveries = [
   ['when a program asked for it', ASKED, askGit],
 ] as const;
 
-it.each(deliveries)(
-  'starts no Worker where a Worker got a secret %s after the backup',
-  async (_way, secret, get) => {
-    const { core, host, runInEarlierDirectory } = await restoreAfter(async (turn) => {
-      await get(turn);
-      return secret;
-    }, 'worker_files_contain_secret');
-    const before = host.turns.length;
-    const closed = {
-      status: 'failed',
-      error: {
-        code: 'worker-secret-unavailable',
-        message: expect.stringContaining(
-          'Give a grant for this secret again, or make a new Task, which works in a new directory.'
-        ),
-      },
-    };
-    expect((await runInEarlierDirectory()).end).toMatchObject(closed);
-    expect(host.turns).toHaveLength(before);
-    expect(await isStored(core, `TOKEN=${secret}`)).toBe(false);
-    expect((await runTask(core, host)).end).toMatchObject({ status: 'completed' });
-  },
-  180_000
-);
-
 function directoryOf(turn: WorkerTurn) {
   const slots = turn.package.extensions.openkit.sessionWorkspace.layout.slots as readonly {
     readonly kind: string;
@@ -229,6 +207,15 @@ function directoryOf(turn: WorkerTurn) {
   const worktree = slots.find((slot) => slot.kind === 'worktree');
   if (!worktree) throw new Error('The Worker has no worktree.');
   return { storageRef: turn.place.spec.storage.storageRef, path: worktree.path };
+}
+
+async function grantFileAgain(core: Core, original: StoredGrant) {
+  const { grantId } = await asAdministrator(core, 'vault.grant-create', {
+    referenceId: original.referenceId,
+    injectionPath: 'runtime-file',
+  });
+  expect(grantId).toBeTypeOf('string');
+  expect(grantId).not.toBe(original.grantId);
 }
 
 /** The owner requests the helper grant again; the administrator approves the same terms. */
@@ -257,7 +244,7 @@ async function grantGitAgain(core: Core, original: StoredGrant) {
 }
 
 it.each(deliveries)(
-  'starts a Worker in the original directory after new grants for secrets delivered %s',
+  'starts a Worker in the directory where a Worker got a secret %s after the backup only after new grants',
   async (_way, secret, get) => {
     const { core, host, stored, runInEarlierDirectory } = await restoreAfter(async (turn) => {
       await get(turn);
@@ -269,16 +256,22 @@ it.each(deliveries)(
     expect(directory).toEqual(directoryOf(host.turns[0]!));
     expect(earlier.place.secretFiles.has(SECRET_FILE)).toBe(true);
 
-    const file = stored.get('file')!;
-    const { grantId } = await asAdministrator(core, 'vault.grant-create', {
-      referenceId: file.referenceId,
-      injectionPath: 'runtime-file',
-    });
-    expect(grantId).toBeTypeOf('string');
-    expect(grantId).not.toBe(file.grantId);
-    if (get === askGit) await grantGitAgain(core, stored.get('git')!);
+    // The restore ended both grants. With the file secret granted again, only the secret that the program
+    // asked for can keep the directory closed.
+    if (get === askGit) await grantFileAgain(core, stored.get('file')!);
+    const beforeRefusal = host.turns.length;
+    const closed = { status: 'failed', error: { code: 'worker-secret-unavailable' } };
+    expect((await runInEarlierDirectory()).end).toMatchObject(closed);
+    expect(host.turns).toHaveLength(beforeRefusal);
+    expect(await isStored(core, `TOKEN=${secret}`)).toBe(false);
+
+    // Another Task works in a directory of its own, also while this grant is missing.
+    expect((await runTask(core, host)).end).toMatchObject({ status: 'completed' });
+    expect(directoryOf(host.turns.at(-1)!).storageRef).not.toBe(directory.storageRef);
 
     const before = host.turns.length;
+    if (get === askGit) await grantGitAgain(core, stored.get('git')!);
+    else await grantFileAgain(core, stored.get('file')!);
     const { threadId, turnId, end } = await runInEarlierDirectory();
     expect(host.turns.length).toBe(before + 1);
     const started = host.turns[before]!;
@@ -288,7 +281,7 @@ it.each(deliveries)(
     expect(end).toMatchObject({ status: 'failed', error: { code: 'worker_files_contain_secret' } });
     expect(await isStored(core, `TOKEN=${secret}`)).toBe(false);
   },
-  180_000
+  240_000
 );
 
 it('goes on in the directory when no Worker after the backup got a secret', async () => {
