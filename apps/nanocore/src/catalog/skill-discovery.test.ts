@@ -27,6 +27,8 @@ describe('ecosystem Skill discovery', () => {
       ['.agents/skills/common/SKILL.md', header('common')],
       ['.claude/skills/other/SKILL.md', header('other')],
       ['.codex/skills/internal/SKILL.md', header('hidden', true)],
+      ['skills/node_modules/nested-dep/SKILL.md', header('nested-dependency')],
+      ['skills/build/nested-out/SKILL.md', header('nested-build')],
       ['node_modules/package/SKILL.md', header('dependency')],
       ['build/example/SKILL.md', header('build')],
       ['unrelated/deep/example/SKILL.md', header('fallback-only')],
@@ -38,6 +40,15 @@ describe('ecosystem Skill discovery', () => {
     ).toEqual(['common', 'curated', 'ordinary', 'other']);
     expect(discoverEcosystemSkills({ headers, skillName: 'hidden' })).toMatchObject([
       { subpath: '.codex/skills/internal', internal: true },
+    ]);
+    // Fallback discovery without preferred containers still excludes node_modules and build directories.
+    const fallbackHeaders = new Map([
+      ['node_modules/package/SKILL.md', header('dependency')],
+      ['build/example/SKILL.md', header('build')],
+      ['unrelated/deep/example/SKILL.md', header('fallback-only')],
+    ]);
+    expect(discoverEcosystemSkills({ headers: fallbackHeaders }).map(({ name }) => name)).toEqual([
+      'fallback-only',
     ]);
   });
 

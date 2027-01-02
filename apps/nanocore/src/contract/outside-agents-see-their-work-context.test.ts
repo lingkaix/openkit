@@ -296,8 +296,12 @@ describe('the guide of an outside agent', () => {
     await writeOverview(own, dock, wide);
     const { knowledge, text, workspace } = (await guide(agent))!;
     expect(knowledge.truncated).toBe(true);
-    expect(wide).toContain(knowledge.content.split('# Overview\n').at(-1).trim());
+    const overviewBody = knowledge.content.split('# Overview\n').at(-1).trim();
+    expect(overviewBody.length).toBeGreaterThan(0);
+    expect(wide).toContain(overviewBody);
     expect(Buffer.byteLength(JSON.stringify(knowledge.content))).toBeLessThanOrEqual(4096);
+    expect(workspace.name.length).toBeGreaterThan(0);
+    expect(workspace.name.length).toBeLessThan(name.length);
     expect(name.startsWith(workspace.name)).toBe(true);
     expect(workspace.truncated).toBe(true);
     expect(text).not.toContain('�');

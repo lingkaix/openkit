@@ -100,6 +100,7 @@ it('MG1: an outside agent over /mcp follows openkit_guide to find both the chang
   expect(guideText).toContain('sync.review-list');
   expect(guideText).toContain('artifact.list');
   expect(guideText).toContain('artifact.review-list');
+  expect(guideText).toContain('A person decides these reviews in OpenKit, not the agent.');
 
   // 2. Follow the guide: list changed-file reviews through `sync.review-list`.
   const syncReviews = await agent.read('sync.review-list', { workspaceId });

@@ -12,6 +12,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
+import { applyControlBetterAuthInTx } from '../auth/better-auth-native.js';
 import {
   readSupplyCatalogDocumentInTx,
   supplyCatalogKindDescriptor,
@@ -170,11 +171,29 @@ async function createNonInitialGenerationRoot(generation: number) {
   const core = openCoreDb(dataRoot);
   applyNativeScopeMigrations(core.sqlite, 'core');
   controlStoreFor(core.sqlite).write((tx) => {
-    tx.run(
-      `INSERT INTO users (id, display_name, email, email_verified, kind, status, created_at, updated_at)
-       VALUES (?, 'Admin One', 'admin@example.test', 1, 'human', 'active', 1734825600000, 1734825600000)`,
-      adminId
+    const createdAt = new Date(1734825600000);
+    const created = applyControlBetterAuthInTx(
+      tx,
+      {
+        kind: 'human-create',
+        requireBootstrap: false,
+        record: {
+          id: adminId,
+          displayName: 'Admin One',
+          email: 'admin@example.test',
+          emailVerified: true,
+          image: null,
+          createdAt,
+          updatedAt: createdAt,
+          kind: 'human',
+          lastSeenAt: null,
+          status: 'active',
+          disabledAt: null,
+        },
+      },
+      createdAt
     );
+    if (!created.ok) throw new Error('Expected fixture human user creation to succeed.');
     ensureInitialPolicyRevisionInTx(tx, { kind: 'server' });
   });
   core.sqlite.close();
@@ -497,6 +516,25 @@ describe('whole-root Supply deactivation passes verified staged generations (c9e
     const missingLayoutRoot = mkdtempSync(join(tmpdir(), 'openkit-whole-supply-no-layout-'));
     roots.push(missingLayoutRoot);
     cpSync(dataRoot, missingLayoutRoot, { recursive: true });
+    const countAudits = (dbPath: string) => {
+      const db = new Database(dbPath, { readonly: true });
+      try {
+        return (
+          createStagingReadTx(db).get<{ readonly count: number }>(
+            'SELECT COUNT(*) AS count FROM audit_events'
+          )?.count ?? 0
+        );
+      } finally {
+        db.close();
+      }
+    };
+    const coreAuditsBefore = countAudits(coreDbPath(missingLayoutRoot));
+    const missingLayoutWsDbPath = workspaceGenerationPath(
+      workspaceLiveDir(missingLayoutRoot, workspaceId),
+      workspaceId,
+      3
+    );
+    const wsAuditsBefore = countAudits(missingLayoutWsDbPath);
     rmSync(join(missingLayoutRoot, 'server', 'layout.json'), { force: true });
     await expect(
       reconcileStagedRestoreEndings({
@@ -507,5 +545,16 @@ describe('whole-root Supply deactivation passes verified staged generations (c9e
         now: new Date('2026-12-28T13:47:00.000Z'),
       })
     ).rejects.toThrow(/layout|ENOENT/i);
+    expect(countAudits(coreDbPath(missingLayoutRoot))).toBe(coreAuditsBefore);
+    expect(countAudits(missingLayoutWsDbPath)).toBe(wsAuditsBefore);
+    const refusedCoreDb = new Database(coreDbPath(missingLayoutRoot), { readonly: true });
+    try {
+      const refusedRevs = createStagingReadTx(refusedCoreDb).get<{ readonly count: number }>(
+        `SELECT COUNT(*) AS count FROM config_revisions WHERE kind = 'supply.catalog'`
+      );
+      expect(refusedRevs?.count).toBe(0);
+    } finally {
+      refusedCoreDb.close();
+    }
   });
 });

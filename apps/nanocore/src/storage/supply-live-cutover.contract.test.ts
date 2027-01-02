@@ -95,13 +95,15 @@ import { createKernelOperations } from '../generative-kernel/commands.js';
 import { createDefinitionOperations } from '../generative-kernel/light-app-commands.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { IdempotencyKeyConflictError } from '../operation-error.js';
+import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import {
   keepChannelRefusalInSql,
   WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
 } from '../workspace/channel-refusal.js';
+import { deriveWorkspaceInvitationId } from '../workspace/workspace-provisioning.js';
 import { controlStoreFor } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
-import { shutdownCoreStorageClient } from './core-write-entry.js';
+import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 import {
   createStorageFixture,
@@ -112,6 +114,7 @@ import {
   seedFixtureUsers,
 } from './test-support/storage-fixture.js';
 import type { WorkspaceRestore } from './workspace-copy.js';
+import { workspaceTarget } from './workspace-target.js';
 
 function sqlHandle(db: Database.Database): ConfigSqlHandle {
   return {
@@ -734,6 +737,15 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       },
     });
     expect(removedServerMcp.value.revision).toBe(3);
+    const serverAfterRemove = await readServerCatalogOffMain(dataRoot, adminCaller);
+    expect(serverAfterRemove.revision).toBe(3);
+    expect(serverAfterRemove.mcp.entries.find((e) => e.id === 'shared-mcp')).toMatchObject({
+      availability: 'removed',
+      currentVersionDigest: null,
+    });
+    expect(serverAfterRemove.mcp.bindings.find((b) => b.entryId === 'shared-mcp')?.enabled).toBe(
+      false
+    );
     expect(countSupplyRevisions(fixture.workspace, wsKey)).toBe(removedSkill.value.revision);
     assertNoCatalogJson(dataRoot, workspaceId);
   });
@@ -889,6 +901,23 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       },
     });
     const historicalHead = readSupplyCatalogHeadStateInTx(wsSql, wsOwner);
+    // Advance mcp-keep's binding revision after the historical snapshot so current (2) differs from historical (1).
+    await updateMcpBindingOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
+        mcpId: 'mcp-keep',
+        allowedTools: ['read_a'],
+        bindingRevision: 1,
+        enabled: true,
+        schemaPolicy: 'tracking',
+        timeoutMs: 12_000,
+      },
+      reviewPolicy: readSupplyPolicy,
+    });
 
     await removeMcpOffMain(dataRoot, {
       caller: adminCaller,
@@ -942,11 +971,11 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       current: currentHead.document!,
       historicalTarget: historicalHead.document!,
     });
-    // Removed ID stays removed, local mask stays, newer entry stays, binding_revision advances from current!
+    // Removed ID stays removed, local mask stays, newer entry stays, binding_revision advances from current (2 -> 3, not historical 1 -> 2)!
     expect(rolledDoc.mcp.entries.find((e) => e.id === 'mcp-gone')?.availability).toBe('removed');
     expect(rolledDoc.mcp.disabledServerIds).toContain('shared-masked');
     expect(rolledDoc.mcp.entries.find((e) => e.id === 'mcp-newer')?.availability).toBe('available');
-    expect(rolledDoc.mcp.bindings.find((b) => b.entryId === 'mcp-keep')?.revision).toBe(2);
+    expect(rolledDoc.mcp.bindings.find((b) => b.entryId === 'mcp-keep')?.revision).toBe(3);
 
     // Publishing rollback succeeds cleanly on config_revisions spine.
     const rbAudit = allocateEntityId('aud');
@@ -1116,12 +1145,38 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     const thirdUserId = allocateEntityId('usr');
     seedFixtureUsers(fixture, [thirdUserId]);
     const third = seedFixtureSession(dataRoot, thirdUserId, 'member');
-    fixture.workspace
-      .prepare(
-        `INSERT INTO workspace_members (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
-         VALUES (?, ?, 'active', '2026-12-22T00:00:00.000Z', 1, '2026-12-22T00:00:00.000Z', '2026-12-22T00:00:00.000Z')`
-      )
-      .run(workspaceId, thirdUserId);
+    const inviteReqId = randomUUID();
+    const invitationId = deriveWorkspaceInvitationId(workspaceId, adminCaller.userId, inviteReqId);
+    const wsWriteTarget = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+    const invitation = await getCoreStorageClient(dataRoot).write(
+      wsWriteTarget,
+      workspaceStorageOperations.ops.invitationCreate,
+      {
+        caller: adminCaller,
+        create: {
+          workspaceId,
+          invitationId,
+          requestId: inviteReqId,
+          inviteeUserId: thirdUserId,
+          inviteeActive: true,
+          codeDigest: null,
+          expiresAt: null,
+        },
+      }
+    );
+    await getCoreStorageClient(dataRoot).write(
+      wsWriteTarget,
+      workspaceStorageOperations.ops.invitationAccept,
+      {
+        caller: third.caller,
+        transition: {
+          workspaceId,
+          invitationId,
+          requestId: randomUUID(),
+          expectedRevision: invitation.value.revision,
+        },
+      }
+    );
     await expect(
       withdrawSkillCandidateOffMain(dataRoot, {
         caller: third.caller,
@@ -1226,6 +1281,49 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       catAfterPromote.skills.candidates.find((c) => c.id === sub3.value.candidate.id)?.disposition
     ).toBe('promoted');
 
+    // While v4 is the active default (not v1), a proposed candidate whose baseDigest is v1 still blocks purging v1 by itself.
+    const subBaseProtect = await submitSkillCandidateOffMain(dataRoot, {
+      caller: memberCaller,
+      sender: memberSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
+        skillId: 'skill-one',
+        baseDigest: v1Digest,
+        summary: 'Propose v5 based on non-default v1 to prove baseDigest purge protection',
+      },
+      tree: skillTree('skill-one', 'candidate v5 on non-default v1'),
+      producer: { kind: 'user', id: memberId },
+      uploadedSourceId: null,
+      evidenceRefs: ['ev:base-protect'],
+    });
+    const baseProtectReadSet = await readFixtureSupplySet(fixture, 'workspace');
+    await expect(
+      purgeSkillOffMain(dataRoot, {
+        caller: adminCaller,
+        sender: adminSender,
+        command: {
+          workspaceId,
+          requestId: randomUUID(),
+          expectedReadSet: baseProtectReadSet,
+          skillId: 'skill-one',
+          digest: v1Digest,
+        },
+      })
+    ).rejects.toMatchObject({ code: 'resource_retained', status: 409 });
+    await withdrawSkillCandidateOffMain(dataRoot, {
+      caller: memberCaller,
+      sender: memberSender,
+      command: {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedReadSet: baseProtectReadSet,
+        candidateId: subBaseProtect.value.candidate.id,
+      },
+      configurationOwner: false,
+    });
+
     // Payload-only purge of old v1 -> ZERO new config_revisions!
     const purgeReqId = randomUUID();
     const beforePurge = await readFixtureSupplySet(fixture, 'workspace');
@@ -1240,8 +1338,8 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         digest: v1Digest,
       },
     });
-    expect(purged.value.revision).toBe(5);
-    expect(countSupplyRevisions(fixture.workspace, wsKey)).toBe(5); // ZERO new standing revisions!
+    expect(purged.value.revision).toBe(6);
+    expect(countSupplyRevisions(fixture.workspace, wsKey)).toBe(6); // ZERO new standing revisions!
     expect(
       inspectSkillPayloadStateInTx(wsSql, {
         entryId: 'skill-one',
@@ -2713,12 +2811,16 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         );
       `);
       const digest = `sha256:${'f'.repeat(64)}`;
+      const legacyPayload = JSON.stringify({
+        command: 'custom-local-stdio-runner',
+        args: [retiredArg, '--offline'],
+      });
       legacyDb
         .prepare(
-          `INSERT INTO supply_versions (family, entry_id, digest, format, created_at, mcp_transport_kind, schema_version)
-           VALUES ('mcp', 'legacy-stdio-row', ?, 'openkit-mcp-config-v1', '2026-12-28T00:00:00.000Z', 'stdio', 1)`
+          `INSERT INTO supply_versions (family, entry_id, digest, format, created_at, mcp_transport_kind, definition_json, extensions_json, schema_version)
+           VALUES ('mcp', 'legacy-stdio-row', ?, 'openkit-mcp-config-v1', '2026-12-28T00:00:00.000Z', 'stdio', ?, ?, 1)`
         )
-        .run(digest);
+        .run(digest, legacyPayload, legacyPayload); // write-time-exception: deliberate pre-9010 stdio row fixture to prove retired transport refusal omits stored legacy command and arguments.
       legacyDb
         .prepare(
           `INSERT INTO supply_revision_versions (revision_id, family, entry_id, digest, ordinal)
@@ -2743,6 +2845,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       expect(msg).toContain('legacy-stdio-row');
       expect(msg).toContain('stdio');
       expect(msg).toMatch(/remove/i);
+      expect(msg).not.toContain('custom-local-stdio-runner');
       expect(msg).not.toContain(retiredArg);
       expect(msg).not.toContain('--offline');
     } finally {

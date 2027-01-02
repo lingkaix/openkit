@@ -1,7 +1,8 @@
 // openkit-test-platform: posix
 
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
@@ -26,6 +27,7 @@ import {
 } from '../catalog/supply-storage.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
+import { prepareOperation } from '../operation-admission.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import {
   EMPTY_COMPILED_SERVER_POLICY,
@@ -33,8 +35,14 @@ import {
 } from '../policy/admitted-document.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
+import { createServerMcpVaultOperationImplementations } from '../vault/server-mcp-vault-operations.js';
+import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
+import {
+  createStorageOperationRegistry,
+  executeRegisteredStorageWrite,
+} from './core-write-operation-table.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
 import {
@@ -191,6 +199,14 @@ function makeHarness(fixtures: StorageFixture[], memberCount = 2) {
   let closedSessions = 0;
   let vaultCalls = 0;
 
+  const vaultUnlockState = createVaultUnlockState({ dataRoot: fixture.dataRoot });
+  const countedVaultUnlockState = {
+    backend: () => {
+      vaultCalls += 1;
+      return vaultUnlockState.backend();
+    },
+  } as typeof vaultUnlockState;
+
   const catalogOps = createCatalogOperationImplementations({
     dataRoot: fixture.dataRoot,
     runtimeConfig: {
@@ -204,16 +220,16 @@ function makeHarness(fixtures: StorageFixture[], memberCount = 2) {
 
   const serverOps = createServerMcpOperationImplementations({
     dataRoot: fixture.dataRoot,
-    vaultUnlockState: {
-      backend: () => {
-        vaultCalls += 1;
-        return null;
-      },
-    } as never,
+    vaultUnlockState: countedVaultUnlockState,
     authorizeConnectorSelection: () => true,
     closeServerMcpSessions: async () => {
       closedSessions += 1;
     },
+  });
+
+  const vaultOps = createServerMcpVaultOperationImplementations({
+    dataRoot: fixture.dataRoot,
+    vaultUnlockState,
   });
 
   const runWs = async <T>(
@@ -248,6 +264,7 @@ function makeHarness(fixtures: StorageFixture[], memberCount = 2) {
       return workspaceDb;
     },
     close: async () => {
+      vaultUnlockState.lock();
       unregisterPolicy();
       if (workspaceDb.open) workspaceDb.close();
       if (coreDb.open) coreDb.close();
@@ -331,6 +348,10 @@ function makeHarness(fixtures: StorageFixture[], memberCount = 2) {
     members,
     catalogOps,
     serverOps,
+    vaultOps,
+    unlockVault: async () => {
+      await vaultUnlockState.unlock({ masterKey: randomBytes(32) });
+    },
     runWs,
     runServer,
     countAudits,
@@ -439,7 +460,43 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     ).toBe(3);
     expect(h.reloads).toBe(reloadsBefore);
 
-    // --- 2. Server MCP binding (15s after 10s + unrelated Server MCP create by admin B) ---
+    // --- 2. Server MCP binding (15s after 10s + active Vault credential + unrelated Server MCP create by admin B) ---
+    await h.unlockVault();
+    const vaultAdmission = {
+      dataRoot: h.fixture.dataRoot,
+      runtimeConfig: { current: () => ({ openKitConfig: {}, workspaceConfigs: [] }) as never },
+      readers: {},
+    };
+    const adminEntry = { kind: 'public' as const, actor: h.sessions.get(adminA)!.actor };
+    const secretCreateInput = {
+      requestId: randomUUID(),
+      material: `fixture-server-mcp-secret-${randomUUID()}`,
+    };
+    const secretCreateOp = await prepareOperation(
+      vaultAdmission,
+      OPERATION_DEFINITIONS['vault.server-mcp-secret-create'],
+      secretCreateInput,
+      adminEntry
+    );
+    const { referenceId: srvRefId } = await secretCreateOp.run(({ context }) => {
+      if (context.kind === 'bootstrap') throw new Error('Expected admitted context.');
+      return h.vaultOps['vault.server-mcp-secret-create'](secretCreateInput, context);
+    });
+    const grantCreateInput = {
+      requestId: randomUUID(),
+      referenceId: srvRefId,
+      destination: 'https://srv-primary.example.test',
+    };
+    const grantCreateOp = await prepareOperation(
+      vaultAdmission,
+      OPERATION_DEFINITIONS['vault.server-mcp-grant-create'],
+      grantCreateInput,
+      adminEntry
+    );
+    const { grantId: srvGrantId } = await grantCreateOp.run(({ context }) => {
+      if (context.kind === 'bootstrap') throw new Error('Expected admitted context.');
+      return h.vaultOps['vault.server-mcp-grant-create'](grantCreateInput, context);
+    });
     const srvMcp = await h.runServer(adminA, async (ctx) =>
       h.serverOps['administration.server-mcp-create'](
         {
@@ -473,14 +530,24 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
       mcpId: srvMcp.entry.id,
       allowedTools: ['fetch'],
       bindingRevision: 2,
+      credentialBindings: [
+        {
+          slot: 'token',
+          vaultGrantId: srvGrantId,
+          sink: { kind: 'header' as const, name: 'Authorization' },
+          presentation: 'bearer' as const,
+        },
+      ],
       enabled: true,
       schemaPolicy: 'tracking' as const,
       timeoutMs: 15_000,
     };
+    const vaultBeforeFirst = h.vaultCalls;
     const srvBind15 = await h.runServer(adminA, (ctx) =>
       h.serverOps['administration.server-mcp-update-binding'](srvBind15Input, ctx)
     );
     expect(srvBind15.revision).toBe(3);
+    expect(h.vaultCalls).toBeGreaterThan(vaultBeforeFirst);
 
     const srvUnrelated = await h.runServer(adminB, async (ctx) =>
       h.serverOps['administration.server-mcp-create'](
@@ -913,7 +980,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
 
     // 3. Exact 7-day boundary (expires_at <= now, row NOT yet pruned) is treated as expired and
-    //    verified through completion Audit!
+    //    verified through completion Audit, whereas expires_at === now + 1ms is still live!
     const exactNow = Date.now() - 1;
     h.ageReceiptPastSevenDays('workspace', wsReqId, { exactBoundaryMs: exactNow });
     const replayedAtExactBoundary = await h.runWs(adminA, (ctx) =>
@@ -926,6 +993,73 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
         h.catalogOps['catalog.skill-import']({ ...wsSkillInput, activate: false }, ctx)
       )
     ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
+
+    // Prove exact millisecond equality (expiresAtMs === nowMs -> expired, expiresAtMs === nowMs + 1 -> live) deterministically on the storage write path.
+    const boundaryReqId = randomUUID();
+    const boundaryReadSet = await readFixtureSupplySet(h.fixture, 'server');
+    const boundaryInput = {
+      requestId: boundaryReqId,
+      expectedReadSet: boundaryReadSet,
+      displayName: 'Exact Boundary Tool',
+      allowedTools: ['b'],
+      declaration: { kind: 'http' as const, endpoint: 'https://boundary.example.test/mcp' },
+    };
+    const boundaryCreated = await h.runServer(adminA, (ctx) =>
+      h.serverOps['administration.server-mcp-create'](boundaryInput, ctx)
+    );
+    expect(boundaryCreated.revision).toBe(3);
+    const exactBoundaryMs = Date.parse('2026-12-29T00:00:00.000Z');
+    h.ageReceiptPastSevenDays('server', boundaryReqId, { exactBoundaryMs });
+    h.coreDb.prepare('DELETE FROM audit_events WHERE request_id = ?').run(boundaryReqId); // write-time-exception: remove completion Audit after commit to distinguish live receipt conflict from expired receipt audit lookup at exact 7-day equality.
+    const supplyRegistry = createStorageOperationRegistry([supplyStorageOperations]);
+    const adminSession = h.sessions.get(adminA)!;
+    const changedBoundaryPayload = {
+      caller: adminSession.caller,
+      sender: commandSender(adminSession),
+      dataRoot: h.fixture.dataRoot,
+      admissionAuditEventId: null,
+      input: { ...boundaryInput, displayName: 'Changed At Exact Boundary' },
+    };
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(exactBoundaryMs - 1);
+      let caughtAtMinusOne: unknown;
+      try {
+        executeRegisteredStorageWrite(
+          supplyRegistry,
+          h.coreDb,
+          'core',
+          'core',
+          undefined,
+          supplyStorageOperations.ops.serverMcpCreate.op,
+          changedBoundaryPayload,
+          { dataRoot: h.fixture.dataRoot, replayOnly: true }
+        );
+      } catch (error) {
+        caughtAtMinusOne = error;
+      }
+      expect(caughtAtMinusOne).toMatchObject({ code: 'idempotency_key_conflict' });
+
+      vi.setSystemTime(exactBoundaryMs);
+      let caughtAtEquality: unknown;
+      try {
+        executeRegisteredStorageWrite(
+          supplyRegistry,
+          h.coreDb,
+          'core',
+          'core',
+          undefined,
+          supplyStorageOperations.ops.serverMcpCreate.op,
+          changedBoundaryPayload,
+          { dataRoot: h.fixture.dataRoot, replayOnly: true }
+        );
+      } catch (error) {
+        caughtAtEquality = error;
+      }
+      expect(caughtAtEquality).toMatchObject({ code: 'recovery_required' });
+    } finally {
+      vi.useRealTimers();
+    }
 
     // 4. Pruned expired receipt (row deleted after >= 7 days) replays via completion Audit.
     h.ageReceiptPastSevenDays('workspace', wsReqId, { prune: true });

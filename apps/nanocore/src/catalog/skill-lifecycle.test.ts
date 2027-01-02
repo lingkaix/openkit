@@ -370,11 +370,15 @@ describe('Skill catalog lifecycle', () => {
   ])('imports unchanged %s without treating metadata as authority', (_label, content) => {
     const f = fixture();
     try {
+      const expectedBase64 = Buffer.from(content).toString('base64');
+      const expectedDigest = validateCatalogTree([
+        { kind: 'file', path: 'SKILL.md', contentBase64: expectedBase64 },
+      ]).digest;
       const submitted = [
         {
           kind: 'file' as const,
           path: 'SKILL.md',
-          contentBase64: Buffer.from(content).toString('base64'),
+          contentBase64: expectedBase64,
         },
       ];
       const admitted = importWorkspaceSkill({
@@ -385,7 +389,7 @@ describe('Skill catalog lifecycle', () => {
         expectedRevision: f.imported.catalog.revision,
         tree: submitted,
       });
-      expect(admitted.version.digest).toBe(validateCatalogTree(submitted).digest);
+      expect(admitted.version.digest).toBe(expectedDigest);
       expect(
         readWorkspaceSkillContent({
           ...f,
@@ -393,7 +397,7 @@ describe('Skill catalog lifecycle', () => {
           digest: admitted.version.digest,
           path: 'SKILL.md',
         }).contentBase64
-      ).toBe(submitted[0]!.contentBase64);
+      ).toBe(expectedBase64);
       expect(admitted.catalog.skills.entries[0]?.currentDigest).toBe(f.imported.version.digest);
       expect(admitted.catalog.skills.candidates).toEqual([]);
     } finally {
@@ -451,6 +455,25 @@ describe('Skill catalog lifecycle', () => {
     expect(() => validateCatalogTree([{ kind: 'file', path: '.git/config' }])).toThrow(
       /must not contain a .git path segment/
     );
+    const tooManyEntries = Array.from({ length: 1_025 }, (_, index) => ({
+      kind: 'file' as const,
+      path: `f-${index}.txt`,
+      contentBase64: '',
+    }));
+    expect(() => validateCatalogTree(tooManyEntries)).toThrow(/exceeds 1,024 entries/);
+    const overByteLimit = [
+      {
+        kind: 'file' as const,
+        path: 'a.bin',
+        contentBase64: Buffer.alloc(8 * 1024 * 1024, 1).toString('base64'),
+      },
+      {
+        kind: 'file' as const,
+        path: 'b.bin',
+        contentBase64: Buffer.alloc(8 * 1024 * 1024 + 1, 2).toString('base64'),
+      },
+    ];
+    expect(() => validateCatalogTree(overByteLimit)).toThrow(/exceeds 16,777,216 file bytes/);
   });
 
   it('gives implicit and explicit ancestors the exact installed tree identity', () => {
@@ -633,7 +656,16 @@ describe('Skill catalog lifecycle', () => {
       expect(submitted.catalog.revision).toBe(f.imported.catalog.revision + 1);
       expect(submitted.catalog.skills.entries).toEqual(f.imported.catalog.skills.entries);
       expect(submitted.catalog.skills.pins).toEqual([]);
-      expect(readWorkspaceCatalog(f.dataRoot, f.workspaceId)).toEqual(submitted.catalog);
+      const persisted = readWorkspaceCatalog(f.dataRoot, f.workspaceId);
+      expect(persisted).toEqual(submitted.catalog);
+      expect(persisted.skills.candidates).toHaveLength(1);
+      expect(persisted.skills.candidates[0]).toMatchObject({
+        id: submitted.candidate.id,
+        entryId: f.imported.version.entryId,
+        baseDigest: f.imported.version.digest,
+        candidateDigest: submitted.candidate.candidateDigest,
+        disposition: 'proposed',
+      });
     } finally {
       rmSync(f.dataRoot, { recursive: true, force: true });
     }
@@ -671,6 +703,12 @@ describe('Skill catalog lifecycle', () => {
   it('blocks future default selection and pins for removed entries while retaining history', () => {
     const f = fixture();
     try {
+      const beforeRemovalContent = readWorkspaceSkillContent({
+        ...f,
+        entryId: f.imported.version.entryId,
+        digest: f.imported.version.digest,
+        path: 'SKILL.md',
+      }).contentBase64;
       const removed = removeWorkspaceSkill({
         ...f,
         entryId: f.imported.version.entryId,
@@ -684,7 +722,29 @@ describe('Skill catalog lifecycle', () => {
       };
       expect(() => selectWorkspaceSkillDefault(input)).toThrow(CatalogNotFoundError);
       expect(() => setWorkspaceSkillPin(input)).toThrow(CatalogNotFoundError);
-      expect(readWorkspaceCatalog(f.dataRoot, f.workspaceId)).toEqual(removed);
+      const persisted = readWorkspaceCatalog(f.dataRoot, f.workspaceId);
+      expect(persisted).toEqual(removed);
+      expect(persisted.skills.entries).toContainEqual(
+        expect.objectContaining({
+          id: f.imported.version.entryId,
+          availability: 'removed',
+          currentDigest: null,
+        })
+      );
+      expect(persisted.skills.versions).toEqual([f.imported.version]);
+      expect(
+        existsSync(
+          skillSnapshotPath(
+            f.dataRoot,
+            f.workspaceId,
+            f.imported.version.entryId,
+            f.imported.version.digest
+          )
+        )
+      ).toBe(true);
+      expect(readWorkspaceSkillContent({ ...input, path: 'SKILL.md' }).contentBase64).toBe(
+        beforeRemovalContent
+      );
     } finally {
       rmSync(f.dataRoot, { recursive: true, force: true });
     }
@@ -810,6 +870,12 @@ describe('Skill catalog lifecycle', () => {
         submitter: f.producer,
         evidenceRefs: [sourceRef, 'turn:fixture'],
       });
+      const persistedAfterSubmit = readWorkspaceCatalog(f.dataRoot, f.workspaceId);
+      expect(persistedAfterSubmit.skills.candidates[0]).toMatchObject({
+        producer,
+        submitter: f.producer,
+        evidenceRefs: [sourceRef, 'turn:fixture'],
+      });
       expect(
         submitted.catalog.skills.versions.find(
           (version) => version.digest === submitted.candidate.candidateDigest
@@ -829,7 +895,18 @@ describe('Skill catalog lifecycle', () => {
         },
         expectedRevision: submitted.catalog.revision,
       });
-      expect(withdrawn.skills.candidates[0]?.disposition).toBe('withdrawn');
+      expect(withdrawn.skills.candidates[0]).toMatchObject({
+        disposition: 'withdrawn',
+        producer,
+        submitter: f.producer,
+        evidenceRefs: [sourceRef, 'turn:fixture'],
+      });
+      expect(readWorkspaceCatalog(f.dataRoot, f.workspaceId).skills.candidates[0]).toMatchObject({
+        disposition: 'withdrawn',
+        producer,
+        submitter: f.producer,
+        evidenceRefs: [sourceRef, 'turn:fixture'],
+      });
     } finally {
       rmSync(f.dataRoot, { recursive: true, force: true });
     }
@@ -883,16 +960,39 @@ describe('Skill catalog lifecycle', () => {
         expectedPinDigest: null,
         expectedRevision: f.imported.catalog.revision,
       };
-      const pinned = setWorkspaceSkillPin(input);
       expect(() =>
-        setWorkspaceSkillPin({ ...input, digest: null, expectedRevision: pinned.revision })
+        setWorkspaceSkillPin({ ...input, expectedPinDigest: f.imported.version.digest })
       ).toThrow(CatalogConflictError);
-      expect(readWorkspaceCatalog(f.dataRoot, f.workspaceId)).toEqual(pinned);
+      const pinned = setWorkspaceSkillPin(input);
+      const second = importWorkspaceSkill({
+        ...f,
+        activate: false,
+        displayName: 'Alpha',
+        id: f.imported.version.entryId,
+        expectedRevision: pinned.revision,
+        tree: tree('# Second version'),
+      });
+      expect(() =>
+        setWorkspaceSkillPin({
+          ...input,
+          digest: second.version.digest,
+          expectedPinDigest: null,
+          expectedRevision: second.catalog.revision,
+        })
+      ).toThrow(CatalogConflictError);
+      expect(() =>
+        setWorkspaceSkillPin({
+          ...input,
+          digest: null,
+          expectedRevision: second.catalog.revision,
+        })
+      ).toThrow(CatalogConflictError);
+      expect(readWorkspaceCatalog(f.dataRoot, f.workspaceId)).toEqual(second.catalog);
       const cleared = setWorkspaceSkillPin({
         ...input,
         digest: null,
         expectedPinDigest: f.imported.version.digest,
-        expectedRevision: pinned.revision,
+        expectedRevision: second.catalog.revision,
       });
       expect(cleared.skills.pins).toEqual([]);
       expect(cleared.skills.entries).toEqual(f.imported.catalog.skills.entries);
@@ -1043,6 +1143,14 @@ describe('Skill catalog lifecycle', () => {
         retainedReferences: [],
       });
       expect(admitted).toBe(true);
+      expect(
+        existsSync(skillSnapshotPath(f.dataRoot, f.workspaceId, input.entryId, input.digest))
+      ).toBe(false);
+      expect(
+        existsSync(
+          skillSnapshotPath(f.dataRoot, f.workspaceId, input.entryId, second.version.digest)
+        )
+      ).toBe(true);
       expect(readWorkspaceSkillVersion(input)).toEqual({
         ...f.imported.version,
         contentState: 'purged',

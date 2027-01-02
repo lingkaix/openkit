@@ -1,13 +1,14 @@
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import {
   type ConfigEntityKey,
   digestMcpConfig,
   type SupplyCatalogConfigV2,
   SupplyCatalogConfigV2Schema,
 } from '@openkit/config-schema';
-import type { ActorRef } from '@openkit/protocol';
+import { type ActorRef, allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 import {
@@ -23,10 +24,12 @@ import {
   proposeSkillCandidateInTx,
   reconcileRestoredSupplyCatalog,
   rejectSkillCandidateInTx,
+  supplyCatalogConfigKey,
   supplyCatalogKindDescriptor,
   verifyAdmittedSupplyActionBinding,
   withdrawSkillCandidateInTx,
 } from '../catalog/supply-catalog-sql.js';
+import { createLightAppsModule } from '../composition/light-apps.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import {
   ensureConfigSpineSchema,
@@ -34,6 +37,19 @@ import {
   publishConfigRevisionInTx,
   readConfigRevisionInTx,
 } from '../config/config-spine-sql.js';
+import { createActionCalls } from '../generative-kernel/action-calls.js';
+import { prepareOperation } from '../operation-admission.js';
+import {
+  EMPTY_COMPILED_SERVER_POLICY,
+  registerLoadedServerPolicy,
+} from '../policy/admitted-document.js';
+import { controlStoreFor } from './control-store.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  seedFixtureSession,
+  seedFixtureUsers,
+} from './test-support/storage-fixture.js';
 
 function makeWsDb(): ConfigSqlHandle {
   const db = new Database(':memory:');
@@ -62,7 +78,7 @@ const WS_KEY: ConfigEntityKey = {
 };
 
 describe('S2 Supply Catalog SQL spine, binding occurrence (R1 #2), and history/candidates/purge (R1 #3)', () => {
-  it('includes HTTP routing headers in MCP version digest, enforces native binding_revision rules, and clears personActions on disabled MCP restore', () => {
+  it('includes HTTP routing headers in MCP version digest, enforces native binding_revision rules, and clears personActions on disabled MCP restore', async () => {
     const d1 = digestMcpConfig(
       { kind: 'http', endpoint: 'https://mcp.example.com/v1', headers: { 'X-Tenant': 'alpha' } },
       null
@@ -190,7 +206,14 @@ describe('S2 Supply Catalog SQL spine, binding occurrence (R1 #2), and history/c
       ...reconciled,
       mcp: {
         ...reconciled.mcp,
-        bindings: [{ ...reconciled.mcp.bindings[0]!, enabled: true, revision: 5 }],
+        bindings: [
+          {
+            ...reconciled.mcp.bindings[0]!,
+            enabled: true,
+            revision: 5,
+            personActions: catalogBeforeRestore.mcp.bindings[0]!.personActions,
+          },
+        ],
       },
     };
     expect(
@@ -202,6 +225,94 @@ describe('S2 Supply Catalog SQL spine, binding occurrence (R1 #2), and history/c
         admittedBindingRevision: 3,
       })
     ).toEqual({ valid: false, reason: 'mcp_binding_revision_mismatch' });
+
+    // Also prove the live MCP action lookup (findPinnedMcpAction) rejects the stale bindingRevision (3) while accepting current (5).
+    const ownerId = allocateEntityId('usr');
+    const fixture = createStorageFixture([ownerId]);
+    const unregisterPolicy = registerLoadedServerPolicy(
+      fixture.dataRoot,
+      () => EMPTY_COMPILED_SERVER_POLICY
+    );
+    try {
+      seedFixtureUsers(fixture, [ownerId]);
+      const session = seedFixtureSession(fixture.dataRoot, ownerId, 'administrator');
+      initializeFixturePolicy(fixture);
+      controlStoreFor(fixture.workspace).write((tx) => {
+        const sql: ConfigSqlHandle = {
+          get: <T = Record<string, unknown>>(q: string, ...p: unknown[]) => tx.get<T>(q, ...p),
+          all: <T = Record<string, unknown>>(q: string, ...p: unknown[]) => tx.all<T>(q, ...p),
+          run: (q: string, ...p: unknown[]) => ({ changes: tx.run(q, ...p).changes }),
+        };
+        initializeConfigRevisionInTx(sql, supplyCatalogKindDescriptor, {
+          key: supplyCatalogConfigKey({ kind: 'workspace', workspaceId: fixture.workspaceId }),
+          origin: 'admitted-import',
+          document: reenabledCatalog,
+          auditEventId: allocateEntityId('aud'),
+          publishedAt: '2026-12-28T00:05:00.000Z',
+          targetGeneration: '1',
+        });
+      });
+      const admission = {
+        dataRoot: fixture.dataRoot,
+        runtimeConfig: { current: () => ({ openKitConfig: {}, workspaceConfigs: [] }) as never },
+        readers: {},
+      };
+      const actions = createActionCalls(admission);
+      const lightApps = createLightAppsModule({ admission, dataRoot: fixture.dataRoot }, actions);
+      const entry = { kind: 'public' as const, actor: session.actor };
+      const searchInput = { workspaceId: fixture.workspaceId, query: 'search', limit: 10 };
+      const searchOp = await prepareOperation(
+        admission,
+        OPERATION_DEFINITIONS['action.search'],
+        searchInput,
+        entry
+      );
+      const found = await searchOp.run(({ context }) => {
+        if (context.kind === 'bootstrap') throw new Error('Expected admitted context.');
+        return lightApps.operations!['action.search']!(searchInput, context);
+      });
+      expect(found.items).toHaveLength(1);
+      const currentPin = found.items[0]!;
+      expect(currentPin.bindingRevision).toBe(5);
+      const staleInput = {
+        workspaceId: fixture.workspaceId,
+        key: currentPin.key,
+        version: currentPin.version,
+        bindingRevision: 3,
+      };
+      const staleOp = await prepareOperation(
+        admission,
+        OPERATION_DEFINITIONS['action.describe'],
+        staleInput,
+        entry
+      );
+      await expect(
+        staleOp.run(({ context }) => {
+          if (context.kind === 'bootstrap') throw new Error('Expected admitted context.');
+          return lightApps.operations!['action.describe']!(staleInput, context);
+        })
+      ).rejects.toMatchObject({ status: 404 });
+      const currentInput = {
+        workspaceId: fixture.workspaceId,
+        key: currentPin.key,
+        version: currentPin.version,
+        bindingRevision: 5,
+      };
+      const currentOp = await prepareOperation(
+        admission,
+        OPERATION_DEFINITIONS['action.describe'],
+        currentInput,
+        entry
+      );
+      const described = await currentOp.run(({ context }) => {
+        if (context.kind === 'bootstrap') throw new Error('Expected admitted context.');
+        return lightApps.operations!['action.describe']!(currentInput, context);
+      });
+      expect(described.bindingRevision).toBe(5);
+    } finally {
+      unregisterPolicy();
+      await fixture.close();
+    }
   });
 
   it('keeps V1 old exports exact when V2 is added inactive, preserves masks and history on rollback, and isolates operational candidates and payload purge', () => {
@@ -386,6 +497,7 @@ describe('S2 Supply Catalog SQL spine, binding occurrence (R1 #2), and history/c
       WS_KEY,
       promoted.catalogRevisionId
     )!;
+    expect(currentAfterPromote.document?.skills.entries[0]?.currentDigest).toBe(SKILL_V2_DIGEST);
     const rollbackDoc = buildSupplyCatalogRollbackDocument({
       current: currentAfterPromote.document!,
       historicalTarget: catRev1Doc,

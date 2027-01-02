@@ -20,6 +20,7 @@ import {
 } from './connector-compiler.js';
 import { connectorCatalog } from './resource-catalog.js';
 import { evaluateSupplyRestrictionHold } from './restriction-hold.js';
+import { readSupplyCatalogDocumentInTx } from './supply-catalog-sql.js';
 
 function baseDeclaration(overrides: Partial<ConnectorDeclaration> = {}): ConnectorDeclaration {
   return {
@@ -559,14 +560,19 @@ describe('general HTTP-OpenAPI connector compiler and preview', () => {
   it.each(['Z', 'ZX', 'ZXQ'])(
     'withholds a short credential echoed in a declared field (%#)',
     async (secret) => {
-      await expect(
-        notice().dispatch({
+      let caught: unknown;
+      try {
+        await notice().dispatch({
           secret,
           signal: new AbortController().signal,
           recheckAdmission: async () => {},
           exchange: async () => Response.json({ data: { noticeId: secret } }),
-        })
-      ).rejects.toBeInstanceOf(ConnectorCallError);
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(ConnectorCallError);
+      expect(caught).toMatchObject({ stage: 'exchange', outcome: 'unknown' });
     }
   );
 
@@ -674,6 +680,7 @@ describe('general HTTP-OpenAPI connector compiler and preview', () => {
         },
       })
     ).resolves.toMatchObject({ result: null });
+    expect(withdrawn).toBe(true);
   });
 
   it.each(['optional', 'query', 'required'])(
@@ -923,6 +930,21 @@ describe('general HTTP-OpenAPI connector compiler and preview', () => {
           grants: { people: { secret: testEntityId('grant', 'only-people') } },
         })
       ).toThrow(/workers Vault grant/i);
+
+      // An absent Supply head in SQLite projects an empty catalog safely instead of failing.
+      const emptyReadTx = {
+        get: <T = Record<string, unknown>>(): T | undefined => undefined,
+        all: <T = Record<string, unknown>>(): T[] => [],
+      };
+      const missing = readSupplyCatalogDocumentInTx(emptyReadTx, { kind: 'server' });
+      expect(missing).toMatchObject({
+        scope: 'server',
+        revision: 0,
+        skills: { entries: [], versions: [], pins: [], candidates: [] },
+        mcp: { entries: [], versions: [], bindings: [], disabledServerIds: [] },
+        plugins: { entries: [], versions: [], installations: [] },
+        lightApps: { entries: [], versions: [], pins: [] },
+      });
     } finally {
       rmSync(dataRoot, { force: true, recursive: true });
     }

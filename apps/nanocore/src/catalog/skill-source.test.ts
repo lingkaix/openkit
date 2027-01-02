@@ -106,8 +106,14 @@ describe('ecosystem Skill source parsing', () => {
     'owner/repo#main@../other',
     'owner/repo\nother',
   ])('refuses unsafe or invalid source intent %j with a content-free error', (source) => {
-    expect(() => parseSkillImportSource(source)).toThrow(SkillSourceInputError);
-    expect(() => parseSkillImportSource(source)).toThrow('Skill source or metadata is invalid.');
+    let caught: unknown;
+    try {
+      parseSkillImportSource(source);
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(SkillSourceInputError);
+    expect((caught as Error).message).toBe('Skill source or metadata is invalid.');
   });
 });
 

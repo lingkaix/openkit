@@ -322,7 +322,10 @@ describe('Tool schemas and input-error contracts (A-MED-23, A-MED-26, A-MED-39, 
 
     const knowledgeStart = provider.requests.length;
     await core.call('knowledge.ask', { workspaceId, question: 'What pages exist?' }, owner.session);
-    for (const tool of wireTools(provider.requests[knowledgeStart]!))
+    expect(provider.requests.length).toBeGreaterThan(knowledgeStart);
+    const knowledgeTools = wireTools(provider.requests[knowledgeStart]!);
+    expect(knowledgeTools.length).toBeGreaterThan(0);
+    for (const tool of knowledgeTools)
       expectObjectToolSchema('knowledge', tool.name, tool.parameters);
 
     const { token } = await issueToken(core, administrator, owner, { scope: 'user' });

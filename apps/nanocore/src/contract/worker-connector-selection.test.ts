@@ -183,7 +183,7 @@ async function configuredWorker(selection: string[] | null) {
 
 it('A-POL-65/104: only the administrator sees which active selection has no Worker pin', async () => {
   const { workspaceId, administrator, owner } = seed.team;
-  for (const selection of [null, ['orders', 'unavailable']]) {
+  for (const selection of [null, ['orders', 'unpinned-entry']]) {
     const { core, agentId } = await configuredWorker(selection);
     const input = { workspaceId, agentId };
     const operation = 'administration.connector-worker-check';
@@ -192,7 +192,7 @@ it('A-POL-65/104: only the administrator sees which active selection has no Work
       selections: selection
         ? [
             { entryId: 'orders', usable: true },
-            { entryId: 'unavailable', usable: false },
+            { entryId: 'unpinned-entry', usable: false },
           ]
         : [],
     });
@@ -207,6 +207,7 @@ it('A-POL-65/104: only the administrator sees which active selection has no Work
     ]) {
       expect([403, 404]).toContain(reply.status);
       expect(JSON.stringify(reply.body)).not.toContain('orders');
+      expect(JSON.stringify(reply.body)).not.toContain('unpinned-entry');
     }
   }
 });

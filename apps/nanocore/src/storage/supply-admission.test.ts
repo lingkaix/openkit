@@ -1,15 +1,49 @@
 import { randomUUID } from 'node:crypto';
-import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
+import { OPERATION_DEFINITIONS, type OperationId } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import { expect, it, vi } from 'vitest';
 import { callableOperations, type PublicEntry, prepareOperation } from '../operation-admission.js';
 import { entryClasses } from '../policy/default-policy.js';
 import { supplyCommands } from '../test-support/supply-commands.js';
-import { createStorageFixture, initializeFixturePolicy } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  seedFixtureSession,
+  seedFixtureUsers,
+} from './test-support/storage-fixture.js';
+
+// Independent contract list of supply operations so removing an operation from SUPPLY_OPERATION_IDS fails both checks.
+const EXPECTED_SUPPLY_OPERATION_IDS: readonly OperationId[] = [
+  'vault.provider-api-key-set',
+  'administration.connector-stage',
+  'administration.connector-select',
+  'administration.connector-disable',
+  'administration.connector-remove',
+  'administration.server-mcp-create',
+  'administration.server-mcp-stage-version',
+  'administration.server-mcp-select-version',
+  'administration.server-mcp-update-binding',
+  'administration.server-mcp-remove',
+  'administration.mcp-discovery-preview',
+  'catalog.mcp-create',
+  'catalog.mcp-stage-version',
+  'catalog.mcp-select',
+  'catalog.mcp-remove',
+  'catalog.mcp-binding',
+  'catalog.plugin-import',
+  'catalog.skill-import',
+  'catalog.skill-remove',
+  'catalog.skill-purge',
+  'catalog.skill-select',
+  'catalog.skill-pin',
+  'catalog.light-app-import',
+  'catalog.light-app-history-import',
+  'catalog.light-app-select',
+  'catalog.light-app-pin',
+];
 
 it('checks current supply authority in discovery and again before a write', async () => {
   const userId = allocateEntityId('usr');
-  const adminTokenId = allocateEntityId('tok');
   const fixture = createStorageFixture([userId]);
   const { core, workspaceId, dataRoot } = fixture;
   const owner = {
@@ -17,20 +51,15 @@ it('checks current supply authority in discovery and again before a write', asyn
     runtimeConfig: { current: () => ({ openKitConfig: {}, workspaceConfigs: [] }) as never },
     readers: {},
   };
-  const session: PublicEntry = { kind: 'public', actor: { kind: 'session', userId, adminTokenId } };
   const time = '2026-12-22T00:00:00.000Z';
   try {
-    core
-      .prepare('INSERT INTO users (id, display_name, email) VALUES (?, ?, ?)')
-      .run(userId, 'Person', `${userId}@example.test`);
-    core
-      .prepare(`INSERT INTO openkit_access_tokens
-      (token_id, token_hash, owner_user_id, scope, status, issued_at, expires_at)
-      VALUES (?, 'hash', ?, 'server-admin', 'active', ?, '2099-01-01T00:00:00.000Z')`)
-      .run(adminTokenId, userId, time);
+    seedFixtureUsers(fixture, [userId]);
+    const seededSession = seedFixtureSession(dataRoot, userId, 'administrator');
+    const session: PublicEntry = { kind: 'public', actor: seededSession.actor };
     initializeFixturePolicy(fixture);
     const commands = supplyCommands(workspaceId);
     const ids = [...new Set(commands.map(({ id }) => id))];
+    expect(ids).toEqual(expect.arrayContaining([...EXPECTED_SUPPLY_OPERATION_IDS]));
     expect(await callableOperations(owner, session, ids)).toEqual(new Set(ids));
     const write = vi.fn();
     for (const { id, input } of commands) {
@@ -63,7 +92,10 @@ it('checks current supply authority in discovery and again before a write', asyn
 }, 60_000);
 
 it('excludes every model role from supply even when acting for an administrator', () => {
-  for (const { id, input } of supplyCommands(allocateEntityId('ws'))) {
+  const commands = supplyCommands(allocateEntityId('ws'));
+  const ids = [...new Set(commands.map(({ id }) => id))];
+  expect(ids).toEqual(expect.arrayContaining([...EXPECTED_SUPPLY_OPERATION_IDS]));
+  for (const { id, input } of commands) {
     for (const modelRole of ['worker', 'coordinator', 'other'] as const) {
       const classes = entryClasses({
         operationId: id,

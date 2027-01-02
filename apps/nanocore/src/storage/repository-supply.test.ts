@@ -1,6 +1,5 @@
 // openkit-test-platform: posix
 
-import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import {
   AgentConfigV2Schema,
@@ -18,10 +17,13 @@ import {
   workspaceDataSourcesKindDescriptor,
   workspaceSettingsKindDescriptor,
 } from '../config/config-kind-descriptors.js';
-import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
+import { initializeConfigRevisionInTx, readConfigHeadInTx } from '../config/config-spine-sql.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { createThread } from '../history/work-history-writes.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import { readWorkerSource } from '../runtime/worker-sources.js';
 import { configStorageOperations } from '../storage-operations/config.js';
 import {
   setControlWorkspaceNameForConversionInTx,
@@ -35,15 +37,19 @@ import {
   workspaceRepositorySource,
 } from '../workspace/repository-source.js';
 import { createWorkspaceRepositoryOperations } from '../workspace/repository-supply.js';
+import { ensurePersonalWorkspace } from '../workspace/workspace-provisioning.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import * as fileWorkerClient from './file-worker-client.js';
 import { workspaceGenerationPath } from './fs-layout.js';
+import { CORE_CALLER } from './storage-caller.js';
 import {
   addWorkspace,
   createStorageFixture,
   initializeFixturePolicy,
   type StorageFixture,
+  seedFixtureSession,
+  seedFixtureUsers,
 } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
@@ -80,35 +86,15 @@ async function seedSupplyConfig(
   options?: { readonly serverPolicy?: PolicyDocumentV1 }
 ): Promise<RuntimeConfigManager> {
   const { dataRoot, workspaceId } = fixture;
-  fixture.core
-    .prepare(
-      `INSERT INTO users (id, display_name, email, status) VALUES (?, 'Owner', 'owner@example.test', 'active')`
-    )
-    .run(ownerId);
+  seedFixtureUsers(fixture, [ownerId]);
   initializeFixturePolicy(fixture);
   if (options?.serverPolicy) {
-    // Publishing needs a current administrator credential; a second administrator keeps the Policy changeable
-    // when a statement restricts the owner.
+    // Publishing needs a current administrator credential; a second administrator with a personal Workspace keeps the Policy changeable when a statement restricts the owner.
     const backupId = allocateEntityId('usr');
-    fixture.core
-      .prepare(
-        `INSERT INTO users (id, display_name, email, status, kind, personal_workspace_id)
-         VALUES (?, 'Backup', 'backup@example.test', 'active', 'human', ?)`
-      )
-      .run(backupId, addWorkspace(fixture, [backupId]));
+    seedFixtureUsers(fixture, [backupId]);
+    await ensurePersonalWorkspace(dataRoot, backupId);
     for (const userId of [ownerId, backupId]) {
-      fixture.core
-        .prepare(
-          `INSERT INTO openkit_access_tokens (token_id, token_hash, owner_user_id, scope, schema_version, status, issued_at, expires_at)
-           VALUES (?, ?, ?, 'server-admin', 1, 'active', ?, ?)`
-        )
-        .run(
-          allocateEntityId('tok'),
-          randomUUID().replaceAll('-', '').padEnd(64, '0'),
-          userId,
-          new Date().toISOString(),
-          new Date(Date.now() + 86_400_000).toISOString()
-        );
+      seedFixtureSession(dataRoot, userId, 'administrator');
     }
     await publishServerPolicy(dataRoot, ownerId, options.serverPolicy);
   }
@@ -219,36 +205,40 @@ async function seedSupplyConfig(
           kind: 'workspace.data-sources' as const,
           instanceId: 'default',
         };
-        initializeConfigRevisionInTx(sql, workspaceSettingsKindDescriptor, {
-          key: wsSettingsKey,
-          origin: 'shipped-defaults',
-          document: workspaceSettingsKindDescriptor.parseDocument(
-            WorkspaceSettingsConfigV2Schema.parse({
-              schemaVersion: 2,
-              agents: [],
-              internalRoles: [],
-              roots: [],
-            }),
-            wsSettingsKey
-          ).document,
-          auditEventId: seedAuditId,
-          publishedAt: '2026-12-22T00:00:00.000Z',
-          targetGeneration: 'gen_1',
-        });
-        initializeConfigRevisionInTx(sql, workspaceDataSourcesKindDescriptor, {
-          key: wsDataSourcesKey,
-          origin: 'shipped-defaults',
-          document: workspaceDataSourcesKindDescriptor.parseDocument(
-            WorkspaceDataSourcesConfigV2Schema.parse({
-              schemaVersion: 2,
-              sources: [],
-            }),
-            wsDataSourcesKey
-          ).document,
-          auditEventId: seedAuditId,
-          publishedAt: '2026-12-22T00:00:00.000Z',
-          targetGeneration: 'gen_1',
-        });
+        if (!readConfigHeadInTx(sql, workspaceSettingsKindDescriptor, wsSettingsKey)) {
+          initializeConfigRevisionInTx(sql, workspaceSettingsKindDescriptor, {
+            key: wsSettingsKey,
+            origin: 'shipped-defaults',
+            document: workspaceSettingsKindDescriptor.parseDocument(
+              WorkspaceSettingsConfigV2Schema.parse({
+                schemaVersion: 2,
+                agents: [],
+                internalRoles: [],
+                roots: [],
+              }),
+              wsSettingsKey
+            ).document,
+            auditEventId: seedAuditId,
+            publishedAt: '2026-12-22T00:00:00.000Z',
+            targetGeneration: 'gen_1',
+          });
+        }
+        if (!readConfigHeadInTx(sql, workspaceDataSourcesKindDescriptor, wsDataSourcesKey)) {
+          initializeConfigRevisionInTx(sql, workspaceDataSourcesKindDescriptor, {
+            key: wsDataSourcesKey,
+            origin: 'shipped-defaults',
+            document: workspaceDataSourcesKindDescriptor.parseDocument(
+              WorkspaceDataSourcesConfigV2Schema.parse({
+                schemaVersion: 2,
+                sources: [],
+              }),
+              wsDataSourcesKey
+            ).document,
+            auditEventId: seedAuditId,
+            publishedAt: '2026-12-22T00:00:00.000Z',
+            targetGeneration: 'gen_1',
+          });
+        }
       });
     } finally {
       wsDb.close();
@@ -567,7 +557,10 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
         freezePromise = client.withWorkspaceFreeze(fixture.workspaceId, async () => {
           if (!saveFinished) freezeEnteredEarly = true;
         });
-        await new Promise((res) => setTimeout(res, 40));
+        // Prove freeze is queued and refusing new writers while the admitted writer is still inside.
+        expect(() => client.enterWorkspace(fixture.workspaceId)).toThrow(/frozen/i);
+        await Promise.resolve();
+        expect(freezeEnteredEarly).toBe(false);
       }
       return origWrite(target, op, payload, opts);
     }) as typeof client.write);
@@ -679,6 +672,35 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
         )
     );
     expect(attached.active).toBe(true);
+
+    // Worker source admission shares the same Policy decision and resolves the attached repository when allowed.
+    const allowedHistory = workspaceHistory(
+      fixtureAllowed.dataRoot,
+      fixtureAllowed.workspaceId,
+      CORE_CALLER
+    );
+    await createThread(allowedHistory, {
+      id: threadId,
+      owner: { kind: 'workspace', workspaceId: fixtureAllowed.workspaceId },
+      entryPath: 'conversation',
+      name: 'Allowed Worker Source',
+      preview: 'Allowed Worker Source',
+      visibility: 'workspace',
+      status: 'active',
+      createdAt: '2026-12-22T00:00:00.000Z',
+      updatedAt: '2026-12-22T00:00:00.000Z',
+    });
+    const allowedSnapshot = configAllowed.current();
+    const defaultAgent = allowedSnapshot.agentManifests[0]!;
+    const allowedWorkerSource = await readWorkerSource(
+      allowedSnapshot,
+      defaultAgent,
+      allowedHistory,
+      { workspaceId: fixtureAllowed.workspaceId, threadId }
+    );
+    expect(allowedWorkerSource).toMatchObject({
+      source: { url: REPO_URL, commit: COMMIT_1 },
+    });
 
     // 2. Active Thread-scoped statement inside THIS Workspace blocks BOTH attachment and Worker admission without target Thread.
     const fixtureBlocked = createStorageFixture([ownerId]);
@@ -799,6 +821,40 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
           )
       )
     ).rejects.toMatchObject({ code: 'workspace_repository_policy_blocked', status: 409 });
+
+    // Worker source admission also refuses an attached repository when Policy targets this Workspace.
+    const blockedHistory = workspaceHistory(
+      fixtureBlocked.dataRoot,
+      fixtureBlocked.workspaceId,
+      CORE_CALLER
+    );
+    const blockedThreadId = allocateEntityId('th');
+    await createThread(blockedHistory, {
+      id: blockedThreadId,
+      owner: { kind: 'workspace', workspaceId: fixtureBlocked.workspaceId },
+      entryPath: 'conversation',
+      name: 'Blocked Worker Source',
+      preview: 'Blocked Worker Source',
+      visibility: 'workspace',
+      status: 'active',
+      createdAt: '2026-12-22T00:00:00.000Z',
+      updatedAt: '2026-12-22T00:00:00.000Z',
+    });
+    const attachedCatalogEntry = allowedSnapshot.workspaceDataSourceCatalogs.find(
+      (entry) => entry.workspaceId === fixtureAllowed.workspaceId
+    )!;
+    const blockedSnapshot = {
+      ...configBlocked.current(),
+      workspaceDataSourceCatalogs: [
+        { ...attachedCatalogEntry, workspaceId: fixtureBlocked.workspaceId },
+      ],
+    };
+    await expect(
+      readWorkerSource(blockedSnapshot, defaultAgent, blockedHistory, {
+        workspaceId: fixtureBlocked.workspaceId,
+        threadId: blockedThreadId,
+      })
+    ).rejects.toMatchObject({ code: 'workspace_data_source_blocked', status: 409 });
   });
 
   it.each([

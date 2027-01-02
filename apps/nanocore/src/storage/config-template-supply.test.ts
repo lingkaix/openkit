@@ -45,7 +45,9 @@ it('withholds the layout marker while initial marker sync fails and publishes it
   const marker = join(root, 'server', 'layout.json');
   const sync = fs.fsyncSync;
   const fault = vi.spyOn(fs, 'fsyncSync').mockImplementation((fd) => {
-    if (!existsSync(marker)) throw new Error('Layout marker sync failed');
+    if (!existsSync(marker) && fs.fstatSync(fd).isFile()) {
+      throw new Error('Layout marker sync failed');
+    }
     sync(fd);
   });
   syncBuiltinESMExports();

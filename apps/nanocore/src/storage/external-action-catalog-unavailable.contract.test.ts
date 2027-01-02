@@ -442,7 +442,7 @@ describe('External Action fail-closed 503 when Workspace SQLite Supply catalog i
       })
     );
     expect(mcpSearch.refused, mcpSearch.text).toBe(true);
-    expect(mcpSearch.json.code ?? mcpSearch.text).toContain('action_unavailable');
+    expect(mcpSearch.json).toMatchObject({ status: 503, code: 'action_unavailable' });
 
     const mcpDescribe = parseMcpToolReply(
       await mcpClient.callTool({
@@ -459,7 +459,7 @@ describe('External Action fail-closed 503 when Workspace SQLite Supply catalog i
       })
     );
     expect(mcpDescribe.refused, mcpDescribe.text).toBe(true);
-    expect(mcpDescribe.json.code ?? mcpDescribe.text).toContain('action_unavailable');
+    expect(mcpDescribe.json).toMatchObject({ status: 503, code: 'action_unavailable' });
 
     const mcpRead = parseMcpToolReply(
       await mcpClient.callTool({
@@ -477,7 +477,7 @@ describe('External Action fail-closed 503 when Workspace SQLite Supply catalog i
       })
     );
     expect(mcpRead.refused, mcpRead.text).toBe(true);
-    expect(mcpRead.json.code ?? mcpRead.text).toContain('action_unavailable');
+    expect(mcpRead.json).toMatchObject({ status: 503, code: 'action_unavailable' });
 
     const mcpCallReqId = randomUUID();
     const mcpCall = parseMcpToolReply(
@@ -498,7 +498,7 @@ describe('External Action fail-closed 503 when Workspace SQLite Supply catalog i
       })
     );
     expect(mcpCall.refused, mcpCall.text).toBe(true);
-    expect(mcpCall.json.code ?? mcpCall.text).toContain('action_unavailable');
+    expect(mcpCall.json).toMatchObject({ status: 503, code: 'action_unavailable' });
 
     expect(received).toEqual(['before-disable']);
   }, 60_000);

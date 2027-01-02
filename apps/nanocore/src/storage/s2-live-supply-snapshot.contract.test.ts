@@ -349,5 +349,14 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
         .current()
         .committedConfigRefs.get(`workspace:${workspaceId}:supply.catalog:default`)
     ).toBeUndefined();
+    // Prove the disabled binding was actually committed in SQLite before post-commit activation failed.
+    const savedAfterFailure = await runWs(() =>
+      readWorkspaceCatalogOffMain(dataRoot, workspaceId, ctx.caller, signal)
+    );
+    expect(savedAfterFailure.mcp.bindings.find((b) => b.entryId === 'mcp-echo')).toMatchObject({
+      enabled: false,
+      timeoutMs: 9_000,
+      revision: binding2.revision + 1,
+    });
   });
 });

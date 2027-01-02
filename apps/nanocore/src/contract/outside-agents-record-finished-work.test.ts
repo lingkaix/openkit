@@ -1,5 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, watch } from 'node:fs';
+import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
@@ -302,6 +304,10 @@ describe('a file of finished work', () => {
     const { answer } = await deposit(agent, inline('No space', Buffer.from('Notes')));
     expect(answer.code).toBe('storage_capacity_unavailable');
     expect((await agent.read('artifact.list', { workspaceId })).answer.items).toEqual([]);
+    const stagingDir = join(dataRoot, 'workspaces', '.staging');
+    expect(existsSync(stagingDir) ? readdirSync(stagingDir) : []).toEqual([]);
+    const artifactsDir = join(dataRoot, 'workspaces', workspaceId, 'artifacts');
+    expect(existsSync(artifactsDir) ? readdirSync(artifactsDir) : []).toEqual([]);
     await full.stop();
   });
 });
@@ -317,16 +323,32 @@ describe('finished work that Core dies on', () => {
     let agent = await connectAgent(at, token);
     const thread = { workspaceId, name: 'Log', visibility: 'workspace' };
     const threadId = ok(await at.call('thread.create', thread, team.owner.session)).id;
-    for (const wait of [20, 40, 60, 80]) {
-      const [title, fileId, messageId] = [`Log ${wait}`, randomUUID(), randomUUID()];
+    const stagingDir = join(at.dataRoot, 'workspaces', '.staging');
+    let interruptedInFlight = false;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      mkdirSync(stagingDir, { recursive: true });
+      const [title, fileId, messageId] = [`Log ${attempt}`, randomUUID(), randomUUID()];
       const send = () => [
         deposit(agent, inline(title, bytes), fileId),
         append(agent, threadId, title, messageId),
       ];
+      let stagingObserved!: () => void;
+      const staged = new Promise<void>((resolve) => {
+        stagingObserved = resolve;
+      });
+      const watcher = watch(stagingDir, (_event, filename) => {
+        if (typeof filename === 'string' && filename.length > 0) stagingObserved();
+      });
       const cut = Promise.allSettled(send());
-      await new Promise((resolve) => setTimeout(resolve, wait));
+      try {
+        // Wait for the upload staging directory to appear rather than sleeping for a fixed clock delay.
+        await Promise.race([staged, cut]);
+      } finally {
+        watcher.close();
+      }
       await at.kill();
-      await cut;
+      const [depositOutcome] = await cut;
+      if (depositOutcome?.status === 'rejected') interruptedInFlight = true;
       at = await startCore({ dataRoot: at.dataRoot, mode: 'server' });
       agent = await connectAgent(at, token);
 
@@ -351,7 +373,9 @@ describe('finished work that Core dies on', () => {
       expect(others).toEqual([]);
       await isWhole(file);
       expect(await messages()).toHaveLength(1);
+      if (interruptedInFlight) break;
     }
+    expect(interruptedInFlight).toBe(true);
     await at.stop();
   });
 });

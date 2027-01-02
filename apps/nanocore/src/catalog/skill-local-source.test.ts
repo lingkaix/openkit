@@ -45,15 +45,25 @@ describe('authorized local Skill acquisition', () => {
 
   it('keeps ambiguous repositories unselected and resolves an exact directory without rewriting payloads', () => {
     const root = fixture();
-    for (const name of ['one', 'two']) {
-      mkdirSync(join(root, 'skills', name), { recursive: true });
-      writeFileSync(join(root, 'skills', name, 'SKILL.md'), header);
-    }
+    const oneHeader = Buffer.from(
+      '---\nname: Local One\ndescription: Distinct payload one.\n---\nBody one.\n'
+    );
+    const twoHeader = Buffer.from(
+      '---\nname: Local Two\ndescription: Distinct payload two.\n---\nBody two.\n'
+    );
+    mkdirSync(join(root, 'skills', 'one'), { recursive: true });
+    mkdirSync(join(root, 'skills', 'two'), { recursive: true });
+    writeFileSync(join(root, 'skills', 'one', 'SKILL.md'), oneHeader);
+    writeFileSync(join(root, 'skills', 'two', 'SKILL.md'), twoHeader);
     expect(() => acquireLocalEcosystemSkill({ path: root })).toThrow(SkillSourceInputError);
-    expect(acquireLocalEcosystemSkill({ path: root, subpath: 'skills/two' })).toMatchObject({
-      name: 'Local Example',
+    const acquired = acquireLocalEcosystemSkill({ path: root, subpath: 'skills/two' });
+    expect(acquired).toMatchObject({
+      name: 'Local Two',
       subpath: 'skills/two',
     });
+    expect(acquired.tree.find((entry) => entry.path === 'SKILL.md')?.contentBase64).toBe(
+      twoHeader.toString('base64')
+    );
   });
 
   it('refuses selected links instead of importing bytes outside the Skill root', () => {
@@ -63,7 +73,12 @@ describe('authorized local Skill acquisition', () => {
     writeFileSync(join(outside, 'private.txt'), 'outside Skill content');
     symlinkSync(join(outside, 'private.txt'), join(root, 'reference.txt'));
     expect(() => acquireLocalEcosystemSkill({ path: root })).toThrow(SkillSourceInputError);
-    symlinkSync(root, join(outside, 'linked-skill'));
+
+    // Point the directory link at a clean Skill with no internal links so only directory-link refusal can trigger.
+    const cleanSkill = fixture();
+    writeFileSync(join(cleanSkill, 'SKILL.md'), header);
+    expect(acquireLocalEcosystemSkill({ path: cleanSkill }).name).toBe('Local Example');
+    symlinkSync(cleanSkill, join(outside, 'linked-skill'));
     expect(() => acquireLocalEcosystemSkill({ path: outside, subpath: 'linked-skill' })).toThrow(
       SkillSourceInputError
     );

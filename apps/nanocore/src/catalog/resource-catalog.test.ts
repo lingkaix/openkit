@@ -733,6 +733,10 @@ describe('workspace resource catalog', () => {
         expect(retained.plugins.versions).toEqual([]);
         expect(retained.mcp.versions).toEqual([]);
         expect(catalogHasStagingResidue(dataRoot, workspaceId)).toBe(false);
+        for (const snapshotDir of ['plugin-snapshots', 'skill-snapshots']) {
+          const dir = join(dataRoot, 'workspaces', workspaceId, 'catalog', snapshotDir);
+          expect(existsSync(dir) ? readdirSync(dir) : []).toEqual([]);
+        }
       } finally {
         rmSync(dataRoot, { force: true, recursive: true });
       }
@@ -1742,6 +1746,7 @@ describe('workspace resource catalog', () => {
 
       const annotatedExpected = annotateCatalogHistory(original.catalog);
       const annotatedOriginal = parseResourceCatalogDocument(annotatedExpected);
+      const independentAnnotatedExpected = structuredClone(annotatedOriginal);
       expect(annotatedOriginal).toEqual(annotatedExpected);
       const annotatedRepeated = importWorkspaceSkillRaw({
         activate: false,
@@ -1756,9 +1761,10 @@ describe('workspace resource catalog', () => {
         workspaceId,
       });
       const retainedRepeated = parseResourceCatalogDocument(annotatedRepeated.catalog);
-      expect(retainedRepeated).toEqual(annotatedOriginal);
-      expect(annotatedRepeated.catalog).toEqual(annotatedOriginal);
-      expect(annotatedRepeated.version).toEqual(annotatedOriginal.skills.versions[0]);
+      expect(retainedRepeated).toEqual(independentAnnotatedExpected);
+      expect(annotatedRepeated.catalog).toEqual(independentAnnotatedExpected);
+      expect(annotatedRepeated.version).toEqual(independentAnnotatedExpected.skills.versions[0]);
+      expect(JSON.stringify(annotatedRepeated.catalog)).toContain('futureAnnotation');
       expect(annotatedRepeated.version.digest).toBe(original.version.digest);
       // Direct ViewSchema stripping check only; makes no Skill API or portable export exclusion claim.
       const viewRepeated = ResourceCatalogDocumentViewSchema.parse(annotatedRepeated.catalog);
@@ -1856,6 +1862,7 @@ describe('workspace resource catalog', () => {
           vaultGrantId: 'grant_00000000-0000-7a77-8a56-84fc4fb5c8ba',
           sink: { kind: 'header' as const, name: 'Authorization' },
         };
+        const expectedCredential = structuredClone(credential);
         const raw = updateMcpBinding({
           binding: {
             allowedTools: ['echo'],
@@ -1889,12 +1896,14 @@ describe('workspace resource catalog', () => {
           owner: { kind: 'workspace', workspaceId },
         });
         const retained = readWorkspaceCatalog(dataRoot, workspaceId);
-        expect(retained.mcp.bindings[0]!.credentialBindings).toEqual([credential]);
+        expect(retained.mcp.bindings[0]!.credentialBindings).toEqual([expectedCredential]);
+        expect(retained.mcp.bindings[0]!.credentialBindings[0]!.presentation).toBe(presentation);
         const after = resolveWorkspaceMcpServer({
           catalog: projectEffectiveWorkspaceMcpCatalog(retained),
           serverId: 'echo',
         });
-        expect(after.credentialBindings).toEqual([credential]);
+        expect(after.credentialBindings).toEqual([expectedCredential]);
+        expect(after.credentialBindings[0]!.presentation).toBe(presentation);
         expect(after.catalogDigest).not.toBe(before.catalogDigest);
         expect(retained.mcp.versions[0]!.digest).toBe(created.version.digest);
         expect(bound.mcp.bindings[0]!.revision).toBe(raw.mcp.bindings[0]!.revision + 1);
@@ -2054,11 +2063,11 @@ describe('workspace resource catalog', () => {
         expectedRevision: created.catalog.revision,
         owner: { kind: 'workspace', workspaceId },
       });
-      const bound = updateMcpBinding({
+      const disabledBound = updateMcpBinding({
         binding: {
           allowedTools: ['echo'],
           credentialBindings: [],
-          enabled: true,
+          enabled: false,
           pinnedSchemaSnapshotId: null,
           revision: 0,
           schemaPolicy: 'tracking',
@@ -2067,6 +2076,24 @@ describe('workspace resource catalog', () => {
         dataRoot,
         entryId: 'echo',
         expectedRevision: selected.revision,
+        owner: { kind: 'workspace', workspaceId },
+      });
+      const disabledProjected = projectEffectiveWorkspaceMcpCatalog(disabledBound);
+      expect(disabledProjected.servers).toHaveLength(1);
+      expect(disabledProjected.servers[0]).toMatchObject({ enabled: false, id: 'echo' });
+      const bound = updateMcpBinding({
+        binding: {
+          allowedTools: ['echo'],
+          credentialBindings: [],
+          enabled: true,
+          pinnedSchemaSnapshotId: null,
+          revision: disabledBound.mcp.bindings[0]!.revision,
+          schemaPolicy: 'tracking',
+          timeoutMs: 60_000,
+        },
+        dataRoot,
+        entryId: 'echo',
+        expectedRevision: disabledBound.revision,
         owner: { kind: 'workspace', workspaceId },
       });
       const projected = projectEffectiveWorkspaceMcpCatalog(bound);

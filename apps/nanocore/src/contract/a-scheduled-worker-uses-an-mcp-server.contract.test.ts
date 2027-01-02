@@ -302,6 +302,7 @@ describe('scheduled Worker using an administrator-connected HTTP MCP server', ()
   it('A-PRT-73, A-POL-104: with a require_approval rule, a write asks only that member once, runs once on approval, and sends nothing on replay or refusal', async () => {
     const { workspaceId, owner, member } = seed.team;
     const { core, host } = await openWorkers(seed);
+    await addRequireApprovalRule(core, READ_TOOL);
     await addRequireApprovalRule(core, WRITE_TOOL);
     host.worker = (turn) => turn.start();
 
@@ -317,13 +318,25 @@ describe('scheduled Worker using an administrator-connected HTTP MCP server', ()
     try {
       accepted(await turn.tools(SERVER));
 
+      // Explicit require_approval also gates a classified read that otherwise runs without approval.
+      const readApproveMark = `read-approve-${randomUUID()}`;
+      accepted(await turn.tool(SERVER, READ_TOOL, { message: readApproveMark }, 'read-approve'));
+      const readRequests = await requestsIn(core, task, member);
+      expect(readRequests).toHaveLength(1);
+      const [readApprovalId] = readRequests;
+      expect(callsFor(READ_TOOL, readApproveMark)).toEqual([]);
+      ok(await decide(core, task, readApprovalId!, member, 'granted'));
+      expect(callsFor(READ_TOOL, readApproveMark)).toEqual([
+        { name: READ_TOOL, arguments: { message: readApproveMark } },
+      ]);
+
       // Approved write: asked once, 0 sent before answer, 1 sent after, 0 on replay.
       const approveMark = `write-approve-${randomUUID()}`;
       const headersBefore = upstream.observedHeaders.length;
       accepted(await turn.tool(SERVER, WRITE_TOOL, { message: approveMark }, 'write-approve'));
       accepted(await turn.tool(SERVER, WRITE_TOOL, { message: approveMark }, 'write-approve'));
 
-      const requests = await requestsIn(core, task, member);
+      const requests = (await requestsIn(core, task, member)).filter((id) => id !== readApprovalId);
       expect(requests).toHaveLength(1);
       const [approvalRequestId] = requests;
       expect(approvalRequestId).toBeTruthy();
@@ -368,7 +381,9 @@ describe('scheduled Worker using an administrator-connected HTTP MCP server', ()
       const denyMark = `write-deny-${randomUUID()}`;
       accepted(await turn.tool(SERVER, WRITE_TOOL, { message: denyMark }, 'write-deny'));
       const afterSecond = await requestsIn(core, task, member);
-      const denyRequestId = afterSecond.find((id) => id !== approvalRequestId);
+      const denyRequestId = afterSecond.find(
+        (id) => id !== readApprovalId && id !== approvalRequestId
+      );
       expect(denyRequestId).toBeTruthy();
       expect(callsFor(WRITE_TOOL, denyMark)).toEqual([]);
 

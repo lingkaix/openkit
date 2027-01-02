@@ -389,6 +389,43 @@ describe('Supply storage and composition contract', () => {
       .prepare(`UPDATE evidence_bundles SET import_status = 'expired' WHERE evidence_bundle_id = ?`)
       .run(bundleId);
 
+    // Select switches default from v2 to v1 and back to v2 before purging v1.
+    const selectedV1 = await runAs(fixture, ownerId, async (ctx) =>
+      ops['catalog.skill-select'](
+        {
+          workspaceId: fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
+          skillId: 'lint-helper',
+          digest: imported1.version.digest,
+          expectedCurrentDigest: imported2.version.digest,
+        },
+        ctx
+      )
+    );
+    expect(selectedV1.revision).toBe(5);
+    const summaryAfterSelectV1 = await ops['catalog.read'](
+      { workspaceId: fixture.workspaceId },
+      makeContext(fixture.workspaceId, ownerId)
+    );
+    expect(
+      summaryAfterSelectV1.skills.find((item) => item.id === 'lint-helper')?.currentDigest
+    ).toBe(imported1.version.digest);
+    const selectedV2 = await runAs(fixture, ownerId, async (ctx) =>
+      ops['catalog.skill-select'](
+        {
+          workspaceId: fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
+          skillId: 'lint-helper',
+          digest: imported2.version.digest,
+          expectedCurrentDigest: imported1.version.digest,
+        },
+        ctx
+      )
+    );
+    expect(selectedV2.revision).toBe(6);
+
     // Purge v1 succeeds operationally (updating supply_payload_state without bumping catalog revision).
     const purged = await runAs(fixture, ownerId, async (ctx) =>
       ops['catalog.skill-purge'](
@@ -402,7 +439,7 @@ describe('Supply storage and composition contract', () => {
         ctx
       )
     );
-    expect(purged.revision).toBe(4);
+    expect(purged.revision).toBe(6);
     await expect(
       ops['catalog.skill-content-read'](
         {
@@ -427,7 +464,22 @@ describe('Supply storage and composition contract', () => {
         ctx
       )
     );
-    expect(removed.revision).toBe(5);
+    expect(removed.revision).toBe(7);
+    await expect(
+      runAs(fixture, ownerId, async (ctx) =>
+        ops['catalog.skill-select'](
+          {
+            workspaceId: fixture.workspaceId,
+            requestId: randomUUID(),
+            expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
+            skillId: 'lint-helper',
+            digest: imported2.version.digest,
+            expectedCurrentDigest: null,
+          },
+          ctx
+        )
+      )
+    ).rejects.toMatchObject({ status: 404 });
   });
 
   it('supports Skill candidate submission (inline and Artifact-origin), withdrawal, and promotion with real audit refs', async () => {
@@ -598,6 +650,16 @@ describe('Supply storage and composition contract', () => {
       )
     );
     expect(withdrawn.revision).toBe(4);
+    const afterWithdrawSummary = await ops['catalog.read'](
+      { workspaceId: fixture.workspaceId },
+      makeContext(fixture.workspaceId, ownerId)
+    );
+    const withdrawnCandidate = afterWithdrawSummary.candidates.find(
+      (c) => c.id === artifactSubmitted.candidate.id
+    );
+    expect(withdrawnCandidate?.disposition).toBe('withdrawn');
+    expect(withdrawnCandidate?.decision?.actor).toEqual({ kind: 'user', id: memberId });
+    expect(withdrawnCandidate?.decision?.auditRef).toBeTruthy();
   });
 
   it('supports Workspace MCP lifecycle and Agent Plugin import with Workspace audit events', async () => {
@@ -1851,13 +1913,19 @@ describe('Supply storage and composition contract', () => {
     expect(created.value.entry.id).toBe('protected-tool');
     expect(created.value.revision).toBe(1);
 
+    const validServerReadSet = await readFixtureSupplySet(fixture, 'server');
     await expect(
       client.write(coreTarget(fixture.dataRoot), supplyStorageOperations.ops.serverMcpRemove, {
         caller: adminCaller,
         sender,
         dataRoot: fixture.dataRoot,
         admissionAuditEventId: null,
-        input: { unexpectedField: true, mcpId: 'protected-tool' },
+        input: {
+          requestId: randomUUID(),
+          expectedReadSet: validServerReadSet,
+          mcpId: 'protected-tool',
+          unexpectedField: true,
+        },
       } as never)
     ).rejects.toMatchObject({ code: 'invalid_request', status: 400 });
 
@@ -2087,7 +2155,15 @@ describe('Supply storage and composition contract', () => {
         command: srvUpdateCmd,
       })
     ).toMatchObject({ replayed: true, value: { revision: 2 } });
-    expect((await readServerCatalogOffMain(fixture.dataRoot, callerA)).revision).toBe(4);
+    const srvAfterRemove = await readServerCatalogOffMain(fixture.dataRoot, callerA);
+    expect(srvAfterRemove.revision).toBe(4);
+    expect(srvAfterRemove.mcp.entries.find((e) => e.id === 'srv-bind-check')).toMatchObject({
+      availability: 'removed',
+      currentVersionDigest: null,
+    });
+    expect(srvAfterRemove.mcp.bindings.find((b) => b.entryId === 'srv-bind-check')?.enabled).toBe(
+      false
+    );
 
     // 2. Workspace scope: same later-change preservation on catalog.mcp-binding replay.
     const createdWs = await runAs(fixture, adminA, async (ctx) =>
@@ -2165,9 +2241,19 @@ describe('Supply storage and composition contract', () => {
       (await runAs(fixture, adminA, (ctx) => ops['catalog.mcp-binding'](wsUpdateInput, ctx)))
         .revision
     ).toBe(2);
-    expect(
-      (await readWorkspaceCatalogOffMain(fixture.dataRoot, fixture.workspaceId, callerA)).revision
-    ).toBe(4);
+    const wsAfterRemove = await readWorkspaceCatalogOffMain(
+      fixture.dataRoot,
+      fixture.workspaceId,
+      callerA
+    );
+    expect(wsAfterRemove.revision).toBe(4);
+    expect(wsAfterRemove.mcp.entries.find((e) => e.id === 'ws-bind-check')).toMatchObject({
+      availability: 'removed',
+      currentVersionDigest: null,
+    });
+    expect(wsAfterRemove.mcp.bindings.find((b) => b.entryId === 'ws-bind-check')?.enabled).toBe(
+      false
+    );
   });
 
   it('preserves genuine later connector selection, disable, and removal changes when replaying an earlier Server request', async () => {
@@ -2469,12 +2555,16 @@ describe('Supply storage and composition contract', () => {
         reason: 'Seed predecessor supply.catalog before simulating pre-9010 stdio row',
       });
       // Insert a simulated pre-9010 stdio row while keeping the exact current table schema intact.
+      const legacyPayload = JSON.stringify({
+        command: retiredCommand,
+        args: [retiredArg, '--offline'],
+      });
       db.pragma('ignore_check_constraints = ON');
       try {
         db.prepare(
-          `INSERT INTO supply_versions (family, entry_id, digest, format, created_at, mcp_transport_kind, schema_version)
-           VALUES ('mcp', ?, ?, 'openkit-mcp-config-v1', ?, 'stdio', 1)`
-        ).run(entryId, digest, TIME);
+          `INSERT INTO supply_versions (family, entry_id, digest, format, created_at, mcp_transport_kind, definition_json, extensions_json, schema_version)
+           VALUES ('mcp', ?, ?, 'openkit-mcp-config-v1', ?, 'stdio', ?, ?, 1)`
+        ).run(entryId, digest, TIME, legacyPayload, legacyPayload); // write-time-exception: deliberate pre-9010 stdio row fixture to prove retired transport refusal omits stored legacy command and arguments.
       } finally {
         db.pragma('ignore_check_constraints = OFF');
       }
@@ -2643,6 +2733,7 @@ describe('Supply storage and composition contract', () => {
     expect(wsReadErr).toBeDefined();
     expect(wsReadErr).toMatchObject({ status: 409, code: 'recovery_required' });
     const wsReadErrText = wsReadErr instanceof Error ? wsReadErr.message : String(wsReadErr);
+    expect(wsReadErrText).not.toContain(retiredCommand);
     expect(wsReadErrText).not.toContain(retiredArg);
     expect(wsReadErrText).not.toContain('--offline');
 
@@ -2681,6 +2772,7 @@ describe('Supply storage and composition contract', () => {
     expect(srvListErr).toBeDefined();
     expect(srvListErr).toMatchObject({ status: 409, code: 'recovery_required' });
     const srvListErrText = srvListErr instanceof Error ? srvListErr.message : String(srvListErr);
+    expect(srvListErrText).not.toContain(retiredCommand);
     expect(srvListErrText).not.toContain(retiredArg);
     expect(srvListErrText).not.toContain('--offline');
 
@@ -2696,6 +2788,7 @@ describe('Supply storage and composition contract', () => {
     expect(srvReadErr).toBeDefined();
     expect(srvReadErr).toMatchObject({ status: 409, code: 'recovery_required' });
     const srvReadErrText = srvReadErr instanceof Error ? srvReadErr.message : String(srvReadErr);
+    expect(srvReadErrText).not.toContain(retiredCommand);
     expect(srvReadErrText).not.toContain(retiredArg);
     expect(srvReadErrText).not.toContain('--offline');
 

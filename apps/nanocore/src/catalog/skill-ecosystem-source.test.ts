@@ -313,11 +313,12 @@ describe('remote ecosystem Skill acquisition', () => {
   });
 
   it('refuses archive expansion beyond the bounded inflated size', async () => {
+    // Keep aggregate regular-file sizes at exactly 25 MiB so only inflated TAR framing bytes exceed the 25 MiB stream cap.
     const fixture = await serve(
       gzipSync(
         await tar([
           { header: { name: 'skill/SKILL.md' }, body: header },
-          { header: { name: 'outside' }, body: Buffer.alloc(25 * 1024 * 1024 + 1) },
+          { header: { name: 'outside' }, body: Buffer.alloc(25 * 1024 * 1024 - header.length) },
         ])
       )
     );

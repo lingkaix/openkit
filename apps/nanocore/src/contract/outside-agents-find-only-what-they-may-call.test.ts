@@ -168,7 +168,15 @@ describe('the Actions that an outside agent finds', () => {
       },
       required: ['kind'],
     });
-    const hidden = { ...named, key: { ...key, appId: undescribed.appId } };
+    const undescribedApp = ok(
+      await shared.call('kernel.apps.get', { workspaceId, appId: undescribed.appId }, owner.session)
+    );
+    const hidden = {
+      ...named,
+      key: { ...key, appId: undescribed.appId },
+      version: undescribedApp.schemaDigest,
+      bindingRevision: undescribedApp.schemaRevision,
+    };
     const missing = { ...named, key: { ...key, appId: randomUUID() } };
     // What an agent cannot call and what does not exist look the same.
     const absent = await agent.read('action.describe', missing);

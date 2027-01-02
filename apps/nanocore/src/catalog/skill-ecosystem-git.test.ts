@@ -329,15 +329,48 @@ describe('Git ecosystem Skill acquisition over a loopback remote', () => {
     fixture.git(['add', '.']);
     fixture.git(['commit', '-m', 'Linked content']);
     const commit = fixture.git(['rev-parse', 'HEAD']);
+    const skillOid = fixture.git(['rev-parse', 'HEAD:skills/release/SKILL.md']);
+    const outsideOid = fixture.git(['rev-parse', 'HEAD:outside.txt']);
     // The fixture must really carry a committed link; otherwise the refusal proves nothing.
     expect(fixture.git(['ls-tree', 'HEAD', 'skills/release/linked.txt']).split(' ')[0]).toBe(
       '120000'
     );
     const served = await serve(fixture);
+    const servedUrl = new URL(served.locator);
+    const daemonPort = Number(servedUrl.port);
+    const clientRequests: Buffer[] = [];
+    const proxy = createServer((clientSocket) => {
+      const upstream = connect({ host: '127.0.0.1', port: daemonPort });
+      clientSocket.on('data', (chunk) => {
+        clientRequests.push(Buffer.from(chunk));
+        upstream.write(chunk);
+      });
+      upstream.on('data', (chunk) => clientSocket.write(chunk));
+      clientSocket.on('end', () => upstream.end());
+      upstream.on('end', () => clientSocket.end());
+      clientSocket.on('error', () => upstream.destroy());
+      upstream.on('error', () => clientSocket.destroy());
+    });
+    await new Promise<void>((resolve, reject) => {
+      proxy.once('error', reject);
+      proxy.listen(0, '127.0.0.1', () => resolve());
+    });
+    const proxyAddress = proxy.address();
+    if (!proxyAddress || typeof proxyAddress === 'string') {
+      throw new Error('Git wire proxy did not bind.');
+    }
+    const proxiedLocator = `git://127.0.0.1:${proxyAddress.port}${servedUrl.pathname}`;
     const scratch = observeScratchDirectories();
-    await expect(
-      acquireRemoteEcosystemSkill({ source: served.locator, sourceSubpath: 'skills/release' })
-    ).rejects.toBeInstanceOf(SkillSourceInputError);
+    try {
+      await expect(
+        acquireRemoteEcosystemSkill({ source: proxiedLocator, sourceSubpath: 'skills/release' })
+      ).rejects.toBeInstanceOf(SkillSourceInputError);
+    } finally {
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
+    }
+    const wireTranscript = Buffer.concat(clientRequests).toString('latin1');
+    expect(wireTranscript).toContain(skillOid);
+    expect(wireTranscript).not.toContain(outsideOid);
     expect(scratch).toHaveLength(1);
     expect(() => fs.lstatSync(scratch[0]!)).toThrowError(
       expect.objectContaining({ code: 'ENOENT' })
