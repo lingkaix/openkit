@@ -105,6 +105,8 @@ impl CredentialMount {
 
     fn verify_source(&self) -> Result<(), &'static str> {
         let file = open_file(&self.source, false)?;
+        #[cfg(test)]
+        crate::exec_core::test_points::hit_mount_source_check_blocking(&self.source);
         let metadata = file.metadata().map_err(|_| INVALID)?;
         #[cfg(test)]
         let skip_tmpfs = self.skip_tmpfs_check_for_test;
@@ -786,7 +788,7 @@ mod fixtures;
 
 #[cfg(test)]
 impl CredentialCarrier {
-    pub(super) fn for_unit_test(
+    pub(crate) fn for_unit_test(
         stage: &crate::exec_core::StagedTempDir,
         sandbox_id: &str,
         bindings: Vec<CredentialBinding>,

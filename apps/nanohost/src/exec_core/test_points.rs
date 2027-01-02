@@ -853,6 +853,8 @@ pub(crate) fn reset_secret_zero_now_try_lock_count() {
 static RELEASE_WORKER_STARTUP_SLOT: OnceLock<Mutex<Option<Arc<PauseInner>>>> = OnceLock::new();
 static BLOCKING_WORKER_BEFORE_CLAIM_SLOTS: OnceLock<Mutex<BTreeMap<String, Arc<PauseInner>>>> =
     OnceLock::new();
+static MOUNT_SOURCE_CHECK_SLOTS: OnceLock<Mutex<BTreeMap<String, Arc<PauseInner>>>> =
+    OnceLock::new();
 static BLOCKING_CALLBACK_ENTRY_SLOTS: OnceLock<Mutex<BTreeMap<String, Arc<PauseInner>>>> =
     OnceLock::new();
 
@@ -1056,6 +1058,25 @@ pub(crate) fn arm_blocking_worker_before_claim(label: &str) -> (LabelPauseGuard,
 pub(super) fn hit_blocking_worker_before_claim(label: &str) {
     if let Some(p) = current_label_slot(label_pause_map(&BLOCKING_WORKER_BEFORE_CLAIM_SLOTS), label)
     {
+        p.arrive_and_wait_blocking();
+    }
+}
+
+/// Pauses the check of one credential source file, by its path, while the file is open.
+pub(crate) fn arm_mount_source_check(
+    source: &std::path::Path,
+) -> (LabelPauseGuard, PauseController) {
+    arm_label_slot(
+        label_pause_map(&MOUNT_SOURCE_CHECK_SLOTS),
+        &source.to_string_lossy(),
+    )
+}
+
+pub(crate) fn hit_mount_source_check_blocking(source: &std::path::Path) {
+    if let Some(p) = current_label_slot(
+        label_pause_map(&MOUNT_SOURCE_CHECK_SLOTS),
+        &source.to_string_lossy(),
+    ) {
         p.arrive_and_wait_blocking();
     }
 }

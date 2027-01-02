@@ -75,18 +75,40 @@ impl StandingResourceVault {
         guard.carriers.remove(&handle.id())
     }
 
-    /// Verifies live credential mounts on a standing carrier by its custody handle.
+    /// Verifies live credential mounts on a standing carrier by borrowing it out of vault custody
+    /// so source-file and mount-namespace checks never hold `self.inner`.
     pub fn verify_carrier_mounts(
         &self,
         handle: &StandingCustodyHandle,
         observations: &serde_json::Value,
     ) -> Result<(), &'static str> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let carrier = guard
-            .carriers
-            .get(&handle.id())
+        struct CarrierLoanGuard<'a> {
+            vault: &'a StandingResourceVault,
+            handle: &'a StandingCustodyHandle,
+            carrier: Option<CredentialCarrier>,
+        }
+        impl Drop for CarrierLoanGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(carrier) = self.carrier.take() {
+                    self.vault.restore_carrier(self.handle, carrier);
+                }
+            }
+        }
+
+        let carrier = self
+            .take_carrier(handle)
             .ok_or("credential carrier custody unavailable")?;
-        carrier.verify_mounts(observations)
+        let guard = CarrierLoanGuard {
+            vault: self,
+            handle,
+            carrier: Some(carrier),
+        };
+        let result = match guard.carrier.as_ref() {
+            Some(carrier) => carrier.verify_mounts(observations),
+            None => Err("credential carrier custody unavailable"),
+        };
+        drop(guard);
+        result
     }
 
     /// Restores a lent `CredentialCarrier` back under its existing custody handle.
@@ -803,6 +825,111 @@ mod tests {
         drop(vault.take_carrier(&handle_b));
         let _ = stage_a.remove_now();
         let _ = stage_b.remove_now();
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    /// A check of one Sandbox's mounts reads files. It ends with the same verdict and the same custody,
+    /// and never makes another Sandbox wait for the vault.
+    #[test]
+    fn a_sibling_reaches_its_carrier_while_credential_mounts_are_verified() {
+        let parent =
+            std::env::temp_dir().join(format!("nanohost-vault-mounts-{}", std::process::id()));
+        for (case, read_write, replaced, accepted) in [
+            ("admitted mount", false, false, true),
+            ("writable mount", true, false, false),
+            ("replaced source file", false, true, false),
+        ] {
+            let stage_a = StagedTempDir::create(&parent, "mounts-a").expect("stage carrier a");
+            let stage_b = StagedTempDir::create(&parent, "mounts-b").expect("stage carrier b");
+            let binding = test_binding("mounts-a");
+            let source = stage_a.path().join("0");
+            let observed = json!([{
+                "Type": "bind",
+                "Source": source,
+                "Destination": binding.target_path,
+                "RW": read_write,
+            }]);
+            let vault = StandingResourceVault::new();
+            let (checked, _) = vault.store_carrier(CredentialCarrier::for_unit_test(
+                &stage_a,
+                "sbx-mounts-a",
+                vec![binding],
+            ));
+            let (sibling, _) = vault.store_carrier(CredentialCarrier::for_unit_test(
+                &stage_b,
+                "sbx-mounts-b",
+                vec![test_binding("mounts-b")],
+            ));
+            if replaced {
+                // The carrier keeps the admitted file open, so the new file has another inode.
+                std::fs::remove_file(&source).expect("remove admitted source");
+                std::fs::write(&source, b"").expect("write another source");
+                std::fs::set_permissions(
+                    &source,
+                    std::os::unix::fs::PermissionsExt::from_mode(0o400),
+                )
+                .expect("set the admitted mode");
+            }
+
+            let (_pause, check) = crate::exec_core::test_points::arm_mount_source_check(&source);
+            let (served_during_check, verdict) = std::thread::scope(|scope| {
+                let verification = scope.spawn(|| vault.verify_carrier_mounts(&checked, &observed));
+                assert!(check.wait_arrived_blocking(RENDEZVOUS_TIMEOUT), "{case}");
+                let (served, answer) = std::sync::mpsc::channel();
+                let (vault, sibling) = (&vault, &sibling);
+                scope.spawn(move || {
+                    let carrier = vault.take_carrier(sibling).expect("sibling custody");
+                    vault.restore_carrier(sibling, carrier);
+                    let _ = served.send(());
+                });
+                let served_during_check = answer.recv_timeout(RENDEZVOUS_TIMEOUT).is_ok();
+                check.release();
+                let verdict = verification.join().expect("verification thread");
+                (served_during_check, verdict)
+            });
+
+            assert_eq!(verdict.is_ok(), accepted, "{case}");
+            assert_eq!(
+                vault.standing_counts().0,
+                2,
+                "{case}: custody after the check"
+            );
+            assert!(
+                served_during_check,
+                "{case}: the sibling waited for the vault until the check ended"
+            );
+            assert!(vault.take_carrier(&checked).is_some(), "{case}");
+            assert!(vault.take_carrier(&sibling).is_some(), "{case}");
+            let _ = stage_a.remove_now();
+            let _ = stage_b.remove_now();
+        }
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn a_lent_carrier_has_no_verified_mounts() {
+        let parent =
+            std::env::temp_dir().join(format!("nanohost-vault-lent-{}", std::process::id()));
+        let stage = StagedTempDir::create(&parent, "lent").expect("stage carrier");
+        let binding = test_binding("lent");
+        let observed = json!([{
+            "Type": "bind",
+            "Source": stage.path().join("0"),
+            "Destination": binding.target_path,
+            "RW": false,
+        }]);
+        let vault = StandingResourceVault::new();
+        let (handle, _) = vault.store_carrier(CredentialCarrier::for_unit_test(
+            &stage,
+            "sbx-lent",
+            vec![binding],
+        ));
+        let lent = vault.take_carrier(&handle).expect("lend the carrier");
+        assert!(vault.verify_carrier_mounts(&handle, &observed).is_err());
+        vault.restore_carrier(&handle, lent);
+        assert!(vault.verify_carrier_mounts(&handle, &observed).is_ok());
+        drop(vault.take_carrier(&handle));
+        let _ = stage.remove_now();
         let _ = std::fs::remove_dir_all(&parent);
     }
 }

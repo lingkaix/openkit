@@ -1474,17 +1474,51 @@ pub async fn run_transfer_import_attempt(
                                                 out
                                             }
                                             Ok(rows) => {
-                                                let verified_mounts =
-                                                    loans.carrier.as_ref().is_some_and(|c| {
-                                                        deps.vault
-                                                            .verify_carrier_mounts(c, &rows)
-                                                            .is_ok()
-                                                    });
-                                                if !verified_mounts {
+                                                let verified_mounts = if let Some(carrier_handle) =
+                                                    loans.carrier.take()
+                                                {
+                                                    let vault = deps.vault.clone();
+                                                    let (returned_handle, verify_res) = handle
+                                                        .run_blocking_with_loan(
+                                                            "transfer.import.credential.verify",
+                                                            carrier_handle,
+                                                            move |carrier_handle| {
+                                                                vault.verify_carrier_mounts(
+                                                                    carrier_handle,
+                                                                    &rows,
+                                                                )
+                                                            },
+                                                        )
+                                                        .await;
+                                                    loans.carrier = Some(returned_handle);
+                                                    match (verify_res, grant.ctx.check()) {
+                                                            (Ok(Ok(())), Ok(())) => Ok(()),
+                                                            (Ok(Err(_)), _) => Err(
+                                                                ImportWorkOutcome::PostContactPresentResidue(
+                                                                    "reference.import failed or unknown",
+                                                                ),
+                                                            ),
+                                                            (
+                                                                Err(BlockingError::Aborted(_))
+                                                                | Err(BlockingError::Failed(_)),
+                                                                _,
+                                                            )
+                                                            | (Ok(Ok(())), Err(_)) => Err(
+                                                                ImportWorkOutcome::PostContactUnproved(
+                                                                    "reference.import failed or unknown",
+                                                                ),
+                                                            ),
+                                                        }
+                                                } else {
+                                                    Err(
+                                                            ImportWorkOutcome::PostContactPresentResidue(
+                                                                "reference.import failed or unknown",
+                                                            ),
+                                                        )
+                                                };
+                                                if let Err(out) = verified_mounts {
                                                     verify_view.zero_now();
-                                                    ImportWorkOutcome::PostContactPresentResidue(
-                                                        "reference.import failed or unknown",
-                                                    )
+                                                    out
                                                 } else {
                                                     let command = vec![
                                                         "/usr/local/bin/openkit-file-effect"
@@ -2365,6 +2399,9 @@ mod tests {
         prove_ok: bool,
         activate_calls: Arc<std::sync::atomic::AtomicUsize>,
         activate_result: Result<Value, ProviderRefusal>,
+        observe_mounts_result: Value,
+        on_observe_mounts: Option<Box<dyn Fn() + Send + Sync>>,
+        verify_exec_calls: Arc<std::sync::atomic::AtomicUsize>,
         import_exec_result: Result<(i32, Vec<u8>), TransferExecError>,
         export_bytes: Option<Vec<u8>>,
         export_exit: i32,
@@ -2376,6 +2413,9 @@ mod tests {
                 prove_ok: true,
                 activate_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 activate_result: Ok(json!({ "provider": "ok" })),
+                observe_mounts_result: json!([]),
+                on_observe_mounts: None,
+                verify_exec_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 import_exec_result: Ok((0, Vec::new())),
                 export_bytes: None,
                 export_exit: 0,
@@ -2441,7 +2481,11 @@ mod tests {
             _sandbox_name: &'a str,
         ) -> Pin<Box<dyn Future<Output = Result<Option<Value>, ExecAbortReason>> + Send + 'a>>
         {
-            Box::pin(async move { Ok(Some(json!([]))) })
+            if let Some(hook) = &self.on_observe_mounts {
+                hook();
+            }
+            let mounts = self.observe_mounts_result.clone();
+            Box::pin(async move { Ok(Some(mounts)) })
         }
 
         #[allow(clippy::type_complexity)]
@@ -2454,6 +2498,7 @@ mod tests {
             _expected_len: usize,
         ) -> Pin<Box<dyn Future<Output = Result<(i32, Vec<u8>), TransferExecError>> + Send + 'a>>
         {
+            self.verify_exec_calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move { Ok((0, b"OPENKIT_CREDENTIAL_MOUNT_V1\n".to_vec())) })
         }
 
@@ -2794,5 +2839,169 @@ mod tests {
             ExecutorOutcome::Succeeded { result }
                 if result["state"] == "refused" && result["reasonCode"] == "artifact_file_not_regular"
         ));
+    }
+
+    #[tokio::test]
+    async fn runtime_credential_import_cancelled_during_mount_verification_skips_helper_and_restores_custody()
+     {
+        use crate::exec_core::{AttemptRuntime, LaneConfig, SpawnOutcome};
+        use sha2::{Digest, Sha256};
+
+        let root = Fixture::new();
+        let carrier_stage = StagedTempDir::create(&root.0, "carrier").expect("stage carrier");
+        let inc_id = "sbxi_019af584-1234-7abc-8123-456789abcdec";
+        let req_id = "5555555555555555555555555555555555555555555555555555555555555555";
+        let native_name =
+            crate::contract::Contract::sandbox_name(inc_id).expect("native sandbox name");
+        let binding = crate::contract::CredentialBinding {
+            declaration_id: "decl-cancel".to_string(),
+            plan_id: "plan-cancel".to_string(),
+            receipt_id: "rcpt-cancel".to_string(),
+            target_path: "/sandbox/.secret-cancel".to_string(),
+        };
+        let relative_path = format!(
+            "{:x}",
+            Sha256::digest(
+                serde_json::to_vec(&[
+                    &binding.declaration_id,
+                    &binding.plan_id,
+                    &binding.receipt_id
+                ])
+                .expect("serialize binding identity")
+            )
+        );
+        let source = carrier_stage.path().join("0");
+        let observed = json!([{
+            "Type": "bind",
+            "Source": source,
+            "Destination": binding.target_path,
+            "RW": false,
+        }]);
+
+        let vault = StandingResourceVault::new();
+        let (carrier_handle, _) =
+            vault.store_carrier(crate::epoch_runtime::CredentialCarrier::for_unit_test(
+                &carrier_stage,
+                &native_name,
+                vec![binding],
+            ));
+        let expected_carrier_id = carrier_handle.id();
+
+        let held_pause_guard = Arc::new(Mutex::new(None));
+        let (check_tx, check_rx) = tokio::sync::oneshot::channel();
+        let check_tx_slot = Mutex::new(Some(check_tx));
+        let held_pause_for_hook = Arc::clone(&held_pause_guard);
+        let source_for_hook = source.clone();
+
+        let mut fake = FakeSandboxTransferClient::ok_prove();
+        fake.observe_mounts_result = observed;
+        let verify_exec_calls = Arc::clone(&fake.verify_exec_calls);
+        fake.on_observe_mounts = Some(Box::new(move || {
+            let (guard, controller) =
+                crate::exec_core::test_points::arm_mount_source_check(&source_for_hook);
+            *held_pause_for_hook.lock().expect("lock pause guard") = Some(guard);
+            if let Some(tx) = check_tx_slot.lock().expect("lock check_tx").take() {
+                let _ = tx.send(controller);
+            }
+        }));
+
+        let max_material_id_before = crate::exec_core::test_points::observe_material_units()
+            .iter()
+            .map(|u| u.id)
+            .max()
+            .unwrap_or(0);
+
+        let deps = TransferImportWorkerDeps {
+            sandbox_client: Arc::new(fake),
+            fetcher: Some(Arc::new(FakeImportFetcher {
+                incarnation_id: inc_id.to_string(),
+                slot: "runtime-credential".to_string(),
+                relative_path: relative_path.clone(),
+                payload: b"credential-secret-v1".to_vec(),
+                provider_binding: None,
+            })),
+            provider_publisher: None,
+            file_staging_root: root.0.clone(),
+            vault: vault.clone(),
+        };
+        let (grant, cancel) = test_transfer_grant(
+            req_id,
+            1,
+            json!({
+                "operation": "import",
+                "incarnationId": inc_id,
+                "sandboxId": inc_id,
+                "attachmentGeneration": 1,
+                "slot": "runtime-credential",
+                "relativePath": relative_path,
+                "entryKind": "file"
+            }),
+            Some(test_sandbox_facts(inc_id)),
+        );
+        let mut loans = crate::exec_core::test_points::empty_loans_for_test();
+        loans.carrier = Some(carrier_handle);
+
+        let (returned_carrier_tx, returned_carrier_rx) = tokio::sync::oneshot::channel();
+        let (runtime, mut exit_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(2, 1));
+        assert!(matches!(
+            runtime.spawn(grant, loans, move |g, l, h| async move {
+                let mut result = run_transfer_import_attempt(deps, g, l, h).await;
+                let _ = returned_carrier_tx.send(result.returns.carrier.take());
+                result
+            }),
+            SpawnOutcome::Registered { .. }
+        ));
+
+        let check = check_rx
+            .await
+            .expect("mount verification pause armed on observe_credential_mounts");
+        check.wait_arrived().await;
+        cancel.cancel();
+        check.release();
+
+        let notice = exit_rx.recv().await.expect("exit notice");
+        let returned_carrier = returned_carrier_rx
+            .await
+            .expect("returned carrier oneshot")
+            .expect("AttemptReturns.carrier restored after cancelled mount verification");
+
+        assert_eq!(
+            verify_exec_calls.load(Ordering::SeqCst),
+            0,
+            "cancelled credential import must not seal or launch credential.verify"
+        );
+        assert_eq!(returned_carrier.id(), expected_carrier_id);
+        assert_eq!(
+            vault.standing_counts().0,
+            1,
+            "StandingResourceVault carrier custody must be restored"
+        );
+        let restored = vault
+            .take_carrier(&returned_carrier)
+            .expect("restored carrier retrievable by returned custody handle");
+        let attempt_units: Vec<_> = crate::exec_core::test_points::observe_material_units()
+            .into_iter()
+            .filter(|u| u.id > max_material_id_before)
+            .collect();
+        assert!(
+            attempt_units.len() >= 2,
+            "deliver_buf and verify_buf tracked: {attempt_units:?}"
+        );
+        assert!(
+            attempt_units
+                .iter()
+                .all(|u| u.scrubbed && u.live_worker_refs == 0),
+            "verify_view and deliver_view must be zeroed before exit: {attempt_units:?}"
+        );
+        assert!(
+            matches!(notice.outcome(), ExecutorOutcome::Unknown { .. }),
+            "expected Unknown outcome after post-claim cancellation, got {:?}",
+            notice.outcome()
+        );
+        assert_eq!(notice.residue(), AttemptResidue::Unknown);
+
+        drop(restored);
+        drop(held_pause_guard);
+        let _ = carrier_stage.remove_now();
     }
 }
