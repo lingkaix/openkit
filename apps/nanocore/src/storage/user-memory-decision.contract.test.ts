@@ -539,4 +539,71 @@ describe('User Memory decisions over public HTTP operations and persisted record
       ok(await core.call('memory.read', { pageId: 'cand' }, person.session)).page?.content
     ).toContain('Accepted memory.');
   });
+
+  it('does not present a Proposal as open for review when it cannot be opened', async () => {
+    // A-KNW-18
+    const person = await openSession(core, 'extra3', 'sign-up');
+    const { userId, session } = person;
+    const scope = { kind: 'user', userId } as const;
+    const intact = await arrangeProposal(
+      person,
+      'intact',
+      page('Intact', 'Intact memory.', scope),
+      'Add an intact page'
+    );
+    const another = (pageId: string) =>
+      seedPersistedUserProposal({
+        dataRoot: team.dataRoot,
+        userId,
+        baseRevision: intact.baseRevision,
+        pageId,
+        pageBytes: page(pageId, 'Damaged memory.', scope),
+        rationale: `Add ${pageId}`,
+      });
+    const otherRequest = another('request');
+    const otherProducer = another('producer');
+
+    // Stored versions are immutable, so damage has to get past the guard and leaves it in place.
+    const db = new Database(join(team.dataRoot, 'users', userId, 'db', 'user.sqlite'));
+    const { sql } = db
+      .prepare("SELECT sql FROM sqlite_schema WHERE name = 'notebook_proposals_no_update'")
+      .get() as { sql: string };
+    db.exec('DROP TRIGGER notebook_proposals_no_update');
+    db.prepare('UPDATE notebook_proposals SET request_id = ? WHERE proposal_id = ?').run(
+      randomUUID(),
+      otherRequest.proposalId
+    ); // write-time-exception: damage
+    db.prepare(
+      "UPDATE notebook_proposals SET actor_json = json_set(actor_json, '$.id', 'another') WHERE proposal_id = ?"
+    ).run(otherProducer.proposalId); // write-time-exception: damage
+    db.exec(sql);
+    db.close();
+
+    const opened = async ({ proposalId }: { proposalId: string }) => {
+      const reply = await core.call('memory.proposal.read', { proposalId }, session);
+      return reply.status === 200 ? 'opens' : reply.body.code;
+    };
+    expect(await opened(intact)).toBe('opens');
+    expect(await opened(otherRequest)).toBe('recovery_required');
+    expect(await opened(otherProducer)).toBe('recovery_required');
+
+    const personal = ok(await core.call('workspace.list', {}, session)).items.find(
+      (entry: { isOwner: boolean; workspace: { kind: string } }) =>
+        entry.isOwner && entry.workspace.kind === 'personal'
+    ).workspace.id as string;
+    const { items } = ok(await core.call('attention.list', { workspaceId: personal }, session));
+    const shown = ({ proposalId }: { proposalId: string }) => {
+      const row = items.find(
+        (item: { source: { knowledgeProposalId?: string } }) =>
+          item.source.knowledgeProposalId === proposalId
+      );
+      return [row?.source.status, row?.actions.map(({ kind }: { kind: string }) => kind)];
+    };
+    expect(shown(intact)).toEqual(['pending', ['accept_knowledge', 'reject_knowledge', 'defer']]);
+    const closed = ['recovery_required', []];
+    expect({ request: shown(otherRequest), producer: shown(otherProducer) }).toEqual({
+      request: closed,
+      producer: closed,
+    });
+  });
 });
