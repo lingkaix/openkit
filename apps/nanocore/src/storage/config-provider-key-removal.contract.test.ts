@@ -815,12 +815,70 @@ describe('Decision 9022 synchronous Core-tx Vault owner helpers', () => {
 describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
   it('refuses unauthenticated config.read and config.apply on server mode without disclosing providerKeyBinding or mutating state', async () => {
     const serverBoot = await bootRealComposedCore('server');
+    const bootstrap = await ensureServerBootstrapTokenForStartup({ dataRoot: serverBoot.dataRoot });
+    expect(bootstrap).not.toBeNull();
+    await serverBoot.client.operations['bootstrap.consume']({
+      token: bootstrap!.token,
+      ownerUserId: allocateEntityId('usr'),
+      email: 'unauth-check-admin@example.invalid',
+      password: 'ServerAdminPassword123!',
+      displayName: 'Server Admin',
+      tokenExpiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+    });
+    const signInRes = await serverBoot.app.fetch(
+      new Request('http://localhost/api/auth/sign-in/email', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          email: 'unauth-check-admin@example.invalid',
+          password: 'ServerAdminPassword123!',
+        }),
+      })
+    );
+    expect(signInRes.status).toBe(200);
+    const sessionCookie = (signInRes.headers.get('set-cookie') ?? '')
+      .split(',')
+      .map((part) => part.split(';')[0]?.trim())
+      .filter((pair): pair is string => Boolean(pair && pair.includes('=')))
+      .join('; ');
+    const adminClient = createCoreClient({
+      baseUrl: 'http://localhost',
+      headers: { cookie: sessionCookie },
+      fetch: async (input, init) => serverBoot.app.fetch(new Request(input, init)),
+    });
     const providerKey: ConfigEntityKey = {
       scopeKind: 'server',
       ownerId: 'server',
       kind: 'provider',
       instanceId: 'prov_unauth',
     };
+    const refId = allocateEntityId('vault');
+    const secretRef = `vault://${refId}`;
+    const providerText = vaultKeyProviderText('prov_unauth', 'Server Bound Provider', secretRef);
+    const initialRead = await adminClient.operations['config.read']({ key: providerKey });
+    const createSet = await reviewConfigSet(adminClient.operations, {
+      key: providerKey,
+      text: providerText,
+      remove: false,
+      expectedReadSet: initialRead.readSet,
+    });
+    await adminClient.operations['config.apply']({
+      requestId: randomUUID(),
+      key: providerKey,
+      expectedReadSet: createSet,
+      text: providerText,
+      remove: false,
+      reason: 'Seed key-backed provider before unauthenticated probes',
+      initialProviderApiKey: `unauth-probe-secret-${randomUUID()}`,
+    });
+    const beforeUnauth = ConfigReadResponseSchema.parse(
+      await adminClient.operations['config.read']({ key: providerKey })
+    );
+    expect(beforeUnauth.providerKeyBinding).toEqual({
+      secretRef,
+      state: 'active',
+      materialVersion: 1,
+    });
 
     const readRes = await serverBoot.app.fetch(
       new Request('http://localhost/api/app/operations/config.read', {
@@ -832,6 +890,7 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     expect(readRes.status).toBe(401);
     const readText = await readRes.text();
     expect(readText).not.toContain('providerKeyBinding');
+    expect(readText).not.toContain(secretRef);
 
     const applyRes = await serverBoot.app.fetch(
       new Request('http://localhost/api/app/operations/config.apply', {
@@ -840,11 +899,7 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
         body: JSON.stringify({
           requestId: randomUUID(),
           key: providerKey,
-          expectedReadSet: {
-            expectedRevision: null,
-            targetGeneration: `sha256:${'a'.repeat(64)}`,
-            dependencies: [],
-          },
+          expectedReadSet: beforeUnauth.readSet,
           text: null,
           remove: true,
           reason: 'Unauthorized removal attempt',
@@ -852,6 +907,12 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       })
     );
     expect(applyRes.status).toBe(401);
+
+    const afterUnauth = ConfigReadResponseSchema.parse(
+      await adminClient.operations['config.read']({ key: providerKey })
+    );
+    expect(afterUnauth.currentRevisionId).toBe(beforeUnauth.currentRevisionId);
+    expect(afterUnauth.providerKeyBinding).toEqual(beforeUnauth.providerKeyBinding);
   });
 
   it('rejects unknown fields on expectedProviderKey at the real HTTP wire boundary with zero effects', async () => {
@@ -4119,6 +4180,7 @@ describe('Atomic initial provider creation with Vault API key', () => {
       expectedReadSet: before.readSet,
     });
     const originalSecret = `replay-secret-a-${randomUUID()}`;
+    const originalSecretSha256 = createHash('sha256').update(originalSecret).digest('hex');
 
     const first = ConfigApplyResponseSchema.parse(
       await boot.client.operations['config.apply']({
@@ -4157,6 +4219,15 @@ describe('Atomic initial provider creation with Vault API key', () => {
       receipts: 1,
       audits: 1,
       decisions: 1,
+    });
+    expectNonVacuousPersistedSecretFree(boot.dataRoot, {
+      providerId: 'prov_replay_check',
+      revisionId: first.revisionId,
+      decisionId: first.decisionId,
+      auditEventId: first.auditEventId,
+      requestId: reqId,
+      secret: originalSecret,
+      secretSha256: originalSecretSha256,
     });
 
     // Same requestId with different key material refuses 409 idempotency_key_conflict without overwriting v1.
@@ -4421,6 +4492,60 @@ describe('Atomic initial provider creation with Vault API key', () => {
     ).rejects.toMatchObject({ status: 409, code: 'config_revision_conflict' });
     expect(
       await readVaultItem(boot.dataRoot, { ownerScope: 'server' }, staleRefId)
+    ).toBeUndefined();
+
+    // Non-API-key local predecessor refuses atomic first-key provisioning in preview and apply with zero Vault rows.
+    const localKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'prov_local_non_api',
+    };
+    const localInit = await boot.client.operations['config.read']({ key: localKey });
+    await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        requestId: randomUUID(),
+        key: localKey,
+        expectedReadSet: localInit.readSet,
+        text: JSON.stringify({
+          schemaVersion: 2,
+          id: 'prov_local_non_api',
+          kind: 'local',
+          displayName: 'Local Non-API Predecessor',
+          models: ['local-chat'],
+          credentialSource: { kind: 'none' },
+        }),
+        remove: false,
+        reason: 'Seed local provider predecessor',
+      })
+    );
+    const localAfter = await boot.client.operations['config.read']({ key: localKey });
+    const localKeyRefId = allocateEntityId('vault');
+    const localCandidateText = vaultKeyProviderText(
+      'prov_local_non_api',
+      'Disallowed Local Key Upgrade',
+      `vault://${localKeyRefId}`
+    );
+    const localPreview = await boot.client.operations['config.validate']({
+      key: localKey,
+      expectedRevisionId: localAfter.currentRevisionId,
+      text: localCandidateText,
+      remove: false,
+    });
+    expect(localPreview.valid).toBe(false);
+    await expect(
+      boot.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: localKey,
+        expectedReadSet: localAfter.readSet,
+        text: localCandidateText,
+        remove: false,
+        reason: 'Refuse first key on non-API-key local predecessor',
+        initialProviderApiKey: `local-refused-secret-${randomUUID()}`,
+      })
+    ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
+    expect(
+      await readVaultItem(boot.dataRoot, { ownerScope: 'server' }, localKeyRefId)
     ).toBeUndefined();
   });
 

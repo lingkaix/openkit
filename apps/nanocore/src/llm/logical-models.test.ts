@@ -610,7 +610,28 @@ describe('resolveLogicalModelCatalog', () => {
           }),
         ])
       )
-    ).toEqual(expect.arrayContaining([expect.objectContaining({ modelFamilyId: null })]));
+    ).toEqual([
+      expect.objectContaining({
+        id: 'local-free',
+        modelFamilyId: null,
+        routes: [
+          {
+            id: 'primary',
+            providerProfileId: 'orca-custom',
+            providerModel: 'handwritten/local-flash',
+            available: true,
+            unavailableReason: null,
+          },
+          {
+            id: 'backup',
+            providerProfileId: 'blocked-orca',
+            providerModel: 'handwritten/local-flash',
+            available: false,
+            unavailableReason: 'provider_not_dispatchable',
+          },
+        ],
+      }),
+    ]);
   });
 
   it('admits distinct known catalog families with null logical family', () => {
@@ -648,7 +669,7 @@ describe('resolveLogicalModelCatalog', () => {
   });
 
   it('resolves the Gateway default logical model when no id is supplied', () => {
-    const config = gateway({
+    const base = gateway({
       routes: [
         {
           id: 'primary',
@@ -657,6 +678,24 @@ describe('resolveLogicalModelCatalog', () => {
         },
       ],
     });
+    const config: GatewayConfig = {
+      ...base,
+      logicalModels: [
+        {
+          id: 'other-first',
+          displayName: 'other-first',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [
+            {
+              id: 'other-route',
+              providerProfileId: 'orca-custom',
+              providerModel: 'handwritten/local-flash',
+            },
+          ],
+        },
+        ...base.logicalModels,
+      ],
+    };
     const providers = new ProviderRegistry([
       profile({
         baseUrl: 'https://orca.example/v1',
@@ -692,39 +731,41 @@ describe('resolveLogicalModelCatalog', () => {
   });
 
   it('retains a delisted member as unavailable without using catalog metadata', () => {
-    expect(
-      resolveLogicalModelCatalog(
-        gateway({
-          routes: [
-            {
-              id: 'primary',
-              providerProfileId: 'orca-custom',
-              providerModel: 'handwritten/local-flash',
-            },
-          ],
-        }),
-        new ProviderRegistry([
-          profile({
-            id: 'orca-custom',
-            models: ['other/model'],
-          }),
-        ])
-      )
-    ).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          id: 'local-free',
-          modelFamilyId: null,
-          routes: [
-            expect.objectContaining({
-              id: 'primary',
-              available: false,
-              unavailableReason: 'provider_model_delisted',
-            }),
-          ],
+    const resolved = resolveLogicalModelCatalog(
+      gateway({
+        routes: [
+          {
+            id: 'primary',
+            providerProfileId: 'openai-direct',
+            providerModel: 'gpt-5.1',
+          },
+        ],
+      }),
+      new ProviderRegistry([
+        profile({
+          id: 'openai-direct',
+          kind: 'direct',
+          vendor: 'openai',
+          models: ['other/model'],
+          omitContextMetadata: true,
         }),
       ])
     );
+    expect(resolved).toEqual([
+      expect.objectContaining({
+        id: 'local-free',
+        modelFamilyId: null,
+        contract: { context: null, output: null, inputModalities: null, reasoning: null },
+        routes: [
+          expect.objectContaining({
+            id: 'primary',
+            available: false,
+            unavailableReason: 'provider_model_delisted',
+          }),
+        ],
+      }),
+    ]);
+    expect(resolved[0]).not.toHaveProperty('modelParameters');
   });
 
   it.each([

@@ -742,6 +742,7 @@ it('Worker Turn keeps using its started root model when removed from live Agent 
   });
 
   // Mid-Turn, an administrator removes worker-root from the live Agent allowlist.
+  let livePreferredId = 'nested-allowed';
   let liveAllowedIds: string[] = ['nested-allowed'];
   const settings = workspaceSettingsFixture(workspaceId, 'Test');
   const liveSnapshot = () =>
@@ -752,7 +753,7 @@ it('Worker Turn keeps using its started root model when removed from live Agent 
       agentManifests: [
         agentManifest({
           models: {
-            preferredLogicalModelId: 'other-model',
+            preferredLogicalModelId: livePreferredId,
             allowedLogicalModelIds: liveAllowedIds,
           },
         }),
@@ -823,6 +824,7 @@ it('Worker Turn keeps using its started root model when removed from live Agent 
   expect(contacted).toEqual(['allowed-p']);
 
   // Removing nested-allowed too still allows worker-root's own direct route while blocking both nested names.
+  livePreferredId = 'other-model';
   liveAllowedIds = ['other-model'];
   const secondRes = await app.request('/api/worker-inference/v1/responses', {
     method: 'POST',

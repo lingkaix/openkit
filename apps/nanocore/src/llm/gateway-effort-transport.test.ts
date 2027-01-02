@@ -1,5 +1,10 @@
 import { zstdDecompressSync } from 'node:zlib';
-import { createModels, createProvider, type Provider } from '@earendil-works/pi-ai';
+import {
+  createModels,
+  createProvider,
+  type MutableModels,
+  type Provider,
+} from '@earendil-works/pi-ai';
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
 import { anthropicProvider } from '@earendil-works/pi-ai/providers/anthropic';
 import { deepseekProvider } from '@earendil-works/pi-ai/providers/deepseek';
@@ -8,13 +13,13 @@ import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-code
 import { openrouterProvider } from '@earendil-works/pi-ai/providers/openrouter';
 import { xaiProvider } from '@earendil-works/pi-ai/providers/xai';
 import { ProviderProfileSchema } from '@openkit/config-schema';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import {
   type ResolvedLLMProviderConfig,
   resolveProviderProfileToLLMConfig,
 } from '../providers/llm-config.js';
+import { subscriptions as createSubscriptionsFixture } from '../test-support/gateway-routing-fixture.js';
 import { PiAiGatewayClient } from './pi-ai-client.js';
-import * as subscriptions from './provider-subscription-accounts.js';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -427,51 +432,107 @@ describe('stock serialized canonical effort delivery', () => {
   ])(
     'selects stock subscription entry native=$native without changing observation stream=$stream',
     async ({ stream, native }) => {
-      const f = native
-        ? transport(openaiProvider, 'gpt-5.1')
-        : transport(anthropicProvider, 'claude-sonnet-4-6');
-      const selected = vi.spyOn(f.provider, native ? 'stream' : 'streamSimple');
-      const other = vi.spyOn(f.provider, native ? 'streamSimple' : 'stream');
-      const stockAuth = vi.spyOn(f.models, 'getAuth');
-      const handoff = vi.fn();
-      const presented = { version: 'synthetic-material', auth: { apiKey: 'synthetic-secret' } };
-      const resolveInferenceAuth = vi.fn(async (_signal?: AbortSignal) => {
-        expect(handoff).toHaveBeenCalledTimes(1);
-        return {
-          auth: {
-            apiKey: 'synthetic-secret',
-            headers: { 'x-synthetic-auth': 'retained' },
-            baseUrl: 'https://synthetic.invalid/v1',
-          },
-          env: { SYNTHETIC: 'retained' },
-          presented,
-        };
+      const subs = await createSubscriptionsFixture();
+      onTestFinished(subs.close);
+      const { handle } = await subs.login('slot', 'openai-codex');
+      const codexJwt = `synthetic.${Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'synthetic-account' } })).toString('base64')}.synthetic`;
+      await handle.credentials.modify('openai-codex', async (current) => ({
+        ...current!,
+        accountId: 'synthetic-account',
+        access: codexJwt,
+      }));
+      const modelId = native ? 'gpt-6-luna' : 'claude-sonnet-4-6';
+      const provider = native
+        ? handle.models.getProvider('openai-codex')!
+        : (() => {
+            const stockCodex = handle.models.getProvider('openai-codex')!;
+            const stockAnthropic = anthropicProvider();
+            const anthropicModel = stockAnthropic
+              .getModels()
+              .find((candidate) => candidate.id === modelId)!;
+            const simpleSubProvider = createProvider({
+              id: stockCodex.id,
+              name: stockCodex.name,
+              ...(stockAnthropic.baseUrl !== undefined ? { baseUrl: stockAnthropic.baseUrl } : {}),
+              auth: stockCodex.auth,
+              models: [{ ...anthropicModel, provider: stockCodex.id }],
+              api: stockAnthropic,
+            });
+            (handle.models as MutableModels).setProvider(simpleSubProvider);
+            return simpleSubProvider;
+          })();
+      expect(handle.models.getModel(provider.id, modelId)).toBeDefined();
+      const bytes: string[] = [];
+      const authorizations: Array<string | null> = [];
+      vi.stubGlobal('fetch', async (url: RequestInfo | URL, init?: RequestInit) => {
+        const request = new Request(url, init);
+        authorizations.push(request.headers.get('authorization'));
+        const raw = Buffer.from(await request.arrayBuffer());
+        bytes.push(
+          (request.headers.get('content-encoding') === 'zstd'
+            ? zstdDecompressSync(raw)
+            : raw
+          ).toString('utf8')
+        );
+        return syntheticResponse(handle.models.getModel(provider.id, modelId)!.api);
       });
-      const observeInference = vi.fn<
-        subscriptions.ProviderSubscriptionPairHandle['observeInference']
-      >(async () => {});
-      vi.spyOn(subscriptions, 'subscriptionInferenceHandle').mockReturnValue({
-        resolveInferenceAuth,
-        observeInference,
-      } as unknown as subscriptions.ProviderSubscriptionPairHandle);
+      const selected = vi.spyOn(provider, native ? 'stream' : 'streamSimple');
+      const other = vi.spyOn(provider, native ? 'streamSimple' : 'stream');
+      const modelsStream = vi.spyOn(handle.models, 'stream');
+      const modelsStreamSimple = vi.spyOn(handle.models, 'streamSimple');
+      const handoff = vi.fn();
+      const realResolveAuth = handle.resolveInferenceAuth.bind(handle);
+      const resolveInferenceAuth = vi
+        .spyOn(handle, 'resolveInferenceAuth')
+        .mockImplementation(async (authSignal) => {
+          expect(handoff).toHaveBeenCalledTimes(1);
+          return await realResolveAuth(authSignal);
+        });
+      const observeInference = vi.spyOn(handle, 'observeInference');
+      const config: ResolvedLLMProviderConfig = {
+        adapterId: provider.id,
+        vendor: provider.id,
+        apiKey: null,
+        baseUrl: null,
+        displayName: 'Synthetic Subscription',
+        gatewayCapabilities: { chatCompletions: 'native', responses: 'bridged' },
+        id: 'synthetic-subscription',
+        models: [modelId],
+        requiresApiKey: false,
+        subscriptionProviderId: 'openai-codex',
+        accountSlotId: 'slot',
+      };
+      const client = new PiAiGatewayClient();
       const cancellation = new AbortController();
       const signal = cancellation.signal;
       const request = {
-        model: f.config.models[0]!,
+        model: modelId,
         messages: [{ role: 'user' as const, content: 'Hello' }],
         reasoning_effort: 'high',
       };
       const result = stream
-        ? await f.client.createChatCompletionStream(f.config, request, undefined, {
-            signal,
-            deadline: 777,
-            onProviderHandoff: handoff,
-          })
-        : await f.client.createChatCompletion(f.config, request, undefined, {
-            signal,
-            deadline: 777,
-            onProviderHandoff: handoff,
-          });
+        ? await client.createChatCompletionStream(
+            config,
+            request,
+            undefined,
+            {
+              signal,
+              deadline: 777,
+              onProviderHandoff: handoff,
+            },
+            handle.models
+          )
+        : await client.createChatCompletion(
+            config,
+            request,
+            undefined,
+            {
+              signal,
+              deadline: 777,
+              onProviderHandoff: handoff,
+            },
+            handle.models
+          );
       expect(
         result instanceof ReadableStream
           ? await new Response(result).text()
@@ -479,17 +540,20 @@ describe('stock serialized canonical effort delivery', () => {
       ).toContain('ok');
       expect(resolveInferenceAuth).toHaveBeenCalledTimes(1);
       expect(handoff).toHaveBeenCalledTimes(1);
-      expect(stockAuth).not.toHaveBeenCalled();
+      expect(modelsStream).not.toHaveBeenCalled();
+      expect(modelsStreamSimple).not.toHaveBeenCalled();
       expect(selected).toHaveBeenCalledTimes(1);
       expect(other).not.toHaveBeenCalled();
-      expect(selected.mock.calls[0]?.[0]).toHaveProperty('baseUrl', 'https://synthetic.invalid/v1');
-      expect(selected.mock.calls[0]?.[2]).toMatchObject({
-        ...(native ? { reasoningEffort: 'high' } : { reasoning: 'high' }),
-        headers: { 'x-synthetic-auth': 'retained' },
-        env: { SYNTHETIC: 'retained' },
-      });
+      expect(selected.mock.calls[0]?.[2]).toMatchObject(
+        native
+          ? { reasoningEffort: 'high', apiKey: codexJwt }
+          : { reasoning: 'high', apiKey: codexJwt }
+      );
       expect(observeInference).toHaveBeenCalledExactlyOnceWith(
-        presented,
+        expect.objectContaining({
+          version: expect.any(String),
+          auth: expect.objectContaining({ apiKey: codexJwt }),
+        }),
         undefined,
         777,
         expect.any(AbortSignal)
@@ -506,10 +570,11 @@ describe('stock serialized canonical effort delivery', () => {
         expect(carried?.aborted).toBe(true);
         expect(carried?.reason).toBe(reason);
       }
-      expect(JSON.parse(f.bytes[0]!)).toHaveProperty(
+      expect(JSON.parse(bytes[0]!)).toHaveProperty(
         native ? 'reasoning.effort' : 'output_config.effort',
         'high'
       );
+      if (native) expect(authorizations).toEqual([`Bearer ${codexJwt}`]);
     }
   );
   for (const adapter of adapters) {
@@ -587,6 +652,7 @@ describe('stock serialized canonical effort delivery', () => {
       );
       expect(body).toHaveProperty('reasoning.effort', 'high');
       expect(body).toHaveProperty('max_output_tokens', 1000);
+      expect(body.tools).toEqual([expect.objectContaining({ type: 'function', name: 'declared' })]);
     }
   );
   it.each([

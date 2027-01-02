@@ -152,7 +152,7 @@ describe('final serialized text request admission', () => {
         {
           ...(api === 'codex' ? { codexTurnState: 'retained-native-state' } : {}),
           finalRequestAdmission: async (final) => {
-            captured = final;
+            captured = structuredClone(final);
             admitModelRequest({
               payload: final.payload,
               continuity: final.codexTurnState,
@@ -202,7 +202,7 @@ describe('final serialized text request admission', () => {
     const admitted: FinalRequest[] = [];
     const transport = {
       finalRequestAdmission: (final: FinalRequest) => {
-        admitted.push(final);
+        admitted.push(structuredClone(final));
       },
     };
     const input = {
@@ -223,6 +223,7 @@ describe('final serialized text request admission', () => {
 
   it('refuses the final native overlay before HTTP on the streaming Responses entry', async () => {
     const f = await fixture('responses');
+    let admitted: FinalRequest | undefined;
     await expect(
       (async () => {
         const stream = await f.client.createResponsesStream(
@@ -230,17 +231,25 @@ describe('final serialized text request admission', () => {
           { ...request, model: f.model.id },
           undefined,
           {
-            finalRequestAdmission: (final) =>
+            finalRequestAdmission: (final) => {
+              admitted = structuredClone(final);
               admitModelRequest({
                 payload: final.payload,
                 contextWindowTokens: 4_096,
                 outputReserveTokens: final.outputReserveTokens,
-              }),
+              });
+            },
           }
         );
         await new Response(stream).text();
       })()
-    ).rejects.toThrow();
+    ).rejects.toThrow('The complete request estimate exceeds the selected model context capacity.');
+    expect(admitted).toMatchObject({
+      contextWindowTokens: 131_072,
+      outputReserveTokens: 32,
+      payload: expect.objectContaining({ model: f.model.id, parallel_tool_calls: false }),
+    });
+    expect(JSON.stringify(admitted?.payload)).toContain('漢字 JSON');
     expect(f.requests).toEqual([]);
   });
 });

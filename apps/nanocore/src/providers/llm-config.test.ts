@@ -49,6 +49,20 @@ describe('resolveProviderProfileToLLMConfig', () => {
         id: ' OPENAI-CODEX ',
         vendor: 'catalog',
       },
+      {
+        accountSlotId: 'xai_vendor',
+        expectedAdapterId: 'xai',
+        expectedSubscriptionProviderId: 'xai',
+        id: 'xai-work',
+        vendor: ' xAI ',
+      },
+      {
+        accountSlotId: 'xai_id',
+        expectedAdapterId: 'xai',
+        expectedSubscriptionProviderId: 'xai',
+        id: ' XAI ',
+        vendor: 'catalog',
+      },
     ] as const;
 
     for (const profile of profiles) {

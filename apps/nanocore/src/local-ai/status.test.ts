@@ -2,7 +2,6 @@
 import { existsSync } from 'node:fs';
 import { unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { afterAll, expect, it, vi } from 'vitest';
 import { disposeCores, fixtureRoot, ok, startCore } from '../test-support/core-process.js';
 import { LOCAL_SPEECH_MODEL_ID } from './profiles.js';
@@ -20,27 +19,33 @@ it('reads local AI status without starting a program or holding up a configurati
     env: { PATH: `${root}:${process.env.PATH}`, PROBE: root },
   });
   const started = () => existsSync(join(root, 'started'));
-  let answered = false;
-  const status = core.call('local-ai.status').finally(() => {
-    answered = true;
-  });
-  // If a probe runs, send the other request during its sleep.
-  const deadline = Date.now() + 10_000;
-  while (!answered && !started() && Date.now() < deadline) await delay(10);
   const begin = performance.now();
-  ok(
-    await core.call('config.read', {
+  const statusPromise = core.call('local-ai.status').then((res) => ({
+    res,
+    elapsed: Math.round(performance.now() - begin),
+  }));
+  const configPromise = core
+    .call('config.read', {
       key: { scopeKind: 'server', ownerId: 'server', kind: 'gateway', instanceId: 'default' },
     })
-  );
-  const elapsed = Math.round(performance.now() - begin);
+    .then((res) => ({
+      res,
+      elapsed: Math.round(performance.now() - begin),
+    }));
+  const [statusResult, configResult] = await Promise.all([statusPromise, configPromise]);
+  ok(statusResult.res);
+  ok(configResult.res);
   const waited = existsSync(join(root, 'finished'));
-  ok(await status);
   await core.stop();
-  expect({ started: started(), waited }, `Configuration read took ${elapsed} ms`).toEqual({
+  expect(
+    { started: started(), waited },
+    `local-ai.status took ${statusResult.elapsed} ms and config.read took ${configResult.elapsed} ms`
+  ).toEqual({
     started: false,
     waited: false,
   });
+  expect(statusResult.elapsed).toBeLessThan(2000);
+  expect(configResult.elapsed).toBeLessThan(2000);
 }, 60_000);
 
 it('distinguishes a failed ffmpeg check from a missing program on restore and enable', async () => {

@@ -1,3 +1,4 @@
+import { zstdDecompressSync } from 'node:zlib';
 import { createModels, fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai';
 import { openaiProvider } from '@earendil-works/pi-ai/providers/openai';
 import { describe, expect, it, vi } from 'vitest';
@@ -89,8 +90,7 @@ describe('native historical pairs are context without callable authority', () =>
   ])(
     'admits complete $kind pairs and canonical aliases without activating tools; anchored=$anchored',
     async ({ kind, anchored }) => {
-      const { faux, dispatcher, provider, model } = fixture();
-      faux.setResponses([fauxAssistantMessage('summary')]);
+      const { dispatcher, provider, model } = fixture(true);
       const input: Array<Record<string, unknown>> = [
         ...(anchored ? [emptyPrefix] : []),
         ...pair(kind, '', 'default'),
@@ -106,9 +106,57 @@ describe('native historical pairs are context without callable authority', () =>
         status: 'completed',
       };
       input[input.length - 1] = { ...input[input.length - 1], namespace: '' };
-      const response = await dispatcher.createResponses(provider, { model, input });
-      expect(response.status).toBe('completed');
-      expect(faux.state.callCount).toBe(1);
+      const payloads: Record<string, unknown>[] = [];
+      const responseEvent = {
+        type: 'response.completed',
+        response: {
+          id: 'resp_hist',
+          status: 'completed',
+          output: [
+            {
+              type: 'message',
+              id: 'msg_hist',
+              role: 'assistant',
+              status: 'completed',
+              content: [{ type: 'output_text', text: 'summary' }],
+            },
+          ],
+          usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+        },
+      };
+      const fetchMock = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+        const req = new Request(url, init);
+        const raw = Buffer.from(await req.arrayBuffer());
+        const text = (
+          req.headers.get('content-encoding') === 'zstd' ? zstdDecompressSync(raw) : raw
+        ).toString('utf8');
+        payloads.push(JSON.parse(text) as Record<string, unknown>);
+        return new Response(
+          `event: response.completed\ndata: ${JSON.stringify(responseEvent)}\n\n`,
+          { headers: { 'content-type': 'text/event-stream' } }
+        );
+      });
+      try {
+        const response = await dispatcher.createResponses(provider, { model, input });
+        expect(response.status).toBe('completed');
+        expect(fetchMock).toHaveBeenCalledOnce();
+        expect(payloads).toHaveLength(1);
+        const sent = payloads[0]!;
+        expect(sent.tools ?? []).toEqual([]);
+        const sentInput = sent.input as Array<Record<string, unknown>>;
+        const toolPrefixes = sentInput.filter((item) => item.type === 'additional_tools');
+        if (anchored) {
+          expect(toolPrefixes).toHaveLength(1);
+          expect(toolPrefixes[0]?.tools).toEqual([]);
+        } else {
+          expect(toolPrefixes).toEqual([]);
+        }
+        expect(
+          sentInput.filter((item) => item.type === `${kind}_call`).map((item) => item.call_id)
+        ).toEqual(['default', 'left', 'right', 'explicit']);
+      } finally {
+        fetchMock.mockRestore();
+      }
     }
   );
 

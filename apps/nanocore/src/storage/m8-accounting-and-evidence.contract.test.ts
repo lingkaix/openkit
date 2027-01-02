@@ -45,7 +45,11 @@ import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  type StorageFixture,
+  seedFixtureUsers,
+} from './test-support/storage-fixture.js';
 import { WorkspaceCopy, type WorkspaceExportWriter } from './workspace-copy.js';
 
 describe('M8 accounting, narrow budget boundaries, additive extensions, Audit projection, and App-update handoff contracts (A-MED-16/17/33-36, A-EVD-4/7/8/13/14/17/19/20, A-PRT-106, DA-2)', () => {
@@ -95,34 +99,34 @@ describe('M8 accounting, narrow budget boundaries, additive extensions, Audit pr
     const dayOne = new Date('2026-12-28T10:00:00.000Z');
     const dayTwo = new Date('2026-12-29T00:00:01.000Z');
 
-    // Seed 1,999 committed Workspace llm.decision calls on dayOne so #2,000 is the exact last unit.
-    const insert = fixture.workspace.prepare(
-      `INSERT INTO capability_calls (
-         schema_version, call_id, workspace_id, thread_id, turn_id, item_id, agent_id, launch_id,
-         request_id, source_ids_json, capability_id, family, operation, status, summary,
-         provider_ref, service_ref, redaction_class, error_code, started_at, completed_at,
-         package_snapshot_id, schema_snapshot_id, runtime_origin_ref, runtime_cache_lineage_ref,
-         system_prompt_digest, extensions_json
-       ) VALUES (
-         1, ?, ?, NULL, NULL, NULL, NULL, NULL,
-         ?, '[]', 'llm.decision', 'llm', 'decision', 'succeeded', 'Seeded decision call',
-         'openai', 'security-review', 'metadata-only', NULL, ?, ?,
-         NULL, NULL, NULL, NULL,
-         NULL, NULL
-       )`
-    );
-    const seedBatch = fixture.workspace.transaction(() => {
-      for (let i = 0; i < 1999; i += 1) {
-        insert.run(
-          allocateEntityId('cap'),
-          fixture.workspaceId,
-          randomUUID(),
-          dayOne.toISOString(),
-          dayOne.toISOString()
-        );
-      }
-    });
-    seedBatch();
+    // Seed 1,999 committed Workspace llm.decision calls on dayOne through the owner operation so #2,000 is the exact last unit.
+    const batchSize = 50;
+    for (let seeded = 0; seeded < 1999; seeded += batchSize) {
+      const count = Math.min(batchSize, 1999 - seeded);
+      await Promise.all(
+        Array.from({ length: count }, async () => {
+          const seededCall = await startCapabilityCall({
+            workspaceDb: owner,
+            workspaceId: fixture.workspaceId,
+            authorityActor: { kind: 'user', id: memberId },
+            family: 'llm',
+            operation: 'decision',
+            capabilityId: 'llm.decision',
+            providerRef: 'openai',
+            serviceRef: 'security-review',
+            redactionClass: 'metadata-only',
+            requestId: randomUUID(),
+            now: dayOne,
+          });
+          await finishCapabilityCall({
+            workspaceDb: owner,
+            callId: seededCall.id,
+            status: 'succeeded',
+            now: dayOne,
+          });
+        })
+      );
+    }
 
     // Call #2,000 (exact last unit) must succeed.
     const lastUnitRequestId = randomUUID();
@@ -633,7 +637,10 @@ describe('M8 accounting, narrow budget boundaries, additive extensions, Audit pr
     }
     const exportedCalls = exportedFiles.get('records/tables/capability_calls.jsonl') ?? [];
     expect(exportedCalls).toHaveLength(1);
-    expect(JSON.stringify(exportedCalls)).toContain('openkit.budget/v1');
+    const exportedExtensions = JSON.parse(
+      (exportedCalls[0] as { extensions_json: string }).extensions_json
+    ) as Record<string, unknown>;
+    expect(exportedExtensions['openkit.budget/v1']).toEqual(futureBudgetExtension);
     expect(JSON.stringify(exportedCalls)).not.toContain(secretResultPayload);
   });
 
@@ -733,7 +740,7 @@ describe('M8 accounting, narrow budget boundaries, additive extensions, Audit pr
         resource: `workspace:${fixture.workspaceId}`,
         outcome: 'succeeded',
         severity: 'info',
-        summary: 'Server event carrying internal kernel evidence.',
+        summary: 'Server event carrying internal kernel and supply evidence.',
         kernelEvidence: {
           kind: 'boot.start',
           bootId: randomUUID(),
@@ -742,6 +749,22 @@ describe('M8 accounting, narrow budget boundaries, additive extensions, Audit pr
           lock: { status: 'acquired', staleHolder: null },
           indexRebuilds: [],
           storageRecovery: [],
+        },
+        supplyPublication: {
+          version: 1,
+          scope: { kind: 'server' },
+          admissionAuditEventId: allocateEntityId('aud'),
+          commandInputDigest: `sha256:${'b'.repeat(64)}`,
+          baseRevision: 0,
+          publishedRevision: 1,
+          targets: [
+            {
+              targetKind: 'mcp',
+              targetId: 'docs-mcp',
+              previousCompletionAuditEventId: null,
+              postPublicationDigest: `sha256:${'c'.repeat(64)}`,
+            },
+          ],
         },
       })
     );
@@ -789,7 +812,12 @@ describe('M8 accounting, narrow budget boundaries, additive extensions, Audit pr
       outcome: 'succeeded',
     });
 
-    // Public projection strips internal kernelEvidence from server events merged into Workspace Audit.
+    // Public projection strips internal kernelEvidence and supplyPublication from server events merged into Workspace Audit.
+    const rawServerEvent = ownerPage.events.find(
+      (event) => event.action === 'server.maintenance.check'
+    );
+    expect(rawServerEvent?.kernelEvidence).toBeDefined();
+    expect(rawServerEvent?.supplyPublication).toBeDefined();
     const serverEvent = ownerProjected.find((event) => event.action === 'server.maintenance.check');
     expect(serverEvent).toBeDefined();
     expect('kernelEvidence' in (serverEvent ?? {})).toBe(false);
@@ -799,11 +827,7 @@ describe('M8 accounting, narrow budget boundaries, additive extensions, Audit pr
   it('A-EVD-8, A-PRT-106: proves single attributable App-update handoff with pre-contact Audit, restart recovery required, and model-delivery refusal', async () => {
     const { fixture, memberIds } = setupFixture(1);
     const [adminId] = memberIds as [string];
-    fixture.core
-      .prepare(
-        `INSERT INTO users (id, display_name, email, status) VALUES (?, 'Admin', ?, 'active')`
-      )
-      .run(adminId, `${adminId}@example.test`);
+    seedFixtureUsers(fixture);
     const seenCommands: AppUpdateHostCommand[] = [];
     const requestId = randomUUID();
     const digest = `sha256:${'e'.repeat(64)}`;

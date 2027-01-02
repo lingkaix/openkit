@@ -67,13 +67,14 @@ it('checks keys and values of the request and answer and keeps safe JSON byte fo
         const capture = new ModelCapture(context, [marker], 'provider');
         const request = { model: 'model', tools: [{ name: 'read', parameters: nested }] };
         const message = { type: 'message', content: [{ type: 'toolCall', arguments: nested }] };
+        const expectedBodies = [JSON.stringify(request), JSON.stringify(message)];
         await capture.request(request);
         await capture.event({ type: 'done', message });
-        for (const [index, value] of [request, message].entries()) {
+        for (const [index, expectedBody] of expectedBodies.entries()) {
           const observed = writes.mock.calls[index]?.[2];
           const omit = hidden.includes(sample);
           expect(observed?.payload.content).toEqual(omit ? excluded : { state: 'kept' });
-          expect(observed?.body === (omit ? undefined : JSON.stringify(value))).toBe(true);
+          expect(observed?.body === (omit ? undefined : expectedBody)).toBe(true);
         }
         writes.mockClear();
       }
@@ -258,14 +259,15 @@ it('records the startup release identity in turn environment without touching th
   const existsSpy = vi.spyOn(cjsFs, 'existsSync');
   syncBuiltinESMExports();
   try {
-    const release = { releaseTag: 'v0.2.0-rc.8', sourceCommit: 'a'.repeat(40) } as const;
+    const release = { releaseTag: 'v0.2.0-rc.8', sourceCommit: 'a'.repeat(40) };
+    const expectedRelease = structuredClone(release);
     await recordTurnEnvironment(history.serverHistory('unused', CORE_CALLER), 'turn', {
       release,
       systemPrompt: 'Be concise.',
       tools: [{ name: 'read', inputSchema: { type: 'object' } }],
     });
     expect(writes).toHaveBeenCalledTimes(1);
-    expect(writes.mock.calls[0]?.[2].payload.release).toEqual(release);
+    expect(writes.mock.calls[0]?.[2].payload.release).toEqual(expectedRelease);
     expect(readSpy).not.toHaveBeenCalled();
     expect(statSpy).not.toHaveBeenCalled();
     expect(existsSpy).not.toHaveBeenCalled();

@@ -37,7 +37,16 @@ describe('llama backend profile and arguments', () => {
       sha256: 'ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a',
       fileName: 'Qwen3-0.6B-Q4_K_M.gguf',
     });
+    expect(llmWeightArtifact('qwen3-1.7b-q4_k_m')).toMatchObject({
+      bytes: 1_282_439_264,
+      sha256: 'd2387ca2dbfee2ffabce7120d3770dadca0b293052bc2f0e138fdc940d9bc7b5',
+      fileName: 'Qwen3-1.7B-Q4_K_M.gguf',
+    });
     expect(llmArtifacts('qwen3-0.6b-q4_k_m', 'linux', 'x64')).toHaveLength(2);
+    expect(llmArtifacts('qwen3-1.7b-q4_k_m', 'linux', 'x64')).toMatchObject([
+      { id: 'llama-cpp-b12182-linux-x64' },
+      { id: 'qwen3-1.7b-q4_k_m', fileName: 'Qwen3-1.7B-Q4_K_M.gguf' },
+    ]);
     expect(llmArtifacts('missing', 'linux', 'x64')).toEqual([]);
   });
 

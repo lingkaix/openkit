@@ -516,6 +516,10 @@ describe('pi-ai reasoning attribution', () => {
         {},
         models
       );
+      await client.createResponses(provider, replay(response.output![0]!), undefined, {}, models);
+      const attributedBytes = JSON.stringify(history.at(-1));
+      expect(attributedBytes).toContain('opaque-ciphertext');
+      expect(attributedBytes).toContain('fc_paired');
       if (loss === 'eviction') {
         for (let index = 0; index < REASONING_ATTRIBUTION_LIMIT; index++)
           association.record(`rs_other_${index}`, { providerId: provider.id, modelId: 'gpt-test' });

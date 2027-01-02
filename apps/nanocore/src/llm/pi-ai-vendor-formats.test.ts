@@ -407,6 +407,18 @@ describe('pi-ai vendor formats: streamed tool call per upstream protocol', () =>
         }),
       ]),
     });
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'response.output_item.done',
+        item: expect.objectContaining({
+          type: 'function_call',
+          call_id: 'call_weather_1',
+          name: 'lookup_weather',
+          arguments: '{"city":"Sydney"}',
+          status: 'completed',
+        }),
+      })
+    );
     expect(events.at(-1)).toMatchObject({
       type: 'response.completed',
       response: {
@@ -542,6 +554,18 @@ describe('pi-ai vendor formats: streamed tool call per upstream protocol', () =>
         }),
       ]),
     });
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'response.output_item.done',
+        item: expect.objectContaining({
+          type: 'function_call',
+          call_id: 'call_weather_1',
+          name: 'lookup_weather',
+          arguments: '{"city":"Sydney"}',
+          status: 'completed',
+        }),
+      })
+    );
     expect(events.at(-1)).toMatchObject({
       type: 'response.completed',
       response: {

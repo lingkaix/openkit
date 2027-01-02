@@ -1,6 +1,7 @@
 // Contract & format-condition proofs for routes: "preset" (A-MED-41 and Format Conditions 1-4, 6).
 import { randomUUID } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
+import { zstdDecompressSync } from 'node:zlib';
 import type { GatewayConfig, ModelPresetsConfig, ProviderProfile } from '@openkit/config-schema';
 import { GATEWAY_PRESET_TIER_IDS, GATEWAY_ROUTING_FEATURE } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
@@ -543,7 +544,7 @@ it('explains empty preset tier expansions in readiness, setup diagnostics, and 5
   );
   expect(supplySummary.available).toBe(false);
   expect(supplySummary.unavailableReason).toContain('openai-codex');
-  expect(supplySummary.unavailableReason).toContain('openai');
+  expect(supplySummary.unavailableReason).toMatch(/(?<![a-z0-9-])openai(?![a-z0-9-])/);
   expect(supplySummary.unavailableReason).toContain('anthropic');
 
   const readiness = computeCurrentReadiness({
@@ -555,7 +556,9 @@ it('explains empty preset tier expansions in readiness, setup diagnostics, and 5
   });
   expect(readiness.subsystems.llmGateway.state).toBe('degraded');
   expect(readiness.subsystems.llmGateway.reasons[0]?.message).toContain('openai-codex');
-  expect(readiness.subsystems.llmGateway.reasons[0]?.message).toContain('openai');
+  expect(readiness.subsystems.llmGateway.reasons[0]?.message).toMatch(
+    /(?<![a-z0-9-])openai(?![a-z0-9-])/
+  );
 
   const setup = resolveAgentSetup(
     agentManifest({
@@ -623,7 +626,7 @@ it('explains empty preset tier expansions in readiness, setup diagnostics, and 5
     const body503 = (await res503.json()) as { error: { code: string; message: string } };
     expect(body503.error.code).toBe('gateway_logical_model_unavailable');
     expect(body503.error.message).toContain('openai-codex');
-    expect(body503.error.message).toContain('openai');
+    expect(body503.error.message).toMatch(/(?<![a-z0-9-])openai(?![a-z0-9-])/);
 
     const chatRes503 = await app.request('/v1/chat/completions', {
       method: 'POST',
@@ -638,7 +641,7 @@ it('explains empty preset tier expansions in readiness, setup diagnostics, and 5
     const chatBody503 = (await chatRes503.json()) as { error: { code: string; message: string } };
     expect(chatBody503.error.code).toBe('gateway_logical_model_unavailable');
     expect(chatBody503.error.message).toContain('openai-codex');
-    expect(chatBody503.error.message).toContain('openai');
+    expect(chatBody503.error.message).toMatch(/(?<![a-z0-9-])openai(?![a-z0-9-])/);
   }
 
   // Once an official profile connects, diagnostics.app exposes the present preset tier members and entry statuses.
@@ -1369,6 +1372,7 @@ it('resolves a shipped tier for a Codex-login Agent using only the Codex member 
 });
 
 it('expands every preset tier to the real first choice from model-presets.jsonc for a single connected provider', () => {
+  const expectedPresets = structuredClone(SUPPLIED_MODEL_PRESETS);
   const allTiersConfig: GatewayConfig = {
     schemaVersion: 1,
     enabled: true,
@@ -1386,7 +1390,7 @@ it('expands every preset tier to the real first choice from model-presets.jsonc 
     const models = [
       ...new Set(
         GATEWAY_PRESET_TIER_IDS.flatMap((tier) =>
-          SUPPLIED_MODEL_PRESETS.tiers[tier]
+          expectedPresets.tiers[tier]
             .filter((entry) => entry.provider === vendor)
             .map((entry) => entry.model)
         )
@@ -1405,12 +1409,10 @@ it('expands every preset tier to the real first choice from model-presets.jsonc 
       new ProviderRegistry([profile]),
       undefined,
       () => true,
-      SUPPLIED_MODEL_PRESETS
+      structuredClone(expectedPresets)
     );
     for (const tier of GATEWAY_PRESET_TIER_IDS) {
-      const expectedFirst = SUPPLIED_MODEL_PRESETS.tiers[tier].find(
-        (entry) => entry.provider === vendor
-      );
+      const expectedFirst = expectedPresets.tiers[tier].find((entry) => entry.provider === vendor);
       expect(expectedFirst, `${vendor} in ${tier}`).toBeDefined();
       const logical = resolved.find((m) => m.id === tier)!;
       const concrete = logical.routes.filter(isResolvedLogicalModelConcreteRoute);
@@ -1432,7 +1434,9 @@ async function modelStub() {
     void (async () => {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
-      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+      const raw = Buffer.concat(chunks);
+      const bodyBytes = req.headers['content-encoding'] === 'zstd' ? zstdDecompressSync(raw) : raw;
+      const payload = JSON.parse(bodyBytes.toString('utf8')) as Record<string, unknown>;
       capturedPayloads.push(payload);
       capturedAuthHeaders.push(req.headers.authorization);
       res.writeHead(200, { 'content-type': 'text/event-stream' });
@@ -2157,7 +2161,32 @@ it('keeps a running Worker on transient shipped subscription bounds and dispatch
   const userId = allocateEntityId('usr');
   const fixture = await createWorkspaceFixture([userId]);
   onTestFinished(fixture.close);
+  const subs = await subscriptions();
+  onTestFinished(subs.close);
+  const codexLogin = await subs.login('codex-slot', 'openai-codex');
+  const codexJwt = `synthetic.${Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'codex-slot' } })).toString('base64')}.synthetic`;
+  await codexLogin.handle.credentials.modify('openai-codex', async (current) => ({
+    ...current!,
+    accountId: 'codex-slot',
+    access: codexJwt,
+  }));
+  await subs.manager.updateCodexSettings(
+    codexLogin.pair,
+    { codexUseCredits: true },
+    (await subs.manager.getStatus(codexLogin.pair)).readSet
+  );
   const { capturedPayloads, capturedAuthHeaders, stubBaseUrl } = await modelStub();
+  const realFetch = globalThis.fetch;
+  vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+    const url =
+      typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.startsWith('https://chatgpt.com/')) {
+      return input instanceof Request
+        ? realFetch(new Request(`${stubBaseUrl}/responses`, input), init)
+        : realFetch(`${stubBaseUrl}/responses`, init);
+    }
+    return realFetch(input, init);
+  });
 
   const directOfficial: ProviderProfile = {
     id: 'openai-official',
@@ -2192,11 +2221,10 @@ it('keeps a running Worker on transient shipped subscription bounds and dispatch
   let codexUnavailableReason: 'subscription_vault_unavailable' | null =
     'subscription_vault_unavailable';
   let openaiConfigured = true;
-  const subscriptionManager = {
-    gatewayUnavailableReason: () => codexUnavailableReason,
-  } as unknown as Parameters<
-    typeof registerWorkerInferenceRoutes
-  >[0]['providerSubscriptionAccountManager'];
+  const origUnavailableReason = subs.manager.gatewayUnavailableReason.bind(subs.manager);
+  vi.spyOn(subs.manager, 'gatewayUnavailableReason').mockImplementation(
+    (pair) => codexUnavailableReason ?? origUnavailableReason(pair)
+  );
 
   const config: GatewayConfig = {
     ...presetGateway(),
@@ -2217,30 +2245,17 @@ it('keeps a running Worker on transient shipped subscription bounds and dispatch
     registry,
     fixture,
     ...started,
-    providerSubscriptionAccountManager: subscriptionManager,
+    providerSubscriptionAccountManager: subs.manager,
     providerCredentialConfigured: (ref) => (ref === 'vault_openai' ? openaiConfigured : true),
     dispatcher: new LLMGatewayProviderDispatcher({ piAiClient: new PiAiGatewayClient() }),
     resolveGatewayProvider: async (id, nativeModel, _context, profiles) => {
       const profile = profiles.get(id)!;
-      if (id === 'codex-official') {
-        const resolved = await resolveProviderProfileToLLMConfig(
-          directOfficial,
-          () => 'test-codex-key',
-          CORE_OPENAI_MODEL
-        );
-        return {
-          ...resolved,
-          id: profile.id,
-          displayName: profile.displayName,
-          models: [nativeModel],
-          modelMetadata: profile.modelMetadata,
-          baseUrl: stubBaseUrl,
-        };
-      }
-      return {
-        ...(await resolveProviderProfileToLLMConfig(profile, () => 'test-openai-key', nativeModel)),
-        baseUrl: stubBaseUrl,
-      };
+      const resolved = await resolveProviderProfileToLLMConfig(
+        profile,
+        () => 'test-openai-key',
+        nativeModel
+      );
+      return id === 'codex-official' ? resolved : { ...resolved, baseUrl: stubBaseUrl };
     },
   });
 
@@ -2277,7 +2292,7 @@ it('keeps a running Worker on transient shipped subscription bounds and dispatch
   openaiConfigured = false;
   const second = await ask({ max_output_tokens: 1_024 });
   expect(second.status, await second.clone().text()).toBe(200);
-  expect(capturedAuthHeaders).toEqual(['Bearer test-openai-key', 'Bearer test-codex-key']);
+  expect(capturedAuthHeaders).toEqual(['Bearer test-openai-key', `Bearer ${codexJwt}`]);
   const secondPayload = capturedPayloads.at(-1)!;
   expect(
     secondPayload.max_output_tokens ??

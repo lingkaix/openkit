@@ -403,8 +403,8 @@ describe('S2 subscription runtime on C SQLite observations, standing config, and
       checkDb.close();
     }
 
-    // 3. Missing observation row refuses access even if an active Vault reference exists.
-    const orphanPair = { subscriptionProviderId: 'xai' as const, accountSlotId: 'orphan' };
+    // 3. Missing observation row refuses access even if an active Vault reference exists (isolated on openai-codex so step 4 xai listAccounts fails solely on the duplicate xai slot).
+    const orphanPair = { subscriptionProviderId: 'openai-codex' as const, accountSlotId: 'orphan' };
     const orphanRefId = allocateEntityId('vault');
     await expect(
       state.backend().store(

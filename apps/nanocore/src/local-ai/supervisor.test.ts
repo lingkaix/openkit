@@ -168,9 +168,11 @@ describe('local speech supervisor', () => {
 
   it('stops the previous child before a thread change and disable stops the replacement', async () => {
     const children: FakeWorker[] = [];
+    const previousKilledAtSpawn: boolean[][] = [];
     const supervisor = create({
       seed: true,
       spawnSpeech: () => {
+        previousKilledAtSpawn.push(children.map((child) => child.killed));
         const child = readyChild(4500 + children.length);
         children.push(child);
         return child;
@@ -178,6 +180,7 @@ describe('local speech supervisor', () => {
     });
     await supervisor.enable({ backendId: 'sherpa-onnx-asr', acceptLicense: true, threads: 2 });
     await supervisor.enable({ backendId: 'sherpa-onnx-asr', acceptLicense: true, threads: 4 });
+    expect(previousKilledAtSpawn).toEqual([[], [true]]);
     expect(children.map((child) => child.killed)).toEqual([true, false]);
     await supervisor.disable({ backendId: 'sherpa-onnx-asr' });
     expect(children.map((child) => child.killed)).toEqual([true, true]);

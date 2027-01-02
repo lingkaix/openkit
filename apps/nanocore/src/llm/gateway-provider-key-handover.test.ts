@@ -804,6 +804,8 @@ describe('provider API key handover during running answers (#893)', () => {
     expect(body1).toContain('part-1 ');
     expect(body1).toContain('part-2 ');
     expect(body1).toContain('part-3');
+    expect(body1).toContain('data: [DONE]');
+    expect(body1).not.toContain('"error"');
     // Zero extra decryptions or vault_uses rows written during streaming chunks.
     expect(await h.countVaultUses(ref.referenceId)).toBe(1);
 
@@ -821,6 +823,8 @@ describe('provider API key handover during running answers (#893)', () => {
     expect(response2.status).toBe(200);
     const body2 = await response2.text();
     expect(body2).toContain('next-turn-call');
+    expect(body2).toContain('data: [DONE]');
+    expect(body2).not.toContain('"error"');
     expect(upstream.authorizations).toEqual([`Bearer ${oldKey}`, `Bearer ${newKey}`]);
     await turn.finish();
   });
@@ -1201,6 +1205,8 @@ describe('provider API key handover during running answers (#893)', () => {
         expect(output1).toContain('"error"');
       } else {
         expect(output1).toContain('swap-2');
+        expect(output1).toContain('data: [DONE]');
+        expect(output1).not.toContain('"error"');
         const response2 = await h.app.request('/v1/chat/completions', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },

@@ -104,9 +104,13 @@ describe('PiAiGatewayClient', () => {
       const client = new PiAiGatewayClient({ models });
       for (const metadata of [null, [], false, 'not-an-object', 9]) {
         for (const native of [false, true]) {
-          const config = providerConfig(
-            native ? { adapterId: 'openai-codex', subscriptionProviderId: 'openai-codex' } : {}
-          );
+          const config = providerConfig({
+            adapterId: 'openai-codex',
+            gatewayCapabilities: native
+              ? { chatCompletions: 'bridged', responses: 'native' }
+              : { chatCompletions: 'native', responses: 'bridged' },
+            subscriptionProviderId: 'openai-codex',
+          });
           const request = {
             model: 'gpt-test',
             input: 'hello',
@@ -153,7 +157,11 @@ describe('PiAiGatewayClient', () => {
     events.push({ type: 'text_delta', contentIndex: 0, delta: '  雪\n', partial });
     const client = new PiAiGatewayClient();
     const stream = await client.createResponsesStream(
-      providerConfig({ adapterId: 'openai-codex', subscriptionProviderId: 'openai-codex' }),
+      providerConfig({
+        adapterId: 'openai-codex',
+        gatewayCapabilities: { chatCompletions: 'bridged', responses: 'native' },
+        subscriptionProviderId: 'openai-codex',
+      }),
       { model: 'gpt-test', input: 'hello', stream: true, store: false },
       undefined,
       {
@@ -164,8 +172,16 @@ describe('PiAiGatewayClient', () => {
       models
     );
     const reader = stream.getReader();
-    await reader.read();
-    const pending = reader.read();
+    const created = await reader.read();
+    expect(created.done).toBe(false);
+    const createdText = new TextDecoder().decode(created.value);
+    expect(createdText).toContain('"type":"response.created"');
+    expect(createdText).not.toContain('"type":"response.output_text.delta"');
+    let publicTextSettled = false;
+    const pending = reader.read().then((chunk) => {
+      publicTextSettled = true;
+      return chunk;
+    });
     await vi.waitFor(() =>
       expect(observed).toContainEqual({
         type: 'text_delta',
@@ -173,8 +189,10 @@ describe('PiAiGatewayClient', () => {
         delta: '  雪\n',
       })
     );
+    await Promise.resolve();
+    expect(publicTextSettled).toBe(false);
     await reader.cancel();
-    await pending;
+    expect((await pending).done).toBe(true);
     expect(observed).toContainEqual({ type: 'interrupted' });
   });
 
@@ -251,7 +269,7 @@ describe('PiAiGatewayClient', () => {
     ) as { dependencies: Record<string, string> };
     const version = packageJson.dependencies['@earendil-works/pi-ai'];
 
-    expect(version).toMatch(/^\d+\.\d+\.\d+/);
+    expect(version).toMatch(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/);
     expect(version).not.toMatch(/^[~^]/);
     await expect(import('@earendil-works/pi-ai')).resolves.toHaveProperty('createModels');
   });
@@ -277,18 +295,6 @@ describe('PiAiGatewayClient', () => {
     expect(models.getModel('xai', 'grok-4.3')).toMatchObject({
       provider: 'xai',
     });
-  });
-
-  it('exposes native OAuth and Responses metadata for Codex and xAI', () => {
-    const codex = openaiCodexProvider();
-    const xai = xaiProvider();
-
-    expect(codex.auth.oauth).toBeDefined();
-    expect(codex.getModels()).toContainEqual(
-      expect.objectContaining({ api: 'openai-codex-responses' })
-    );
-    expect(xai.auth.oauth).toBeDefined();
-    expect(xai.auth.oauth).toMatchObject({ loginLabel: 'Sign in with SuperGrok or X Premium' });
   });
 
   it('awaits credential writes and skips them when login is cancelled', async () => {
@@ -602,9 +608,11 @@ describe('PiAiGatewayClient', () => {
       .split('\n')
       .filter((line) => line.startsWith('data: {'))
       .map((line) => JSON.parse(line.slice('data: '.length)) as Record<string, unknown>);
-    const created = events.find((event) => event.type === 'response.created') as {
+    const createdEvents = events.filter((event) => event.type === 'response.created') as Array<{
       response: { output: unknown[] };
-    };
+    }>;
+    expect(createdEvents).toHaveLength(1);
+    const created = createdEvents[0]!;
     const deltas = events.filter((event) => event.type === 'response.output_text.delta');
     const completed = events.find((event) => event.type === 'response.completed') as {
       response: { output: unknown[]; usage: unknown };
@@ -1050,6 +1058,24 @@ describe('PiAiGatewayClient', () => {
     expect(registered?.contextWindow).toBe(8192);
     expect(registered?.reasoning).toBe(true);
     expect(registered?.cost).toEqual({ cacheRead: 0, cacheWrite: 0, input: 1, output: 0 });
+
+    await expect(
+      customClient.createChatCompletion(
+        providerConfig({
+          adapterId: 'missing-adapter',
+          baseUrl: 'http://127.0.0.1:1',
+          gatewayCapabilities: { chatCompletions: 'native', responses: 'unsupported' },
+          id: 'orca-custom',
+          modelMetadata: {},
+          models: ['handwritten/no-context'],
+        }),
+        {
+          messages: [{ content: 'Hello', role: 'user' }],
+          model: 'handwritten/no-context',
+        }
+      )
+    ).rejects.toBeInstanceOf(PiAiGatewayConfigurationError);
+    expect(customModels.getModel('orca-custom', 'handwritten/no-context')).toBeUndefined();
   });
 
   it('applies a partial authored cost leaf onto cloned stock tiers for a long 1h-cache request', async () => {
@@ -2019,6 +2045,8 @@ describe('PiAiGatewayClient', () => {
       role: 'user',
       content: [{ type: 'input_text', text: 'Delegate this task.' }],
     } as const;
+    const expectedAdditionalTools = structuredClone(additionalTools);
+    const expectedUserInput = structuredClone(userInput);
     faux.setResponses([
       async (context, options, _state, model) => {
         seenContext = context;
@@ -2062,9 +2090,9 @@ describe('PiAiGatewayClient', () => {
       { name: 'wait', constrainedSampling: false },
     ]);
     expect(seenPayload).toEqual({
-      input: [additionalTools, userInput],
+      input: [expectedAdditionalTools, expectedUserInput],
       model: 'gpt-5.6-sol',
-      tools: additionalTools.tools,
+      tools: expectedAdditionalTools.tools,
     });
   });
 
@@ -2104,6 +2132,8 @@ describe('PiAiGatewayClient', () => {
         role: 'user',
         content: [{ type: 'input_text', text: 'Run the check.' }],
       } as const;
+      const expectedAdditionalTools = structuredClone(additionalTools);
+      const expectedUserInput = structuredClone(userInput);
       faux.setResponses([
         async (context, options, _state, model) => {
           seenContext = context;
@@ -2141,9 +2171,9 @@ describe('PiAiGatewayClient', () => {
 
       expect(seenContext ? getCurrentTools(seenContext.messages) : undefined).toEqual([]);
       expect(seenPayload).toEqual({
-        input: [additionalTools, userInput],
+        input: [expectedAdditionalTools, expectedUserInput],
         model: 'gpt-5.6-sol',
-        tools: additionalTools.tools,
+        tools: expectedAdditionalTools.tools,
       });
       expect(response.output).toContainEqual(
         expect.objectContaining({
@@ -3844,13 +3874,40 @@ describe('PiAiGatewayClient', () => {
       }
     );
     const body = await new Response(stream).text();
-
-    expect(body).toContain('"object":"chat.completion.chunk"');
-    expect(body).toContain('"role":"assistant"');
-    expect(body).toContain('"content":"stream ok"');
-    expect(body).toContain('"finish_reason":"stop"');
-    expect(body).toContain('"usage":{"prompt_tokens"');
-    expect(body).toContain('data: [DONE]');
+    const rawFrames = body.trim().split('\n\n');
+    expect(rawFrames.length).toBeGreaterThan(1);
+    for (const frame of rawFrames) {
+      expect(frame.startsWith('data: ')).toBe(true);
+    }
+    expect(rawFrames.at(-1)).toBe('data: [DONE]');
+    const chunks = rawFrames.slice(0, -1).map((frame) => JSON.parse(frame.slice('data: '.length)));
+    for (const chunk of chunks) {
+      expect(chunk.object).toBe('chat.completion.chunk');
+    }
+    expect(chunks).toContainEqual(
+      expect.objectContaining({
+        choices: [
+          expect.objectContaining({ delta: expect.objectContaining({ role: 'assistant' }) }),
+        ],
+      })
+    );
+    expect(chunks).toContainEqual(
+      expect.objectContaining({
+        choices: [
+          expect.objectContaining({ delta: expect.objectContaining({ content: 'stream ok' }) }),
+        ],
+      })
+    );
+    expect(chunks).toContainEqual(
+      expect.objectContaining({
+        choices: [expect.objectContaining({ finish_reason: 'stop' })],
+      })
+    );
+    expect(chunks).toContainEqual(
+      expect.objectContaining({
+        usage: expect.objectContaining({ prompt_tokens: expect.any(Number) }),
+      })
+    );
   });
 
   it('passes the caller signal to pi-ai and aborts its local signal on downstream cancellation', async () => {
@@ -3889,6 +3946,35 @@ describe('PiAiGatewayClient', () => {
     expect(upstreamSignal).not.toBe(callerAbortController.signal);
     expect(upstreamSignal?.aborted).toBe(true);
     expect(callerAbortController.signal.aborted).toBe(false);
+
+    const callerAbortController2 = new AbortController();
+    const callerReason = new Error('caller cancelled stream');
+    let upstreamSignal2: AbortSignal | undefined;
+    faux.setResponses([
+      (_context, options) => {
+        upstreamSignal2 = options?.signal;
+        return fauxAssistantMessage('slow stream two');
+      },
+    ]);
+    const stream2 = await new PiAiGatewayClient({ models }).createChatCompletionStream(
+      providerConfig(),
+      {
+        model: 'faux-chat',
+        stream: true,
+        messages: [{ role: 'user', content: 'Cancel from caller' }],
+      },
+      undefined,
+      { signal: callerAbortController2.signal }
+    );
+    const reader2 = stream2.getReader();
+    await reader2.read();
+    callerAbortController2.abort(callerReason);
+
+    expect(upstreamSignal2).toBeDefined();
+    expect(upstreamSignal2).not.toBe(callerAbortController2.signal);
+    expect(upstreamSignal2?.aborted).toBe(true);
+    expect(upstreamSignal2?.reason).toBe(callerReason);
+    await reader2.cancel().catch(() => undefined);
   });
 
   it('maps pi-ai stream tool calls to OpenAI-compatible chat SSE chunks', async () => {
@@ -3929,15 +4015,50 @@ describe('PiAiGatewayClient', () => {
       }
     );
     const body = await new Response(stream).text();
-
-    expect(body).toContain(
-      '"tool_calls":[{"index":0,"id":"call_stream","type":"function","function":{"name":"search_docs","arguments":""}}]'
+    const rawFrames = body.trim().split('\n\n');
+    expect(rawFrames.length).toBeGreaterThan(1);
+    for (const frame of rawFrames) {
+      expect(frame.startsWith('data: ')).toBe(true);
+    }
+    expect(rawFrames.at(-1)).toBe('data: [DONE]');
+    const chunks = rawFrames.slice(0, -1).map((frame) => JSON.parse(frame.slice('data: '.length)));
+    for (const chunk of chunks) {
+      expect(chunk.object).toBe('chat.completion.chunk');
+    }
+    expect(chunks).toContainEqual(
+      expect.objectContaining({
+        choices: [
+          expect.objectContaining({
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: 'call_stream',
+                  type: 'function',
+                  function: { name: 'search_docs', arguments: '' },
+                },
+              ],
+            },
+          }),
+        ],
+      })
     );
-    expect(body).toContain(
-      '"tool_calls":[{"index":0,"function":{"arguments":"{\\"query\\":\\"OpenKit\\"}"}}]'
+    expect(chunks).toContainEqual(
+      expect.objectContaining({
+        choices: [
+          expect.objectContaining({
+            delta: {
+              tool_calls: [{ index: 0, function: { arguments: '{"query":"OpenKit"}' } }],
+            },
+          }),
+        ],
+      })
     );
-    expect(body).toContain('"finish_reason":"tool_calls"');
-    expect(body).toContain('data: [DONE]');
+    expect(chunks).toContainEqual(
+      expect.objectContaining({
+        choices: [expect.objectContaining({ finish_reason: 'tool_calls' })],
+      })
+    );
   });
 
   it('fails closed before pi-ai can read ambient provider credentials', async () => {
@@ -4182,7 +4303,20 @@ describe('PiAiGatewayClient', () => {
         input: [
           {
             role: 'developer',
-            tools: [{ type: 'tool_search' }, { type: 'tool_search' }],
+            tools: [
+              {
+                description: 'Search local tools.',
+                execution: 'client',
+                parameters: { type: 'object' },
+                type: 'tool_search',
+              },
+              {
+                description: 'Search local tools.',
+                execution: 'client',
+                parameters: { type: 'object' },
+                type: 'tool_search',
+              },
+            ],
             type: 'additional_tools',
           },
           { content: 'Hello', role: 'user' },
@@ -4351,6 +4485,16 @@ describe('PiAiGatewayClient', () => {
             id: 'fc_wait',
             name: 'wait',
             type: 'function_call',
+          },
+          {
+            call_id: 'call_wait',
+            output: 'first result',
+            type: 'function_call_output',
+          },
+          {
+            call_id: 'call_wait',
+            output: 'second result',
+            type: 'function_call_output',
           },
         ],
       },
@@ -4524,7 +4668,13 @@ function terminalOrderingFixture(path: 'chat' | 'native-responses' | 'bridged-re
   const models = createModels();
   models.setProvider(faux.provider);
   const provider = providerConfig(
-    native ? { adapterId: 'openai-codex', subscriptionProviderId: 'openai-codex' } : {}
+    native
+      ? {
+          adapterId: 'openai-codex',
+          gatewayCapabilities: { chatCompletions: 'bridged', responses: 'native' },
+          subscriptionProviderId: 'openai-codex',
+        }
+      : {}
   );
   return { faux, models, provider, client: new PiAiGatewayClient({ models }) };
 }

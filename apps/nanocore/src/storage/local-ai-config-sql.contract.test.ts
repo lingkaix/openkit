@@ -1,3 +1,4 @@
+import { LOCAL_AI_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import type { ActorRef } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
@@ -29,6 +30,15 @@ const ALLOW_ALL: ConfigPolicyAuthorizer = () => ({ allowed: true });
 describe('S2 Local AI SQL configuration and license consent guard', () => {
   const targetGeneration = 'sha256:' + '1'.repeat(64);
   it('refuses silently asserting license acceptance from text alone and permits thread/enable edits under existing consent', () => {
+    const enableInputSchema = LOCAL_AI_OPERATION_DEFINITIONS['local-ai.enable'].inputSchema;
+    expect(
+      enableInputSchema.safeParse({ backendId: 'llama-cpp', acceptLicense: false }).success
+    ).toBe(false);
+    expect(enableInputSchema.safeParse({ backendId: 'llama-cpp' }).success).toBe(false);
+    expect(
+      enableInputSchema.safeParse({ backendId: 'llama-cpp', acceptLicense: true }).success
+    ).toBe(true);
+
     const tx = makeDb();
     const candidate = {
       schemaVersion: 1 as const,

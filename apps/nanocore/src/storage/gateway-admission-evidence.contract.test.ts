@@ -697,6 +697,13 @@ describe('Public Gateway Policy admission evidence (gateway-evidence-1228, S3 §
       });
     });
 
+    const appDirectUser = makeApp({ kind: 'local', userId: userA });
+    const directAllowedRes = await postGateway(appDirectUser, 'chat_completions', {
+      openkit: { requestId: randomUUID() },
+    });
+    expect(directAllowedRes.status).toBe(200);
+    expect(remote.state.callCount).toBe(callsBeforeIssuerDeny + 1);
+
     // Negative controls on BOTH owners: missing required proof, conflicting baseline+decision, and
     // dangling decision reference are ALL refused before inserting any capability_calls row.
 

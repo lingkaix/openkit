@@ -197,7 +197,9 @@ describe('readXaiQuota', () => {
   });
 
   it('rejects explicit null Cent.val because the vendor default applies only to an absent key', async () => {
-    mockUpstream({ billing: { config: { prepaidBalance: { val: null } } } });
+    mockUpstream({
+      billing: { config: { creditUsagePercent: 10, prepaidBalance: { val: null } } },
+    });
     expect(await readXaiQuota(models(), () => NOW)).toMatchObject({
       availability: 'temporarily_unavailable',
     });
@@ -292,7 +294,8 @@ describe('xAI same-bearer quota rejection', () => {
     async (endpoint) => {
       const runtime = models();
       const fetchSpy = mockUpstream();
-      fetchSpy.mockImplementation(async (input) => {
+      fetchSpy.mockImplementation(async (input, init) => {
+        expect(new Headers(init?.headers).get('authorization')).toBe(`Bearer ${API_KEY}`);
         if (String(input).includes(endpoint === 'user' ? '/user?' : '/billing?'))
           return new Response('', { status: 401 });
         return new Response(JSON.stringify({ userId: USER_ID, subscriptionTier: 'SuperGrok' }));
@@ -308,6 +311,18 @@ describe('xAI same-bearer quota rejection', () => {
       });
       expect(runtime.getAuth).toHaveBeenCalledTimes(2);
       expect(fetchSpy).toHaveBeenCalledTimes(endpoint === 'user' ? 1 : 2);
+
+      const staleRuntime = models();
+      const staleResult = await readXaiQuota(
+        staleRuntime,
+        () => NOW,
+        async () => false
+      );
+      if (endpoint === 'user') {
+        expect(staleResult).toBeNull();
+      } else {
+        expect(staleResult).toMatchObject({ availability: 'temporarily_unavailable' });
+      }
     }
   );
   it('suppresses a predecessor bearer, auth failure and generic 403', async () => {
@@ -331,7 +346,13 @@ describe('xAI same-bearer quota rejection', () => {
       vi.restoreAllMocks();
     }
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response('', { status: 403 }));
-    expect(await readXaiQuota(models(), () => NOW)).toBeNull();
+    expect(
+      await readXaiQuota(
+        models(),
+        () => NOW,
+        async () => true
+      )
+    ).toBeNull();
   });
   it('bounds the bearer proof by the explicit deadline including late auth resolution', async () => {
     vi.useFakeTimers();

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
@@ -38,7 +38,10 @@ describe('speech artifact download', () => {
       return new Response(new Uint8Array(body));
     };
     await ensureArtifact(dataRoot, artifact, fetchImpl);
-    expect(directoryContainsFiles(join(localAiRoot(dataRoot), 'models/sample'))).toBe(true);
+    const publishedDir = join(localAiRoot(dataRoot), 'models/sample');
+    expect(directoryContainsFiles(publishedDir)).toBe(true);
+    expect(readFileSync(join(publishedDir, 'model.onnx'), 'utf8')).toBe('weights');
+    expect(existsSync(join(publishedDir, 'package'))).toBe(false);
     await ensureArtifact(dataRoot, artifact, fetchImpl);
     expect(fetches).toBe(1);
   });

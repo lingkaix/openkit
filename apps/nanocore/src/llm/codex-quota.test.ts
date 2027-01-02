@@ -95,11 +95,11 @@ describe('Codex subscription quota management', () => {
   it('reads only available resets and projects the earliest finite expiry', async () => {
     const fetchMock = vi.fn(async (url: string | URL | Request) => {
       if (String(url) === usageUrl) {
-        return Response.json({ ...usage(), rate_limit_reset_credits: { available_count: 2 } });
+        return Response.json({ ...usage(), rate_limit_reset_credits: { available_count: 3 } });
       }
       expect(String(url)).toBe(resetsUrl);
       return Response.json({
-        available_count: 2,
+        available_count: 3,
         credits: [
           { id: 'never', reset_type: 'weekly', status: 'available', expires_at: null },
           {
@@ -107,6 +107,12 @@ describe('Codex subscription quota management', () => {
             reset_type: 'weekly',
             status: 'redeemed',
             expires_at: '2026-10-19T00:00:00.000Z',
+          },
+          {
+            id: 'later',
+            reset_type: 'weekly',
+            status: 'available',
+            expires_at: '2026-10-25T00:00:00.000Z',
           },
           {
             id: 'soon',
@@ -123,11 +129,12 @@ describe('Codex subscription quota management', () => {
     const result = await readCodexQuota(credentials());
     expect(result).toMatchObject({
       resetCredits: {
-        availableCount: 2,
-        available: expect.arrayContaining([
-          { id: 'never', resetType: 'weekly', expiresAt: null },
+        availableCount: 3,
+        available: [
           { id: 'soon', resetType: 'weekly', expiresAt: '2026-10-20T00:00:00.000Z' },
-        ]),
+          { id: 'later', resetType: 'weekly', expiresAt: '2026-10-25T00:00:00.000Z' },
+          { id: 'never', resetType: 'weekly', expiresAt: null },
+        ],
         soonestExpiresAt: '2026-10-20T00:00:00.000Z',
       },
     });
@@ -335,9 +342,10 @@ describe('consumeCodexReset', () => {
   });
 
   it('returns unknown when the consume response exceeds the body ceiling', async () => {
+    const oversizedValidJson = `${' '.repeat(70_000)}${JSON.stringify({ code: 'reset', windows_reset: true })}`;
     vi.stubGlobal(
       'fetch',
-      vi.fn().mockResolvedValue(new Response(new Uint8Array(70_000), { status: 200 }))
+      vi.fn().mockResolvedValue(new Response(oversizedValidJson, { status: 200 }))
     );
     await expect(
       consumeCodexReset(presented, { creditId: 'credit', redeemRequestId })

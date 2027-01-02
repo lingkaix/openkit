@@ -336,6 +336,8 @@ it.each(['credential replacement', '60 seconds'] as const)(
   async (reason) => {
     vi.useFakeTimers({ toFake: ['Date'] });
     const f = await smart(reason === '60 seconds' ? 'expire' : 'replace');
+    // Put the first account into tier 2 (95%) while the second stays tier 0 (40%), so declaration order ('first') wins only when BOTH readings are forgotten.
+    await f.observe(f.a, 95, 6);
     const before = await f.cold();
     if (reason === '60 seconds') {
       vi.setSystemTime(Date.now() + 60000);

@@ -36,7 +36,11 @@ import { createThread } from '../history/work-history-writes.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  addWorkspace,
+  createStorageFixture,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
 
 describe('Gateway off-Main capability, usage, MCP schema, and raw-output ledger contracts', () => {
   const fixtures: StorageFixture[] = [];
@@ -300,7 +304,6 @@ describe('Gateway off-Main capability, usage, MCP schema, and raw-output ledger 
       schemaSnapshotId,
       serverVersion: '1.0.0',
       source: 'live',
-      capabilityCallId: call.id,
       tools: [
         {
           name: 'search_docs',
@@ -324,12 +327,20 @@ describe('Gateway off-Main capability, usage, MCP schema, and raw-output ledger 
       },
     });
     expect(recordedId).toBe(schemaSnapshotId);
+    expect(
+      (await listCapabilityCallsOffMain(owner)).find((item) => item.id === call.id)
+        ?.schemaSnapshotId
+    ).toBeNull();
 
     await stampCapabilityCallSchemaSnapshot({
       workspaceDb: owner,
       callId: call.id,
       schemaSnapshotId,
     });
+    expect(
+      (await listCapabilityCallsOffMain(owner)).find((item) => item.id === call.id)
+        ?.schemaSnapshotId
+    ).toBe(schemaSnapshotId);
 
     const admissionInitial = (await readMcpToolSchemaSnapshotOffMain(fixture.dataRoot, {
       kind: 'admission',
@@ -405,11 +416,19 @@ describe('Gateway off-Main capability, usage, MCP schema, and raw-output ledger 
       initializeRaw: true,
     });
 
+    const cacheLineageRef = `rcl_${'b'.repeat(24)}`;
+    const cacheSummary = 'Worker responses inference gateway call.';
     await writeCapabilityCallCacheOffMain(fixture.dataRoot, {
       workspaceId: fixture.workspaceId,
       callId: call.id,
-      runtimeCacheLineageRef: `rcl_${'b'.repeat(24)}`,
-      summary: 'Worker responses inference gateway call.',
+      runtimeCacheLineageRef: cacheLineageRef,
+      summary: cacheSummary,
+    });
+    expect(
+      (await listCapabilityCallsOffMain(owner)).find((item) => item.id === call.id)
+    ).toMatchObject({
+      runtimeCacheLineageRef: cacheLineageRef,
+      summary: cacheSummary,
     });
 
     const admission = await checkWorkerRawOutputAdmissionOffMain(fixture.dataRoot, scope, call.id);
@@ -883,16 +902,17 @@ describe('Gateway off-Main capability, usage, MCP schema, and raw-output ledger 
         )
       ).rejects.toBeInstanceOf(OperationError);
 
-      // Reusing cursor against a different workspaceId fails closed with 400.
+      // Reusing cursor against a different existing Workspace fails closed with 400.
+      const otherWorkspaceId = addWorkspace(fixture, [memberA, memberB]);
       await expect(
         usageRead(
           {
-            workspaceId: allocateEntityId('ws'),
+            workspaceId: otherWorkspaceId,
             cursor: page1.nextCursor!,
           },
           ctxB
         )
-      ).rejects.toBeInstanceOf(OperationError);
+      ).rejects.toMatchObject({ status: 400 });
 
       const page2 = await usageRead(
         { workspaceId: fixture.workspaceId, limit: 2, cursor: page1.nextCursor! },

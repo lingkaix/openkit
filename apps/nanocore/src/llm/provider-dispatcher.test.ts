@@ -248,7 +248,7 @@ function singleWireChatRequest(
         function: {
           name: 'lookup',
           description: 'Look up a value.',
-          parameters: singleWireToolParameters,
+          parameters: structuredClone(singleWireToolParameters),
         },
       },
     ],
@@ -271,7 +271,7 @@ function singleWireResponsesRequest(
         type: 'function',
         name: 'lookup',
         description: 'Look up a value.',
-        parameters: singleWireToolParameters,
+        parameters: structuredClone(singleWireToolParameters),
       },
     ],
     tool_choice: { type: 'function', name: 'lookup' },
@@ -515,6 +515,7 @@ describe('LLMGatewayProviderDispatcher pi-ai routing', () => {
         declarations === 'absent'
           ? { ...rawRequest, input: (rawRequest.input as unknown[]).slice(1) }
           : rawRequest;
+      const expectedInput = structuredClone(request.input);
       const stock = codex ? openaiCodexProvider() : openaiProvider();
       const models = createModels();
       models.setProvider(stock);
@@ -548,11 +549,15 @@ describe('LLMGatewayProviderDispatcher pi-ai routing', () => {
       });
       try {
         // Admission success alone is insufficient: both paths must reach stock serialization without changing history or authority.
-        await new Response(await dispatcher.createResponsesStream(provider, request)).text();
-        await new Response(await client.createResponsesStream(provider, request)).text();
+        await new Response(
+          await dispatcher.createResponsesStream(provider, structuredClone(request))
+        ).text();
+        await new Response(
+          await client.createResponsesStream(provider, structuredClone(request))
+        ).text();
         expect(payloads).toHaveLength(2);
         for (const payload of payloads) {
-          expect(payload.input).toEqual(request.input);
+          expect(payload.input).toEqual(expectedInput);
           expect(payload.tools ?? []).toEqual([]);
           expect(payload).not.toHaveProperty('compaction_trigger');
           expect(payload).not.toHaveProperty('context_management');
@@ -792,7 +797,15 @@ describe('LLMGatewayProviderDispatcher pi-ai routing', () => {
     });
     const models = createModels();
     models.setProvider(faux.provider);
-    faux.setResponses([fauxAssistantMessage('dispatcher response stream')]);
+    let seenTools: unknown;
+    faux.setResponses([
+      (context) => {
+        seenTools = context.messages.flatMap((message) =>
+          message.role === 'system' ? (message.toolsAdded ?? []) : []
+        );
+        return fauxAssistantMessage('dispatcher response stream');
+      },
+    ]);
     const dispatcher = new LLMGatewayProviderDispatcher({
       piAiClient: new PiAiGatewayClient({ models }),
     });
@@ -823,6 +836,13 @@ describe('LLMGatewayProviderDispatcher pi-ai routing', () => {
     expect(body).toContain('dispatcher response stream');
     expect(body).toContain('data: [DONE]');
     expect(faux.state.callCount).toBe(1);
+    expect(seenTools).toEqual([
+      expect.objectContaining({
+        name: 'exec',
+        description: 'Run code.',
+        parameters: { type: 'object', properties: { code: { type: 'string' } } },
+      }),
+    ]);
   });
 });
 
@@ -928,7 +948,7 @@ describe('LLMGatewayProviderDispatcher subscription routing', () => {
           transport?: { readonly onCodexTurnState?: (value: string) => void },
           _models?: unknown
         ) => {
-          onUsage?.(usage);
+          onUsage?.({ ...usage });
           transport?.onCodexTurnState?.('pi-codex-state');
           return {
             id: 'resp_subscription',
@@ -936,7 +956,7 @@ describe('LLMGatewayProviderDispatcher subscription routing', () => {
             object: 'response',
             output: [],
             status: 'completed',
-            usage,
+            usage: { ...usage },
           };
         }
       ),
@@ -1011,7 +1031,11 @@ describe('LLMGatewayProviderDispatcher subscription routing', () => {
     expect(piAiCalls.createChatCompletionStream).not.toHaveBeenCalled();
     expect(piAiCalls.createResponsesStream).not.toHaveBeenCalled();
     expect(codexContext.onUsage).toHaveBeenCalledOnce();
-    expect(codexContext.onUsage).toHaveBeenCalledWith(usage);
+    expect(codexContext.onUsage).toHaveBeenCalledWith({
+      input_tokens: 8,
+      output_tokens: 2,
+      total_tokens: 10,
+    });
     expect(turnStates).toEqual(['pi-codex-state']);
   });
 });
@@ -1450,7 +1474,8 @@ describe('Responses-native Chat function round trip', () => {
 
   it('rejects unsupported Chat semantics before a native provider call', async () => {
     const piAiClient = new PiAiGatewayClient();
-    const call = vi.spyOn(piAiClient, 'createResponsesStream');
+    const chatCall = vi.spyOn(piAiClient, 'createChatCompletionStream');
+    const responsesCall = vi.spyOn(piAiClient, 'createResponsesStream');
     const dispatcher = new LLMGatewayProviderDispatcher({ piAiClient });
     await expect(
       dispatcher.createChatCompletionStream(
@@ -1464,6 +1489,7 @@ describe('Responses-native Chat function round trip', () => {
         }
       )
     ).rejects.toMatchObject({ code: 'unsupported_gateway_feature', status: 400 });
-    expect(call).not.toHaveBeenCalled();
+    expect(chatCall).not.toHaveBeenCalled();
+    expect(responsesCall).not.toHaveBeenCalled();
   });
 });

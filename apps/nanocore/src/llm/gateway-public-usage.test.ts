@@ -281,13 +281,14 @@ it('stores the tokens of one model call by an Agent of Core once for each source
   expect(asked).toHaveLength(1);
   const records = await listUsageRecordsOffMain(workspaceDb, { caller: CORE_CALLER });
   expect(new Set(records.map((record) => record.capabilityCallId)).size).toBe(1);
-  const stored: Record<string, number> = {};
-  for (const { source, quantity } of records)
-    stored[source ?? ''] = (stored[source ?? ''] ?? 0) + quantity;
-  expect(stored).toEqual({
-    'llm-gateway-adapter-reported:input': 80,
-    'llm-gateway-adapter-reported:cache_read': 20,
-    'llm-gateway-adapter-reported:cache_write': 0,
-    'llm-gateway-adapter-reported:output': 10,
-  });
+  expect(
+    records
+      .map(({ source, quantity }) => [source, quantity] as const)
+      .sort(([left], [right]) => (left ?? '').localeCompare(right ?? ''))
+  ).toEqual([
+    ['llm-gateway-adapter-reported:cache_read', 20],
+    ['llm-gateway-adapter-reported:cache_write', 0],
+    ['llm-gateway-adapter-reported:input', 80],
+    ['llm-gateway-adapter-reported:output', 10],
+  ]);
 });

@@ -400,6 +400,17 @@ describe('pi-ai boundary failure attachment', () => {
       },
     });
     expect(attachPiAiFailure(thrown, new Error('unrelated failure'))).toBe(thrown);
+    expect(thrown).toMatchObject({
+      status: 429,
+      code: 'rate_limit_exceeded',
+      headers: { 'retry-after': '3' },
+      failure: {
+        kind: 'rate_limited',
+        status: 429,
+        providerCode: 'rate_limit_exceeded',
+        retryAfter: '3',
+      },
+    });
     expect(Object.keys(thrown)).not.toContain('failure');
   });
   it('keeps the failure private and exposed fields intact for immutable thrown errors', () => {

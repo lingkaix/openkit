@@ -8,6 +8,7 @@ import {
   fauxText,
   fauxThinking,
   fauxToolCall,
+  type TranscriptContext,
 } from '@earendil-works/pi-ai';
 import { anthropicProvider } from '@earendil-works/pi-ai/providers/anthropic';
 import { deepseekProvider } from '@earendil-works/pi-ai/providers/deepseek';
@@ -318,7 +319,14 @@ describe('Gateway stock IR convergence', () => {
     'replays the actual streamed Responses text item as ordinary history on %s',
     async (api) => {
       const { faux, client, provider } = setup(api);
-      faux.setResponses([fauxAssistantMessage('answer'), fauxAssistantMessage('continued')]);
+      let secondContext: TranscriptContext | undefined;
+      faux.setResponses([
+        fauxAssistantMessage('answer'),
+        (context) => {
+          secondContext = context;
+          return fauxAssistantMessage('continued');
+        },
+      ]);
       const output = await frames(
         await client.createResponsesStream(provider, {
           model: 'physical',
@@ -334,6 +342,9 @@ describe('Gateway stock IR convergence', () => {
         model: 'physical',
         input: [item, { role: 'user', content: 'continue' }],
       });
+      expect(
+        secondContext?.messages.find((message) => message.role === 'assistant')?.content
+      ).toEqual([expect.objectContaining({ type: 'text', text: 'answer' })]);
       expect(continuation.output).toContainEqual(expect.objectContaining({ type: 'message' }));
       expect(faux.state.callCount).toBe(2);
     }
@@ -1055,7 +1066,21 @@ it.each([false, true])(
         { stopReason: 'toolUse' }
       ),
     ]);
-    const request = { model: 'physical', messages: [], stream };
+    const request = {
+      model: 'physical',
+      messages: [],
+      stream,
+      tools: [
+        {
+          type: 'function' as const,
+          function: { name: 'one', parameters: { type: 'object', properties: {} } },
+        },
+        {
+          type: 'function' as const,
+          function: { name: 'two', parameters: { type: 'object', properties: {} } },
+        },
+      ],
+    };
     await expect(
       stream
         ? client.createChatCompletionStream(provider, request).then(frames)

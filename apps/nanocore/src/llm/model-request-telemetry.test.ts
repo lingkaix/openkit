@@ -390,6 +390,7 @@ describe('LLMGatewayProviderDispatcher model-request telemetry spans (gh-219)', 
       model: 'gpt-test',
       choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }],
     };
+    const expectedSnapshot = structuredClone(expectedResponse);
     const dispatcher = new LLMGatewayProviderDispatcher({
       piAiClient: asPiAiGatewayClientDouble({
         createChatCompletion: async () => expectedResponse,
@@ -405,12 +406,12 @@ describe('LLMGatewayProviderDispatcher model-request telemetry spans (gh-219)', 
     });
     const provider = testProvider();
 
-    expect(
-      await dispatcher.createChatCompletion(provider, {
-        model: 'gpt-test',
-        messages: [{ role: 'user', content: 'hi' }],
-      })
-    ).toBe(expectedResponse);
+    const disabledAnswer = await dispatcher.createChatCompletion(provider, {
+      model: 'gpt-test',
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+    expect(disabledAnswer).toBe(expectedResponse);
+    expect(disabledAnswer).toEqual(expectedSnapshot);
     expect(exporter.getFinishedSpans()).toHaveLength(0);
 
     await shutdownTelemetry();
@@ -422,12 +423,12 @@ describe('LLMGatewayProviderDispatcher model-request telemetry spans (gh-219)', 
         throw new Error('telemetry startup fault');
       },
     } as unknown as Tracer);
-    expect(
-      await dispatcher.createChatCompletion(provider, {
-        model: 'gpt-test',
-        messages: [{ role: 'user', content: 'hi' }],
-      })
-    ).toBe(expectedResponse);
+    const startFaultAnswer = await dispatcher.createChatCompletion(provider, {
+      model: 'gpt-test',
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+    expect(startFaultAnswer).toBe(expectedResponse);
+    expect(startFaultAnswer).toEqual(expectedSnapshot);
     const streamAfterStartFault = await dispatcher.createResponsesStream(provider, {
       model: 'gpt-test',
       stream: true,
@@ -452,12 +453,12 @@ describe('LLMGatewayProviderDispatcher model-request telemetry spans (gh-219)', 
         },
       }),
     } as unknown as Tracer);
-    expect(
-      await dispatcher.createChatCompletion(provider, {
-        model: 'gpt-test',
-        messages: [{ role: 'user', content: 'hi' }],
-      })
-    ).toBe(expectedResponse);
+    const endFaultAnswer = await dispatcher.createChatCompletion(provider, {
+      model: 'gpt-test',
+      messages: [{ role: 'user', content: 'hi' }],
+    });
+    expect(endFaultAnswer).toBe(expectedResponse);
+    expect(endFaultAnswer).toEqual(expectedSnapshot);
     const streamAfterEndFault = await dispatcher.createResponsesStream(provider, {
       model: 'gpt-test',
       stream: true,

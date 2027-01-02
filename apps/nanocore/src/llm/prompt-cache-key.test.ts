@@ -1,10 +1,28 @@
-import { describe, expect, it } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { allocateEntityId } from '@openkit/protocol';
+import { Hono } from 'hono';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import type { AuthoredAgentConfig } from '../agents/manifest.js';
+import { resolveAgentSetup } from '../agents/setup-resolver.js';
+import type { AuthVariables } from '../auth/middleware.js';
+import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
+import { workspaceHistory } from '../history/work-history.js';
 import type { ResolvedLLMProviderConfig } from '../providers/llm-config.js';
+import { WorkerControlGateway } from '../runtime/worker-control-gateway.js';
+import { buildWorkerEnvironmentPackage } from '../runtime/worker-package.js';
+import { EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
+import { gateway, leaf, model, profile, supply } from '../test-support/gateway-routing-fixture.js';
+import { startPrivateTurn } from '../test-support/running-turn.js';
+import { workspaceSettingsFixture } from '../test-support/runtime-config.js';
+import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
+import { registerWorkerInferenceRoutes } from './gateway-routes.js';
 import type {
   OpenAICompatibleChatCompletionRequest,
   OpenAICompatibleResponsesRequest,
 } from './openai-compatible-client.js';
 import { PromptCacheKeyResolver, resolveWorkerPromptCacheKey } from './prompt-cache-key.js';
+import { LLMGatewayProviderDispatcher } from './provider-dispatcher.js';
 
 /**
  * Creates a provider config suitable for prompt-cache-key tests.
@@ -78,9 +96,14 @@ describe('PromptCacheKeyResolver', () => {
         responsesRequest({ metadata: { openkit: { [field]: `advisory-${field}` } } }),
         scope
       );
+      const differentTrusted = resolver.withPromptCacheKey(providerConfig(), responsesRequest(), {
+        ...scope,
+        [field]: `other-${field}`,
+      });
 
       // Cache Scope Input: public metadata cannot override server-owned authority.
       expect(conflicted.prompt_cache_key).toBe(baseline.prompt_cache_key);
+      expect(differentTrusted.prompt_cache_key).not.toBe(baseline.prompt_cache_key);
     }
   );
 
@@ -101,8 +124,14 @@ describe('PromptCacheKeyResolver', () => {
         responsesRequest({ metadata: { openkit: { [field]: advisoryValue } } }),
         partialScope
       );
+      const omitted = resolver.withPromptCacheKey(
+        providerConfig(),
+        responsesRequest(),
+        partialScope
+      );
 
       expect(supplemented.prompt_cache_key).toBe(baseline.prompt_cache_key);
+      expect(supplemented.prompt_cache_key).not.toBe(omitted.prompt_cache_key);
     }
   );
 
@@ -410,11 +439,232 @@ describe('resolveWorkerPromptCacheKey', () => {
     expect(second.promptCacheKey).not.toBe(first.promptCacheKey);
   });
 
-  it('shares one explicit lineage across distinct runtime origins', () => {
-    const results = ['rto_parent', 'rto_child'].map(() =>
-      resolveSubscriptionWorkerPromptCacheKey(input)
+  it('shares one explicit lineage across distinct runtime origins', async () => {
+    const userId = allocateEntityId('usr');
+    const fixture = await createWorkspaceFixture([userId]);
+    onTestFinished(fixture.close);
+    const { workspaceId, dataRoot } = fixture;
+    const turn = await startPrivateTurn(
+      workspaceHistory(dataRoot, workspaceId, {
+        kind: 'user',
+        userId,
+        isDeploymentAdministrator: false,
+        closed: EMPTY_CLOSED_THREADS,
+      }),
+      userId,
+      { scope: 'server', value: 'off' }
     );
+    const resolvedProvider: ResolvedLLMProviderConfig = {
+      id: 'fixture',
+      displayName: 'Fixture',
+      adapterId: 'openai',
+      models: ['wire-model'],
+      apiKey: randomUUID(),
+      requiresApiKey: true,
+      baseUrl: 'https://fixture.example.invalid/v1',
+      modelMetadata: {
+        'wire-model': {
+          limit: { context: 128_000, output: 4_096 },
+          modalities: { input: ['text'], output: ['text'] },
+          tool_call: true,
+        },
+      },
+      gatewayCapabilities: { chatCompletions: 'bridged', responses: 'native' },
+    };
+    const config = gateway(model('core', [leaf('fixture', 'fixture', 'wire-model')]));
+    const { registry } = supply(config, [
+      { ...profile('fixture', 'wire-model'), modelMetadata: resolvedProvider.modelMetadata! },
+    ]);
+    const manifest = {
+      schemaVersion: 1,
+      id: 'agent_cache_lineage_test',
+      displayName: 'Worker',
+      models: { preferredLogicalModelId: 'core', allowedLogicalModelIds: ['core'] },
+      runtime: {
+        kind: 'codex',
+        adapter: 'codex',
+        binaries: [
+          { id: 'openkit-worker-shim', path: '/usr/local/bin/openkit-worker-shim' },
+          { id: 'node', path: '/usr/local/bin/node' },
+          { id: 'codex', path: '/usr/local/bin/codex' },
+        ],
+        image: {
+          kind: 'reference',
+          pullPolicy: 'if-not-present',
+          ref: 'ghcr.io/openkit/worker-codex:test',
+        },
+        version: '0.130.0',
+      },
+      extensions: {},
+    } as AuthoredAgentConfig;
+    const setupResult = resolveAgentSetup(manifest, {
+      gatewayConfig: config,
+      providerRegistry: registry,
+      providerCredentialConfigured: () => true,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
+    expect(setupResult.diagnostics).toEqual([]);
+    const aep = buildWorkerEnvironmentPackage({
+      snapshotId: `snap_${randomUUID()}`,
+      launchId: allocateEntityId('launch'),
+      requestId: randomUUID(),
+      turn: { ...turn, items: [] },
+      inputText: 'Cache lineage check.',
+      setup: setupResult.setup!,
+      supply: {
+        environment: {
+          imageDigest: `sha256:${'a'.repeat(64)}`,
+          defaultsDigest: `sha256:${'b'.repeat(64)}`,
+          values: {},
+        },
+        skills: { skills: [], files: [] },
+        teamServers: [],
+        secrets: { credentials: { declarations: [] }, vault: { grants: [], references: [] } },
+        secretFiles: [],
+        policy: {
+          rules: {
+            filesystem: { default: 'deny', enforcement: 'openshell', rules: [] },
+            network: { default: 'deny', enforcement: 'openshell', rules: [] },
+          },
+          intent: { additionalFilesystemGrants: [], additionalNetworkEndpoints: [] },
+        },
+        observability: {
+          captureCoverage: { scope: 'server', value: 'off' },
+          audit: { required: true, formats: { preferred: 'ocsf-json' } },
+          evidence: { collectBackendLogs: true, collectSessionFiles: true },
+        },
+      },
+      imageDigest: `sha256:${'a'.repeat(64)}`,
+      workSlotRef: 'slot-1',
+      source: null,
+      context: {
+        id: `context_${turn.id}`,
+        kind: 'generated',
+        access: 'read-only',
+        source: { kind: 'generated', pathRef: 'context/test' },
+        target: '/workspace/context',
+        materialization: {
+          strategy: 'filesystem',
+          slotId: 'context',
+          contentDigest: `sha256:${'c'.repeat(64)}`,
+        },
+      },
+      now: new Date().toISOString(),
+    });
+    const controlGateway = new WorkerControlGateway({
+      resolveTokenBinding: async () => ({ status: 'accepted' }),
+    });
+    const { workerInferenceToken } = controlGateway.registerSession(aep, {
+      sandboxBindingRef: 'sbx-cache-lineage',
+    });
+    const liveSnapshot = {
+      gatewayConfig: config,
+      providerRegistry: registry,
+      openKitConfig: { schemaVersion: 1 },
+      agentManifests: [manifest],
+      ...workspaceSettingsFixture(workspaceId, 'Test'),
+    } as unknown as RuntimeConfigSnapshot;
+    const app = new Hono<{ Variables: AuthVariables }>();
+    registerWorkerInferenceRoutes({
+      app,
+      coreDb: { dataRoot },
+      isOn: async () => true,
+      llmGatewayDispatcher: new LLMGatewayProviderDispatcher({}),
+      providerCredentialConfigured: () => true,
+      workerControlGateway: controlGateway,
+      runtimeConfig: () => liveSnapshot,
+      resolveGatewayProvider: () => resolvedProvider,
+      readWorkerAdmission: async () => ({
+        workspaceId,
+        threadId: turn.threadId,
+        turnId: turn.id,
+        triggerActor: turn.triggerActor,
+        serverAdminTokenId: null,
+        credentialRef: null,
+      }),
+      onRawOutputStop: async () => {},
+    });
 
-    expect(results[0]).toEqual(results[1]);
+    const keys: Array<string | undefined> = [];
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (reqInput, init) => {
+      const req = new Request(reqInput, init);
+      const body = (await req.json()) as { prompt_cache_key?: string };
+      keys.push(body.prompt_cache_key);
+      const item = {
+        id: 'msg_1',
+        type: 'message',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: 'ok' }],
+      };
+      return new Response(
+        [
+          { type: 'response.created', response: { id: 'resp_1', status: 'in_progress' } },
+          { type: 'response.output_item.done', output_index: 0, item },
+          {
+            type: 'response.completed',
+            response: {
+              id: 'resp_1',
+              status: 'completed',
+              output: [item],
+              usage: { input_tokens: 4, output_tokens: 1, total_tokens: 5 },
+            },
+          },
+        ]
+          .map((event) => `data: ${JSON.stringify(event)}\n\n`)
+          .join(''),
+        { headers: { 'content-type': 'text/event-stream' } }
+      );
+    });
+    try {
+      const sendWithHint = async (hint: Record<string, unknown>) => {
+        const res = await app.request('/api/worker-inference/v1/responses', {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${workerInferenceToken}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            model: 'core',
+            stream: true,
+            input: 'Hello',
+            openkit_runtime_hint: hint,
+          }),
+        });
+        expect(res.status).toBe(200);
+        expect(await res.text()).toContain('response.completed');
+      };
+
+      await sendWithHint({
+        runtimeFamily: 'codex',
+        nativeSessionId: 'sess_1',
+        nativeThreadId: 'rto_parent',
+        nativeCacheLineageId: 'cache_shared',
+      });
+      await sendWithHint({
+        runtimeFamily: 'codex',
+        nativeSessionId: 'sess_1',
+        nativeThreadId: 'rto_child',
+        parentNativeThreadId: 'rto_parent',
+        subagentKind: 'review',
+        nativeCacheLineageId: 'cache_shared',
+      });
+      await sendWithHint({
+        runtimeFamily: 'codex',
+        nativeSessionId: 'sess_1',
+        nativeThreadId: 'rto_other',
+        parentNativeThreadId: 'rto_parent',
+        subagentKind: 'review',
+        nativeCacheLineageId: 'cache_other',
+      });
+
+      expect(keys).toHaveLength(3);
+      expect(keys[0]).toMatch(/^openkit:responses:[a-f0-9]{32}$/);
+      expect(keys[1]).toBe(keys[0]);
+      expect(keys[2]).toMatch(/^openkit:responses:[a-f0-9]{32}$/);
+      expect(keys[2]).not.toBe(keys[0]);
+    } finally {
+      fetchSpy.mockRestore();
+    }
   });
 });

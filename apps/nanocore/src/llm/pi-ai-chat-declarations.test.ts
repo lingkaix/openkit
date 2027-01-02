@@ -578,7 +578,9 @@ describe('refused Chat output remains observable for model capture', () => {
       `preserves refused call content before public validation; terminalOnly=%s stream=${stream}`,
       async (terminalOnly) => {
         const argumentsOut = { query: ' non-secret observation\n雪 ', nested: { count: 2 } };
-        const call = fauxToolCall('unknown', argumentsOut, { id: 'call_refused|fc_refused' });
+        const expectedArguments = structuredClone(argumentsOut);
+        const expectedCallId = 'call_refused|fc_refused';
+        const call = fauxToolCall('unknown', argumentsOut, { id: expectedCallId });
         const message = fauxAssistantMessage([call], { stopReason: 'toolUse' });
         const events: AssistantMessageEvent[] = [
           { type: 'start', partial: fauxAssistantMessage([]) },
@@ -634,7 +636,12 @@ describe('refused Chat output remains observable for model capture', () => {
               type: 'message',
               stopReason: 'toolUse',
               content: [
-                { type: 'toolCall', id: call.id, name: 'unknown', arguments: argumentsOut },
+                {
+                  type: 'toolCall',
+                  id: expectedCallId,
+                  name: 'unknown',
+                  arguments: expectedArguments,
+                },
               ],
             },
           });
@@ -642,7 +649,7 @@ describe('refused Chat output remains observable for model capture', () => {
           expect(observed).toContainEqual({
             type: 'toolcall_end',
             contentIndex: 0,
-            toolCall: { id: call.id, name: 'unknown', arguments: argumentsOut },
+            toolCall: { id: expectedCallId, name: 'unknown', arguments: expectedArguments },
           });
         }
       }

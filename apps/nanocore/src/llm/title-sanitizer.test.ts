@@ -20,9 +20,14 @@ describe('title sanitizer', () => {
     expect(sanitizeTitle('<think>only</think>   ')).toBeNull();
     expect(sanitizeTitle('a'.repeat(81))).toBeNull();
     expect(sanitizeTitle('a'.repeat(80))).toBe('a'.repeat(80));
+    expect(sanitizeTitle('🚀'.repeat(80))).toBe('🚀'.repeat(80));
+    expect(sanitizeTitle('🚀'.repeat(81))).toBeNull();
   });
 
   it('caps the product input at 500 code points', () => {
-    expect([...titleSource('字'.repeat(627))]).toHaveLength(500);
+    const expected = `${'🚀'.repeat(499)}字`;
+    const capped = titleSource(`${expected}${'x'.repeat(127)}`);
+    expect(capped).toBe(expected);
+    expect([...capped]).toHaveLength(500);
   });
 });

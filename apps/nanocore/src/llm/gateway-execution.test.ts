@@ -430,19 +430,35 @@ describe('Gateway private stream preparation', () => {
     { choices: [{ delta: { tool_calls: [{ id: 'call', function: { name: 'status' } }] } }] },
   ])('commits on admitted text, reasoning and tool output: %j', async (output) => {
     const lifecycle = 'data: {"type":"response.created"}\n\n';
-    const bytes = `${lifecycle}data: ${JSON.stringify(output)}\n\ndata: [DONE]\n\n`;
-    const stream = new ReadableStream<Uint8Array>({
-      start(c) {
-        c.enqueue(new TextEncoder().encode(bytes));
-        c.close();
+    const firstChunk = `${lifecycle}data: ${JSON.stringify(output)}\n\n`;
+    const doneChunk = 'data: [DONE]\n\n';
+    let pulled = 0;
+    let committed = false;
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(c) {
+          pulled += 1;
+          if (pulled === 1) {
+            c.enqueue(new TextEncoder().encode(firstChunk));
+            return;
+          }
+          if (!committed) {
+            c.error(new Error('Stream did not commit on admitted output frame before [DONE].'));
+            return;
+          }
+          c.enqueue(new TextEncoder().encode(doneChunk));
+          c.close();
+        },
       },
-    });
+      { highWaterMark: 0 }
+    );
     const ready = await prepareGatewayStream(
       stream,
       new AbortController().signal,
       Date.now() + 120000
     );
-    expect(await new Response(ready).text()).toBe(bytes);
+    committed = true;
+    expect(await new Response(ready).text()).toBe(`${firstChunk}${doneChunk}`);
   });
 
   it('commits a live stream on the byte cap and does not reclassify its later failure', async () => {
@@ -507,6 +523,29 @@ describe('Gateway private stream preparation', () => {
       );
       expect(new TextDecoder().decode((await reader.read()).value)).toContain('late');
       await reader.cancel();
+
+      const heldFailureStream = new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(
+            new TextEncoder().encode(
+              'data: {"type":"response.created"}\n\ndata: {"type":"response.failed","error":{"message":"upstream failure"}}\n\n'
+            )
+          );
+        },
+      });
+      const heldFailureResult = prepareGatewayStream(
+        heldFailureStream,
+        new AbortController().signal,
+        Date.now() + GATEWAY_PRECOMMIT_DEADLINE_MS,
+        clock
+      ).then(
+        () => 'flushed',
+        (error) => error
+      );
+      await vi.advanceTimersByTimeAsync(GATEWAY_PRECOMMIT_DEADLINE_MS);
+      expect(await heldFailureResult).toMatchObject({
+        failure: { kind: 'unknown', settled: true },
+      });
     } finally {
       vi.useRealTimers();
     }

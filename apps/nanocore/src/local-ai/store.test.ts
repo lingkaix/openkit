@@ -45,8 +45,9 @@ it('defaults only for genuinely absent initial state and round-trips valid setti
       },
     },
   };
+  const expected = structuredClone(state);
   writeLocalAiState(root, state);
-  expect(readLocalAiState(root)).toEqual(state);
+  expect(readLocalAiState(root)).toEqual(expected);
 });
 
 it.each([

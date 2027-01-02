@@ -226,17 +226,18 @@ it('preserves signed reasoning and custom calls in native Responses input', asyn
   const bodies = capture();
   const input = [
     user,
-    reasoning,
+    structuredClone(reasoning),
     call(1),
     { type: 'custom_tool_call', name: 'note', call_id: 'call_2', input: 'abc' },
     { type: 'custom_tool_call_output', call_id: 'call_2', output: 'written' },
     result(1),
   ];
+  const expected = JSON.stringify(input);
   await send('responses', input, [
     tool,
     { type: 'custom', name: 'note', format: { type: 'text' } },
   ]);
-  expect(JSON.stringify(bodies[0]?.input)).toBe(JSON.stringify(input));
+  expect(JSON.stringify(bodies[0]?.input)).toBe(expected);
 });
 
 async function route(format: Format) {
@@ -541,16 +542,25 @@ const image = {
 
 it('preserves the image and exact result order in native Responses input', async () => {
   const bodies = capture();
-  const input = [user, call(1), call(2), { ...result(2), output: [image] }, result(1)];
+  const input = [user, call(1), call(2), { ...result(2), output: [{ ...image }] }, result(1)];
+  const expected = JSON.stringify(input);
   await send('responses', input);
-  expect(JSON.stringify(bodies[0]?.input)).toBe(JSON.stringify(input));
+  expect(JSON.stringify(bodies[0]?.input)).toBe(expected);
 });
 
 it('retains signed reasoning next to native function calls without a replacement input', async () => {
   const bodies = capture();
-  await send('responses', [user, reasoning, call(1), call(2), result(1), result(2)]);
+  const expected = structuredClone([reasoning, call(1), call(2), result(1), result(2)]);
+  await send('responses', [
+    user,
+    structuredClone(reasoning),
+    call(1),
+    call(2),
+    result(1),
+    result(2),
+  ]);
   const input = bodies[0]?.input as Wire[];
-  expect(input.slice(-5)).toMatchObject([reasoning, call(1), call(2), result(1), result(2)]);
+  expect(input.slice(-5)).toMatchObject(expected);
 });
 
 it.each(['chat', 'anthropic'] as const)(
@@ -643,14 +653,24 @@ it.each(formats)(
   async (format) => {
     const bodies = capture();
     const text = { role: 'assistant', content: 'Checking.' };
-    await send(format, [user, call(1), text, reasoning, call(2), result(1), result(2)]);
+    const expectedText = text.content;
+    const expectedReasoning = structuredClone(reasoning);
+    await send(format, [
+      user,
+      call(1),
+      text,
+      structuredClone(reasoning),
+      call(2),
+      result(1),
+      result(2),
+    ]);
     expectBatch(format, bodies[0]!, [1, 2]);
     if (format === 'responses') {
       const input = bodies[0]?.input as Wire[];
       expect(input.slice(-6)).toMatchObject([
         call(1),
-        { role: 'assistant', content: [{ type: 'output_text', text: text.content }] },
-        reasoning,
+        { role: 'assistant', content: [{ type: 'output_text', text: expectedText }] },
+        expectedReasoning,
         call(2),
         result(1),
         result(2),
@@ -662,7 +682,7 @@ it.each(formats)(
     if (format === 'anthropic') {
       expect(answer?.content).toMatchObject([
         { type: 'tool_use', id: 'call_1' },
-        { type: 'text', text: text.content },
+        { type: 'text', text: expectedText },
         { type: 'text', text: 'Review.' },
         { type: 'tool_use', id: 'call_2' },
       ]);
@@ -675,9 +695,13 @@ it.each(formats)(
 
 it('leaves each signed block with its own native answer', async () => {
   const bodies = capture();
-  const next = { ...reasoning, id: 'rs_next', encrypted_content: 'second-fixture' };
+  const next = {
+    ...structuredClone(reasoning),
+    id: 'rs_next',
+    encrypted_content: 'second-fixture',
+  };
   const items = [
-    reasoning,
+    structuredClone(reasoning),
     call(1),
     call(2),
     result(2),
@@ -688,7 +712,8 @@ it('leaves each signed block with its own native answer', async () => {
     result(3),
     result(4),
   ];
+  const expected = structuredClone(items);
   await send('responses', [user, ...items]);
   const input = bodies[0]?.input as Wire[];
-  expect(input.slice(1)).toMatchObject(items);
+  expect(input.slice(1)).toMatchObject(expected);
 });

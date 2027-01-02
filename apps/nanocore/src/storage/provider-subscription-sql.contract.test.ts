@@ -12,10 +12,12 @@ import {
 import {
   readSubscriptionAccountOffMain,
   resolveActiveSubscriptionVaultBinding,
+  resolveActiveSubscriptionVaultBindingInTx,
 } from '../llm/provider-subscription-sql.js';
 import { readSubscriptionBase } from '../test-support/runtime-config.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { coreDbPath } from './fs-layout.js';
 
 function makeDb(): ConfigSqlHandle {
   const db = new Database(':memory:');
@@ -153,7 +155,7 @@ describe('S2 provider_subscription_accounts SQL observations and Vault pair reso
     ).toThrow(/must not carry a message/i);
   });
 
-  it('selects live credential solely from active Vault pair, ignores revoked references, and blocks conflicts', () => {
+  it('selects live credential solely from active Vault pair, ignores revoked references, and blocks conflicts', async () => {
     const pair = { subscriptionProviderId: 'openai-codex' as const, accountSlotId: 'main' };
     expect(
       resolveActiveSubscriptionVaultBinding({
@@ -163,6 +165,18 @@ describe('S2 provider_subscription_accounts SQL observations and Vault pair reso
             referenceId: 'ref_old',
             status: 'revoked',
             subscriptionProviderId: 'openai-codex',
+            accountSlotId: 'main',
+          },
+          {
+            referenceId: 'ref_other_slot',
+            status: 'active',
+            subscriptionProviderId: 'openai-codex',
+            accountSlotId: 'backup',
+          },
+          {
+            referenceId: 'ref_other_provider',
+            status: 'active',
+            subscriptionProviderId: 'xai',
             accountSlotId: 'main',
           },
           {
@@ -180,6 +194,12 @@ describe('S2 provider_subscription_accounts SQL observations and Vault pair reso
         pair,
         activeReferences: [
           {
+            referenceId: 'ref_other_slot',
+            status: 'active',
+            subscriptionProviderId: 'openai-codex',
+            accountSlotId: 'backup',
+          },
+          {
             referenceId: 'ref_1',
             status: 'active',
             subscriptionProviderId: 'openai-codex',
@@ -194,5 +214,67 @@ describe('S2 provider_subscription_accounts SQL observations and Vault pair reso
         ],
       })
     ).toEqual({ status: 'conflict', referenceIds: ['ref_1', 'ref_2'] });
+
+    // Also prove SQL pair filtering isolates active slots and providers inside C SQLite.
+    const fixture = await createWorkspaceFixture([allocateEntityId('usr')]);
+    const { dataRoot } = fixture;
+    try {
+      const vault = createVaultUnlockState({ dataRoot });
+      await vault.unlock({ masterKey: Buffer.alloc(32, 9) });
+      const accounts = new ProviderSubscriptionAccountManager({
+        coreDb: { dataRoot },
+        vaultBackend: () => vault.backend(),
+        onReferenceRevoked: async () => {},
+      });
+      const backupPair = {
+        subscriptionProviderId: 'openai-codex',
+        accountSlotId: 'backup',
+      } as const;
+      const xaiPair = { subscriptionProviderId: 'xai', accountSlotId: 'main' } as const;
+      for (const targetPair of [pair, backupPair, xaiPair]) {
+        const base = await readSubscriptionBase(dataRoot, targetPair);
+        await accounts.createAccount({ ...targetPair, expectedReadSet: base });
+        const { credentials } = await accounts.getPairHandle(targetPair);
+        await credentials.modify(targetPair.subscriptionProviderId, async () => ({
+          type: 'oauth',
+          access: `synthetic-${targetPair.subscriptionProviderId}-${targetPair.accountSlotId}`,
+          refresh: `refresh-${targetPair.subscriptionProviderId}-${targetPair.accountSlotId}`,
+          expires: Date.now() + 3_600_000,
+          accountId: targetPair.accountSlotId,
+        }));
+      }
+      await accounts.logout(pair);
+      const { credentials: mainCreds } = await accounts.getPairHandle(pair);
+      await mainCreds.modify(pair.subscriptionProviderId, async () => ({
+        type: 'oauth',
+        access: 'synthetic-main-relogin',
+        refresh: 'refresh-main-relogin',
+        expires: Date.now() + 3_600_000,
+        accountId: pair.accountSlotId,
+      }));
+      const expectedMainRefId = (await readSubscriptionAccountOffMain(dataRoot, pair))
+        ?.activeVaultReferenceId;
+      expect(expectedMainRefId).toBeTruthy();
+      const db = new Database(coreDbPath(dataRoot), { readonly: true });
+      try {
+        const readTx: ConfigSqlHandle = {
+          get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+            db.prepare(sql).get(...params) as T | undefined,
+          all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+            db.prepare(sql).all(...params) as T[],
+          run: () => {
+            throw new Error('readonly');
+          },
+        };
+        expect(resolveActiveSubscriptionVaultBindingInTx(readTx, pair)).toEqual({
+          status: 'bound',
+          referenceId: expectedMainRefId,
+        });
+      } finally {
+        db.close();
+      }
+    } finally {
+      await fixture.close();
+    }
   });
 });
