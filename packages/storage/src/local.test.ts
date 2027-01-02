@@ -258,8 +258,6 @@ describe('trusted private tree failure paths', () => {
     const root = await treeStorage.createPrivateTree(f.stagingRoot, 'zip-');
     const path = join(root, 'member.bin');
     const source = Readable.from([Buffer.from('unconsumed')]);
-    // The ZIP source acquisition owner already owns stream errors before the sink is opened.
-    source.on('error', () => {});
     const controller = new AbortController();
     let reachedOpen!: () => void;
     let releaseOpen!: () => void;

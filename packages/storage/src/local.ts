@@ -438,6 +438,8 @@ export async function writePrivateTreeFile(input: {
   readonly cancellationMessage: string;
 }): Promise<void> {
   const abort = () => input.source.destroy(new Error(input.cancellationMessage));
+  // Until the loop below reads the source, nothing else hears its error, and that would end the process.
+  input.source.on('error', () => {});
   input.signal.addEventListener('abort', abort, { once: true });
   let sink: FileHandle | undefined;
   try {
