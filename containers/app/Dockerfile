@@ -70,7 +70,7 @@ COPY . .
 
 RUN pnpm install --frozen-lockfile
 
-RUN pnpm --filter @openkit/nanocore... --filter @openkit/web... build
+RUN pnpm --filter @openkit/nanocore... --filter @openkit/web... --workspace-concurrency=1 build
 
 # Deploy NanoCore directly from pnpm-lock.yaml and the local store without legacy re-resolution.
 RUN pnpm --config.inject-workspace-packages=true --filter @openkit/nanocore deploy --prod --offline /deploy/nanocore
