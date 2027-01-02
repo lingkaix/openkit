@@ -58,20 +58,38 @@ const ofType = (path: string, type: string, extra: Record<string, string> = {}) 
 
 it('checks each page and Source against the candidate, and says what is wrong but not with what', async () => {
   const sourcePath = `@sources/${sourceId}.md`;
+  const foreignWorkspaceId = workspaceId.replace(/1$/, '2');
   const files = new Map([
     ['alpha.md', alpha],
     ['malformed.md', '---\ntype: [broken\n---\n'],
-    ['foreign.md', alpha.replaceAll(workspaceId, workspaceId.replace(/1$/, '2'))],
+    ['foreign.md', alpha.replaceAll(workspaceId, foreignWorkspaceId)],
     ['observation.md', ofType('observation.md', 'Observation')],
     ['draft.md', ofType('draft.md', 'Observation', { status: 'draft' })],
     [sourcePath, ofType(sourcePath, 'SourceSummary')],
   ]);
-  const check = async (schemaText: string) =>
-    Object.fromEntries(
-      (await checkSchemaRecords(workspaceId, files, parseScopeKnowledgeSchema(schemaText))).map(
-        ({ path, status, diagnostics }) => [path, [status, ...diagnostics.map(({ code }) => code)]]
-      )
+  const check = async (schemaText: string) => {
+    const records = await checkSchemaRecords(
+      workspaceId,
+      files,
+      parseScopeKnowledgeSchema(schemaText)
     );
+    const serialized = JSON.stringify(records);
+    expect(serialized).not.toContain('Exact target bytes.');
+    expect(serialized).not.toContain('[broken');
+    expect(serialized).not.toContain(foreignWorkspaceId);
+    for (const record of records) {
+      for (const diagnostic of record.diagnostics) {
+        const keys = Object.keys(diagnostic).sort();
+        expect(keys.every((key) => key === 'code' || key === 'field')).toBe(true);
+      }
+    }
+    return Object.fromEntries(
+      records.map(({ path, status, diagnostics }) => [
+        path,
+        [status, ...diagnostics.map(({ code }) => code)],
+      ])
+    );
+  };
   expect(await check(DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT)).toMatchObject({
     'alpha.md': ['valid'],
     'malformed.md': ['needs-review', 'okf.invalid_yaml', 'okf.missing_type'],

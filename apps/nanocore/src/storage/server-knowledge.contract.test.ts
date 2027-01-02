@@ -381,56 +381,84 @@ it('Server Knowledge: a run ends when an administrator interrupts it, or when th
 });
 
 it('Server Knowledge: publishes on the authority that the server gave, except protected and removed pages', async () => {
-  await core.stop();
-  core = await start();
-  const current = await readStandingConfig(core, team.administrator.session, SERVER_RUNTIME_KEY);
-  await applyStandingConfig(
+  const original = await readStandingConfig(core, team.administrator.session, SERVER_RUNTIME_KEY);
+  const updated = await applyStandingConfig(
     core,
     team.administrator.session,
     SERVER_RUNTIME_KEY,
     {
-      ...current.document,
+      ...original.document,
       knowledgeMaintenance: { enabled: true, reviewRequiredPageIds: ['bread'] },
     },
-    current,
+    original,
     'Publish Server knowledge maintenance authority.'
   );
-  expect(await add('plane.md', 'Plane', 'The plane is silver.')).toMatchObject({
-    outcome: 'published',
-  });
-  expect(await found('plane')).toEqual(['plane']);
-  expect(await add('bread.md', 'Bread', 'Knead the dough.')).toMatchObject({
-    outcome: 'review-required',
-  });
-  play(
-    (_, request) => {
-      const { pageId } = given(request).pages.find((listed: Any) => listed.path === 'plane.md');
-      return use('knowledge_page_read', { pageId });
-    },
-    () => edit({ path: 'plane.md', remove: true }),
-    () => finish('Remove the plane.')
-  );
-  expect(ok(await maintain())).toMatchObject({ outcome: 'review-required' });
-  expect(await found('plane')).toEqual(['plane']);
+  try {
+    expect(await add('plane.md', 'Plane', 'The plane is silver.')).toMatchObject({
+      outcome: 'published',
+    });
+    expect(await found('plane')).toEqual(['plane']);
+    expect(await add('bread.md', 'Bread', 'Knead the dough.')).toMatchObject({
+      outcome: 'review-required',
+    });
+    expect(await found('bread')).toEqual([]);
+    play(
+      (_, request) => {
+        const { pageId } = given(request).pages.find((listed: Any) => listed.path === 'plane.md');
+        return use('knowledge_page_read', { pageId });
+      },
+      () => edit({ path: 'plane.md', remove: true }),
+      () => finish('Remove the plane.')
+    );
+    expect(ok(await maintain())).toMatchObject({ outcome: 'review-required' });
+    expect(await found('plane')).toEqual(['plane']);
+  } finally {
+    await applyStandingConfig(
+      core,
+      team.administrator.session,
+      SERVER_RUNTIME_KEY,
+      original.document,
+      updated,
+      'Restore Server knowledge maintenance authority after test.'
+    );
+  }
 });
 
 it('Server Knowledge: audit.server-list merges Server Knowledge Audit events with Core events across pages', async () => {
+  // Produce fresh identifiable Core and Server Knowledge Audit events so this test does not depend on earlier cases.
+  const issued = ok(
+    await call('token.create', {
+      scope: 'server-admin',
+      workspaceIds: [],
+      ownerUserId: team.administrator.userId,
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    })
+  );
+  const tokenId: string = issued.record.tokenId;
+  ok(await call('credential.revoke', { kind: 'access-token', id: tokenId }));
+  const drafted = await add('audit-merge.md', 'Audit merge', 'Merged server audit page.');
+  expect(drafted).toMatchObject({ outcome: 'review-required' });
+  ok(await decide(await decisionOn(drafted.proposalId, 'accepted')));
+
   const seenIds = new Set<string>();
-  const allActions: string[] = [];
+  const events: Array<{ id: string; action: string; resource: string; createdAt: string }> = [];
   let cursor: string | undefined;
   let prevKey: { createdAt: string; id: string } | undefined;
+  let pageCount = 0;
   for (;;) {
     const pageResult = ok(
-      await call('audit.server-list', { limit: 5, ...(cursor ? { cursor } : {}) })
+      await call('audit.server-list', { limit: 2, ...(cursor ? { cursor } : {}) })
     );
+    pageCount += 1;
     for (const event of pageResult.auditEvents as Array<{
       id: string;
       action: string;
+      resource: string;
       createdAt: string;
     }>) {
       expect(seenIds.has(event.id)).toBe(false);
       seenIds.add(event.id);
-      allActions.push(event.action);
+      events.push(event);
       if (prevKey) {
         const ordered =
           prevKey.createdAt > event.createdAt ||
@@ -442,6 +470,20 @@ it('Server Knowledge: audit.server-list merges Server Knowledge Audit events wit
     if (!pageResult.nextCursor) break;
     cursor = pageResult.nextCursor;
   }
+  expect(pageCount).toBeGreaterThanOrEqual(2);
+  expect(events).toContainEqual(
+    expect.objectContaining({
+      action: 'auth.token.issue',
+      resource: expect.stringContaining(tokenId),
+    })
+  );
+  expect(events).toContainEqual(
+    expect.objectContaining({
+      action: 'auth.token.revoke',
+      resource: expect.stringContaining(tokenId),
+    })
+  );
+  const allActions = events.map((event) => event.action);
   expect(allActions).toContain('knowledge.notebook.admit');
   expect(allActions).toContain('knowledge.proposal.draft');
   expect(allActions).toContain('knowledge.proposal.decide');

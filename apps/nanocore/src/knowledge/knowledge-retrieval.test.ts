@@ -156,7 +156,21 @@ it('keeps the digest of the request as retained records have it, and never chang
     notebookOf(3)
   );
   const { queryContext, sourceScope, caller, retrievalParameters } = found;
-  const request = { query, ...retrievalParameters };
+  expect(retrievalParameters).toEqual({
+    types: ['KnowledgePage'],
+    limit: 2,
+    pinnedReferences: [],
+    states: ['active'],
+    sourceScope: 'workspace',
+  });
+  const request = {
+    query,
+    types: ['KnowledgePage'],
+    limit: 2,
+    pinnedReferences: [],
+    states: ['active'],
+    sourceScope: 'workspace',
+  };
   const digest = createHash('sha256')
     .update(ordered({ queryContext, sourceScope, caller, request }))
     .digest('hex');
@@ -318,8 +332,9 @@ it('publishes the edited page when a failed publication left an earlier index', 
 });
 
 it('keeps a good index when the question is cancelled during the search', async () => {
+  const notebook = notebookOf(1);
   expect(
-    (await retrieveKnowledge(await asker(), { query: 'ferry' }, notebookOf(1))).selected
+    (await retrieveKnowledge(await asker(), { query: 'ferry' }, notebook)).selected
   ).toHaveLength(1);
   const current = readdirSync(indexes())
     .map((name) => join(indexes(), name, 'CURRENT'))
@@ -338,7 +353,7 @@ it('keeps a good index when the question is cancelled during the search', async 
       retrieveKnowledge(
         { ...cancelled, scope: { ...cancelled.scope, signal: controller.signal } },
         { query: 'ferry' },
-        notebookOf(1)
+        notebook
       )
     ).rejects.toMatchObject({ name: 'AbortError' });
     expect(existsSync(current!)).toBe(true);

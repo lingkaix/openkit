@@ -206,11 +206,23 @@ it('learns Workspace conversations oldest-first with item citations, excludes pr
   expect(maintained.outcome).toBe('review-required');
   expect(maintained.waitingMessages).toBeUndefined();
   expect(seenConversations.map((entry) => entry.turnId)).toEqual([first.turnId, second.turnId]);
+  expect(seenConversations.flatMap((entry) => entry.messages.map((m) => m.reference))).toEqual([
+    `item:${first.itemId}`,
+    `item:${second.itemId}`,
+  ]);
   expect(seenConversations.flatMap((entry) => entry.messages.map((m) => m.text))).toEqual([
     'Old claim: ferry at eight.',
     'Correction: ferry now leaves at nine.',
   ]);
   expect(JSON.stringify(seenConversations)).not.toContain('Private secret');
+  const proposed = ok(
+    await core.call(
+      'knowledge.proposal.read',
+      { workspaceId: team.workspaceId, proposalId: maintained.proposalId, path: 'ferry.md' },
+      team.owner.session
+    )
+  );
+  expect(JSON.stringify(proposed)).toContain(`item:${second.itemId}`);
 
   // Public turn.read never exposes Core-private knowledgeMaintenance or live waitingMessages.
   const turnRead = ok(
@@ -839,8 +851,46 @@ it('counts only shared statements, says at least for a cut count, and resumes be
 }, 180000);
 
 it('persists the learning frontier and Status Item readback cleanly across a full Core restart', async () => {
+  const preRestartThread = await createSharedConversation('Pre-restart learning frontier');
+  await postHumanMessage(team.workspaceId, preRestartThread, 'Pre-restart lighthouse schedule.');
+  let seenBeforeRestart: Array<{ messages: Array<{ text: string }> }> = [];
+  provider.answer = (request) => {
+    const tool = resultOf(request);
+    if (tool === undefined) {
+      seenBeforeRestart = userJson(request).recentConversations ?? [];
+      return use('knowledge_notebook_update', { summary: 'Recorded pre-restart frontier.' });
+    }
+    return { text: 'Done.' };
+  };
+  const beforeRestart = ok(
+    await core.call(
+      'knowledge.maintain',
+      { workspaceId: team.workspaceId, instruction: 'Record frontier before restart.' },
+      team.owner.session
+    )
+  );
+  expect(beforeRestart.outcome).toBe('no-change');
+  expect(seenBeforeRestart.flatMap((entry) => entry.messages.map((m) => m.text))).toContain(
+    'Pre-restart lighthouse schedule.'
+  );
+
   await core.stop();
   core = await start();
+  const statusItemsAfterRestart = ok(
+    await core.call(
+      'thread.items',
+      { workspaceId: team.workspaceId, threadId: beforeRestart.threadId },
+      team.owner.session
+    )
+  ).items as Array<{ turnId: string; type: string; text?: string }>;
+  expect(
+    statusItemsAfterRestart.some(
+      (item) =>
+        item.turnId === beforeRestart.turnId &&
+        JSON.stringify(item).includes('Recorded pre-restart frontier.')
+    )
+  ).toBe(true);
+
   let seenAfterRestart: unknown = 'unset';
   provider.answer = (request) => {
     const tool = resultOf(request);
@@ -1040,7 +1090,9 @@ it('omits a waiting count on failure when an input closed and the overview chang
   const book = openNotebook(() => core, workspaceId, owner);
   const threadId = await createSharedConversation('Sailings');
   ok(await book.call('thread.message-append', { threadId, text: 'Departure at dawn.' }));
+  let modelCalled = false;
   provider.answer = async () => {
+    modelCalled = true;
     await restrictThread(core, workspaceId, owner, { target: threadId, readers: [owner] });
     ok(
       await book.update('index', '---\nokf_version: "0.3"\n---\n# Overview\n\nUpdated overview.\n')
@@ -1048,6 +1100,7 @@ it('omits a waiting count on failure when an input closed and the overview chang
     return finishLearning();
   };
   const result = await learn();
+  expect(modelCalled).toBe(true);
   expect(result.outcome).toBe('failed');
   const { error } = ok(
     await book.call('turn.read', { threadId: result.threadId, turnId: result.turnId })

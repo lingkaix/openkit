@@ -1,7 +1,5 @@
 // openkit-test-platform: posix
-import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Core,
@@ -51,14 +49,16 @@ async function writeChain(name: string) {
 
 /** What the schema in force would do to everything that this person may see. */
 async function previewSchema(person: typeof team.owner) {
-  const baseRevision = await notebook.revision();
-  const repoPath = join(team.dataRoot, 'workspaces', team.workspaceId, 'knowledge', 'notebook.git');
-  const schemaText = execFileSync(
-    'git',
-    ['--git-dir', repoPath, 'cat-file', '-p', `${baseRevision}:schema/scope-schema.yaml`],
-    { encoding: 'utf8' }
+  const exported = await core.send(
+    `/api/app/operations/knowledge.package.export?workspaceId=${team.workspaceId}`,
+    { method: 'POST' },
+    team.owner.session
   );
-  const asked = { requestId: randomUUID(), baseRevision, schemaText };
+  expect(exported.status).toBe(200);
+  const tar = Buffer.from(await exported.arrayBuffer()).toString('utf8');
+  const [, schemaText] = /\0(schema_version: [^\0]*)/.exec(tar)!;
+  const baseRevision = await notebook.revision();
+  const asked = { requestId: randomUUID(), baseRevision, schemaText: schemaText! };
   return ok(await notebook.call('knowledge.schema.preview', asked, person));
 }
 
@@ -193,6 +193,7 @@ describe('Scope And Relationships: a page whose origin is closed to a member', (
   });
 
   it('keeps its older text closed, also when the page cites nothing now', async () => {
+    ok(await notebook.create('cliff', notebook.text('cliff', 'Open to all.')));
     const start = await notebook.revision();
     const { threadId } = await writeChain('dune');
     const citing = await notebook.revision();
@@ -205,7 +206,7 @@ describe('Scope And Relationships: a page whose origin is closed to a member', (
     expect(ids).toContain('dune');
     expect(ids).not.toContain('dune-about');
     const indexes = ok(await notebook.call('knowledge.indexes', {}, team.member));
-    expect(JSON.stringify(indexes)).toContain('mole');
+    expect(JSON.stringify(indexes)).toContain('cliff');
     expect(JSON.stringify(indexes)).not.toContain('dune-about');
 
     const history = async (person: typeof team.owner) =>

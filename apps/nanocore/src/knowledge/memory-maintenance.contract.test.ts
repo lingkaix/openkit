@@ -505,12 +505,34 @@ it('A-POL-104: fails closed on missing personal Workspace Policy evidence while 
       { workspaceId: team.workspaceId, instruction: 'Should fail closed.' },
       team.owner.session
     );
-    expect(missingPolicy.status).toBeGreaterThanOrEqual(400);
+    expect(missingPolicy).toMatchObject({
+      status: 409,
+      body: { code: 'recovery_required' },
+    });
     expect(provider.requests).toHaveLength(0);
 
     // User-scoped operations that need no Thread continue to work without opening the personal Workspace.
-    expect((await isolated.call('memory.list', {}, team.owner.session)).status).toBe(200);
+    const listedMemory = ok(await isolated.call('memory.list', {}, team.owner.session));
     expect((await isolated.call('caller.read', {}, team.owner.session)).status).toBe(200);
+
+    // A Thread-gated Memory write (memory.create) that does not itself open the personal Workspace DB must still fail closed at operation admission when personal Workspace Policy evidence is missing.
+    const missingPolicyCreate = await isolated.call(
+      'memory.create',
+      {
+        baseRevision: listedMemory.notebookRevision,
+        pageId: 'blocked-by-missing-policy',
+        summary: 'Should fail closed on missing personal Workspace Policy.',
+        content: page('Blocked', 'Must not publish without personal Workspace Policy.', {
+          kind: 'user',
+          userId: team.owner.userId,
+        }),
+      },
+      team.owner.session
+    );
+    expect(missingPolicyCreate).toMatchObject({
+      status: 409,
+      body: { code: 'recovery_required' },
+    });
   } finally {
     await isolated?.stop().catch(() => {});
     await rm(isolatedRoot, { recursive: true, force: true });

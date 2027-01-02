@@ -125,6 +125,40 @@ it('keeps Server maintenance eligible when the Workspace list cannot be read', a
       resource: 'server',
     },
   ]);
+
+  // With an eligible server administrator present, Server maintenance is still enqueued and proceeds past authority selection even though the Workspace list failed.
+  audits.length = 0;
+  readAuthority.mockResolvedValue(
+    authority({
+      [USER_ID]: {
+        active: true,
+        kind: 'human',
+        ownedServerAdminTokens: [
+          {
+            tokenId: 'tok_daily_admin',
+            scope: 'server-admin',
+            status: 'active',
+            expiresAt: '2099-01-01T00:00:00.000Z',
+            rotatedGraceExpiresAt: null,
+          },
+        ],
+      } as never,
+    })
+  );
+  await runPass(snapshot({ workspace: true, server: true }));
+  expect(audits).toEqual([
+    {
+      outcome: 'failed',
+      summary:
+        'Scheduled Workspace maintenance was skipped because the Workspace list could not be read.',
+      resource: `workspace:${WORKSPACE_ID}`,
+    },
+    {
+      outcome: 'failed',
+      summary: 'Scheduled Server maintenance was skipped because the history could not be read.',
+      resource: 'server',
+    },
+  ]);
 });
 
 it('audits each known enabled notebook when authority cannot be read', async () => {

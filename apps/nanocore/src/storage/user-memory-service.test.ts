@@ -776,6 +776,12 @@ describe('user-memory-service (off-Main User Memory operations)', () => {
     const accepted = await ops['memory.proposal.decide'](acceptInput, aliceCtx);
     refSpy.mockRestore();
     expect(accepted.status).toBe('accepted');
+    expect(accepted.application?.notebookRevision).toBe(preview.candidateRevision);
+    expect(preview.candidateRevision).not.toBe(created.notebookRevision);
+    const publishedRef = await new KnowledgeNotebook({
+      repositoryPath: join(memoryRoot, 'notebook.git'),
+    }).publishedRevisionAsync();
+    expect(publishedRef).toBe(created.notebookRevision);
     expect(accepted.review.decidedAt).not.toBe('1970-01-01T00:00:00.000Z');
     expect(existsSync(join(memoryRoot, 'reviews'))).toBe(false);
 

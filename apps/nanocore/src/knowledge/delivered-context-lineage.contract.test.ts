@@ -410,4 +410,29 @@ it('traces Source revision -> notebook revision -> delivered excerpt -> export, 
     'harbor-vault'
   );
   expect(JSON.stringify(listAfterRestore)).not.toContain(EXCERPT_TOKEN);
+  // Prove the suppression row itself survived backup-restore (not just the post-mask Git head).
+  const recreateSuppressed = await core.call(
+    'knowledge.notebook.create',
+    {
+      workspaceId,
+      baseRevision: listAfterRestore.notebookRevision,
+      path: 'harbor-vault.md',
+      summary: 'Attempt to recreate masked page after restore',
+      content: page('Harbor Vault', 'Fresh text on masked page ID.', {
+        kind: 'workspace',
+        workspaceId,
+      }),
+    },
+    owner.session
+  );
+  expect(recreateSuppressed).toMatchObject({
+    status: 409,
+    body: {
+      code: 'conflict',
+      details: {
+        reason: 'suppressed_page_conflict',
+        pageIds: ['harbor-vault'],
+      },
+    },
+  });
 }, 180_000);

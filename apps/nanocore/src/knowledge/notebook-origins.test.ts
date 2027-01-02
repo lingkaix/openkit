@@ -145,14 +145,15 @@ it('batches distinct registered Source pointer reads across pages and preserves 
   const ownerScope = { kind: 'workspace' as const, workspaceId };
   const scopeSchemaText = createDefaultScopeKnowledgeSchemaText('2026-12-01T00:00:00.000Z');
   const identity = { ownerScope, knowledgeBaseId, scopeSchemaText };
-  const privateThreadId = allocateEntityId('th');
   const now = '2026-12-01T00:00:00.000Z';
 
   const files: Record<string, string> = {};
   const sourcePointers: Record<string, string> = {};
   const paths: string[] = [];
+  const expectedThreadByPath = new Map<string, string>();
   for (let i = 0; i < 120; i++) {
     const sourceId = allocateEntityId('ks');
+    const threadId = allocateEntityId('th');
     const raw = `Private source body ${i}`;
     const contentDigest = `sha256:${createHash('sha256').update(raw, 'utf8').digest('hex')}`;
     sourcePointers[sourceId] = serializeSourcePointer({
@@ -165,7 +166,7 @@ it('batches distinct registered Source pointer reads across pages and preserves 
         title: `Source ${i}`,
         uri: null,
         contentDigest,
-        originatingThreadId: privateThreadId,
+        originatingThreadId: threadId,
         originatingTurnId: null,
         originatingFileId: null,
         capturedAt: now,
@@ -175,7 +176,7 @@ it('batches distinct registered Source pointer reads across pages and preserves 
       fields: {
         uri: null,
         capturedAt: now,
-        originatingThreadId: privateThreadId,
+        originatingThreadId: threadId,
         originatingTurnId: null,
         originatingFileId: null,
         contentRef: KnowledgeContentReferenceSchema.parse({
@@ -193,6 +194,7 @@ it('batches distinct registered Source pointer reads across pages and preserves 
     });
     const path = `page-${String(i).padStart(3, '0')}.md`;
     paths.push(path);
+    expectedThreadByPath.set(path, threadId);
     files[path] = page(`Note ${i}`, `Cites distinct source ${i}.`, ownerScope, [
       `source:${sourceId}@${contentDigest}`,
     ]);
@@ -202,6 +204,7 @@ it('batches distinct registered Source pointer reads across pages and preserves 
   files['transitive.md'] = page('Transitive', 'Cites page-000.', ownerScope, [
     `openkit:page/${pageScopeId}/page-000`,
   ]);
+  expectedThreadByPath.set('transitive.md', expectedThreadByPath.get('page-000.md')!);
   const revision = notebook.initialize({
     files,
     sourcePointers,
@@ -221,7 +224,7 @@ it('batches distinct registered Source pointer reads across pages and preserves 
   ]);
   expect(answer?.texts).toHaveLength(121);
   for (const text of answer?.texts ?? []) {
-    expect(text.after?.threadIds).toEqual([privateThreadId]);
+    expect(text.after?.threadIds).toEqual([expectedThreadByPath.get(text.path)!]);
   }
   // One batched page read + one batched read for all 120 registered Source pointers (never 120 calls).
   expect(readSpy.mock.calls.length).toBeLessThanOrEqual(2);
@@ -239,7 +242,7 @@ it('batches distinct registered Source pointer reads across pages and preserves 
   ]);
   expect(preparedAnswer?.texts).toHaveLength(121);
   for (const text of preparedAnswer?.texts ?? []) {
-    expect(text.after?.threadIds).toEqual([privateThreadId]);
+    expect(text.after?.threadIds).toEqual([expectedThreadByPath.get(text.path)!]);
   }
   const gitSubcommands = gitSpy.mock.calls.map(([args]) => (args as readonly string[])[0]);
   expect(gitSubcommands).not.toContain('ls-tree');

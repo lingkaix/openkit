@@ -733,6 +733,10 @@ describe('notebook-suppressions single gateway', () => {
       },
       ctx
     );
+    const beforeMaskAlpha = (
+      await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx)
+    ).pages.find((p) => p.id === 'alpha')!;
+    expect(beforeMaskAlpha.content).toContain('Exact alpha text.');
 
     const m1 = await maskWithConfirm('alpha', c2.notebookRevision, 'Hide alpha');
     const m2 = await maskWithConfirm('beta', m1.masked.notebookRevision, 'Hide beta');
@@ -784,7 +788,9 @@ describe('notebook-suppressions single gateway', () => {
     );
     expect(restored.changedPageIds).toEqual(['alpha']);
     const listed = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
-    expect(listed.pages.find((p) => p.id === 'alpha')?.content).toContain('Exact alpha text.');
+    const restoredAlpha = listed.pages.find((p) => p.id === 'alpha');
+    expect(restoredAlpha?.content).toBe(beforeMaskAlpha.content);
+    expect(restoredAlpha?.contentDigest).toBe(beforeMaskAlpha.contentDigest);
   });
 
   it('masks, unmasks, and restores Server Knowledge pages and creates nothing on unused mask list', async () => {
@@ -1056,6 +1062,54 @@ describe('notebook-suppressions single gateway', () => {
       summary: 'Forget temp note on request',
       producer: { kind: 'agent', id: 'knowledge-manager', responsibleUserId: aliceId },
     });
+    // Inject a failure on the memory.forget Audit append to prove decision, suppression, head, and Audit roll back together.
+    const faultDb = new Database(userDbPath(fixture.dataRoot, aliceId));
+    try {
+      faultDb.exec(`
+        CREATE TRIGGER fail_memory_forget_audit
+        BEFORE INSERT ON audit_events
+        WHEN NEW.action = 'memory.forget'
+        BEGIN
+          SELECT RAISE(ABORT, 'injected_memory_forget_audit_failure');
+        END;
+      `);
+    } finally {
+      faultDb.close();
+    }
+
+    const failedDecideReqId = randomUUID();
+    await expect(
+      ops['memory.proposal.decide'](
+        {
+          proposalId: draftedForget.proposalId,
+          requestId: failedDecideReqId,
+          candidateRevision: draftedForget.candidateRevision,
+          decision: 'accepted',
+        },
+        ctx
+      )
+    ).rejects.toMatchObject({ status: 503, code: 'storage_unavailable' });
+
+    // None of the three effects may commit when the memory.forget Audit fails.
+    expect((await ops['memory.read']({ pageId: 'temp-note' }, ctx)).page?.content).toContain(
+      'Agent proposes forgetting this.'
+    );
+    const rollbackDb = new Database(userDbPath(fixture.dataRoot, aliceId));
+    try {
+      expect(rollbackDb.prepare('SELECT page_id FROM notebook_suppressions').all()).toEqual([]);
+      expect(
+        rollbackDb
+          .prepare('SELECT decision_id FROM notebook_decisions WHERE proposal_id = ?')
+          .all(draftedForget.proposalId)
+      ).toEqual([]);
+      expect(
+        rollbackDb.prepare(`SELECT action FROM audit_events WHERE action = 'memory.forget'`).all()
+      ).toEqual([]);
+      rollbackDb.exec('DROP TRIGGER fail_memory_forget_audit');
+    } finally {
+      rollbackDb.close();
+    }
+
     const decideReqId = randomUUID();
     const acceptedForget = await ops['memory.proposal.decide'](
       {

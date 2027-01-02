@@ -73,17 +73,35 @@ async function readMemory(person: Person): Promise<Map<string, Reply>> {
   return replies;
 }
 
-/** The reads that show the text of a page or name it as a result. */
+/** The reads that show the text of a page or name it as a result or path. */
 const shown = (replies: ReadonlyMap<string, Reply>, { id, text }: typeof KEPT): string[] =>
   [...replies]
-    .filter(([, { raw }]) => raw.includes(text) || raw.includes(`"objectId":"${id}"`))
+    .filter(
+      ([, { raw }]) =>
+        raw.includes(text) ||
+        raw.includes(`"objectId":"${id}"`) ||
+        raw.includes(`"id":"${id}"`) ||
+        raw.includes(`"${id}.md"`)
+    )
     .map(([operation]) => operation);
+
+const historyChangedPaths = (replies: ReadonlyMap<string, Reply>): string[] =>
+  (
+    replies.get('memory.notebook.history')!.body.revisions as Array<{
+      availability: string;
+      changedPaths?: string[];
+    }>
+  )
+    .filter((entry) => entry.availability === 'available')
+    .flatMap((entry) => entry.changedPaths ?? []);
 
 describe('the Memory of one person', () => {
   it('is shown to that person, and to nobody else', async () => {
     // A-POL-28, A-POL-55
-    expect(shown(await readMemory(team.owner), FORGOTTEN)).toEqual(
-      expect.arrayContaining(MEMORY_READS)
+    const ownerSeen = await readMemory(team.owner);
+    expect(shown(ownerSeen, FORGOTTEN)).toEqual(expect.arrayContaining(MEMORY_READS));
+    expect(historyChangedPaths(ownerSeen)).toEqual(
+      expect.arrayContaining(['kept.md', 'forgotten.md'])
     );
     for (const person of [team.member, team.outsider]) {
       const seen = await readMemory(person);
@@ -102,9 +120,9 @@ describe('the Memory of one person', () => {
     );
     expect(preview.status).toBe(409);
     expect(preview.body.code).toBe('cascade_confirmation_required');
-    expect(shown(await readMemory(team.owner), FORGOTTEN)).toEqual(
-      expect.arrayContaining(MEMORY_READS)
-    );
+    const beforeForget = await readMemory(team.owner);
+    expect(shown(beforeForget, FORGOTTEN)).toEqual(expect.arrayContaining(MEMORY_READS));
+    expect(historyChangedPaths(beforeForget)).toContain('forgotten.md');
     const confirmationDigest = preview.body.details.confirmationDigest as string;
     ok(
       await core.call(
@@ -122,6 +140,14 @@ describe('the Memory of one person', () => {
       }
       const seen = await readMemory(team.owner);
       expect(shown(seen, FORGOTTEN)).toEqual([]);
+      expect(historyChangedPaths(seen)).not.toContain('forgotten.md');
+      expect(
+        (
+          seen.get('memory.notebook.history')!.body.revisions as Array<{
+            availability: string;
+          }>
+        ).some((entry) => entry.availability === 'unavailable')
+      ).toBe(true);
       expect(shown(seen, KEPT)).toEqual(expect.arrayContaining(['memory.list', 'memory.search']));
       // An earlier revision does not bring it back.
       const { notebookRevision: baseRevision } = await call('memory.list', {});
@@ -135,7 +161,9 @@ describe('the Memory of one person', () => {
         },
         team.owner.session
       );
-      expect(shown(await readMemory(team.owner), FORGOTTEN)).toEqual([]);
+      const afterRestoreAttempt = await readMemory(team.owner);
+      expect(shown(afterRestoreAttempt, FORGOTTEN)).toEqual([]);
+      expect(historyChangedPaths(afterRestoreAttempt)).not.toContain('forgotten.md');
     }
   });
 });

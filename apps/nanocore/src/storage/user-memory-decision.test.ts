@@ -210,8 +210,8 @@ describe('A decision about a Memory Proposal', () => {
       ops['memory.proposal.decide'](decisionOf(draft, first), context),
       ops['memory.proposal.decide'](decisionOf(draft, second), context),
     ]);
-    const stood = answers.flatMap((answer) =>
-      answer.status === 'fulfilled' ? [answer.value] : []
+    const stood = answers.flatMap((answer, index) =>
+      answer.status === 'fulfilled' ? [{ index, value: answer.value }] : []
     );
     const refused = answers.flatMap((answer) =>
       answer.status === 'rejected' ? [answer.reason] : []
@@ -219,7 +219,9 @@ describe('A decision about a Memory Proposal', () => {
     expect(stood).toHaveLength(1);
     expect(refused).toEqual([expect.objectContaining(CONFLICT)]);
 
-    const { status, review } = stood[0]!;
+    const expectedStatus = stood[0]!.index === 0 ? first : second;
+    const { status, review } = stood[0]!.value;
+    expect(status).toBe(expectedStatus);
     expect(
       onRows((db) =>
         db

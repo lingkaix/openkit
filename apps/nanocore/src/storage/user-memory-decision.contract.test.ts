@@ -11,6 +11,7 @@ import { KNOWLEDGE_NOTEBOOK_COMMIT_SCHEMA_VERSION } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { knowledgeProposalId } from '../knowledge/knowledge-records.js';
+import { draftUserMemoryProposalAsync } from '../knowledge/user-memory-service.js';
 import {
   type Core,
   disposeCores,
@@ -22,6 +23,8 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import { page } from '../test-support/workspace-content.js';
+import { shutdownCoreStorageClient } from './core-write-entry.js';
+import { shutdownFileWorker } from './file-worker-client.js';
 
 function sha256(content: string): string {
   return `sha256:${createHash('sha256').update(content, 'utf8').digest('hex')}`;
@@ -43,12 +46,8 @@ function runGit(repoPath: string, args: readonly string[], input?: string): stri
   }).trim();
 }
 
-/**
- * Seeds a retained User Memory Proposal directly in persisted storage (`notebook.git`,
- * `notebook_proposals`, and `knowledge.proposal.draft` Audit) because no public HTTP operation
- * drafts User Memory Proposals yet.
- */
-function seedPersistedUserProposal(input: {
+/** Seeds a deliberately schema-invalid retained User Memory Proposal directly in persisted storage for fault-injection testing where the owner draft path (`draftUserMemoryProposalAsync`) refuses invalid content. */
+function seedInvalidPersistedUserProposal(input: {
   readonly dataRoot: string;
   readonly userId: string;
   readonly baseRevision: string;
@@ -159,17 +158,83 @@ describe('User Memory decisions over public HTTP operations and persisted record
   let team: Awaited<ReturnType<typeof seedTeam>>;
   let extra1: Person;
   let extra2: Person;
+  const draftedProposals = new Map<
+    string,
+    {
+      readonly proposalId: string;
+      readonly baseRevision: string;
+      readonly candidateRevision: string;
+    }
+  >();
 
   beforeAll(async () => {
     team = await seedTeam();
     core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
     extra1 = await openSession(core, 'extra1', 'sign-up');
     extra2 = await openSession(core, 'extra2', 'sign-up');
+
+    const validOwners = [team.owner, team.outsider, extra1, team.member];
+    const baseRevisions = new Map<string, string>();
+    for (const person of validOwners) {
+      const scope = { kind: 'user', userId: person.userId } as const;
+      const base = ok(
+        await core.call(
+          'memory.create',
+          {
+            baseRevision: null,
+            pageId: 'seed',
+            content: page('Seed', 'Initial memory.', scope),
+            summary: 'Seed memory',
+          },
+          person.session
+        )
+      );
+      baseRevisions.set(person.userId, base.notebookRevision);
+    }
+
+    // Stop Core once so the owner draft helper writes cleanly with no concurrent storage worker on the same Data Root.
+    await core.stop();
+    try {
+      for (const person of validOwners) {
+        const userId = person.userId;
+        const scope = { kind: 'user', userId } as const;
+        const drafted = await draftUserMemoryProposalAsync({
+          dataRoot: team.dataRoot,
+          userId,
+          caller: { kind: 'user', userId, isDeploymentAdministrator: false },
+          requestId: randomUUID(),
+          baseRevision: baseRevisions.get(userId)!,
+          changes: { 'cand.md': page('Candidate', 'Accepted memory.', scope) },
+          summary: 'Add accepted candidate',
+          producer: { kind: 'agent', id: 'memory-agent', responsibleUserId: userId },
+        });
+        draftedProposals.set(userId, {
+          proposalId: drafted.proposalId,
+          baseRevision: drafted.baseRevision,
+          candidateRevision: drafted.candidateRevision,
+        });
+      }
+    } finally {
+      await shutdownFileWorker();
+      await shutdownCoreStorageClient(team.dataRoot);
+    }
+    core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
   }, 180_000);
   afterAll(disposeCores);
 
-  /** Seeds the memory of one person with a base page and one valid Proposal, with the Core running. */
-  async function arrangeProposal(
+  /** Returns the owner-drafted Proposal seeded in beforeAll for this person. */
+  function draftedProposalFor(person: Person): {
+    readonly proposalId: string;
+    readonly baseRevision: string;
+    readonly candidateRevision: string;
+  } {
+    const proposal = draftedProposals.get(person.userId);
+    if (!proposal) throw new Error(`Missing drafted proposal for ${person.userId}`);
+    return proposal;
+  }
+
+  /** Seeds the memory of one person with a base page and one invalid Proposal for fault injection. */
+  async function arrangeInvalidProposal(
     person: Person,
     pageId: string,
     bytes: string,
@@ -193,7 +258,7 @@ describe('User Memory decisions over public HTTP operations and persisted record
         person.session
       )
     );
-    return seedPersistedUserProposal({
+    return seedInvalidPersistedUserProposal({
       dataRoot: team.dataRoot,
       userId,
       baseRevision: base.notebookRevision,
@@ -262,7 +327,7 @@ describe('User Memory decisions over public HTTP operations and persisted record
     const person = team.administrator;
     const userId = person.userId;
     const scope = { kind: 'user', userId } as const;
-    const proposal = await arrangeProposal(
+    const proposal = await arrangeInvalidProposal(
       person,
       'badtype',
       page('BadType', 'Invalid type.', scope).replace(
@@ -283,6 +348,12 @@ describe('User Memory decisions over public HTTP operations and persisted record
       status: 400,
       body: { code: 'invalid_request' },
     });
+    const listed = ok(await core.call('memory.list', {}, person.session));
+    expect(listed.notebookRevision).toBe(proposal.baseRevision);
+    expect(listed.pages.map((entry: { id: string }) => entry.id)).toEqual(['seed']);
+    const history = ok(await core.call('memory.notebook.history', {}, person.session));
+    expect(history.notebookRevision).toBe(proposal.baseRevision);
+    expect(history.revisions[0]?.revision).toBe(proposal.baseRevision);
     expect(
       ok(await core.call('memory.read', { pageId: 'badtype' }, person.session)).page
     ).toBeNull();
@@ -303,14 +374,7 @@ describe('User Memory decisions over public HTTP operations and persisted record
 
   it('publishes an accepted candidate once, and a repeat, a changed repeat and a contrary decision answer rightly (A-PRT-103..105)', async () => {
     const person = team.owner;
-    const userId = person.userId;
-    const scope = { kind: 'user', userId } as const;
-    const proposal = await arrangeProposal(
-      person,
-      'cand',
-      page('Candidate', 'Accepted memory.', scope),
-      'Add accepted candidate'
-    );
+    const proposal = draftedProposalFor(person);
 
     const preview = ok(
       await core.call(
@@ -359,12 +423,7 @@ describe('User Memory decisions over public HTTP operations and persisted record
     const person = team.outsider;
     const userId = person.userId;
     const scope = { kind: 'user', userId } as const;
-    const proposal = await arrangeProposal(
-      person,
-      'cand',
-      page('Candidate', 'Accepted memory.', scope),
-      'Add accepted candidate'
-    );
+    const proposal = draftedProposalFor(person);
     const decideRequestId = randomUUID();
     const decideBody = decideBodyOf(proposal, decideRequestId);
     const accepted = ok(
@@ -435,12 +494,7 @@ describe('User Memory decisions over public HTTP operations and persisted record
     const person = extra1;
     const userId = person.userId;
     const scope = { kind: 'user', userId } as const;
-    const proposal = await arrangeProposal(
-      person,
-      'cand',
-      page('Candidate', 'Accepted memory.', scope),
-      'Add accepted candidate'
-    );
+    const proposal = draftedProposalFor(person);
     const decideRequestId = randomUUID();
     const decideBody = decideBodyOf(proposal, decideRequestId);
     const accepted = ok(
@@ -502,12 +556,7 @@ describe('User Memory decisions over public HTTP operations and persisted record
     const person = team.member;
     const userId = person.userId;
     const scope = { kind: 'user', userId } as const;
-    const proposal = await arrangeProposal(
-      person,
-      'cand',
-      page('Candidate', 'Accepted memory.', scope),
-      'Add accepted candidate'
-    );
+    const proposal = draftedProposalFor(person);
     const decideRequestId = randomUUID();
     const accepted = ok(
       await core.call(

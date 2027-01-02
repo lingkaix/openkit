@@ -273,7 +273,8 @@ describe('the decision on a pending request', () => {
     expect(byToken.status, byToken.raw).toBe(403);
     expect(byToken.body.code).toBe('workspace_access_denied');
     const byPerson = await answer(owner.session);
-    expect(byPerson.body.code, byPerson.raw).not.toBe('workspace_access_denied');
+    expect(byPerson.status, byPerson.raw).toBe(409);
+    expect(byPerson.body.code, byPerson.raw).toBe('recovery_required');
 
     expect(ok(await decide(raised, 'denied', owner.session)).status).toBe('denied');
   });
@@ -337,18 +338,34 @@ describe('the decision on a pending request', () => {
     // A-FLT-57, A-FLT-59
     const raised = await Promise.all(Array.from({ length: 12 }, () => raise()));
     const requestIds = raised.map(() => randomUUID());
-    const replies = raised.map((request, index) =>
-      decide(request, 'granted', team.owner.session, requestIds[index]).catch(() => undefined)
-    );
-    await Promise.race(replies);
-    const [answered] = await Promise.all([Promise.all(replies), core.stop()]);
+    let settled = 0;
+    const track = (request: Raised, requestId: string) =>
+      decide(request, 'granted', team.owner.session, requestId)
+        .catch(() => undefined)
+        .finally(() => {
+          settled += 1;
+        });
+    const firstWave = raised
+      .slice(0, 6)
+      .map((request, index) => track(request, requestIds[index]!));
+    await Promise.race(firstWave);
+    // Launch the second wave alongside shutdown; this client-side race cannot prove server-side overlap inside Core, so also verify at least one decision was admitted before or during shutdown.
+    const secondWave = raised
+      .slice(6)
+      .map((request, index) => track(request, requestIds[index + 6]!));
+    const inFlightAtStop = raised.length - settled;
+    expect(inFlightAtStop).toBeGreaterThan(0);
+    const [answered] = await Promise.all([Promise.all([...firstWave, ...secondWave]), core.stop()]);
+    expect(answered.some((reply) => reply?.status === 200)).toBe(true);
     core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
     await Promise.all(
       raised.map(async (request, index) => {
         const reply = answered[index];
         const recorded = await decisions(request);
-        if (reply?.status === 200) expect(recorded, 'an accepted decision').toHaveLength(1);
-        else if (reply && reply.status < 500) expect(recorded, reply.raw).toEqual([]);
+        if (reply && reply.status < 500) {
+          expect(reply.status, reply.raw).toBe(200);
+          expect(recorded, 'an accepted decision').toHaveLength(1);
+        }
         // Without a definite reply the outcome is unknown. The same request then settles it once.
         ok(await decide(request, 'granted', team.owner.session, requestIds[index]));
         expect(await decisions(request)).toHaveLength(1);

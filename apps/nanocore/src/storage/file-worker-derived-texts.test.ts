@@ -144,13 +144,15 @@ it('stops a running derived-text batch cooperatively on abort and cleans up with
         },
         preAborted.signal
       )
-    ).rejects.toBeInstanceOf(FileWorkerError);
+    ).rejects.toSatisfy(
+      (error: unknown) => error instanceof FileWorkerError && error.code === 'io_error'
+    );
     expect(existsSync(dir)).toBe(false);
 
-    // Mid-batch abort stops remaining large entries and settles before caller cleanup runs.
+    // Mid-batch abort fires only after at least one file is written, proving cooperative cancellation inside the loop.
     const midDir = join(root, 'call-mid-abort');
     const bigBody = `${'large derived body line\n'.repeat(4000)}`;
-    const files = Array.from({ length: 120 }, (_, index) =>
+    const files = Array.from({ length: 240 }, (_, index) =>
       entry(`big-${String(index).padStart(3, '0')}.txt`, `${index}\n${bigBody}`)
     );
     const controller = new AbortController();
@@ -162,9 +164,19 @@ it('stops a running derived-text batch cooperatively on abort and cleans up with
       },
       controller.signal
     );
-    setTimeout(() => controller.abort(new DOMException('Cancelled mid-batch', 'AbortError')), 5);
-    await expect(pending).rejects.toBeInstanceOf(FileWorkerError);
+    const startedDeadline = Date.now() + 10_000;
+    while (!(existsSync(midDir) && readdirSync(midDir).length > 0)) {
+      if (Date.now() > startedDeadline) {
+        throw new Error('Timed out waiting for derived-text batch to begin writing.');
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1));
+    }
+    controller.abort(new DOMException('Cancelled mid-batch', 'AbortError'));
+    await expect(pending).rejects.toSatisfy(
+      (error: unknown) => error instanceof FileWorkerError && error.code === 'io_error'
+    );
     const writtenCount = existsSync(midDir) ? readdirSync(midDir).length : 0;
+    expect(writtenCount).toBeGreaterThan(0);
     expect(writtenCount).toBeLessThan(files.length);
     await fileWorkerRemoveDerivedTree(midDir);
     expect(existsSync(midDir)).toBe(false);

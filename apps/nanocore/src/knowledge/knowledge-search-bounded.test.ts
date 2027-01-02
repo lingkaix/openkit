@@ -96,7 +96,28 @@ describe('searchWorkspaceKnowledge bounded authorization (L153)', () => {
       (sum, call) => sum + (call[1] as readonly unknown[]).length,
       0
     );
-    expect(totalCompared).toBeLessThanOrEqual(APP_SEARCH_RESULT_LIMIT + 1);
+    expect(totalCompared).toBe(APP_SEARCH_RESULT_LIMIT + 1);
+
+    // Denying the first matched page proves authorization is actually applied rather than skipped.
+    mockMayRead.mockClear();
+    mockMayRead.mockImplementation(
+      async (_scope: unknown, origins: readonly { readonly threadIds: readonly string[] }[]) =>
+        origins.map((origin) => origin.threadIds[0] !== 'th_0')
+    );
+    const filtered = await search({ workspaceId: WORKSPACE_ID, query: 'signal', context: CONTEXT });
+    expect(filtered.items.map(({ id }) => id)).toEqual(
+      Array.from(
+        { length: APP_SEARCH_RESULT_LIMIT },
+        (_, index) => `page-${String(index + 1).padStart(3, '0')}`
+      )
+    );
+    expect(filtered.truncated).toBe(true);
+    const filteredCompared = mockMayRead.mock.calls.reduce(
+      (sum, call) => sum + (call[1] as readonly unknown[]).length,
+      0
+    );
+    expect(filteredCompared).toBeGreaterThanOrEqual(APP_SEARCH_RESULT_LIMIT + 2);
+    expect(filteredCompared).toBeLessThanOrEqual(2 * (APP_SEARCH_RESULT_LIMIT + 1));
   });
 
   it('skips unmatched pages completely and preserves exact results across hidden prefixes and concurrent searches', async () => {

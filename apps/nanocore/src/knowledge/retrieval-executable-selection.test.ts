@@ -1,7 +1,8 @@
 // openkit-test-platform: posix
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { retrievalExecutable } from './retrieval-service.js';
 
@@ -49,9 +50,12 @@ describe('retrievalExecutable selection (retrieval-kernel-test-selection-rc9)', 
   it('preserves packaged or repository default resolution when OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE is unset', async () => {
     delete process.env.OPENKIT_RETRIEVAL_KERNEL_EXECUTABLE;
     const resolved = await retrievalExecutable();
-    expect(
-      resolved === '/usr/local/bin/retrieval-kernel' ||
-        resolved.endsWith('target/debug/retrieval-kernel')
-    ).toBe(true);
+    const expectedRepoDebug = fileURLToPath(
+      new URL('../../../../target/debug/retrieval-kernel', import.meta.url)
+    );
+    const expected = existsSync('/usr/local/bin/retrieval-kernel')
+      ? '/usr/local/bin/retrieval-kernel'
+      : expectedRepoDebug;
+    expect(resolved).toBe(expected);
   });
 });

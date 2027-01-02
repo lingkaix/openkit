@@ -125,19 +125,38 @@ it('Internal Role Tool Identity And Admission: the Knowledge question prompt nam
 });
 
 it('Retrieval And Context: refuses a citation without evidence, and says once that an answer is missing', async () => {
-  const refusals: unknown[] = [];
-  const steps = [
-    () => ({ text: 'It leaves at noon.' }),
-    () => handIn('It leaves at noon.', [], 'Nothing was found.'),
-    () => use('knowledge_retrieval', { query: 'dough' }),
-    (found: { selected: { pageId: string }[] }) => handIn('At noon.', [found.selected[0]!.pageId]),
-    () => handIn('The notebook does not tell.', []),
-    () => handIn('The notebook does not tell.', [], 'No page speaks about it.'),
+  const refusals: Record<string, string> = {};
+  const steps: Array<{
+    readonly expectedRefusalFor?: string;
+    readonly run: (result: unknown) => ReturnType<typeof use> | { readonly text: string };
+  }> = [
+    { run: () => ({ text: 'It leaves at noon.' }) },
+    { run: () => handIn('It leaves at noon.', [], 'Nothing was found.') },
+    {
+      expectedRefusalFor: 'before-search',
+      run: () => use('knowledge_retrieval', { query: 'dough' }),
+    },
+    {
+      run: (found) =>
+        handIn('At noon.', [(found as { selected: { pageId: string }[] }).selected[0]!.pageId]),
+    },
+    {
+      expectedRefusalFor: 'unread-page',
+      run: () => handIn('The notebook does not tell.', []),
+    },
+    {
+      expectedRefusalFor: 'missing-uncertainty',
+      run: () => handIn('The notebook does not tell.', [], 'No page speaks about it.'),
+    },
   ];
   provider.answer = (request) => {
     const result = resultOf(request);
-    if (typeof result === 'string') refusals.push(result);
-    return steps.shift()!(result);
+    const step = steps.shift()!;
+    if (step.expectedRefusalFor) {
+      expect(typeof result, `Expected refusal for ${step.expectedRefusalFor}`).toBe('string');
+      refusals[step.expectedRefusalFor] = result as string;
+    }
+    return step.run(result);
   };
   const answer = ok(await call('knowledge.ask', { question: 'When does the moon ferry leave?' }));
   expect(answer).toMatchObject({
@@ -145,7 +164,9 @@ it('Retrieval And Context: refuses a citation without evidence, and says once th
     citations: [],
     uncertainty: 'No page speaks about it.',
   });
-  expect(refusals).toHaveLength(3);
+  expect(refusals['before-search']).toMatch(/knowledge_retrieval|search/i);
+  expect(refusals['unread-page']).toMatch(/read/i);
+  expect(refusals['missing-uncertainty']).toMatch(/uncertainty/i);
 
   provider.answer = () => ({ text: 'I will not use the Tool.' });
   provider.requests.length = 0;
@@ -157,6 +178,7 @@ it('Retrieval And Context: refuses a citation without evidence, and says once th
 });
 
 it('Retrieval And Context: gives no answer from a page that changed while the model wrote it', async () => {
+  await write('ferry-race', 'Harbor shuttle timetable', 'The harbor shuttle leaves at nine.');
   let pageId = '';
   provider.answer = (request) => {
     const result = resultOf(request);
@@ -164,18 +186,18 @@ it('Retrieval And Context: gives no answer from a page that changed while the mo
       ({ pageId } = result);
       return { text: 'Let me think.', hold: true };
     }
-    return pageId ? handIn('It leaves at nine.', [pageId]) : reader('', 'island ferry')(request);
+    return pageId ? handIn('It leaves at nine.', [pageId]) : reader('', 'harbor shuttle')(request);
   };
-  const asked = call('knowledge.ask', { question: 'When does the island ferry leave?' });
+  const asked = call('knowledge.ask', { question: 'When does the harbor shuttle leave?' });
   await expect.poll(provider.waiting, { timeout: 20_000 }).toBe(1);
   const { notebookRevision: baseRevision } = ok(await call('knowledge.notebook.list', {}));
-  const text = 'The ferry to the island leaves at ten.';
+  const text = 'The harbor shuttle leaves at ten.';
   const owner = { kind: 'workspace', workspaceId: team.workspaceId } as const;
   ok(
     await call('knowledge.notebook.update', {
       baseRevision,
       summary: 'New time',
-      changes: [{ path: 'ferry.md', content: page('Ferry timetable', text, owner) }],
+      changes: [{ path: 'ferry-race.md', content: page('Harbor shuttle timetable', text, owner) }],
     })
   );
   provider.settle('complete');
@@ -200,24 +222,38 @@ it('Retrieval And Context: a read past the end of a page is no evidence, and a l
   ];
   provider.answer = (request) => steps.shift()!(resultOf(request));
   const answer = ok(await call('knowledge.ask', { question: 'How long to knead the dough?' }));
-  expect(refusal).toContain('Cite only pages that you have read');
-  expect(answer).toMatchObject({ answer: 'Ten minutes.', citations: [{ sourceReferences: [] }] });
+  const { pages } = ok(await call('knowledge.notebook.list', {}));
+  const { contentDigest } = pages.find(({ id }: { id: string }) => id === 'bread');
+  expect(typeof refusal).toBe('string');
+  expect(String(refusal)).toMatch(/read/i);
+  expect(answer).toMatchObject({
+    answer: 'Ten minutes.',
+    citations: [{ contentDigest, sourceReferences: [] }],
+  });
+  expect(answer.citations[0].reference).toContain('/bread');
 });
 
 it('Retrieval And Context: gives no answer when a page changed whose title the model has seen', async () => {
-  let isFound = false;
+  await write('sourdough', 'Sourdough', 'Rest the sourdough starter overnight.');
+  let seenTitle: string | undefined;
   provider.answer = (request) => {
-    if (isFound) return handIn('There is a page Bread.', [], 'It was not read.');
-    if (resultOf(request) === undefined) return use('knowledge_retrieval', { query: 'dough' });
-    isFound = true;
+    if (seenTitle !== undefined)
+      return handIn(`There is a page ${seenTitle}.`, [], 'It was not read.');
+    const result = resultOf(request);
+    if (result === undefined) return use('knowledge_retrieval', { query: 'sourdough' });
+    const match = result.selected?.find((entry: { title?: string }) => entry.title === 'Sourdough');
+    if (!match)
+      throw new Error(`Expected Sourdough in retrieval result: ${JSON.stringify(result)}`);
+    seenTitle = match.title;
     return { text: 'Let me think.', hold: true };
   };
-  const asked = call('knowledge.ask', { question: 'Which page speaks about dough?' });
+  const asked = call('knowledge.ask', { question: 'Which page speaks about sourdough?' });
   await expect.poll(provider.waiting, { timeout: 20_000 }).toBe(1);
+  expect(seenTitle).toBe('Sourdough');
   const { notebookRevision: baseRevision } = ok(await call('knowledge.notebook.list', {}));
   const owner = { kind: 'workspace', workspaceId: team.workspaceId } as const;
-  const content = page('Dough', 'Knead the dough for ten minutes.', owner);
-  const changes = [{ path: 'bread.md', content }];
+  const content = page('Levain', 'Rest the sourdough starter overnight.', owner);
+  const changes = [{ path: 'sourdough.md', content }];
   ok(await call('knowledge.notebook.update', { baseRevision, summary: 'New title', changes }));
   provider.settle('complete');
   expect(await asked).toMatchObject({ status: 422, body: { code: 'knowledge_query_failed' } });
@@ -285,17 +321,15 @@ it('Knowledge Manager: a question that a crash cut off ends, and its model is no
   provider.answer = () => ({ text: 'Thinking', hold: true });
   const asked = call('knowledge.ask', { question: 'When does the ferry leave?' }).catch(() => null);
   await expect.poll(provider.waiting, { timeout: 20_000 }).toBe(1);
+  const inFlight = await lastTurn();
+  expect(inFlight.status).toBe('running');
   await core.kill();
   await asked;
   core = await start();
-  const { items: threads } = ok(await call('thread.list', {}));
-  const states = threads
-    .filter(({ entryPath }: { entryPath: string }) => entryPath === 'knowledge-manager')
-    .map(({ id }: { id: string }) => call('thread.items', { threadId: id }));
-  const items = (await Promise.all(states)).flatMap((reply) => ok(reply).items);
-  expect(
-    items.filter(({ title }: { title?: string }) => title?.startsWith('Knowledge Manager request'))
-  ).toHaveLength(1);
+  const afterCrash = ok(
+    await call('turn.read', { threadId: inFlight.threadId, turnId: inFlight.id })
+  );
+  expect(afterCrash.status).toBe('interrupted');
   expect(provider.requests).toHaveLength(1);
 });
 
@@ -319,6 +353,8 @@ it('Knowledge Manager: a question that takes too long fails with its own reason'
   core = await start();
 });
 
+let sharedOnlyChecked = false;
+
 it.each([30_720, 40_960, undefined])(
   'Knowledge Manager: answers when one model shares its window and the other states an output limit of %s, alone and in either order',
   async (output) => {
@@ -327,26 +363,31 @@ it.each([30_720, 40_960, undefined])(
       separate: { context: 65_536, ...(output === undefined ? {} : { output }) },
     };
     const models = Object.keys(limits);
+    await configureModelProvider(core, team.administrator.session, provider, {
+      models: ['stand-in-model', ...models],
+      defaultModel: models[0],
+      modelMetadata: {
+        'stand-in-model': { limit: { context: 200_000 }, tool_call: true },
+        ...Object.fromEntries(
+          Object.entries(limits).map(([model, limit]) => [model, { limit, tool_call: true }])
+        ),
+      },
+    });
+    const gatewayKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'gateway',
+      instanceId: 'default',
+    };
+    const orders = [
+      ...(sharedOnlyChecked ? [] : [['shared']]),
+      ['separate'],
+      models,
+      models.toReversed(),
+    ];
+    sharedOnlyChecked = true;
     provider.answer = reader('It leaves at nine.', 'island ferry');
-    for (const order of [...models.map((model) => [model]), models, models.toReversed()]) {
-      await core.stop();
-      core = await start();
-      await configureModelProvider(core, team.administrator.session, provider, {
-        models: ['stand-in-model', ...models],
-        defaultModel: models[0],
-        modelMetadata: {
-          'stand-in-model': { limit: { context: 200_000 }, tool_call: true },
-          ...Object.fromEntries(
-            Object.entries(limits).map(([model, limit]) => [model, { limit, tool_call: true }])
-          ),
-        },
-      });
-      const gatewayKey = {
-        scopeKind: 'server' as const,
-        ownerId: 'server',
-        kind: 'gateway',
-        instanceId: 'default',
-      };
+    for (const order of orders) {
       const gateway = await readStandingConfig(core, team.administrator.session, gatewayKey);
       const targetId = gateway.document.defaultLogicalModelId ?? 'core';
       const logicalModels = gateway.document.logicalModels.map(

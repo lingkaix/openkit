@@ -2,14 +2,7 @@ import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import {
-  MAX_DEFERRED_RUNNING_TURNS,
-  MAX_PENDING_TELL_SOURCES,
-  MAX_SKIPPED_SOURCES_PER_RUN,
-  MAX_SKIPPED_TURNS_PER_RUN,
-  MAX_TOLD_SOURCES_PER_RUN,
-  type StoredKnowledgeMaintenance,
-} from '../history/retained-work-metadata-v1.js';
+import type { StoredKnowledgeMaintenance } from '../history/retained-work-metadata-v1.js';
 import { decodeTurnRow, type StoredTurnColumns } from '../history/turn-record.js';
 import { getTurn, getTurnKnowledgeMaintenance, workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn, endTurn, recordTurn } from '../history/work-history-writes.js';
@@ -107,13 +100,11 @@ it('enforces frontier < admission_order and bounded unique deferred/pending list
     })
   ).rejects.toMatchObject({ code: 'conflict' });
 
-  // Over-bound deferredRunningTurnIds (65) and pendingTellSourceIds (257) are refused.
+  // Over-bound deferredRunningTurnIds (65), skippedTurnIds (65), and 257-element Source lists are refused.
   await expect(
     recordTurn(as(CORE_CALLER), maintenanceTurnId, {
       knowledgeMaintenance: {
-        deferredRunningTurnIds: Array.from({ length: MAX_DEFERRED_RUNNING_TURNS + 1 }, () =>
-          allocateEntityId('tu')
-        ),
+        deferredRunningTurnIds: Array.from({ length: 65 }, () => allocateEntityId('tu')),
       },
     })
   ).rejects.toMatchObject({ code: 'invalid_request' });
@@ -121,9 +112,7 @@ it('enforces frontier < admission_order and bounded unique deferred/pending list
   await expect(
     recordTurn(as(CORE_CALLER), maintenanceTurnId, {
       knowledgeMaintenance: {
-        pendingTellSourceIds: Array.from({ length: MAX_PENDING_TELL_SOURCES + 1 }, () =>
-          allocateEntityId('ks')
-        ),
+        pendingTellSourceIds: Array.from({ length: 257 }, () => allocateEntityId('ks')),
       },
     })
   ).rejects.toMatchObject({ code: 'invalid_request' });
@@ -131,9 +120,7 @@ it('enforces frontier < admission_order and bounded unique deferred/pending list
   await expect(
     recordTurn(as(CORE_CALLER), maintenanceTurnId, {
       knowledgeMaintenance: {
-        skippedTurnIds: Array.from({ length: MAX_SKIPPED_TURNS_PER_RUN + 1 }, () =>
-          allocateEntityId('tu')
-        ),
+        skippedTurnIds: Array.from({ length: 65 }, () => allocateEntityId('tu')),
       },
     })
   ).rejects.toMatchObject({ code: 'invalid_request' });
@@ -141,9 +128,7 @@ it('enforces frontier < admission_order and bounded unique deferred/pending list
   await expect(
     recordTurn(as(CORE_CALLER), maintenanceTurnId, {
       knowledgeMaintenance: {
-        toldSourceIds: Array.from({ length: MAX_TOLD_SOURCES_PER_RUN + 1 }, () =>
-          allocateEntityId('ks')
-        ),
+        toldSourceIds: Array.from({ length: 257 }, () => allocateEntityId('ks')),
       },
     })
   ).rejects.toMatchObject({ code: 'invalid_request' });
@@ -151,20 +136,28 @@ it('enforces frontier < admission_order and bounded unique deferred/pending list
   await expect(
     recordTurn(as(CORE_CALLER), maintenanceTurnId, {
       knowledgeMaintenance: {
-        skippedSourceIds: Array.from({ length: MAX_SKIPPED_SOURCES_PER_RUN + 1 }, () =>
-          allocateEntityId('ks')
-        ),
+        skippedSourceIds: Array.from({ length: 257 }, () => allocateEntityId('ks')),
       },
     })
   ).rejects.toMatchObject({ code: 'invalid_request' });
 
-  // Duplicate IDs are refused.
+  // Duplicate IDs are refused in every bounded Turn and Source list.
+  const dupTurn = allocateEntityId('tu');
+  for (const field of ['deferredRunningTurnIds', 'skippedTurnIds'] as const) {
+    await expect(
+      recordTurn(as(CORE_CALLER), maintenanceTurnId, {
+        knowledgeMaintenance: { [field]: [dupTurn, dupTurn] },
+      })
+    ).rejects.toMatchObject({ code: 'invalid_request' });
+  }
   const dupSource = allocateEntityId('ks');
-  await expect(
-    recordTurn(as(CORE_CALLER), maintenanceTurnId, {
-      knowledgeMaintenance: { pendingTellSourceIds: [dupSource, dupSource] },
-    })
-  ).rejects.toMatchObject({ code: 'invalid_request' });
+  for (const field of ['pendingTellSourceIds', 'toldSourceIds', 'skippedSourceIds'] as const) {
+    await expect(
+      recordTurn(as(CORE_CALLER), maintenanceTurnId, {
+        knowledgeMaintenance: { [field]: [dupSource, dupSource] },
+      })
+    ).rejects.toMatchObject({ code: 'invalid_request' });
+  }
 
   // Corrupt stored frontier >= admission_order fails closed with recovery_required on read.
   fixture.workspace
@@ -227,6 +220,13 @@ it('ignores knowledgeMaintenance written on Failed or Cancelled Turns when readi
     error: { code: 'provider_call_failed', message: 'Outage' },
   });
 
+  const cancelledTurn = allocateEntityId('tu');
+  await mkTurn(cancelledTurn);
+  await recordTurn(as(CORE_CALLER), cancelledTurn, {
+    knowledgeMaintenance: { learnedThroughAdmissionOrder: 3 },
+  });
+  await endTurn(as(CORE_CALLER), cancelledTurn, { outcome: 'cancelled' });
+
   const currentTurn = allocateEntityId('tu');
   await mkTurn(currentTurn);
 
@@ -250,7 +250,7 @@ it('stops cleanly at 64 skipped poison-pill Turns per run and leaves the rest fo
     updatedAt: now,
   } as never);
   const poisonIds: string[] = [];
-  for (let i = 0; i < MAX_SKIPPED_TURNS_PER_RUN + 2; i += 1) {
+  for (let i = 0; i < 66; i += 1) {
     const turnId = allocateEntityId('tu');
     poisonIds.push(turnId);
     await createTurn(as(CORE_CALLER), {
@@ -270,7 +270,7 @@ it('stops cleanly at 64 skipped poison-pill Turns per run and leaves the rest fo
     });
     await endTurn(as(CORE_CALLER), turnId, { outcome: 'completed' });
   }
-  const beforeAdmissionOrder = MAX_SKIPPED_TURNS_PER_RUN + 100;
+  const beforeAdmissionOrder = 164;
 
   const first = await readConversationLearningBatch(as(OWNER), {
     mode: 'workspace',
@@ -280,10 +280,8 @@ it('stops cleanly at 64 skipped poison-pill Turns per run and leaves the rest fo
     poisonPillTurnIds: poisonIds,
     singleRetryTurnIds: [],
   });
-  expect(first.skippedTurns).toHaveLength(MAX_SKIPPED_TURNS_PER_RUN);
-  expect(first.skippedTurns.map((entry) => entry.turnId)).toEqual(
-    poisonIds.slice(0, MAX_SKIPPED_TURNS_PER_RUN)
-  );
+  expect(first.skippedTurns).toHaveLength(64);
+  expect(first.skippedTurns.map((entry) => entry.turnId)).toEqual(poisonIds.slice(0, 64));
 
   const second = await readConversationLearningBatch(as(OWNER), {
     mode: 'workspace',
@@ -294,9 +292,7 @@ it('stops cleanly at 64 skipped poison-pill Turns per run and leaves the rest fo
     singleRetryTurnIds: [],
   });
   expect(second.skippedTurns).toHaveLength(2);
-  expect(second.skippedTurns.map((entry) => entry.turnId)).toEqual(
-    poisonIds.slice(MAX_SKIPPED_TURNS_PER_RUN)
-  );
+  expect(second.skippedTurns.map((entry) => entry.turnId)).toEqual(poisonIds.slice(64));
 });
 
 it('leaves older messages unlearned when a restricted conversation is opened after the frontier passed it, and learns new ones', async () => {

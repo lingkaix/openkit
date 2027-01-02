@@ -1,6 +1,5 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
@@ -289,11 +288,23 @@ describe.each(THREE_NOTEBOOKS)('Proposal versions for %s', (name) => {
     const publishedRevision: string =
       accepted.notebookRevision ?? accepted.application.notebookRevision;
     expect(publishedRevision).not.toBe(seen.candidateRevision);
-    if (accepted.application) {
-      expect(accepted.application.decidedRevision).toBe(seen.candidateRevision);
+    if (name === 'Workspace Knowledge' || name === 'Memory') {
+      expect(accepted.application).toMatchObject({
+        notebookRevision: publishedRevision,
+        decidedRevision: seen.candidateRevision,
+      });
     }
-    if (cfg.auditOp && cfg.auditInput && cfg.auditCaller) {
-      const audits = ok(await core.call(cfg.auditOp, cfg.auditInput, cfg.auditCaller)).auditEvents;
+    if (name === 'Memory') {
+      // Memory has no server/workspace audit stream; verify the Memory owner head and persisted content directly.
+      const listed = ok(await core.call('memory.list', {}, team.owner.session));
+      expect(listed.notebookRevision).toBe(publishedRevision);
+      expect(listed.pages.map((entry: { id: string }) => entry.id)).toEqual(
+        expect.arrayContaining(['lighthouse', 'buoy'])
+      );
+    } else {
+      const audits = ok(
+        await core.call(cfg.auditOp!, cfg.auditInput!, cfg.auditCaller!)
+      ).auditEvents;
       const admit = audits.find(
         (event: Any) =>
           event.action === 'knowledge.notebook.admit' &&
@@ -585,7 +596,7 @@ describe('Proposal draft versions, daily upkeep, and Knowledge promises', () => 
     expect(parsedRumour.document?.frontmatter.status).toBe('draft');
     expect(parsedRumour.document?.frontmatter.confidence).toBe(0.4);
 
-    // A-KNW-8: workspace-only conversation Turn and imported-lineage Turn do not count as completed Worker proof.
+    // A-KNW-8: workspace-only conversation Turns and standalone Knowledge Manager Turns do not count as completed Worker proof.
     const msgTurnId: string = ok(
       await core.call(
         'thread.message-append',
@@ -593,24 +604,6 @@ describe('Proposal draft versions, daily upkeep, and Knowledge promises', () => 
         owner.session
       )
     ).turnId;
-    const importedContextDir = join(
-      team.dataRoot,
-      'workspaces',
-      workspaceId,
-      'files',
-      'threads',
-      sharedThread,
-      'turns',
-      msgTurnId
-    );
-    await mkdir(importedContextDir, { recursive: true });
-    await writeFile(
-      `${importedContextDir}.json`,
-      JSON.stringify({
-        requestId: 'import-lineage:turn-copy',
-        digest: `sha256:${'1'.repeat(64)}`,
-      })
-    );
     const turnRef = `turn:${msgTurnId}`;
     const workBytes = notebook.text('claim-from-chat', 'Not a Worker output.', [turnRef]);
     const unprovedDraft = ok(
@@ -623,7 +616,7 @@ describe('Proposal draft versions, daily upkeep, and Knowledge promises', () => 
           canonicalPageBytes: workBytes,
           contentDigest: digestOf(workBytes),
           sourceReferences: [turnRef],
-          rationale: 'Cites a non-worker imported turn',
+          rationale: 'Cites a workspace-only conversation turn',
           confidence: 0.5,
         },
         owner.session
@@ -646,6 +639,29 @@ describe('Proposal draft versions, daily upkeep, and Knowledge promises', () => 
         owner.session
       )
     );
+    const maintenanceTurnRef = `turn:${firstRun.turnId}`;
+    const maintenanceWorkBytes = notebook.text(
+      'claim-from-maintenance',
+      'Not a Worker output either.',
+      [maintenanceTurnRef]
+    );
+    const maintenanceUnprovedDraft = ok(
+      await core.call(
+        'knowledge.proposal.draft',
+        {
+          workspaceId,
+          baseRevision: await notebook.revision(),
+          knowledgePageId: 'claim-from-maintenance',
+          canonicalPageBytes: maintenanceWorkBytes,
+          contentDigest: digestOf(maintenanceWorkBytes),
+          sourceReferences: [maintenanceTurnRef],
+          rationale: 'Cites a standalone Knowledge maintenance turn',
+          confidence: 0.5,
+        },
+        owner.session
+      )
+    );
+    expect(maintenanceUnprovedDraft.validation.generatedFromCompletedWorkHistory).toBe(false);
     ok(
       await core.call(
         'knowledge.maintain',
@@ -860,10 +876,14 @@ describe('Proposal draft versions, daily upkeep, and Knowledge promises', () => 
       ],
       summary: 'Stale edit',
     });
-    expect(staleUpdate.status).toBe(409);
-    expect(staleUpdate.body.message).toBe(
-      'A page in this change was updated after the revision it started from. Read the page again and send your change from its newest revision.'
-    );
+    expect(staleUpdate).toMatchObject({
+      status: 409,
+      body: {
+        code: 'conflict',
+        details: { reason: 'changed_page_conflict', pageIds: ['lantern'] },
+      },
+    });
+    expect(staleUpdate.body.message).toMatch(/updated.*newest revision/i);
 
     // Deciding the Proposal makes any further draft revision state that it is already decided.
     ok(
@@ -883,9 +903,11 @@ describe('Proposal draft versions, daily upkeep, and Knowledge promises', () => 
       rationale: 'Late revision',
       confidence: 0.5,
     });
-    expect(afterDecided.status).toBe(409);
-    expect(afterDecided.body.message).toBe(
-      'Cannot revise a Knowledge Proposal that is already decided.'
-    );
+    expect(afterDecided).toMatchObject({
+      status: 409,
+      body: { code: 'conflict' },
+    });
+    expect(afterDecided.body.message).toMatch(/already decided/i);
+    expect(afterDecided.body.message).not.toBe(staleUpdate.body.message);
   });
 });

@@ -65,10 +65,14 @@ async function startDay(dataRoot: string, daysLater = 0): Promise<Day> {
   return { core, owner: await openSession(core, 'owner') };
 }
 
-async function enableSchedule(core: Core): Promise<void> {
+async function setWorkspaceSchedule(
+  core: Core,
+  workspaceId: string,
+  enabled: boolean
+): Promise<void> {
   const workspaceKey = {
     scopeKind: 'workspace' as const,
-    ownerId: team.workspaceId,
+    ownerId: workspaceId,
     kind: 'workspace.settings',
     instanceId: 'default',
   };
@@ -77,10 +81,22 @@ async function enableSchedule(core: Core): Promise<void> {
     core,
     team.administrator.session,
     workspaceKey,
-    { ...workspace.document, knowledgeMaintenance: maintenance },
+    {
+      ...workspace.document,
+      knowledgeMaintenance: {
+        ...maintenance,
+        schedule: { enabled },
+      },
+    },
     workspace,
-    'Enable the daily knowledge maintenance schedule of this Workspace.'
+    enabled
+      ? 'Enable the daily knowledge maintenance schedule of this Workspace.'
+      : 'Disable the daily knowledge maintenance schedule of this Workspace.'
   );
+}
+
+async function enableSchedule(core: Core): Promise<void> {
+  await setWorkspaceSchedule(core, team.workspaceId, true);
   const userKey = {
     scopeKind: 'user' as const,
     ownerId: team.owner.userId,
@@ -102,10 +118,11 @@ async function enableSchedule(core: Core): Promise<void> {
   );
 }
 
-async function maintenanceThread(day: Day): Promise<string | undefined> {
-  const { items } = ok(
-    await day.core.call('thread.list', { workspaceId: team.workspaceId }, day.owner.session)
-  );
+async function maintenanceThread(
+  day: Day,
+  workspaceId: string = team.workspaceId
+): Promise<string | undefined> {
+  const { items } = ok(await day.core.call('thread.list', { workspaceId }, day.owner.session));
   const found = items.filter(
     (item: { entryPath: string; name: string }) =>
       item.entryPath === 'knowledge-manager' && item.name === 'Knowledge maintenance'
@@ -113,13 +130,13 @@ async function maintenanceThread(day: Day): Promise<string | undefined> {
   return found.length === 1 ? found[0].id : undefined;
 }
 
-async function runsOf(day: Day): Promise<Run[]> {
-  const threadId = await maintenanceThread(day);
+async function runsOf(day: Day, workspaceId: string = team.workspaceId): Promise<Run[]> {
+  const threadId = await maintenanceThread(day, workspaceId);
   if (!threadId) return [];
   const { runs } = ok(
     await day.core.call(
       'thread.timeline',
-      { workspaceId: team.workspaceId, threadId, view: 'runs' },
+      { workspaceId, threadId, view: 'runs' },
       day.owner.session
     )
   );
@@ -166,10 +183,14 @@ async function workspaceAudits(day: Day) {
 }
 
 /** Waits until this many scheduled runs have settled, and no further run has started. */
-async function untilScheduled(day: Day, count: number): Promise<Run[]> {
+async function untilScheduled(
+  day: Day,
+  count: number,
+  workspaceId: string = team.workspaceId
+): Promise<Run[]> {
   const deadline = Date.now() + 90_000;
   for (;;) {
-    const runs = scheduled(await runsOf(day));
+    const runs = scheduled(await runsOf(day, workspaceId));
     const settled = runs.filter((run) => run.status === 'completed' || run.status === 'failed');
     if (runs.length > count || (settled.length >= count && runs.length === settled.length))
       return runs;
@@ -212,15 +233,33 @@ afterAll(async () => {
 });
 
 it('asks for no maintenance while the daily schedule is off', async () => {
+  provider.answer = () => ({
+    toolCalls: [
+      { name: 'knowledge_notebook_update', arguments: { summary: 'Nothing to change.' } },
+    ],
+  });
   const before = provider.requests.length;
-  const { core } = await startDay(await copyRoot(team.dataRoot));
-  const deadline = Date.now() + 8_000;
-  while (Date.now() < deadline) {
-    expect(provider.requests).toHaveLength(before);
-    await sleep(250);
+  const root = await copyRoot(team.dataRoot);
+  const setup = await startDay(root);
+  // Enable a sibling control Workspace while leaving team.workspaceId disabled so a real scheduler pass is observed.
+  const { id: controlWorkspaceId } = ok(
+    await setup.core.call('workspace.create', { name: 'Scheduled control' }, setup.owner.session)
+  );
+  await setWorkspaceSchedule(setup.core, controlWorkspaceId, true);
+  await setup.core.stop();
+
+  const day = await startDay(root);
+  try {
+    const controlRuns = await untilScheduled(day, 1, controlWorkspaceId);
+    expect(controlRuns).toHaveLength(1);
+    expect(controlRuns[0]?.status).toBe('completed');
+    expect(provider.requests).toHaveLength(before + 1);
+    expect(await maintenanceThread(day, team.workspaceId)).toBeUndefined();
+    expect(scheduled(await runsOf(day, team.workspaceId))).toEqual([]);
+  } finally {
+    await day.core.stop();
   }
-  await core.stop();
-}, 60_000);
+}, 90_000);
 
 it('maintains a Workspace once each UTC day, and skips any other User', async () => {
   provider.answer = () => ({
@@ -282,25 +321,27 @@ it('maintains a Workspace once each UTC day, and skips any other User', async ()
   ).toHaveLength(1);
   const afterPerson = provider.requests.length;
 
+  // Enable a sibling control Workspace before the same-day restart so a completed scheduler pass is observed without sleeping.
+  const { id: sameDayControlId } = ok(
+    await day.core.call('workspace.create', { name: 'Same-day control' }, day.owner.session)
+  );
+  await setWorkspaceSchedule(day.core, sameDayControlId, true);
   await day.core.stop();
   day = await startDay(day.core.dataRoot);
-  const quiet = Date.now() + 15_000;
-  let seen = false;
-  while (Date.now() < quiet) {
-    const runs = scheduled(await runsOf(day));
-    expect(runs.length).toBeLessThanOrEqual(1);
-    expect(provider.requests).toHaveLength(afterPerson);
-    if (runs.length === 1) seen = true;
-    await sleep(250);
-  }
-  expect(seen).toBe(true);
+  const controlRuns = await untilScheduled(day, 1, sameDayControlId);
+  expect(controlRuns).toHaveLength(1);
+  expect(controlRuns[0]?.status).toBe('completed');
+  expect(scheduled(await runsOf(day))).toHaveLength(1);
+  expect(provider.requests).toHaveLength(afterPerson + 1);
+  await setWorkspaceSchedule(day.core, sameDayControlId, false);
+  const afterSameDay = provider.requests.length;
 
   await day.core.stop();
   day = await startDay(day.core.dataRoot, 1);
   const next = await untilScheduled(day, 2);
   expect(next).toHaveLength(2);
   expect(next.every((run) => run.status === 'completed')).toBe(true);
-  expect(provider.requests).toHaveLength(afterPerson + 1);
+  expect(provider.requests).toHaveLength(afterSameDay + 1);
 
   const admin = await openSession(day.core, 'administrator');
   ok(await day.core.call('user.disable', { targetUserId: team.owner.userId }, admin.session));
@@ -310,23 +351,28 @@ it('maintains a Workspace once each UTC day, and skips any other User', async ()
     dataRoot: day.core.dataRoot,
     mode: 'server',
     identified: true,
-    daysLater: 2,
+    daysLater: PAST_MIDNIGHT + 2,
   });
-  const lostUntil = Date.now() + 15_000;
-  while (Date.now() < lostUntil) {
+  try {
+    await expect
+      .poll(
+        async () =>
+          (await serverAudits(lostCore)).filter(
+            (event) =>
+              event.action === 'knowledge.maintenance.schedule' && event.summary === NO_AUTHORITY
+          ),
+        { timeout: 30_000, interval: 250 }
+      )
+      .toEqual([
+        expect.objectContaining({
+          outcome: 'denied',
+          actor: expect.objectContaining({ kind: 'system' }),
+        }),
+      ]);
     expect(provider.requests).toHaveLength(held);
-    await sleep(250);
+  } finally {
+    await lostCore.stop();
   }
-  const lost = (await serverAudits(lostCore)).filter(
-    (event) => event.action === 'knowledge.maintenance.schedule' && event.summary === NO_AUTHORITY
-  );
-  expect(lost).toEqual([
-    expect.objectContaining({
-      outcome: 'denied',
-      actor: expect.objectContaining({ kind: 'system' }),
-    }),
-  ]);
-  await lostCore.stop();
 }, 240_000);
 
 it('records a pause and calls no model', async () => {
@@ -362,7 +408,8 @@ it('records a pause and calls no model', async () => {
   await core.stop();
 }, 120_000);
 
-it('one daily pass learns the next batch and tells readers what still waits (A-KNW-15)', async () => {
+// A-KNW-15: one daily pass takes the next conversation batch and tells readers what still waits.
+it('one daily pass learns the next batch and tells readers what still waits', async () => {
   const root = await copyRoot(team.dataRoot);
   const { workspaceId } = team;
   await arrangeConversationPolicy(root, team.administrator.userId);
@@ -374,7 +421,6 @@ it('one daily pass learns the next batch and tells readers what still waits (A-K
       owner.session
     )
   );
-  provider.answer = () => ({ text: 'Recorded.' });
   for (const fact of ['Breakfast', 'Lunch']) {
     ok(
       await core.call(
@@ -384,10 +430,7 @@ it('one daily pass learns the next batch and tells readers what still waits (A-K
       )
     );
   }
-  await core.stop();
-  const scheduledDay = await startDay(root);
-  await enableSchedule(scheduledDay.core);
-  await scheduledDay.core.stop();
+  // Install the recording provider before enabling the schedule so the first pass cannot race ahead of it.
   const learned: string[][] = [];
   provider.answer = (request) => {
     const text = JSON.stringify(request.body.messages);
@@ -398,6 +441,8 @@ it('one daily pass learns the next batch and tells readers what still waits (A-K
       ],
     };
   };
+  await enableSchedule(core);
+  await core.stop();
   const day = await startDay(root);
   try {
     await expect

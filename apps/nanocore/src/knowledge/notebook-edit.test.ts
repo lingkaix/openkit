@@ -221,4 +221,32 @@ it('publishes only the checked bytes when another notebook changes during valida
   expect(checked.errors).toEqual([]);
   const revision = target.prepareAndPublishSync({ baseRevision, changes, metadata: edit });
   expect(target.readRevision(revision).files).toEqual(files);
+
+  // An invalid page in the final group after yielding is still caught while another notebook writes.
+  const invalidFiles = {
+    ...files,
+    'note-31.md': note('Broken link [Missing](absent.md)'),
+  };
+  const secondPublish = setImmediate().then(() =>
+    other.prepareAndPublishSync({
+      baseRevision: headAtEnd,
+      changes: { 'note-31.md': note('Another concurrent revision') },
+      metadata: {
+        ...metadata,
+        changeRequest: { requestId: 'write-2', inputDigest: `sha256:${'3'.repeat(64)}` },
+      },
+    })
+  );
+  const invalidChecked = await validateNotebookCandidateAsync({
+    ownerScope,
+    base: { files: notebook.baseFiles },
+    candidate: { files: invalidFiles },
+    scopeSchemaText: notebook.scopeSchemaText,
+    registeredSources: new Map(),
+    resolvedReferences: new Map(),
+  });
+  expect(other.publishedRevision()).toBe(await secondPublish);
+  expect(invalidChecked.errors).toContainEqual(
+    expect.objectContaining({ pageId: 'note-31', code: 'notebook.unresolved_page_link' })
+  );
 });

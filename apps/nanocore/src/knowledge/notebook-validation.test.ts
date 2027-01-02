@@ -363,6 +363,7 @@ function registerProcedureOwnedBySkillsTests() {
       const parsed = parseOkfDocument({ path, content: edited });
       expect(parsed.ok).toBe(true);
       expect(parsed.document?.frontmatter).toMatchObject({
+        title: 'Updated context',
         extension,
         sources: [{ resource: skill, id: 'skill-ref', custom_source_flag: true }],
       });

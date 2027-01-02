@@ -164,6 +164,7 @@ describe.skipIf(process.platform !== 'linux')('NanoCore retrieval service superv
       const bytes = Buffer.alloc(1024 * 1024, 65);
       writeFileSync(join(fixture.sourcesRoot, 'source'), bytes);
       await service.start();
+      const firstPid = await waitForKernelPid(fixture);
       const controller = new AbortController();
       const originalWrite = Socket.prototype.write;
       const write = vi.spyOn(Socket.prototype, 'write').mockImplementation(function (
@@ -193,7 +194,11 @@ describe.skipIf(process.platform !== 'linux')('NanoCore retrieval service superv
       } finally {
         write.mockRestore();
       }
+      // Abort must terminate the active child before the rejected scan settles, not reuse it.
+      expect(existsSync(`/proc/${firstPid}`)).toBe(false);
       await expect(service.health()).resolves.toBeUndefined();
+      const nextPid = await waitForKernelPid(fixture);
+      expect(nextPid).not.toBe(firstPid);
     },
     TEST_TIMEOUT_MS
   );
@@ -277,6 +282,30 @@ describe.skipIf(process.platform !== 'linux')('NanoCore retrieval service superv
         });
 
         await expect(service.inspect(view.scope)).resolves.toBeNull();
+
+        // Also when a prior generation is already committed, a lost publish acknowledgement stays uncertain and never replays onto the restarted child.
+        const existingGeneration = await service.publish(
+          createInlineView(view.scope, 'committed-v1'),
+          null
+        );
+        expect(await service.inspect(view.scope)).toBe(existingGeneration);
+        const secondPid = await waitForKernelPid(fixture);
+        const pendingSecond = service.publish(view, existingGeneration);
+        await waitFor(
+          () =>
+            readdirSync(scopeDirectory, { withFileTypes: true }).some(
+              (entry) => entry.isDirectory() && entry.name === `.stage-${secondPid}`
+            ),
+          'second kernel publication staging directory'
+        );
+        signalKernel(secondPid, fixture, 'SIGSTOP');
+        expect(existsSync(join(scopeDirectory, 'CURRENT'))).toBe(true);
+        signalKernel(secondPid, fixture, 'SIGKILL');
+        await expect(pendingSecond).rejects.toMatchObject({
+          code: 'unavailable',
+          uncertain: true,
+        });
+        await expect(service.inspect(view.scope)).resolves.toBe(existingGeneration);
       } finally {
         await service.close();
       }

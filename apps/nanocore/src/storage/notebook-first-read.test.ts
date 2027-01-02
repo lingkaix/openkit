@@ -19,9 +19,13 @@ it('two first readers of one Workspace see the same initial notebook', async () 
       readNotebookPages(scope, null),
       readNotebookPages(scope, null),
     ]);
-    expect(one.knowledgeBaseId).toBe(two.knowledgeBaseId);
-    expect(one.revision).toBe(two.revision);
-    expect((await readNotebookPages(scope, null)).revision).toBe(one.revision);
+    expect(one.knowledgeBaseId).toMatch(/^kb_/);
+    expect(one.revision).toMatch(/^[a-f0-9]{64}$/);
+    expect(two.knowledgeBaseId).toBe(one.knowledgeBaseId);
+    expect(two.revision).toBe(one.revision);
+    const third = await readNotebookPages(scope, null);
+    expect(third.knowledgeBaseId).toBe(one.knowledgeBaseId);
+    expect(third.revision).toBe(one.revision);
   } finally {
     await shutdownFileWorker();
     await fixture.close();

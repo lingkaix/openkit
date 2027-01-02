@@ -134,13 +134,25 @@ it('Retrieval And Context: finds a page of Memory by its words in either script'
 });
 
 it('Personal Memory: the Assistant asks it in the private conversation of the person', async () => {
-  const knowledgeManager = reader('favourite tea', 'Jasmine.');
+  conversation ??= ok(await call('thread.create', { name: 'Mine' })).id;
+  let memoryAskResult: Any;
   provider.answer = (request) => {
-    if (JSON.stringify(request).includes('knowledge_result')) return knowledgeManager(request);
+    if (JSON.stringify(request).includes('knowledge_result')) {
+      const result = lastToolResult(request) as Any;
+      if (result === undefined) return use('knowledge_retrieval', { query: 'favourite tea' });
+      if (result.selected?.length > 0)
+        return use('knowledge_page_read', { pageId: result.selected[0].pageId });
+      const readTea = typeof result.content === 'string' && result.content.includes('jasmine');
+      return use('knowledge_result', {
+        answer: readTea ? 'Jasmine.' : 'Unknown.',
+        citationIds: readTea && result.pageId ? [result.pageId] : [],
+        uncertainty: readTea ? null : 'Nothing was found.',
+      });
+    }
     const result = lastToolResult(request) as Any;
-    return result === undefined
-      ? use('memory_ask', { question })
-      : { text: `You like ${result.answer}` };
+    if (result === undefined) return use('memory_ask', { question });
+    memoryAskResult = result;
+    return { text: `You like ${result.answer}` };
   };
   const { turn } = ok(
     await call('conversation.submit', {
@@ -149,6 +161,8 @@ it('Personal Memory: the Assistant asks it in the private conversation of the pe
       input: 'What do I drink?',
     })
   );
+  expect(memoryAskResult?.citations).toHaveLength(1);
+  expect(memoryAskResult.citations[0].reference).toContain(`page/user/${team.owner.userId}/`);
   expect(turn.items.at(-1).text).toBe('You like Jasmine.');
 });
 

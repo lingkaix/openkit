@@ -1199,6 +1199,13 @@ it('preserves delivery: navigation-overview across mixed thread_history_read rep
   );
   await createWorkspacePage(
     workspaceId,
+    'replay-only-ov.md',
+    'Replay Only Overview Page',
+    'Overview page later moved to draft before replay turns run.',
+    team.owner.session
+  );
+  await createWorkspacePage(
+    workspaceId,
     'full-read.md',
     'Full Read Page',
     'Original full-read text with unique keyword cobalt-beacon.',
@@ -1297,6 +1304,32 @@ it('preserves delivery: navigation-overview across mixed thread_history_read rep
     )
   );
   const t2AnswerId = t2.item.id as string;
+
+  // Move replay-only-ov to draft so Turn 3 and Turn 4 do NOT receive it in their own fresh navigation-overview and can only inherit it via thread_history_read replay of Turn 1.
+  const beforeDraft = ok(
+    await core.call('knowledge.notebook.list', { workspaceId }, team.owner.session)
+  );
+  ok(
+    await core.call(
+      'knowledge.notebook.update',
+      {
+        workspaceId,
+        baseRevision: beforeDraft.notebookRevision,
+        summary: 'Move replay-only-ov to draft before replay turns',
+        changes: [
+          {
+            path: 'replay-only-ov.md',
+            content: page(
+              'Replay Only Overview Page',
+              'Overview page later moved to draft before replay turns run.',
+              { kind: 'workspace', workspaceId }
+            ).replace(/^status: "stable"$/m, 'status: "draft"'),
+          },
+        ],
+      },
+      team.owner.session
+    )
+  );
 
   // Target Thread 3 calls thread_history_read over Turn 1 alone (overview-only replay).
   const replayOverviewThreadId = ok(
@@ -1642,19 +1675,31 @@ it('preserves delivery: navigation-overview across mixed thread_history_read rep
   expect(afterEditStarts).not.toContain('Replayed overview answer.');
   expect(afterEditStarts).not.toContain('Literal nav answer.');
 
-  // Mask ov-only -> all overview-only answers (direct, replayed, and literal stored JSON) MUST NOW
-  // report ov-only as withdrawn, while the unknown delivery trace stays sourcesCannotBeChecked: true.
+  // Mask ov-only and replay-only-ov -> all overview-only answers (direct, replayed, and literal stored JSON) MUST NOW report withdrawn, including replay-only-ov which Turn 3 & Turn 4 received strictly through thread_history_read replay rather than their own fresh overview.
   await maskWorkspacePage(workspaceId, 'ov-only');
+  await maskWorkspacePage(workspaceId, 'replay-only-ov');
   const afterMask = await checkTold(literalTraceThreadId, 'Check all answers after mask.');
   expect(afterMask.answers).toEqual(
     expect.arrayContaining([
       {
         answerBeginsWith: 'Overview only answer.',
-        pages: [{ notebook: 'workspace', pageId: 'ov-only', state: 'withdrawn' }],
+        pages: expect.arrayContaining([
+          { notebook: 'workspace', pageId: 'ov-only', state: 'withdrawn' },
+          { notebook: 'workspace', pageId: 'replay-only-ov', state: 'withdrawn' },
+        ]),
       },
       {
         answerBeginsWith: 'Replayed overview answer.',
-        pages: [{ notebook: 'workspace', pageId: 'ov-only', state: 'withdrawn' }],
+        pages: expect.arrayContaining([
+          { notebook: 'workspace', pageId: 'ov-only', state: 'withdrawn' },
+          { notebook: 'workspace', pageId: 'replay-only-ov', state: 'withdrawn' },
+        ]),
+      },
+      {
+        answerBeginsWith: 'Replayed mixed answer.',
+        pages: expect.arrayContaining([
+          { notebook: 'workspace', pageId: 'replay-only-ov', state: 'withdrawn' },
+        ]),
       },
       {
         answerBeginsWith: 'Literal nav answer.',
@@ -1670,4 +1715,13 @@ it('preserves delivery: navigation-overview across mixed thread_history_read rep
       },
     ])
   );
+  const afterMaskAnswers = afterMask.answers as Array<{
+    answerBeginsWith: string;
+    pages?: Array<{ notebook: string; pageId: string; state: string }>;
+  }>;
+  for (const label of ['Overview only answer.', 'Replayed overview answer.']) {
+    expect(afterMaskAnswers.find((entry) => entry.answerBeginsWith === label)?.pages).toHaveLength(
+      2
+    );
+  }
 });

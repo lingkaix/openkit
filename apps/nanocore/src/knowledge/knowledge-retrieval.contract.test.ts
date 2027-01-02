@@ -61,7 +61,7 @@ it('A-STO-48: ranks the pages that answer a query, and names the exact bytes of 
   await write('harbour', 'Harbour', 'The harbour master also sells ferry tickets for the island.');
   await write('bread', 'Bread', 'Knead the dough for ten minutes.');
   const found = await search('island ferry');
-  expect(ids(found.selected).sort()).toEqual(['ferry', 'harbour']);
+  expect(ids(found.selected)).toEqual(['ferry', 'harbour']);
   const { pages, notebookRevision } = ok(await call('knowledge.notebook.list', {}));
   for (const { reference, revision, contentDigest } of found.selected) {
     const stored = pages.find(({ id }: { id: string }) => id === reference.objectId);
@@ -75,7 +75,7 @@ it('A-STO-48: ranks the pages that answer a query, and names the exact bytes of 
 
   const first = await search('island ferry', { limit: 1 });
   const second = await search('island ferry', { limit: 1, cursor: first.nextCursor });
-  expect(ids([...first.selected, ...second.selected]).sort()).toEqual(['ferry', 'harbour']);
+  expect(ids([...first.selected, ...second.selected])).toEqual(['ferry', 'harbour']);
   expect(second.nextCursor).toBeNull();
 
   const prepared = ok(await call('knowledge.context.prepare', { query: 'dough' }));
@@ -609,6 +609,46 @@ it('refuses a person who is no member, a foreign cursor and Knowledge of the ser
   expect(await call('knowledge.retrieval', { query: 'ferry', cursor: 'abc' })).toMatchObject({
     status: 400,
   });
+  // A structurally valid cursor issued by a different Workspace must also be refused by owner check.
+  const otherWorkspaceId = ok(
+    await core.call('workspace.create', { name: 'Other cursor workspace' }, team.owner.session)
+  ).id as string;
+  for (const [id, title, body] of [
+    ['other-ferry-a', 'Other Ferry A', 'The other ferry crosses the bay at eight.'],
+    ['other-ferry-b', 'Other Ferry B', 'Another ferry crosses the bay at ten.'],
+  ] as const) {
+    const { notebookRevision: baseRevision } = ok(
+      await core.call(
+        'knowledge.notebook.list',
+        { workspaceId: otherWorkspaceId },
+        team.owner.session
+      )
+    );
+    ok(
+      await core.call(
+        'knowledge.notebook.create',
+        {
+          workspaceId: otherWorkspaceId,
+          baseRevision,
+          path: `${id}.md`,
+          summary: `Add ${id}`,
+          content: page(title, body, { kind: 'workspace', workspaceId: otherWorkspaceId }),
+        },
+        team.owner.session
+      )
+    );
+  }
+  const otherPage = ok(
+    await core.call(
+      'knowledge.retrieval',
+      { workspaceId: otherWorkspaceId, query: 'ferry', limit: 1 },
+      team.owner.session
+    )
+  );
+  expect(typeof otherPage.nextCursor).toBe('string');
+  expect(
+    await call('knowledge.retrieval', { query: 'ferry', cursor: otherPage.nextCursor })
+  ).toMatchObject({ status: 400 });
   expect(
     await call('knowledge.retrieval', { query: 'ferry', sourceScope: 'server' })
   ).toMatchObject({ status: 403 });

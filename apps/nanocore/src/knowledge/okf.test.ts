@@ -6,6 +6,7 @@ import { serializeKnowledgePageFixture } from '../test-support/knowledge-page.js
 
 import {
   attributedNotebookPageBytes,
+  createDefaultScopeKnowledgeSchemaText,
   DEFAULT_SCOPE_KNOWLEDGE_SCHEMA,
   DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT,
   DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION,
@@ -236,6 +237,9 @@ describe('parseOkfDocument (OKF 0.3)', () => {
       license: 'CC-BY-4.0',
       'x-acme-owner': 'data-platform',
     });
+    expect(reparsedIndex.ok && reparsedIndex.document.body).toBe(
+      '# Knowledge\n\n* [Page](page.md)\n'
+    );
   });
 
   it('Case 20: accepts unknown newer okf_version best-effort on bundle-root index.md', () => {
@@ -637,6 +641,12 @@ describe('OKF 0.3 staleness, timestamps, Core attribution, and agent verified gu
   it('compares default scope schemas semantically regardless of timestamps or comments', () => {
     const parsedDefault = parseScopeKnowledgeSchema(DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT);
     expect(parsedDefault.ok && isDefaultScopeKnowledgeSchema(parsedDefault.schema)).toBe(true);
+    const stampedAndCommented = parseScopeKnowledgeSchema(
+      `${createDefaultScopeKnowledgeSchemaText('2026-12-01T00:00:00.000Z')}# operator comment\n`
+    );
+    expect(
+      stampedAndCommented.ok && isDefaultScopeKnowledgeSchema(stampedAndCommented.schema)
+    ).toBe(true);
     const custom = parseScopeKnowledgeSchema(
       DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT.replace('"Objective"]', '"Objective","Runbook"]')
     );
@@ -823,6 +833,7 @@ describe('validateOpenKitKnowledgeProfile (v2)', () => {
       updates: { title: 'Updated title' },
     });
     const reparsed = parseOkfDocument({ path: 'status.md', content: edited });
+    expect(reparsed.ok && reparsed.document.frontmatter.title).toBe('Updated title');
     expect(reparsed.ok && reparsed.document.frontmatter['x-openkit-omni-tag']).toBe(
       'kept-across-edit'
     );
@@ -1130,9 +1141,10 @@ describe('direct human page bytes at the scoped profile boundary', () => {
       const parsed = parseOkfDocument({ path: 'human-note.md', content });
       expect(parsed.ok).toBe(true);
       expect(parsed.document?.frontmatter[OKF_PROFILE_KEYS.scope]).toEqual(ownerScope);
-      expect(parsed.document?.frontmatter[OKF_PROFILE_KEYS.requiredFeatures]).toEqual(
-        REQUIRED_SCOPED_KNOWLEDGE_FEATURES
-      );
+      expect(parsed.document?.frontmatter[OKF_PROFILE_KEYS.requiredFeatures]).toEqual([
+        'openkit.knowledge-owner-scope.v1',
+        'openkit.knowledge-git-notebook.v1',
+      ]);
       expect(parsed.document?.frontmatter).not.toHaveProperty('openkit_status');
       expect(parsed.document?.frontmatter).not.toHaveProperty('x-openkit-created-at');
       expect(parsed.document?.body).toBe('Exact human text.\n');
@@ -1469,6 +1481,13 @@ function registerOkfScopedProfileTests() {
         conformance: 'OpenKit-profile-valid',
         errors: [],
       });
+      expect(document.frontmatter).toMatchObject({
+        scope: 'regional-ops',
+        sensitivity: 'custom-label',
+        freshness: 'quarterly',
+        created_at: '2026-01-01',
+        'x-openkit-future-note': 'preserved',
+      });
     });
 
     it('validates delegated pages under the default v2 scope schema', () => {
@@ -1519,29 +1538,35 @@ function registerOkfScopedProfileTests() {
     });
 
     it('refuses v1 and unknown schema/profile versions without fallback', () => {
-      const v1Schema = parseScopeKnowledgeSchema(
-        DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT.replaceAll(
-          DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION,
-          'openkit-scope-knowledge-schema-v1'
-        )
-      );
-      expect(v1Schema.ok).toBe(false);
-      expect(v1Schema.errors).toContainEqual(
-        expect.objectContaining({ code: 'scope_schema.version_mismatch', field: 'schema_version' })
-      );
-      expect(
-        validateScopeKnowledgeSchema(
-          parsedPage({ [OKF_PROFILE_KEYS.schemaVersion]: 'openkit-scope-knowledge-schema-v1' })
-        )
-      ).toMatchObject({
-        conformance: 'OpenKit-profile-valid',
-        errors: [
+      for (const badVersion of [
+        'openkit-scope-knowledge-schema-v1',
+        'openkit-scope-knowledge-schema-v99',
+      ]) {
+        const badSchema = parseScopeKnowledgeSchema(
+          DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT.replaceAll(
+            DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_VERSION,
+            badVersion
+          )
+        );
+        expect(badSchema.ok).toBe(false);
+        expect(badSchema.errors).toContainEqual(
           expect.objectContaining({
             code: 'scope_schema.version_mismatch',
-            field: OKF_PROFILE_KEYS.schemaVersion,
-          }),
-        ],
-      });
+            field: 'schema_version',
+          })
+        );
+        expect(
+          validateScopeKnowledgeSchema(parsedPage({ [OKF_PROFILE_KEYS.schemaVersion]: badVersion }))
+        ).toMatchObject({
+          conformance: 'OpenKit-profile-valid',
+          errors: [
+            expect.objectContaining({
+              code: 'scope_schema.version_mismatch',
+              field: OKF_PROFILE_KEYS.schemaVersion,
+            }),
+          ],
+        });
+      }
     });
 
     it.each(

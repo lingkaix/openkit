@@ -22,6 +22,7 @@ import {
   workspaceNotebookStorageOperations,
 } from '../knowledge/knowledge-storage-operations.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
+import { extractOkfGenerated, parseOkfDocument } from '../knowledge/okf.js';
 import { serializeSourcePointer } from '../knowledge/source-pointers.js';
 import {
   createKnowledgeOperationImplementations,
@@ -32,6 +33,7 @@ import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { withAdmittedPolicySnapshot } from '../policy/admitted-document.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
+import { archiveWorkspaceOffMain } from '../workspace/workspace-lifecycle-service.js';
 import { controlStoreFor } from './control-store.js';
 import { CoreStorageClient, getCoreStorageClient } from './core-write-entry.js';
 import {
@@ -39,8 +41,14 @@ import {
   fileWorkerSearchKnowledgePages,
   shutdownFileWorker,
 } from './file-worker-client.js';
+import { workspaceGenerationPath } from './fs-layout.js';
 import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  addWorkspace,
+  createStorageFixture,
+  type StorageFixture,
+  seedFixtureUsers,
+} from './test-support/storage-fixture.js';
 
 // A check of a whole notebook parses every page. It belongs to the file worker, which this mock does not reach.
 vi.mock('../knowledge/notebook-validation.js', async (original) => ({
@@ -161,7 +169,7 @@ function ageNotebookRequest(
 /** Binds membership authority and the Policy snapshot, the two that every production admission loads. */
 const runInAdmission = <T>(
   dataRoot: string,
-  workspaceId: string,
+  workspaceId: string | undefined,
   loadAuthority: Parameters<typeof runWithWorkspaceMembershipContext>[2],
   fn: () => T | Promise<T>
 ): Promise<T> =>
@@ -308,10 +316,16 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       )
     ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
 
-    // RG-TA-8: Mark Workspace archived in Core registry; knowledge.source.read MUST succeed read-only.
-    fixture.core
-      .prepare(`UPDATE workspace_registry SET lifecycle_state = 'archived' WHERE workspace_id = ?`)
-      .run(fixture.workspaceId);
+    // RG-TA-8: Archive Workspace through its owner; knowledge.source.read MUST succeed read-only.
+    seedFixtureUsers(fixture);
+    fixture.workspace.close();
+    const archived = await archiveWorkspaceOffMain(fixture.dataRoot, {
+      workspaceId: fixture.workspaceId,
+      caller: ctx.caller,
+      requestId: randomUUID(),
+      modelRole: null,
+    });
+    expect(archived.state).toBe('archived');
     const archivedRead = await ops['knowledge.source.read'](
       { workspaceId: fixture.workspaceId, sourceId: reg1.source.id },
       ctx
@@ -1026,8 +1040,11 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     maintSpy.mockRestore();
     expect(failedMaintOnce).toBe(true);
 
-    // Wait a tick so Core's generated.at stamp differs from the crashed attempt's Git commit.
-    await new Promise((resolve) => setTimeout(resolve, 15));
+    // Advance past the crashed attempt's millisecond so Core's generated.at stamp differs on retry.
+    const crashedAt = Date.now();
+    while (Date.now() === crashedAt) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
     const maintRetried = await proposeMaintainedNotebook(fixture.dataRoot, maintInput);
     expect(
       fixture.workspace
@@ -1873,7 +1890,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     }
     expect(sawWriteAtomic).toBe(true);
 
-    // Immediately take a real Workspace freeze: no raw original may appear during the freeze callback.
+    // Immediately take a real Workspace freeze: neither directories nor original file bytes may appear or change during the freeze callback.
     const rawSourcesDir = join(
       fixture.dataRoot,
       'workspaces',
@@ -1882,14 +1899,26 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       'raw',
       'sources'
     );
-    const countOriginals = () =>
-      existsSync(rawSourcesDir) ? readdirSync(rawSourcesDir).length : 0;
+    const snapshotRawSources = () =>
+      existsSync(rawSourcesDir)
+        ? Object.fromEntries(
+            readdirSync(rawSourcesDir, { recursive: true, withFileTypes: true })
+              .map((entry) => ({ entry, path: join(entry.parentPath, entry.name) }))
+              .map(({ entry, path }): [string, string] => [
+                path,
+                entry.isFile() ? digestOf(readFileSync(path).toString('base64')) : 'directory',
+              ])
+              .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          )
+        : {};
     const client = getCoreStorageClient(fixture.dataRoot);
     await client.withWorkspaceFreeze(fixture.workspaceId, async () => {
-      const atStart = countOriginals();
+      const atStart = snapshotRawSources();
+      await fileWorkerExists(rawSourcesDir);
+      // Full negative-invariant window after a file-worker round-trip confirms no straggling write modifies raw source files during the freeze.
       await new Promise((res) => setTimeout(res, 250));
-      const atEnd = countOriginals();
-      expect(atEnd).toBe(atStart);
+      const atEnd = snapshotRawSources();
+      expect(atEnd).toEqual(atStart);
     });
 
     // Replacement worker isolation: shutting down worker #1 while launching a task on worker #2 never fails worker #2.
@@ -1953,23 +1982,32 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     expect(createdOther.changedPageIds).toEqual(['other']);
 
     // Same command (notebook.update) by a DIFFERENT actor with the SAME requestId MUST succeed.
-    const memberUpdate = await ops['knowledge.notebook.update'](
-      {
-        workspaceId: fixture.workspaceId,
-        requestId: sharedRequestId,
-        baseRevision: createdOther.notebookRevision,
-        changes: [
-          { path: 'other.md', content: makePage('Other', 'other v2', fixture.workspaceId) },
-        ],
-        summary: 'Member update with shared requestId',
-      },
-      memberCtx
-    );
+    const memberUpdateInput = {
+      workspaceId: fixture.workspaceId,
+      requestId: sharedRequestId,
+      baseRevision: createdOther.notebookRevision,
+      changes: [{ path: 'other.md', content: makePage('Other', 'other v2', fixture.workspaceId) }],
+      summary: 'Member update with shared requestId',
+    };
+    const memberUpdate = await ops['knowledge.notebook.update'](memberUpdateInput, memberCtx);
     expect(memberUpdate.outcome).toBe('published');
+    expect(memberUpdate.notebookRevision).not.toBe(updated.notebookRevision);
+    expect(memberUpdate.notebookRevision).not.toBe(createdOther.notebookRevision);
+    expect(memberUpdate.changedPageIds).toEqual(['other']);
+    const listedAfterMember = await ops['knowledge.notebook.list'](
+      { workspaceId: fixture.workspaceId },
+      ownerCtx
+    );
+    expect(listedAfterMember.notebookRevision).toBe(memberUpdate.notebookRevision);
+    expect(listedAfterMember.pages.find((p) => p.id === 'other')?.content).toContain('other v2');
+    expect(listedAfterMember.pages.find((p) => p.id === 'doc')?.content).toContain('v2');
 
-    // Both owner replays still return their own exact committed revisions.
+    // Both owner replays and the member replay still return their own exact committed revisions.
     expect(await ops['knowledge.notebook.update'](updateInput, ownerCtx)).toEqual(updated);
     expect(await ops['knowledge.notebook.create'](createInput, ownerCtx)).toEqual(createdOther);
+    expect(await ops['knowledge.notebook.update'](memberUpdateInput, memberCtx)).toEqual(
+      memberUpdate
+    );
   });
 
   it('R2-A3: answers expired receipts from verified Audit evidence (same input -> original result, changed input -> 409 idempotency_key_conflict) while keeping missing-receipt and incomplete-Audit refusals', async () => {
@@ -2287,6 +2325,7 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     const ownerId = allocateEntityId('usr');
     const damaged = createStorageFixture([ownerId]);
     fixtures.push(damaged);
+    const healthyWorkspaceId = addWorkspace(damaged, [ownerId]);
     initializeSearchPolicy(damaged);
     const ops = createKnowledgeOperationImplementations({
       dataRoot: damaged.dataRoot,
@@ -2392,19 +2431,110 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       )
     ).rejects.toMatchObject({ status: 503, code: 'recovery_required' });
 
-    // Through app.search, the damaged Workspace fails at the Workspace boundary and yields zero leaked results.
+    // Seed a healthy sibling Workspace in the same Data Root so app.search must isolate the damaged Workspace and still return healthy matches.
+    const healthyDb = new Database(
+      workspaceGenerationPath(
+        join(damaged.dataRoot, 'workspaces', healthyWorkspaceId),
+        healthyWorkspaceId,
+        1
+      )
+    );
+    try {
+      controlStoreFor(healthyDb).write((tx) =>
+        ensureInitialPolicyRevisionInTx(tx, {
+          kind: 'workspace',
+          workspaceId: healthyWorkspaceId,
+        })
+      );
+    } finally {
+      healthyDb.close();
+    }
+    const healthyCtx = makeContext(healthyWorkspaceId, ownerId);
+    const healthyInit = await ops['knowledge.notebook.list'](
+      { workspaceId: healthyWorkspaceId },
+      healthyCtx
+    );
+    await ops['knowledge.notebook.create'](
+      {
+        workspaceId: healthyWorkspaceId,
+        requestId: randomUUID(),
+        baseRevision: healthyInit.notebookRevision,
+        path: 'healthy-match.md',
+        summary: 'Add healthy match page',
+        content: makePage(
+          'Healthy Match',
+          'Healthy page containing needle-broken-page text.',
+          healthyWorkspaceId
+        ),
+      },
+      healthyCtx
+    );
+
+    const combinedAuthoritySnapshot = {
+      snapshots: [
+        ...authoritySnapshot.snapshots,
+        {
+          dataRoot: damaged.dataRoot,
+          workspaceId: healthyWorkspaceId,
+          generation: 1,
+          members: [
+            {
+              workspace_id: healthyWorkspaceId,
+              user_id: ownerId,
+              status: 'active' as const,
+              invitation_id: null,
+              joined_at: '2026-12-22T00:00:00.000Z',
+              removed_at: null,
+              revision: 1,
+              created_at: '2026-12-22T00:00:00.000Z',
+              updated_at: '2026-12-22T00:00:00.000Z',
+            },
+          ],
+          invitations: [],
+        },
+      ],
+      authority: {
+        ...authoritySnapshot.authority,
+        mode: 'all' as const,
+        targetWorkspaceId: undefined,
+        workspaces: {
+          ...authoritySnapshot.authority.workspaces,
+          [healthyWorkspaceId]: {
+            workspaceId: healthyWorkspaceId,
+            ownerUserId: ownerId,
+            status: 'active' as const,
+            lifecycleState: 'active' as const,
+            generation: 1,
+            deleteAfter: 0 as const,
+            revision: 1,
+          },
+        },
+      },
+    };
+
+    // Through app.search, the damaged Workspace fails at the Workspace boundary with zero leaked results while the healthy Workspace still returns its hit.
     const appSearch = createAppSearchOperation([search]);
     const searchCtx: AdmittedOperationContext = {
       ...ctx,
-      scope: { kind: 'authorized-workspace-set', workspaceIds: [damaged.workspaceId] },
+      scope: {
+        kind: 'authorized-workspace-set',
+        workspaceIds: [damaged.workspaceId, healthyWorkspaceId],
+      },
     };
     const result = await runInAdmission(
       damaged.dataRoot,
-      damaged.workspaceId,
-      async () => authoritySnapshot,
+      undefined,
+      async () => combinedAuthoritySnapshot,
       () => appSearch['app.search']({ query: 'needle-broken-page' }, searchCtx)
     );
-    expect(result.items).toEqual([]);
+    expect(result.items).toEqual([
+      {
+        kind: 'knowledge',
+        id: 'healthy-match',
+        title: 'Healthy Match',
+        workspaceId: healthyWorkspaceId,
+      },
+    ]);
   });
 
   it('keeps one-pass app.search exact across two readers, withdrawal, multi-page damage, and cancellation', async () => {
@@ -2550,7 +2680,23 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
     });
 
     const search = searchWorkspaceKnowledge(fixture.dataRoot);
+    const appSearch = createAppSearchOperation([search]);
     const runSearch = (ctx: AdmittedOperationContext, userId: string) =>
+      runInAdmission(
+        fixture.dataRoot,
+        fixture.workspaceId,
+        async () =>
+          makeSnapshot(userId, ctx.actor.kind === 'session' ? (ctx.actor.sessionId ?? '') : ''),
+        () =>
+          appSearch['app.search'](
+            { query: 'lantern' },
+            {
+              ...ctx,
+              scope: { kind: 'authorized-workspace-set', workspaceIds: [fixture.workspaceId] },
+            }
+          )
+      );
+    const runDirectSearch = (ctx: AdmittedOperationContext, userId: string) =>
       runInAdmission(
         fixture.dataRoot,
         fixture.workspaceId,
@@ -2585,14 +2731,15 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       'search-cancelled'
     );
 
-    // Adding one unparseable page alongside many healthy matching pages still fails closed with recovery_required.
+    // Adding one unparseable page alongside many healthy matching pages fails closed on the source and withholds the damaged Workspace in app.search.
     publish(rev2, {
       'page-999-broken.md': '---\ntitle: [unterminated\n---\nUnparseable lantern body\n',
     });
-    await expect(runSearch(ownerCtx, ownerId)).rejects.toMatchObject({
+    await expect(runDirectSearch(ownerCtx, ownerId)).rejects.toMatchObject({
       status: 503,
       code: 'recovery_required',
     });
+    expect((await runSearch(ownerCtx, ownerId)).items).toEqual([]);
   });
 
   it('search checks the same pages for every word with distinct registered Source pointers', async () => {
@@ -2872,17 +3019,34 @@ describe('Workspace Knowledge service on shared off-Main storage path', () => {
       ctx
     );
     const listed = await ops['knowledge.notebook.list']({ workspaceId: fixture.workspaceId }, ctx);
+    const parsedListed = parseOkfDocument({
+      path: 'guides/nested.md',
+      content: listed.pages[0]!.content,
+    });
+    expect(parsedListed.ok).toBe(true);
+    const generatedAt = parsedListed.ok ? extractOkfGenerated(parsedListed.document)?.at : null;
+    expect(generatedAt).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+    expect(generatedAt).not.toBe('2026-12-01T00:00:00.000Z');
     expect(listed.pages).toEqual([
       expect.objectContaining({
         id: 'guides/nested',
         path: 'guides/nested.md',
         content: expect.stringContaining('Body nested'),
         contentDigest: digestOf(listed.pages[0]!.content),
-        updatedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/),
+        updatedAt: generatedAt,
       }),
     ]);
-    expect(listed.pages[0]!.updatedAt).not.toBe('2026-12-01T00:00:00.000Z');
     expect(listed.pages[0]!.content).toContain(`by: human:${ownerId}`);
+    // Wait until wall clock advances past the page's generated.at and verify a subsequent list keeps the stored page time.
+    const generatedMs = Date.parse(generatedAt!);
+    while (Date.now() <= generatedMs) {
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    const listedAgain = await ops['knowledge.notebook.list'](
+      { workspaceId: fixture.workspaceId },
+      ctx
+    );
+    expect(listedAgain.pages[0]!.updatedAt).toBe(generatedAt);
   });
 
   it('refuses a notebook page that cannot be read, and stores nothing', async () => {

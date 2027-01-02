@@ -308,11 +308,26 @@ it('usage.read records Knowledge Manager calls for Workspace Knowledge and User 
     (entry: { agentId?: string; operation?: string }) =>
       entry.agentId === 'knowledge-manager' && entry.operation === 'knowledge_manager'
   );
-  expect(wsKmCalls.some((c: { turnId?: string }) => c.turnId === askRes.turnId)).toBe(true);
-  expect(wsKmCalls.some((c: { turnId?: string }) => c.turnId === maintainRes.turnId)).toBe(true);
+  const wsAskCallIds = new Set(
+    wsKmCalls
+      .filter((c: { turnId?: string }) => c.turnId === askRes.turnId)
+      .map((c: { id: string }) => c.id)
+  );
+  const wsMaintainCallIds = new Set(
+    wsKmCalls
+      .filter((c: { turnId?: string }) => c.turnId === maintainRes.turnId)
+      .map((c: { id: string }) => c.id)
+  );
+  expect(wsAskCallIds.size).toBeGreaterThan(0);
+  expect(wsMaintainCallIds.size).toBeGreaterThan(0);
   expect(
     wsUsage.usageRecords.some((r: { capabilityCallId?: string }) =>
-      wsKmCalls.some((c: { id: string }) => c.id === r.capabilityCallId)
+      r.capabilityCallId ? wsAskCallIds.has(r.capabilityCallId) : false
+    )
+  ).toBe(true);
+  expect(
+    wsUsage.usageRecords.some((r: { capabilityCallId?: string }) =>
+      r.capabilityCallId ? wsMaintainCallIds.has(r.capabilityCallId) : false
     )
   ).toBe(true);
 
@@ -381,11 +396,26 @@ it('usage.read records Knowledge Manager calls for Workspace Knowledge and User 
     (entry: { agentId?: string; operation?: string }) =>
       entry.agentId === 'knowledge-manager' && entry.operation === 'knowledge_manager'
   );
-  expect(memKmCalls.some((c: { turnId?: string }) => c.turnId === memAskTurnId)).toBe(true);
-  expect(memKmCalls.some((c: { turnId?: string }) => c.turnId === memMaintain.turnId)).toBe(true);
+  const memAskCallIds = new Set(
+    memKmCalls
+      .filter((c: { turnId?: string }) => c.turnId === memAskTurnId)
+      .map((c: { id: string }) => c.id)
+  );
+  const memMaintainCallIds = new Set(
+    memKmCalls
+      .filter((c: { turnId?: string }) => c.turnId === memMaintain.turnId)
+      .map((c: { id: string }) => c.id)
+  );
+  expect(memAskCallIds.size).toBeGreaterThan(0);
+  expect(memMaintainCallIds.size).toBeGreaterThan(0);
   expect(
     personalUsage.usageRecords.some((r: { capabilityCallId?: string }) =>
-      memKmCalls.some((c: { id: string }) => c.id === r.capabilityCallId)
+      r.capabilityCallId ? memAskCallIds.has(r.capabilityCallId) : false
+    )
+  ).toBe(true);
+  expect(
+    personalUsage.usageRecords.some((r: { capabilityCallId?: string }) =>
+      r.capabilityCallId ? memMaintainCallIds.has(r.capabilityCallId) : false
     )
   ).toBe(true);
 });

@@ -283,9 +283,18 @@ it('a page whose citation went out of date is reported, and does not stop a sche
   });
   expect(sourceReferences.references).toMatchObject([{ reference, resolved: false }]);
   const same = await schema();
-  const report = await preview(`${same}# Same rules.\n`);
+  const updatedSchema = `${same}# Same rules.\n`;
+  const report = await preview(updatedSchema);
   expect(report.inventoryComplete).toBe(true);
   expect(report.records.every(({ status }: { status: string }) => status === 'valid')).toBe(true);
+  ok(
+    await call('knowledge.schema.apply', {
+      baseRevision: await revision(),
+      schemaText: updatedSchema,
+      reviewedReport: report,
+    })
+  );
+  expect(await schema()).toBe(updatedSchema);
 });
 
 it('knowledge.schema.preview: checks pages, Sources, indexes and pending Proposals', async () => {
@@ -591,11 +600,23 @@ it('knowledge.schema.preview: omits masked pages and open Proposals targeting ma
     await call('knowledge.source.register', { kind: 'document', title: 'Notes', content: 'Notes.' })
   );
   await write('visible', text('Visible', 'Everyone reads this.'));
-  await write('hidden', text('Hidden', 'Masked secret page.'));
   const reference = `source:${source.id}@${source.contentDigest}`;
   const draftBytes = text('Hidden', 'Updated masked secret.', (page) =>
     cites(reference)(set('x-openkit-review-state', 'accepted')(page))
   );
+  // Draft before `hidden.md` exists so after creating and masking `hidden.md`, base and head both lack `hidden.md` and only the suppression filter omits this open Proposal from schema preview.
+  const preMaskProposalId = ok(
+    await call('knowledge.proposal.draft', {
+      baseRevision: await revision(),
+      knowledgePageId: 'hidden',
+      canonicalPageBytes: draftBytes,
+      contentDigest: contentDigest(draftBytes),
+      sourceReferences: [reference],
+      rationale: 'Adds hidden page from pre-create base',
+      confidence: 0.9,
+    })
+  ).proposal.id;
+  await write('hidden', text('Hidden', 'Masked secret page.'));
   const hiddenProposalId = ok(
     await call('knowledge.proposal.draft', {
       baseRevision: await revision(),
@@ -637,5 +658,6 @@ it('knowledge.schema.preview: omits masked pages and open Proposals targeting ma
     readonly records: readonly { readonly id: string }[];
   };
   const proposalIds = proposalFamily.records.map((entry) => entry.id);
+  expect(proposalIds).not.toContain(preMaskProposalId);
   expect(proposalIds).not.toContain(hiddenProposalId);
 });

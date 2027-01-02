@@ -76,6 +76,37 @@ describe('a Workspace shows its Knowledge, the meaning of a Light App, and Agent
       )
     );
     expect(updated.counts.knowledgeEntryCount).toBe(pages);
+
+    // Restrict a second page's origin thread to owner so member lists one fewer page than owner.
+    const notebook = openNotebook(() => core, workspaceId, owner);
+    const restrictedThreadId = await notebook.thread('workspace');
+    const source = await notebook.source(restrictedThreadId);
+    ok(
+      await notebook.create(
+        'owner-only-count',
+        notebook.text('owner-only-count', 'Counted only when origin is readable.', [source])
+      )
+    );
+    await restrictThread(core, workspaceId, owner, {
+      target: restrictedThreadId,
+      readers: [owner],
+    });
+    const ownerPages = ok(await call('knowledge.notebook.list', {}, owner)).pages.length;
+    const memberPages = ok(await call('knowledge.notebook.list', {}, team.member)).pages.length;
+    expect(ownerPages).toBe(pages + 1);
+    expect(memberPages).toBe(pages);
+    expect(ok(await call('workspace.read', {}, owner)).counts.knowledgeEntryCount).toBe(ownerPages);
+    expect(ok(await call('workspace.read', {}, team.member)).counts.knowledgeEntryCount).toBe(
+      memberPages
+    );
+    expect(
+      ok(await call('workspace.list', {}, team.member)).items.find(
+        (item: { workspace: { id: string } }) => item.workspace.id === workspaceId
+      ).workspace.counts.knowledgeEntryCount
+    ).toBe(memberPages);
+    expect(ok(await call('workspace.dashboard', {}, team.member)).counts.knowledgeEntryCount).toBe(
+      memberPages
+    );
   });
 
   it('keeps a Workspace usable when its notebook cannot be read', async () => {
@@ -173,13 +204,20 @@ describe('a Workspace shows its Knowledge, the meaning of a Light App, and Agent
       },
       WRONG
     );
+    const staleDigest = formatReferenceUri(
+      {
+        scopeId: `page/workspace/${workspaceId}/${notebook.knowledgeBaseId}`,
+        objectId: lapwing.id,
+      },
+      WRONG
+    );
     const created = ok(
       await call('kernel.apps.create', {
         format: 'openkit.light-app',
         schemaVersion: 1,
         title: 'Lapwings',
         purpose: 'Count lapwings.',
-        references: [reference, missing],
+        references: [reference, missing, staleDigest],
         collections: [
           {
             name: 'birds',
@@ -195,8 +233,10 @@ describe('a Workspace shows its Knowledge, the meaning of a Light App, and Agent
     expect(app.meaning).toEqual([
       { reference, status: 'available', content: expect.stringContaining(BODY) },
       { reference: missing, status: 'unavailable' },
+      { reference: staleDigest, status: 'unavailable' },
     ]);
     expect(JSON.stringify(app.meaning[1])).not.toContain(BODY);
+    expect(JSON.stringify(app.meaning[2])).not.toContain(BODY);
     const records = ok(
       await call('kernel.records.list', {
         appId: created.appId,

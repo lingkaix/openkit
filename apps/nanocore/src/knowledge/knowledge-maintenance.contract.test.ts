@@ -153,13 +153,35 @@ it('Knowledge Manager: keeps an edit as a Proposal, and a person puts exactly it
   const turn = ok(await call('turn.read', { threadId, turnId }, team.member));
   expect(turn).toMatchObject({ status: 'completed', agentId: 'knowledge-manager' });
 
-  const proposal = ok(await call('knowledge.proposal.read', { proposalId }));
+  const proposal = ok(await call('knowledge.proposal.read', { proposalId, path: 'harbour.md' }));
   expect(proposal.paths).toEqual(['harbour.md']);
+  expect(JSON.stringify(proposal)).toContain(task.information.reference);
   const { candidateRevision } = proposal;
-  ok(
-    await call('knowledge.proposal.decide', { proposalId, decision: 'accepted', candidateRevision })
+  const decideRequestId = randomUUID();
+  const decided = ok(
+    await send('knowledge.proposal.decide', decideRequestId, {
+      proposalId,
+      decision: 'accepted',
+      candidateRevision,
+    })
   );
-  expect(await read('harbour')).toContain('The harbour opens at six.');
+  // Exact replay verifies the published commit metadata retained sourceReferences verbatim.
+  expect(
+    ok(
+      await send('knowledge.proposal.decide', decideRequestId, {
+        proposalId,
+        decision: 'accepted',
+        candidateRevision,
+      })
+    )
+  ).toEqual(decided);
+  const publishedHarbour = await read('harbour');
+  expect(publishedHarbour).toContain('The harbour opens at six.');
+  expect(publishedHarbour).toContain(task.information.reference);
+  const { sourceReferences } = ok(await call('knowledge.indexes', {}));
+  expect(sourceReferences.references).toContainEqual(
+    expect.objectContaining({ reference: task.information.reference, resolved: true })
+  );
 });
 
 it('Knowledge Manager: tells the model what is wrong, and does not touch a page that it has not read', async () => {
@@ -278,17 +300,23 @@ it('Knowledge Manager: what was told stays when no model can be asked', async ()
   const [, sourceId] = /source:(ks_[\w-]+)/.exec(failed.summary)!;
   const { threadId, turnId } = failed;
   expect(ok(await call('turn.read', { threadId, turnId })).error.message).toBe(failed.summary);
+  let sawSource = false;
   play(
     (_, request) => {
       expect(given(request).sources).toMatchObject([{ sourceId, isAvailable: true }]);
       return use('knowledge_source_read', { sourceId });
     },
     (source) => {
+      sawSource = true;
       expect(source.content).toBe(content);
       return finish('Nothing had to change.');
     }
   );
-  ok(await call('knowledge.maintain', { instruction: 'Go on.', sourceIds: [sourceId] }));
+  const resumed = ok(
+    await call('knowledge.maintain', { instruction: 'Go on.', sourceIds: [sourceId] })
+  );
+  expect(resumed).toMatchObject({ outcome: 'no-change', summary: 'Nothing had to change.' });
+  expect(sawSource).toBe(true);
   expect(provider.requests.length).toBeGreaterThanOrEqual(2);
 });
 
