@@ -951,7 +951,8 @@ export async function startCore(options: CoreStart) {
     for (const [name, value] of Object.entries(caller)) headers.set(name, value);
     return fetch(`${baseUrl}${path}`, {
       method: 'POST',
-      signal: AbortSignal.timeout(30_000),
+      // Longer than Core may take to answer: a caller of the storage waits for up to 30 s.
+      signal: AbortSignal.timeout(60_000),
       ...init,
       headers,
     });

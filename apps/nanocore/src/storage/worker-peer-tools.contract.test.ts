@@ -47,6 +47,7 @@ import {
 } from '../runtime/worker-storage-binding-records.js';
 import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import type { CallingWorker, ToolUse } from '../runtime/worker-tool-server.js';
+import { storeServerSettingsInTx } from '../test-support/server-settings.js';
 import { controlStoreFor } from './control-store.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { serverStoragePath } from './fs-layout.js';
@@ -247,9 +248,10 @@ describe('work.peer.list and work.peer.read contract (per-call Agent-scoped thre
     nh.close();
     recordNanoHostDatabase(fixture.core);
     const scope = { kind: 'workspace', workspaceId: fixture.workspaceId } as const;
-    controlStoreFor(fixture.core).write((tx) =>
-      ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
-    );
+    controlStoreFor(fixture.core).write((tx) => {
+      ensureInitialPolicyRevisionInTx(tx, { kind: 'server' });
+      storeServerSettingsInTx(tx);
+    });
     const initial = controlStoreFor(fixture.workspace).write((tx) =>
       ensureInitialPolicyRevisionInTx(tx, scope)
     );
