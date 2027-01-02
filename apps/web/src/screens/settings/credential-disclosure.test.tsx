@@ -16,7 +16,7 @@ const record = {
   status: 'active',
   ownerUserId: USER,
   issuedAt: AT,
-  expiresAt: '2040-01-01T00:00:00.000Z',
+  expiresAt: '2099-01-01T00:00:00.000Z',
   lastUsedAt: null,
   rotatedGraceExpiresAt: null,
 };
@@ -40,7 +40,7 @@ function mount({
   const rotate = vi.fn().mockResolvedValue({
     token: issuedValue,
     record: { ...record, tokenId: 'successor' },
-    rotatedRecord: { ...record, rotatedGraceExpiresAt: '2030-01-01T00:00:00.000Z' },
+    rotatedRecord: { ...record, rotatedGraceExpiresAt: '2099-01-01T00:00:00.000Z' },
   });
   const revoke = vi.fn().mockResolvedValue({ status: 'revoked' });
   const lookup = vi

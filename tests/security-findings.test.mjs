@@ -13,7 +13,7 @@ const { assertReleaseFindingGate, releaseFindingRecord } = await import(
   pathToFileURL(join(root, 'scripts/security-findings.mjs')).href
 );
 
-const NOW = Date.parse('2027-03-15T00:00:00.000Z');
+const NOW = Date.parse('2026-03-15T00:00:00.000Z');
 const DAY = 86_400_000;
 const iso = (ms) => new Date(ms).toISOString();
 const artifact = `sha256:${'a'.repeat(64)}`;
@@ -283,7 +283,7 @@ test('unknown vocabulary is refused rather than defaulted', () => {
   refused(G([F()], [{ ...A(), status: 'deferred' }]), 'unknown status');
   const version = { findings: [F()], register: { schemaVersion: 2, records: [A()] }, now: NOW };
   refused(version, 'unknown register schema version');
-  refused(G([F()], [{ ...A(), openedAt: '2027-03-14' }]), 'non-canonical date');
+  refused(G([F()], [{ ...A(), openedAt: '2026-03-14' }]), 'non-canonical date');
   refused(
     G([F({ artifact: 'sha256:nothex' })], [A({ artifact: 'sha256:nothex' })]),
     'malformed artifact'

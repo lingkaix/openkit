@@ -32,7 +32,7 @@ export const [ALPHA, BETA, LOST_1, LOST_2] = [1, 2, 3, 4].map(() => allocateEnti
 export const T1 = '2026-12-26T08:00:00.000Z';
 export const T2 = '2026-12-26T08:01:00.000Z';
 export const SOON = '2026-12-26T08:10:00.000Z';
-export const FUTURE = '2030-12-26T08:00:00.000Z';
+export const FUTURE = '2099-12-26T08:00:00.000Z';
 export const KEY = 'fixture-key-1111';
 export const CODE = 'fixture-code-2222';
 export const TYPED = 'fixture-typed-3333';
@@ -122,7 +122,7 @@ export const open: Channel = {
   outside: { place: 'dm:42', sender: 'alex' },
   state: 'open',
   since: T1,
-  expiresAt: '2027-12-26T08:00:00.000Z',
+  expiresAt: '2098-12-26T08:00:00.000Z',
   problem: null,
 };
 export const AGENT: Channel['inside'] = {

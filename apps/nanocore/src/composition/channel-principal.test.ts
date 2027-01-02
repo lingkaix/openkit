@@ -41,7 +41,7 @@ function token(id: string, route: Channel = channel): OpenKitAccessTokenRecord {
     workspaceIds: [],
     status: 'active',
     issuedAt: route.since,
-    expiresAt: '2027-12-25T04:00:00Z',
+    expiresAt: '2099-12-25T04:00:00Z',
     revokedAt: null,
     predecessorTokenId: null,
     rotatedGraceExpiresAt: null,

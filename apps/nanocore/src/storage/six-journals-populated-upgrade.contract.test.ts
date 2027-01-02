@@ -145,7 +145,7 @@ function createExtendedJournalCopy(
 
 function populateBaselineScope(db: Database.Database, scope: JournalScope, seedId: string): void {
   const now = '2026-12-27T12:00:00.000Z';
-  const expiresAt = '2027-01-27T12:00:00.000Z';
+  const expiresAt = '2099-01-27T12:00:00.000Z';
   if (scope === 'core') {
     db.prepare(
       `INSERT INTO users (id, display_name, email, email_verified, kind, status, created_at, updated_at)
@@ -218,7 +218,7 @@ function readSeedPresent(db: Database.Database, scope: JournalScope, seedId: str
 
 function writePostUpgradeRow(db: Database.Database, scope: JournalScope, id: string): void {
   const now = '2026-12-27T12:15:00.000Z';
-  const expiresAt = '2027-01-27T12:15:00.000Z';
+  const expiresAt = '2099-01-27T12:15:00.000Z';
   if (scope === 'extensions/nanohost') {
     db.prepare(
       `INSERT INTO nanohost_integration_identities (identity_id, deployment_id, status, created_at)

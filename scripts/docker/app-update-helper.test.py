@@ -182,7 +182,7 @@ def parse_docker_kvfile(data: bytes, lookup: Optional[Dict[str, str]] = None) ->
 
 def token_record(**overrides) -> dict:
     record = {
-        "expiresAt": "2027-09-10T00:00:00.000Z",
+        "expiresAt": "2099-09-10T00:00:00.000Z",
         "issuedAt": "2026-09-10T00:00:00.000Z",
         "lastUsedAt": None,
         "lastUsedEntry": None,
@@ -4585,7 +4585,7 @@ class ContractCorrectionTests(unittest.TestCase):
                     "kind": "channel-program-key",
                     "id": "cpk_future",
                     "issuedAt": "2026-09-10T00:00:00.000Z",
-                    "expiresAt": "2027-09-10T00:00:00.000Z",
+                    "expiresAt": "2099-09-10T00:00:00.000Z",
                 }
             )
             future["extensionKeysUnavailable"] = False

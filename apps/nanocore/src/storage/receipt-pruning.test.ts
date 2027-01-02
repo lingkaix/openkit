@@ -233,7 +233,7 @@ describe('receipt-pruning (S3 §4.5, §5.2, A-PRT-109/115-117)', () => {
       const store = controlStoreFor(db);
       const expiredIso = '2026-12-20T00:00:00.000Z';
       const nowIso = '2026-12-28T00:00:00.000Z';
-      const futureIso = '2027-01-05T00:00:00.000Z';
+      const futureIso = '2099-01-05T00:00:00.000Z';
 
       // Insert one expired receipt, one live receipt, and one lifecycle_original_commits row via runner INSERT.
       store.write((tx) => {

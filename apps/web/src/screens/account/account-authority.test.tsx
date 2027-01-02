@@ -273,7 +273,7 @@ describe('Account authority after admission', () => {
       kind: 'auth-session',
       status: 'active',
       issuedAt: '2026-12-12T09:22:00Z',
-      expiresAt: '2027-12-12T09:22:00Z',
+      expiresAt: '2099-12-12T09:22:00Z',
       current: true,
     };
     const other = {

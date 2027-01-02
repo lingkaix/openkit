@@ -12,30 +12,30 @@ const at = (value: string) => Date.parse(value);
 
 describe('closed recurring cadence arithmetic', () => {
   it('uses exact Gregorian months rather than a fixed elapsed duration', () => {
-    const january = at('2027-01-28T09:00:00.000Z');
+    const january = at('2023-01-28T09:00:00.000Z');
     const february = advanceRecurringNominal(monthly, january);
     const march = advanceRecurringNominal(monthly, february);
-    expect(new Date(february).toISOString()).toBe('2027-02-28T09:00:00.000Z');
-    expect(new Date(march).toISOString()).toBe('2027-03-28T09:00:00.000Z');
+    expect(new Date(february).toISOString()).toBe('2023-02-28T09:00:00.000Z');
+    expect(new Date(march).toISOString()).toBe('2023-03-28T09:00:00.000Z');
     expect((february - january) / 86_400_000).toBe(31);
     expect((march - february) / 86_400_000).toBe(28);
     expect(
-      new Date(advanceRecurringNominal(monthly, at('2028-02-28T09:00:00.000Z'))).toISOString()
-    ).toBe('2028-03-28T09:00:00.000Z');
+      new Date(advanceRecurringNominal(monthly, at('2024-02-28T09:00:00.000Z'))).toISOString()
+    ).toBe('2024-03-28T09:00:00.000Z');
     expect(
-      new Date(advanceRecurringNominal(monthly, at('2027-12-28T09:00:00.000Z'))).toISOString()
-    ).toBe('2028-01-28T09:00:00.000Z');
+      new Date(advanceRecurringNominal(monthly, at('2023-12-28T09:00:00.000Z'))).toISOString()
+    ).toBe('2024-01-28T09:00:00.000Z');
     expect(
       new Date(advanceRecurringNominal(monthly, at('0099-12-28T09:00:00.000Z'))).toISOString()
     ).toBe('0100-01-28T09:00:00.000Z');
   });
 
   it('matches every authored UTC field and refuses subsecond or shifted nominal instants', () => {
-    expect(recurringNominalMatches(monthly, at('2027-01-28T09:00:00.000Z'))).toBe(true);
+    expect(recurringNominalMatches(monthly, at('2023-01-28T09:00:00.000Z'))).toBe(true);
     for (const value of [
-      '2027-01-27T09:00:00.000Z',
-      '2027-01-28T09:00:01.000Z',
-      '2027-01-28T09:00:00.001Z',
+      '2023-01-27T09:00:00.000Z',
+      '2023-01-28T09:00:01.000Z',
+      '2023-01-28T09:00:00.001Z',
     ]) {
       expect(recurringNominalMatches(monthly, at(value))).toBe(false);
       expect(() => advanceRecurringNominal(monthly, at(value))).toThrow();
@@ -43,16 +43,16 @@ describe('closed recurring cadence arithmetic', () => {
   });
 
   it('covers an expired monthly prefix by exact inclusive month count', () => {
-    const first = at('2020-01-28T09:00:00.000Z');
-    expect(recurringPrefixThrough(monthly, first, at('2027-03-28T08:59:59.999Z'))).toEqual({
+    const first = at('2016-01-28T09:00:00.000Z');
+    expect(recurringPrefixThrough(monthly, first, at('2023-03-28T08:59:59.999Z'))).toEqual({
       count: 86,
-      last: at('2027-02-28T09:00:00.000Z'),
-      next: at('2027-03-28T09:00:00.000Z'),
+      last: at('2023-02-28T09:00:00.000Z'),
+      next: at('2023-03-28T09:00:00.000Z'),
     });
-    expect(recurringPrefixThrough(monthly, first, at('2027-03-28T09:00:00.000Z'))).toEqual({
+    expect(recurringPrefixThrough(monthly, first, at('2023-03-28T09:00:00.000Z'))).toEqual({
       count: 87,
-      last: at('2027-03-28T09:00:00.000Z'),
-      next: at('2027-04-28T09:00:00.000Z'),
+      last: at('2023-03-28T09:00:00.000Z'),
+      next: at('2023-04-28T09:00:00.000Z'),
     });
     expect(recurringPrefixThrough(monthly, first, first - 1)).toBeNull();
     expect(recurringPrefixThrough(monthly, first, first)).toMatchObject({ count: 1, last: first });
@@ -77,7 +77,7 @@ describe('closed recurring cadence arithmetic', () => {
 
   it('preserves fixed interval anchors, fractional milliseconds and exact boundary counts', () => {
     const fixed = { intervalSeconds: 5 };
-    const first = at('2027-01-01T00:00:00.123Z');
+    const first = at('2023-01-01T00:00:00.123Z');
     expect(advanceRecurringNominal(fixed, first)).toBe(first + 5000);
     expect(recurringPrefixThrough(fixed, first, first + 9999)).toEqual({
       count: 2,
@@ -92,7 +92,7 @@ describe('closed recurring cadence arithmetic', () => {
   });
 
   it('fails closed on invalid cadence, contradictory shapes, corrupt cursors and overflow', () => {
-    const first = at('2027-01-28T09:00:00.000Z');
+    const first = at('2023-01-28T09:00:00.000Z');
     for (const cadence of [
       {},
       { intervalSeconds: 4 },

@@ -61,7 +61,7 @@ afterEach(async () => {
   await fixture.close();
 });
 
-async function item() {
+async function item(limits: Partial<Parameters<typeof createVaultReferenceOffMain>[1]> = {}) {
   const { dataRoot, workspaceId } = fixture;
   const referenceId = allocateEntityId('vault');
   const grantId = allocateEntityId('grant');
@@ -73,6 +73,7 @@ async function item() {
     displayName: 'Example',
     secretKind: 'api-key',
     sealed: fixtureMaterial(owner, referenceId, 1),
+    ...limits,
   });
   await createVaultGrantOffMain(dataRoot, {
     ...owner,
@@ -338,10 +339,13 @@ it('keeps use history outside the Workspace without a holder location or a stop 
 
 it('copies the description and limits into a fresh item and leaves the old grants alone', async () => {
   const { dataRoot, workspace, workspaceId } = fixture;
-  const source = await item();
-  workspace.exec(`UPDATE vault_references SET workers_may_hold=0,people_may_see=1,
-    expires_at='2030-01-01T00:00:00.000Z',destinations_json='["https://example.org"]',
-    fields_json='[{"id":"example","type":"concealed"}]'`);
+  const source = await item({
+    workersMayHold: false,
+    peopleMaySee: true,
+    expiresAt: '2099-01-01T00:00:00.000Z',
+    destinations: ['https://example.org'],
+    fields: [{ id: 'example', type: 'concealed' }],
+  });
   const file = workspace.name;
   workspace.close();
   fixture.core.close();
@@ -382,7 +386,7 @@ it('copies the description and limits into a fresh item and leaves the old grant
     current_version: 1,
     workers_may_hold: 0,
     people_may_see: 1,
-    expires_at: '2030-01-01T00:00:00.000Z',
+    expires_at: '2099-01-01T00:00:00.000Z',
     destinations_json: '["https://example.org"]',
     fields_json: '[{"id":"example","type":"concealed"}]',
   });
@@ -501,10 +505,10 @@ it.each([
           version,
           live ? 1 : 0,
           live ? 0 : 1,
-          live ? '2030-01-01T00:00:00.000Z' : now,
+          live ? '2099-01-01T00:00:00.000Z' : now,
           JSON.stringify(live ? ['b', 'c'] : ['a', 'b']),
           referenceId
-        );
+        ); // write-time-exception: an older copy holds the version and limits of its own time
       workspace
         .prepare(
           'UPDATE vault_material SET material_version=?,nonce=?,ciphertext=? WHERE reference_id=?'
@@ -530,7 +534,7 @@ it.each([
         current_version: expected,
         workers_may_hold: narrow ? 0 : 1,
         people_may_see: 0,
-        expires_at: narrow ? now : '2030-01-01T00:00:00.000Z',
+        expires_at: narrow ? now : '2099-01-01T00:00:00.000Z',
         destinations_json: JSON.stringify(narrow ? ['b'] : ['b', 'c']),
       });
     } finally {

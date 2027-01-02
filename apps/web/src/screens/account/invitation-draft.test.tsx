@@ -40,7 +40,7 @@ const invitation = {
   inviteeUserId: member.userId,
   revision: 1,
   effectiveStatus: 'pending',
-  expiresAt: '2027-01-02T01:00:00Z',
+  expiresAt: '2099-01-02T01:00:00Z',
 };
 
 async function openMembers(administrator = false) {

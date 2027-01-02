@@ -311,7 +311,7 @@ it('Personal Memory: publishes on the authority that the person gave, and an edi
     () =>
       edit({
         path: 'tea.md',
-        content: before.replace(generatedAtLine, '$1"2030-01-01T00:00:00.000Z"'),
+        content: before.replace(generatedAtLine, '$1"2099-01-01T00:00:00.000Z"'),
       }),
     () => finish('Only a time.')
   );
