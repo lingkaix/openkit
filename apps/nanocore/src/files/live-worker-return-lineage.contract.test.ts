@@ -219,6 +219,21 @@ describe('M7 live Worker return lineage and missing-bytes unknown contract (A-ST
     expect(turn4Changes.patchPayload).toBeNull();
     expect(turn4Changes.review).toBeNull();
 
+    // Once Turn 3's Sandbox has ended, its deferred uncollected-bytes record reports an explicit unavailable cause instead of staying 'none'.
+    await released(core, seed);
+    const turn3AfterRelease = ok(
+      await core.call(
+        'sync.turn-changes',
+        { workspaceId, threadId: task3.threadId, turnId: task3.turnId },
+        owner.session
+      )
+    );
+    expect(turn3AfterRelease.status).toBe('unavailable');
+    expect(turn3AfterRelease.unavailableCause).toBe('host_could_not_read');
+    expect(turn3AfterRelease.changedPaths).toEqual([]);
+    expect(turn3AfterRelease.patchPayload).toBeNull();
+    expect(turn3AfterRelease.review).toBeNull();
+
     // No bogus third review was synthesized from earlier backup or prior Turn copies.
     const reviews = ok(await core.call('sync.review-list', { workspaceId }, owner.session));
     expect(reviews.items.map((item: { review: { id: string } }) => item.review.id)).toEqual(

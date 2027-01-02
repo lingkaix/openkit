@@ -14,6 +14,7 @@ import {
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { EMPTY_DIRECTORY } from './workspace-collect-wire.js';
 import { createWorkerFiles } from './workspace-collection.js';
 
@@ -139,12 +140,25 @@ describe('createWorkerFiles settle behavior for workspace_frozen vs archiving', 
   it('keeps retrying when workspace_frozen occurs during a short backup freeze on an active Workspace, then publishes once unfrozen', async () => {
     const activeState = makeState({ workspaceLifecycleState: 'active' });
     vi.mocked(readSandboxCaptureStateOffMain).mockResolvedValue(activeState);
+    let published = false;
+    let publishedBeforeConfirm = false;
     const write = vi
       .fn()
       .mockRejectedValueOnce(
         new OperationError('workspace_frozen', 'Workspace is temporarily frozen.', 409)
       )
-      .mockResolvedValueOnce({ value: {} });
+      .mockImplementationOnce(async (target, op, payload) => {
+        if (
+          target?.dbKey === `workspace:${WORKER.workspaceId}` &&
+          op === filesSyncStorageOperations.ops.capturePublish &&
+          payload?.workspaceId === WORKER.workspaceId &&
+          payload?.capture?.action === 'accept' &&
+          payload?.capture?.result?.outcome === 'no_new_head'
+        ) {
+          published = true;
+        }
+        return { value: {} };
+      });
     vi.mocked(getCoreStorageClient).mockReturnValue({ write } as unknown as ReturnType<
       typeof getCoreStorageClient
     >);
@@ -155,7 +169,10 @@ describe('createWorkerFiles settle behavior for workspace_frozen vs archiving', 
       generation: 1,
     });
     vi.mocked(recordUnavailableFilesOffMain).mockResolvedValue(undefined);
-    vi.mocked(recordSandboxReleaseHandoffOffMain).mockResolvedValue(HANDOFF_STUB);
+    vi.mocked(recordSandboxReleaseHandoffOffMain).mockImplementation(async () => {
+      publishedBeforeConfirm = published;
+      return HANDOFF_STUB;
+    });
 
     const files = createWorkerFiles('/tmp/data-root', 60_000);
     const signal = new AbortController().signal;
@@ -168,6 +185,7 @@ describe('createWorkerFiles settle behavior for workspace_frozen vs archiving', 
     });
     expect(first.canCollectLater).toBe(true);
     expect(first.problem?.message).toMatch(/Core tries it again/i);
+    expect(published).toBe(false);
     expect(recordUnavailableFilesOffMain).not.toHaveBeenCalled();
     expect(recordSandboxReleaseHandoffOffMain).not.toHaveBeenCalled();
 
@@ -178,6 +196,8 @@ describe('createWorkerFiles settle behavior for workspace_frozen vs archiving', 
       signal,
     });
     expect(second).toEqual({ problem: null, canCollectLater: false });
+    expect(published).toBe(true);
+    expect(publishedBeforeConfirm).toBe(true);
     expect(recordUnavailableFilesOffMain).not.toHaveBeenCalled();
     expect(recordSandboxReleaseHandoffOffMain).toHaveBeenCalledTimes(1);
   });
@@ -185,15 +205,17 @@ describe('createWorkerFiles settle behavior for workspace_frozen vs archiving', 
   it.each([
     [
       'workspace_frozen from workspaceTarget',
+      'workspaceTarget' as const,
       new OperationError('workspace_frozen', 'Workspace is temporarily frozen.', 409),
     ],
     [
       'precondition from storage worker',
+      'storageWrite' as const,
       new ControlStoreWorkerError('precondition', 'not-committed'),
     ],
   ])(
     'stops collection at once when %s happens because the Workspace entered archiving mid-collect',
-    async (_label, publishError) => {
+    async (_label, failurePoint, publishError) => {
       const dir = mkdtempSync(join(tmpdir(), 'openkit-archive-staging-'));
       onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
       const stagingPath = join(dir, 'candidate.tar');
@@ -204,15 +226,21 @@ describe('createWorkerFiles settle behavior for workspace_frozen vs archiving', 
       vi.mocked(readSandboxCaptureStateOffMain)
         .mockResolvedValueOnce(activeState)
         .mockResolvedValueOnce(archivingState);
-      vi.mocked(workspaceTarget).mockResolvedValue({
-        dbKey: `workspace:${WORKER.workspaceId}`,
-        dbPath: '/tmp/ws.sqlite',
-        scope: 'workspace',
-        generation: 1,
-      });
-      vi.mocked(getCoreStorageClient).mockReturnValue({
-        write: vi.fn().mockRejectedValueOnce(publishError),
-      } as unknown as ReturnType<typeof getCoreStorageClient>);
+      const write = vi.fn();
+      if (failurePoint === 'workspaceTarget') {
+        vi.mocked(workspaceTarget).mockRejectedValueOnce(publishError);
+      } else {
+        vi.mocked(workspaceTarget).mockResolvedValue({
+          dbKey: `workspace:${WORKER.workspaceId}`,
+          dbPath: '/tmp/ws.sqlite',
+          scope: 'workspace',
+          generation: 1,
+        });
+        write.mockRejectedValueOnce(publishError);
+      }
+      vi.mocked(getCoreStorageClient).mockReturnValue({ write } as unknown as ReturnType<
+        typeof getCoreStorageClient
+      >);
       vi.mocked(recordUnavailableFilesOffMain).mockResolvedValue(undefined);
       vi.mocked(recordSandboxReleaseHandoffOffMain).mockResolvedValue(HANDOFF_STUB);
 
@@ -265,8 +293,14 @@ describe('createWorkerFiles settle behavior for workspace_frozen vs archiving', 
     vi.mocked(readSandboxCaptureStateOffMain).mockResolvedValue(archivingState);
     vi.mocked(recordUnavailableFilesOffMain)
       .mockRejectedValueOnce(new ControlStoreWorkerError('busy', 'not-committed'))
-      .mockResolvedValueOnce(undefined);
-    vi.mocked(recordSandboxReleaseHandoffOffMain).mockResolvedValue(HANDOFF_STUB);
+      .mockResolvedValue(undefined);
+    let stagedExistedDuringConfirm = false;
+    vi.mocked(recordSandboxReleaseHandoffOffMain)
+      .mockRejectedValueOnce(new ControlStoreWorkerError('busy', 'not-committed'))
+      .mockImplementationOnce(async () => {
+        stagedExistedDuringConfirm = existsSync(stagingPath);
+        return HANDOFF_STUB;
+      });
 
     const files = createWorkerFiles('/tmp/data-root', 60_000);
     const signal = new AbortController().signal;
@@ -278,7 +312,15 @@ describe('createWorkerFiles settle behavior for workspace_frozen vs archiving', 
     expect(existsSync(stagingPath)).toBe(true);
     expect(recordSandboxReleaseHandoffOffMain).not.toHaveBeenCalled();
 
-    // Pass 2: record is stored and confirmed -> staged copy is removed afterwards.
+    // Pass 2: record is stored, but confirmation fails -> staged copy stays intact on disk.
+    await expect(
+      files.settle(WORKER, { askHost: null, mustEndNow: () => false, signal })
+    ).rejects.toThrow(ControlStoreWorkerError);
+    expect(existsSync(stagingPath)).toBe(true);
+    expect(recordUnavailableFilesOffMain).toHaveBeenCalledTimes(2);
+    expect(recordSandboxReleaseHandoffOffMain).toHaveBeenCalledTimes(1);
+
+    // Pass 3: record is stored and confirmed -> staged copy is removed afterwards.
     const result = await files.settle(WORKER, {
       askHost: null,
       mustEndNow: () => false,
@@ -286,8 +328,9 @@ describe('createWorkerFiles settle behavior for workspace_frozen vs archiving', 
     });
     expect(result.canCollectLater).toBe(false);
     expect(result.problem?.message).toMatch(/The Workspace is archiving/i);
-    expect(recordUnavailableFilesOffMain).toHaveBeenCalledTimes(2);
-    expect(recordSandboxReleaseHandoffOffMain).toHaveBeenCalledTimes(1);
+    expect(recordUnavailableFilesOffMain).toHaveBeenCalledTimes(3);
+    expect(recordSandboxReleaseHandoffOffMain).toHaveBeenCalledTimes(2);
+    expect(stagedExistedDuringConfirm).toBe(true);
     expect(existsSync(stagingPath)).toBe(false);
   });
 });

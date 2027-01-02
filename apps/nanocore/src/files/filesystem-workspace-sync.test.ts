@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   renameSync,
   symlinkSync,
@@ -214,8 +215,9 @@ describe('filesystem workspace synchronization', () => {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
     });
 
-    expect(before.contentDigest).toMatch(/^sha256:/);
-    expect(after.contentDigest).toMatch(/^sha256:/);
+    expect(before.contentDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(after.contentDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(after.contentDigest).not.toBe(before.contentDigest);
     expect(changeSet).toMatchObject({
       base: { commit: null, contentDigest: before.contentDigest },
       changedPaths: [
@@ -237,6 +239,13 @@ describe('filesystem workspace synchronization', () => {
       appliedPaths: ['docs/guide.md', 'new.txt', 'old.txt'],
       status: 'applied',
     });
+    const applied = await createFilesystemSnapshotManifest({
+      createdAt: '2026-06-27T12:01:00.000Z',
+      resourceId: 'fs_default',
+      rootPath: targetRoot,
+      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+    });
+    expect(applied.contentDigest).toBe(after.contentDigest);
   });
 
   it('detects conflicts before applying staged filesystem changes', async () => {
@@ -608,12 +617,16 @@ describe('filesystem workspace synchronization', () => {
       });
       await stageFilesystemWorkspaceChanges({ changeSet, sourceRoot: workerRoot, stagingRoot });
 
+      let observedAppliedParentBeforeRollback = false;
       await expect(
         applyStagedFilesystemChanges({
           appliedAt: timestamp,
           before,
           changeSet,
-          persistResult: () => {
+          persistResult: (applyResult) => {
+            observedAppliedParentBeforeRollback =
+              applyResult.status === 'applied' &&
+              existsSync(join(targetRoot, 'new', 'nested', 'file.txt'));
             throw new Error('durable persistence failed');
           },
           reviewId: 'swr_fs_directory_rollback',
@@ -625,6 +638,7 @@ describe('filesystem workspace synchronization', () => {
         })
       ).rejects.toThrow('durable persistence failed');
 
+      expect(observedAppliedParentBeforeRollback).toBe(true);
       expect(existsSync(join(targetRoot, 'new'))).toBe(false);
     } finally {
       await rm(targetRoot, { force: true, recursive: true });
@@ -1638,92 +1652,104 @@ describe('filesystem workspace synchronization', () => {
   });
 
   it('does not follow a parent symlink swapped in after target validation', async () => {
-    const targetRoot = createRoot('openkit-fs-target-parent-swap-');
-    const workerRoot = createRoot('openkit-fs-worker-parent-swap-');
-    const stagingRoot = createRoot('openkit-fs-staging-parent-swap-');
-    const outsideRoot = createRoot('openkit-fs-outside-parent-swap-');
-    const timestamp = '2026-06-27T12:09:20.000Z';
-    const reviewId = 'swr_fs_parent_swap';
-    const rollbackRoot = rollbackRootFor(stagingRoot, reviewId);
-    const outsideFile = join(outsideRoot, 'notes.txt');
+    const runSwapCheck = async (targetKind: 'outside' | 'internal') => {
+      const targetRoot = createRoot(`openkit-fs-target-parent-swap-${targetKind}-`);
+      const workerRoot = createRoot(`openkit-fs-worker-parent-swap-${targetKind}-`);
+      const stagingRoot = createRoot(`openkit-fs-staging-parent-swap-${targetKind}-`);
+      const outsideRoot = createRoot(`openkit-fs-outside-parent-swap-${targetKind}-`);
+      const timestamp = '2026-06-27T12:09:20.000Z';
+      const reviewId = `swr_fs_parent_swap_${targetKind}`;
+      const rollbackRoot = rollbackRootFor(stagingRoot, reviewId);
+      const swapTargetDir = targetKind === 'outside' ? outsideRoot : join(targetRoot, 'protected');
+      const protectedFile = join(swapTargetDir, 'notes.txt');
 
-    try {
-      await mkdir(join(targetRoot, 'docs'));
-      await mkdir(join(workerRoot, 'docs'));
-      await writeFile(join(targetRoot, 'docs', 'notes.txt'), 'base\n');
-      await writeFile(outsideFile, 'outside\n');
-      const before = await createFilesystemSnapshotManifest({
-        createdAt: timestamp,
-        resourceId: 'fs_default',
-        rootPath: targetRoot,
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      });
-      const after = await createFilesystemSnapshotManifest({
-        createdAt: timestamp,
-        resourceId: 'fs_default',
-        rootPath: workerRoot,
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      });
-      const changeSet = await buildFilesystemWorkspaceChangeSet({
-        beforeRootPath: targetRoot,
-        afterRootPath: workerRoot,
-        after,
-        before,
-        changeSetId: 'wcs_fs_parent_swap',
-        createdAt: timestamp,
-        inputSnapshotId: 'wis_fs_parent_swap',
-        materializationRecordId: 'wmr_fs_parent_swap',
-      });
-      const [deletedPath] = changeSet.changedPaths;
-      if (!deletedPath) {
-        throw new Error('Expected one deleted filesystem path.');
-      }
-      let parentWasSwapped = false;
-      const adversarialChangeSet = {
-        ...changeSet,
-        changedPaths: [
-          {
-            ...deletedPath,
-            /** Swaps the validated parent immediately before the delete status branch executes. */
-            get status() {
-              if (!parentWasSwapped && existsSync(rollbackRoot)) {
-                renameSync(join(targetRoot, 'docs'), join(targetRoot, 'docs-original'));
-                symlinkSync(outsideRoot, join(targetRoot, 'docs'), 'dir');
-                parentWasSwapped = true;
-              }
-              return 'deleted' as const;
-            },
-          },
-        ],
-      } satisfies typeof changeSet;
-
-      let applyError: unknown = null;
       try {
-        await applyStagedFilesystemChanges({
-          appliedAt: timestamp,
-          before,
-          changeSet: adversarialChangeSet,
-          persistResult: ignoreApplyResult,
-          reviewId,
-          stagingRoot,
-          stagingRootIdentity: await rootIdentity(stagingRoot),
-          targetRoot,
-          targetRootIdentity: await rootIdentity(targetRoot),
+        await mkdir(join(targetRoot, 'docs'));
+        await mkdir(join(workerRoot, 'docs'));
+        await writeFile(join(targetRoot, 'docs', 'notes.txt'), 'base\n');
+        await mkdir(swapTargetDir, { recursive: true });
+        await writeFile(protectedFile, 'protected\n');
+        if (targetKind === 'internal') {
+          await mkdir(join(workerRoot, 'protected'), { recursive: true });
+          await writeFile(join(workerRoot, 'protected', 'notes.txt'), 'protected\n');
+        }
+        const before = await createFilesystemSnapshotManifest({
+          createdAt: timestamp,
+          resourceId: 'fs_default',
+          rootPath: targetRoot,
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         });
-      } catch (error) {
-        applyError = error;
-      }
+        const after = await createFilesystemSnapshotManifest({
+          createdAt: timestamp,
+          resourceId: 'fs_default',
+          rootPath: workerRoot,
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        });
+        const changeSet = await buildFilesystemWorkspaceChangeSet({
+          beforeRootPath: targetRoot,
+          afterRootPath: workerRoot,
+          after,
+          before,
+          changeSetId: `wcs_fs_parent_swap_${targetKind}`,
+          createdAt: timestamp,
+          inputSnapshotId: `wis_fs_parent_swap_${targetKind}`,
+          materializationRecordId: `wmr_fs_parent_swap_${targetKind}`,
+        });
+        let parentWasSwapped = false;
+        const adversarialBefore = {
+          ...before,
+          entries: before.entries.map((entry) => {
+            if (entry.path !== 'docs/notes.txt') return entry;
+            const recordedSize = entry.size;
+            return {
+              ...entry,
+              /** Swaps the validated parent after requireTargetMatchesBefore finishes reading the target file and before prepareWritablePathWithinRoot runs. */
+              get size() {
+                if (!parentWasSwapped && existsSync(rollbackRoot)) {
+                  renameSync(join(targetRoot, 'docs'), join(targetRoot, 'docs-original'));
+                  symlinkSync(swapTargetDir, join(targetRoot, 'docs'), 'dir');
+                  parentWasSwapped = true;
+                }
+                return recordedSize;
+              },
+            };
+          }),
+        } satisfies typeof before;
 
-      expect(parentWasSwapped).toBe(true);
-      expect(existsSync(outsideFile)).toBe(true);
-      expect(applyError).toBeInstanceOf(Error);
-    } finally {
-      await rm(targetRoot, { force: true, recursive: true });
-      await rm(workerRoot, { force: true, recursive: true });
-      await rm(stagingRoot, { force: true, recursive: true });
-      await rm(outsideRoot, { force: true, recursive: true });
-    }
+        let applyError: unknown = null;
+        try {
+          await applyStagedFilesystemChanges({
+            appliedAt: timestamp,
+            before: adversarialBefore,
+            changeSet,
+            persistResult: ignoreApplyResult,
+            reviewId,
+            stagingRoot,
+            stagingRootIdentity: await rootIdentity(stagingRoot),
+            targetRoot,
+            targetRootIdentity: await rootIdentity(targetRoot),
+            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          });
+        } catch (error) {
+          applyError = error;
+        }
+
+        const primaryError =
+          applyError instanceof AggregateError ? applyError.errors[0] : applyError;
+        expect(parentWasSwapped).toBe(true);
+        expect(existsSync(protectedFile)).toBe(true);
+        expect(primaryError).toBeInstanceOf(Error);
+        expect((primaryError as Error).message).toContain('unsafe filesystem path parent.');
+      } finally {
+        await rm(targetRoot, { force: true, recursive: true });
+        await rm(workerRoot, { force: true, recursive: true });
+        await rm(stagingRoot, { force: true, recursive: true });
+        await rm(outsideRoot, { force: true, recursive: true });
+      }
+    };
+
+    await runSwapCheck('outside');
+    await runSwapCheck('internal');
   });
 
   it.each([
@@ -1826,8 +1852,10 @@ describe('filesystem workspace synchronization', () => {
   });
 
   it('rejects filesystem staging through a root-internal symlink parent before creating descendants', async () => {
+    const beforeRoot = createRoot('openkit-fs-before-internal-symlink-');
     const workerRoot = createRoot('openkit-fs-worker-internal-symlink-');
     const stagingRoot = createRoot('openkit-fs-staging-internal-symlink-');
+    const cleanStagingRoot = createRoot('openkit-fs-staging-internal-symlink-clean-');
     const timestamp = '2026-06-27T12:11:00.000Z';
 
     try {
@@ -1836,33 +1864,49 @@ describe('filesystem workspace synchronization', () => {
       await mkdir(join(stagingRoot, 'real'));
       await symlink(join(stagingRoot, 'real'), join(stagingRoot, 'alias'), 'dir');
 
+      const before = await createFilesystemSnapshotManifest({
+        createdAt: timestamp,
+        resourceId: 'fs_default',
+        rootPath: beforeRoot,
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+      });
+      const after = await createFilesystemSnapshotManifest({
+        createdAt: timestamp,
+        resourceId: 'fs_default',
+        rootPath: workerRoot,
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+      });
+      const changeSet = await buildFilesystemWorkspaceChangeSet({
+        beforeRootPath: beforeRoot,
+        afterRootPath: workerRoot,
+        after,
+        before,
+        changeSetId: 'wcs_fs_internal_symlink',
+        createdAt: timestamp,
+        inputSnapshotId: 'wis_fs_internal_symlink',
+        materializationRecordId: 'wmr_fs_internal_symlink',
+      });
+
       await expect(
         stageFilesystemWorkspaceChanges({
-          changeSet: {
-            artifactIds: [],
-            base: { commit: null, contentDigest: 'sha256:before' },
-            bundle: null,
-            changedPaths: [{ binary: false, path: 'alias/nested/escape.txt', status: 'added' }],
-            createdAt: timestamp,
-            evidenceRefs: [],
-            head: { commit: null, contentDigest: 'sha256:after' },
-            id: 'wcs_fs_internal_symlink',
-            inputSnapshotId: 'wis_fs_internal_symlink',
-            materializationRecordId: 'wmr_fs_internal_symlink',
-            patch: null,
-            redaction: { notes: [], status: 'no-sensitive-content-found' },
-            resourceId: 'fs_default',
-            strategy: 'filesystem',
-            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-          },
+          changeSet,
           sourceRoot: workerRoot,
           stagingRoot,
         })
-      ).rejects.toThrow();
+      ).rejects.toThrow('unsafe filesystem path: alias/nested/escape.txt');
       expect(existsSync(join(stagingRoot, 'real', 'nested'))).toBe(false);
+
+      const staged = await stageFilesystemWorkspaceChanges({
+        changeSet,
+        sourceRoot: workerRoot,
+        stagingRoot: cleanStagingRoot,
+      });
+      expect(staged.stagedPaths).toEqual(['alias/nested/escape.txt']);
     } finally {
+      await rm(beforeRoot, { force: true, recursive: true });
       await rm(workerRoot, { force: true, recursive: true });
       await rm(stagingRoot, { force: true, recursive: true });
+      await rm(cleanStagingRoot, { force: true, recursive: true });
     }
   });
 
@@ -1972,7 +2016,9 @@ describe('filesystem workspace synchronization', () => {
     const fixture = await createChangedFileFixture('staging_drift', 'worker\n');
 
     try {
-      await writeFile(join(fixture.stagingRoot, 'notes.txt'), 'tampered\n');
+      const tampered = 'tamper\n';
+      expect(Buffer.byteLength(tampered)).toBe(Buffer.byteLength('worker\n'));
+      await writeFile(join(fixture.stagingRoot, 'notes.txt'), tampered);
 
       const result = await applyStagedFilesystemChanges({
         appliedAt: fixture.timestamp,
@@ -2194,8 +2240,10 @@ describe('filesystem workspace synchronization', () => {
       });
       await mkdir(join(rollbackRoot, 'files'), { recursive: true });
       await writeFile(backupPath, 'base\n');
-      await writeFile(join(fixture.targetRoot, 'notes.txt'), 'human edit\n');
-      await writeFile(join(fixture.stagingRoot, 'notes.txt'), 'human edit\n');
+      const humanEdit = 'edited\n';
+      expect(Buffer.byteLength(humanEdit)).toBe(Buffer.byteLength('worker\n'));
+      await writeFile(join(fixture.targetRoot, 'notes.txt'), humanEdit);
+      await writeFile(join(fixture.stagingRoot, 'notes.txt'), humanEdit);
 
       await expect(
         applyStagedFilesystemChanges({
@@ -2211,7 +2259,7 @@ describe('filesystem workspace synchronization', () => {
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         })
       ).rejects.toThrow();
-      expect(readFileSync(join(fixture.targetRoot, 'notes.txt'), 'utf8')).toBe('human edit\n');
+      expect(readFileSync(join(fixture.targetRoot, 'notes.txt'), 'utf8')).toBe(humanEdit);
       expect(readFileSync(backupPath, 'utf8')).toBe('base\n');
     } finally {
       await rm(fixture.targetRoot, { force: true, recursive: true });
@@ -2315,42 +2363,98 @@ describe('filesystem workspace synchronization', () => {
   it('does not clean rollback data owned by another workspace with colliding local ids', async () => {
     const stagingRoot = createRoot('openkit-fs-staging-cleanup-workspace-lineage-');
     const targetRoot = createRoot('openkit-fs-target-cleanup-workspace-lineage-');
+    const workerRoot = createRoot('openkit-fs-worker-cleanup-workspace-lineage-');
+    const timestamp = '2026-06-27T12:25:00.000Z';
     const reviewId = 'swr_fs_cleanup_workspace_lineage';
     const changeSetId = 'wcs_fs_cleanup_workspace_lineage';
-    const rollbackRoot = rollbackRootFor(
-      stagingRoot,
-      reviewId,
-      'ws_00000000-0000-764a-ac14-15573e6f8983'
-    );
-    const backupPath = join(rollbackRoot, 'files', 'notes.txt');
+    const ownerWorkspaceId = 'ws_00000000-0000-764a-ac14-15573e6f8983';
+    const otherWorkspaceId = 'ws_00000000-0000-71f5-922f-6fd42f52f580';
 
     try {
-      const { stagingRootIdentity, targetRootIdentity } = await createRollbackReadyFixture({
-        changeSetId,
-        replacementPaths: [],
-        reviewId,
-        rollbackRoot,
-        stagingRoot,
-        targetRoot,
-        workspaceId: 'ws_00000000-0000-764a-ac14-15573e6f8983',
+      await writeFile(join(targetRoot, 'notes.txt'), 'base\n');
+      await chmod(join(targetRoot, 'notes.txt'), 0o644);
+      await writeFile(join(workerRoot, 'notes.txt'), 'worker\n');
+      await chmod(join(workerRoot, 'notes.txt'), 0o644);
+      const before = await createFilesystemSnapshotManifest({
+        createdAt: timestamp,
+        resourceId: 'fs_default',
+        rootPath: targetRoot,
+        workspaceId: ownerWorkspaceId,
       });
-      await mkdir(join(rollbackRoot, 'files'), { recursive: true });
-      await writeFile(backupPath, 'base\n');
-      const cleanupInput = {
+      const after = await createFilesystemSnapshotManifest({
+        createdAt: timestamp,
+        resourceId: 'fs_default',
+        rootPath: workerRoot,
+        workspaceId: ownerWorkspaceId,
+      });
+      const changeSet = await buildFilesystemWorkspaceChangeSet({
+        beforeRootPath: targetRoot,
+        afterRootPath: workerRoot,
+        after,
+        before,
         changeSetId,
-        reviewId,
-        stagingRoot,
-        stagingRootIdentity,
-        targetRoot,
-        targetRootIdentity,
-        workspaceId: 'ws_00000000-0000-71f5-922f-6fd42f52f580',
-      };
+        createdAt: timestamp,
+        inputSnapshotId: 'wis_fs_cleanup_workspace_lineage',
+        materializationRecordId: 'wmr_fs_cleanup_workspace_lineage',
+      });
+      await stageFilesystemWorkspaceChanges({ changeSet, sourceRoot: workerRoot, stagingRoot });
+      const stagingRootIdentity = await rootIdentity(stagingRoot);
+      const targetRootIdentity = await rootIdentity(targetRoot);
 
-      await expect(cleanupCommittedFilesystemRollback(cleanupInput)).resolves.toBeUndefined();
+      await expect(
+        applyStagedFilesystemChanges({
+          appliedAt: timestamp,
+          before,
+          changeSet,
+          persistResult: () => {
+            throw new ControlStoreWorkerError('busy', 'unknown');
+          },
+          reviewId,
+          stagingRoot,
+          stagingRootIdentity,
+          targetRoot,
+          targetRootIdentity,
+          workspaceId: ownerWorkspaceId,
+        })
+      ).rejects.toThrow(ControlStoreWorkerError);
+
+      const rollbackEntries = readdirSync(stagingRoot).filter((entry) =>
+        entry.startsWith('.openkit-workspace-rollback-')
+      );
+      expect(rollbackEntries).toHaveLength(1);
+      const rollbackDir = join(stagingRoot, rollbackEntries[0]!);
+      const backupPath = join(rollbackDir, 'files', 'notes.txt');
       expect(readFileSync(backupPath, 'utf8')).toBe('base\n');
+
+      await expect(
+        cleanupCommittedFilesystemRollback({
+          changeSetId,
+          reviewId,
+          stagingRoot,
+          stagingRootIdentity,
+          targetRoot,
+          targetRootIdentity,
+          workspaceId: otherWorkspaceId,
+        })
+      ).resolves.toBeUndefined();
+      expect(readFileSync(backupPath, 'utf8')).toBe('base\n');
+
+      await expect(
+        cleanupCommittedFilesystemRollback({
+          changeSetId,
+          reviewId,
+          stagingRoot,
+          stagingRootIdentity,
+          targetRoot,
+          targetRootIdentity,
+          workspaceId: ownerWorkspaceId,
+        })
+      ).resolves.toBeUndefined();
+      expect(existsSync(rollbackDir)).toBe(false);
     } finally {
       await rm(stagingRoot, { force: true, recursive: true });
       await rm(targetRoot, { force: true, recursive: true });
+      await rm(workerRoot, { force: true, recursive: true });
     }
   });
 

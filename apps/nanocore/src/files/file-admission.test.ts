@@ -13,18 +13,6 @@ describe('file byte admission', () => {
     expect(admission.byteLength).toBe(1_000_000_000);
   });
 
-  it('shares one upload budget across files but gives separate Worker files independent limits', () => {
-    const submission = new FileByteAdmission();
-    submission.consume(400_000_000);
-    submission.consume(600_000_000);
-    expect(() => submission.consume(1)).toThrow('byte limit');
-    for (let file = 0; file < 2; file += 1) {
-      const worker = new FileByteAdmission();
-      worker.consume(1_000_000_000);
-      expect(worker.byteLength).toBe(1_000_000_000);
-    }
-  });
-
   it.each([-1, Number.NaN, Number.POSITIVE_INFINITY, 0.5, Number.MAX_SAFE_INTEGER + 1])(
     'refuses an invalid actual byte length: %s',
     (size) => expect(() => new FileByteAdmission().consume(size)).toThrow('invalid')

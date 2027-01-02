@@ -110,6 +110,12 @@ describe('source-version ZIP folder cache', () => {
     expect(await readArtifactFolderSnapshot(state)).toBeNull();
     const rebuilt = await ensureArtifactFolderSnapshot(state);
     expect(rebuilt.files).toEqual(first.files);
+    expect(await readFile(join(rebuilt.root, rebuilt.files[0]!.relativePath))).toEqual(
+      Buffer.from('123456789')
+    );
+    const reopened = await readArtifactFolderSnapshot(state);
+    expect(reopened?.root).toBe(rebuilt.root);
+    expect(reopened?.files).toEqual(rebuilt.files);
     expect(await readFile(state.path)).toEqual(state.bytes);
   });
 
@@ -125,10 +131,7 @@ describe('source-version ZIP folder cache', () => {
 
   it('shares one extraction between concurrent callers that fit one capacity forecast', async () => {
     const state = await original('valid-file');
-    // One build reserves staging 0 + extraction (the expanded-byte bound)
-    // + derivative (the 32 MiB inventory bound plus 1 GiB of filesystem
-    // overhead) + publication 0. This admission admits exactly one such
-    // forecast, so a second concurrent extraction is refused by capacity.
+    // One build reserves staging 0 + extraction (the expanded-byte bound) + derivative (the 32 MiB inventory bound plus 1 GiB of filesystem overhead) + publication 0; this admission admits exactly one such forecast, so a second concurrent extraction is refused by capacity.
     const oneForecastBytes =
       BigInt(MAX_ZIP_EXPANDED_BYTES) + 32n * 1024n * 1024n + 1024n * 1024n * 1024n;
     state.admission = new FileStorageAdmission(
@@ -140,6 +143,7 @@ describe('source-version ZIP folder cache', () => {
       ensureArtifactFolderSnapshot(state),
       ensureArtifactFolderSnapshot(state),
     ]);
+    expect(second).toBe(first);
     expect(second.files).toEqual(first.files);
     expect(second.directories).toEqual(first.directories);
     expect(second.representationDigest).toBe(first.representationDigest);
@@ -155,7 +159,7 @@ describe('source-version ZIP folder cache', () => {
     expect(() => {
       state.admission
         .reserve({
-          stagingBytes: 1n,
+          stagingBytes: oneForecastBytes,
           extractionBytes: 0n,
           derivativeBytes: 0n,
           publicationBytes: 0n,

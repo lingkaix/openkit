@@ -271,7 +271,32 @@ describe('bounded ZIP folder snapshots', () => {
       encrypted.writeUInt16LE(encrypted.readUInt16LE(6) | flag, 6);
       encrypted.writeUInt16LE(encrypted.readUInt16LE(central + 8) | flag, central + 8);
       await writeFile(state.archivePath, encrypted);
-      await expect(stageZipSnapshot(state)).rejects.toThrow();
+      // Exhaust the extraction byte budget and zero-byte disk reservation so any attempt to stream or write member bytes fails with a budget or capacity error before late flag checks run.
+      state.budget.consume(4_000_000_000);
+      const zeroWriteReservation = new FileStorageAdmission(
+        state.root,
+        () => 0n,
+        () => 0n
+      ).reserve({
+        stagingBytes: 0n,
+        extractionBytes: 0n,
+        derivativeBytes: 0n,
+        publicationBytes: 0n,
+      });
+      try {
+        const error = await stageZipSnapshot({
+          ...state,
+          reservation: zeroWriteReservation,
+        }).catch((caught: unknown) => caught);
+        expect(error).toBeInstanceOf(Error);
+        const message = (error as Error).message;
+        expect(message).not.toMatch(/expansion byte limit|Storage capacity/i);
+        if (flag === 0x2000) {
+          expect(message).toBe('The ZIP entry type is unsupported.');
+        }
+      } finally {
+        zeroWriteReservation.release();
+      }
       expect(await readFile(state.archivePath)).toEqual(encrypted);
       expect(await readdir(join(state.root, 'workspaces', '.staging'))).toEqual([]);
     }
