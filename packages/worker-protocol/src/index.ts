@@ -222,11 +222,6 @@ export const WORKER_OBSERVATION_CONTENT_MAX_BYTES = 16 * 1024 * 1024;
 /** Existing authenticated event request limit, also bounding one retained source line. */
 export const WORKER_CONTROL_EVENT_APPEND_MAX_BYTES = 256 * 1024;
 
-/** Finite source-file bound derived from the existing body, chunk and request limits. */
-export const WORKER_OBSERVATION_SOURCE_MAX_BYTES =
-  (Math.ceil(WORKER_OBSERVATION_CONTENT_MAX_BYTES / WORKER_OBSERVATION_CHUNK_MAX_BYTES) + 1) *
-  WORKER_CONTROL_EVENT_APPEND_MAX_BYTES;
-
 /** Returns a restricted emission source beneath its existing Turn capture, keyed by original worker sequence. */
 export function workerObservationSourceRelativePath(sequence: number): string {
   return `runtime/observations/${WorkerSequenceSchema.parse(sequence)}.jsonl`;
@@ -569,24 +564,6 @@ export type WorkerObservationContentChunkData = z.infer<
   typeof WorkerObservationContentChunkDataEmissionSchema
 >;
 
-/**
- * Canonical worker event types accepted by the first live append surface.
- */
-export const WorkerCanonicalEventTypeSchema = z.enum([
-  'worker.ready',
-  'input.consumed',
-  'worker.heartbeat',
-  'item.created',
-  'item.delta',
-  'item.completed',
-  'artifact.created',
-  'artifact.updated',
-  'observation.recorded',
-  'observation.content.chunk',
-  'turn.completed',
-  'turn.failed',
-]);
-
 /** Canonical non-terminal event types accepted through ordinary live append. */
 export const WorkerCanonicalNonTerminalEventTypeSchema = z.enum([
   'worker.ready',
@@ -695,9 +672,6 @@ export const WorkerObservationFactReaderSchema = WorkerObservationFactEmissionSc
     .optional(),
 }).strip();
 
-/** Descriptive WorkerObservationFact admission; producers use the exact emission schema. */
-export const WorkerObservationFactSchema = WorkerObservationFactReaderSchema;
-
 /** Descriptive content states discard additions without relaxing content admission. */
 export const WorkerObservationContentReaderSchema = z.discriminatedUnion('state', [
   WorkerObservationContentSchema.options[0]
@@ -726,10 +700,6 @@ export const WorkerObservationContentChunkDataReaderSchema =
   WorkerObservationContentChunkDataEmissionSchema.safeExtend({
     requiredFeatures: z.never().optional(),
   }).strip();
-
-/** Descriptive WorkerObservationContentChunkData admission; producers use the exact emission schema. */
-export const WorkerObservationContentChunkDataSchema =
-  WorkerObservationContentChunkDataReaderSchema;
 
 /** Descriptive terminal data strips additions while retaining closed status semantics. */
 export const WorkerCanonicalTerminalEventDataReaderSchema =
@@ -781,9 +751,6 @@ export const WorkerCanonicalEventRecordReaderSchema =
     requiredFeatures: z.never().optional(),
     event: WorkerCanonicalEventReaderSchema,
   }).strip();
-
-/** Descriptive WorkerCanonicalEventRecord admission; producers use the exact emission schema. */
-export const WorkerCanonicalEventRecordSchema = WorkerCanonicalEventRecordReaderSchema;
 
 /** Input used to build one canonical terminal event record. */
 export interface BuildWorkerCanonicalTerminalEventRecordInput {
@@ -1040,8 +1007,6 @@ export type WorkerRuntimeNativeOriginIndexEntry = z.infer<
 export type WorkerTextPart = z.infer<typeof WorkerTextPartSchema>;
 /** Canonical worker event record inferred TypeScript type. */
 export type WorkerCanonicalEventRecord = z.infer<typeof WorkerCanonicalEventRecordEmissionSchema>;
-/** Canonical worker event type inferred TypeScript type. */
-export type WorkerCanonicalEventType = z.infer<typeof WorkerCanonicalEventTypeSchema>;
 /** Canonical non-terminal worker event type inferred TypeScript type. */
 export type WorkerCanonicalNonTerminalEventType = z.infer<
   typeof WorkerCanonicalNonTerminalEventTypeSchema

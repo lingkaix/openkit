@@ -51,26 +51,6 @@ export type HostObjectKind = z.infer<typeof HostObjectKindSchema>;
 export const HostObjectWantSchema = z.enum(['run', 'absent', 'forget']);
 export type HostObjectWant = z.infer<typeof HostObjectWantSchema>;
 
-/** Ordinal for monotonic forward-only want comparisons. */
-export const HOST_OBJECT_WANT_ORDER: Readonly<Record<HostObjectWant, number>> = {
-  run: 0,
-  absent: 1,
-  forget: 2,
-};
-
-/** Closed Host observed status phase set (derivation.md (a), (c)). */
-export const HostObjectPhaseSchema = z.enum([
-  'queued',
-  'attempting',
-  'running',
-  'succeeded',
-  'failed',
-  'unknown',
-  'releasing',
-  'absent',
-]);
-export type HostObjectPhase = z.infer<typeof HostObjectPhaseSchema>;
-
 /** Image operation object spec (acquire, build, inspect, presence). Build Dockerfile bytes stream separately. */
 export const HostImageAcquireSpecSchema = z
   .object({
@@ -492,17 +472,6 @@ export const HostObjectInventorySchema = z
   })
   .strict();
 export type HostObjectInventory = z.infer<typeof HostObjectInventorySchema>;
-
-/** Typed error thrown when a desired set or inventory exceeds the single-snapshot bound (R2). */
-export class HostObjectSetBoundError extends Error {
-  public readonly code = 'nanohost_object_set_bound_exceeded' as const;
-  public readonly status = 409 as const;
-
-  public constructor(message: string) {
-    super(message);
-    this.name = 'HostObjectSetBoundError';
-  }
-}
 
 /**
  * Node-neutral driver seam for Core to exchange desired objects and statuses with any node
