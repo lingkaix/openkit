@@ -621,6 +621,15 @@ describe('fresh server defaults (Standard 9)', () => {
 
   it('works from an empty Data Root after connecting one provider by subscription login', async () => {
     const { core, admin, operator } = await openFreshServer();
+    const assistant = async () =>
+      ok(await core.call('conversation.targets', { workspaceId }, admin.session)).targets.find(
+        ({ kind }: { kind: string }) => kind === 'assistant'
+      );
+    const notReady = await assistant();
+    expect(notReady).toMatchObject({
+      availability: 'unavailable',
+      unavailableCode: 'model_not_ready',
+    });
     const subToken = `xai-sub-${randomBytes(8).toString('hex')}`;
     neverInReplies(subToken, 'xAI subscription token');
     upstream.setSubscriptionToken(subToken);
@@ -742,6 +751,29 @@ describe('fresh server defaults (Standard 9)', () => {
     expect(adminReply).toMatchObject({
       outcome: 'answered',
       item: { type: 'assistant-message', text: 'Subscription Administration ready.' },
+    });
+
+    // A connected model that is only away for the moment does not read as one that is not set up.
+    expect(await assistant()).toMatchObject({ availability: 'available', unavailableCode: null });
+    ok(await core.call('vault.lock', {}, admin.session));
+    const away = await assistant();
+    expect(away).toMatchObject({ availability: 'unavailable', unavailableCode: 'model_away' });
+    expect(away.unavailableReason).not.toBe(notReady.unavailableReason);
+    expect(
+      await core.call(
+        'conversation.submit',
+        {
+          workspaceId,
+          threadId: thread.id,
+          targetRef: 'internal-role:assistant',
+          input: 'Hello again.',
+        },
+        admin.session,
+        randomUUID()
+      )
+    ).toMatchObject({
+      status: 409,
+      body: { code: 'target_unavailable', message: away.unavailableReason },
     });
   }, 180_000);
 

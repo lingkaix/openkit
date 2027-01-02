@@ -5,7 +5,7 @@ import { historyTarget, workspaceHistory } from '../history/work-history.js';
 import type { AssistantTurns } from '../internal-agents/assistant-turn.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
-import { assertAgentWorkNotPaused } from '../runtime/agent-work-pause.js';
+import { requireAgentWorkNotPaused } from '../runtime/agent-work-pause.js';
 import { STEER_REFUSALS, type TurnExecution } from '../runtime/turn-execution.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
@@ -91,7 +91,7 @@ export function createTurnSteering(
       });
     const inspect = () => refusal({ code: 'recovery_required', ...RECOVERY_REQUIRED });
     const requireAgentWork = () =>
-      assertAgentWorkNotPaused(runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
+      requireAgentWorkNotPaused(runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
     /** The answer to the first request and to every repeat of it. */
     const answer = (result: SteerResult): SteerTaskResponse => {
       if (result.disposition === 'accepted') return { ...details, delivery: 'accepted' };

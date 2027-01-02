@@ -242,7 +242,11 @@ export function createMcpOAuth(services: CoreServices) {
         resource !== `${issuer}/mcp` ||
         consent.resource !== resource
       )
-        throw invalidRequest();
+        throw new OperationError(
+          'connection_offer_ended',
+          'This connection offer has ended or is no longer valid. Start again in the client.',
+          409
+        );
 
       const redirect = (name: 'code' | 'error', value: string) => {
         const response = new URLSearchParams({ [name]: value, iss: issuer });
@@ -262,13 +266,17 @@ export function createMcpOAuth(services: CoreServices) {
         Date.parse(expiresAt) <= now ||
         Date.parse(expiresAt) > consent.maxExpiry
       )
-        throw invalidRequest();
+        throw new OperationError(
+          'connection_choice_refused',
+          'This connection choice is no longer allowed. Reload this page and choose again.',
+          409
+        );
       for (const [code, grant] of codes) if (grant.until <= now) codes.delete(code);
       if (codes.size >= 128)
         throw new OperationError(
           'temporarily_unavailable',
           'Too many pending connections. Try again in one minute.',
-          503
+          429
         );
       const code = randomBytes(32).toString('base64url');
       const tokenId = allocateEntityId('tok');

@@ -1,3 +1,4 @@
+import type { GatewayConfig } from '@openkit/config-schema';
 import { describe, expect, it } from 'vitest';
 
 import { ProviderRegistry } from '../providers/registry.js';
@@ -786,8 +787,97 @@ describe('internal role profile resolution', () => {
       })
     ).toMatchObject({
       chosenModelId: null,
+      unavailableCode: 'model_not_ready',
       unavailableReason: 'No model is chosen.',
       selection: null,
     });
+  });
+
+  it('distinguishes away, not ready, and unreadable catalog for internal roles', () => {
+    const subProviders = new ProviderRegistry([
+      {
+        id: 'xai-sub',
+        displayName: 'xAI Subscription',
+        kind: 'oauth',
+        vendor: 'xai',
+        models: ['grok-4.7'],
+        modelMetadata: {
+          'grok-4.7': {
+            limit: { context: 128_000, output: 8_192 },
+            modalities: { input: ['text'], output: ['text'] },
+          },
+        },
+        extensions: { openkit: { subscriptionAccount: { accountSlotId: 'team-xai' } } },
+      },
+    ]);
+    const subGateway: GatewayConfig = {
+      schemaVersion: 1,
+      enabled: true,
+      defaultLogicalModelId: 'core',
+      requiredFeatures: ['gateway.routing.v1'],
+      logicalModels: [
+        {
+          id: 'core',
+          displayName: 'Core',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [{ id: 'r1', providerProfileId: 'xai-sub', providerModel: 'grok-4.7' }],
+        },
+      ],
+    };
+    const profiles = { schemaVersion: 1 as const, profiles: [] };
+
+    const away = inspectInternalRoleModel({
+      roleId: 'assistant',
+      gatewayConfig: subGateway,
+      providerRegistry: subProviders,
+      providerSubscriptionAccountManager: {
+        gatewayUnavailableReason: () => 'subscription_vault_unavailable',
+      },
+      profilesConfig: profiles,
+    });
+    expect(away).toMatchObject({
+      chosenModelId: 'core',
+      unavailableCode: 'model_away',
+    });
+
+    const notReady = inspectInternalRoleModel({
+      roleId: 'assistant',
+      gatewayConfig: subGateway,
+      providerRegistry: subProviders,
+      providerSubscriptionAccountManager: {
+        gatewayUnavailableReason: () => 'subscription_account_logged_out',
+      },
+      profilesConfig: profiles,
+    });
+    expect(notReady).toMatchObject({
+      chosenModelId: 'core',
+      unavailableCode: 'model_not_ready',
+    });
+    expect(away.unavailableReason).not.toBe(notReady.unavailableReason);
+
+    const brokenGateway: GatewayConfig = {
+      ...subGateway,
+      logicalModels: [
+        {
+          id: 'core',
+          displayName: 'Core',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [{ id: 'broken', logicalModelId: 'missing-child' }],
+        },
+      ],
+    };
+    const unreadable = inspectInternalRoleModel({
+      roleId: 'assistant',
+      gatewayConfig: brokenGateway,
+      providerRegistry: subProviders,
+      profilesConfig: profiles,
+    });
+    expect(unreadable).toMatchObject({
+      chosenModelId: 'core',
+      unavailableCode: 'model_catalog_unreadable',
+      selection: null,
+    });
+    expect(unreadable.unavailableReason).not.toBe(notReady.unavailableReason);
+    expect(unreadable.unavailableReason).not.toContain('has no usable provider now');
   });
 });

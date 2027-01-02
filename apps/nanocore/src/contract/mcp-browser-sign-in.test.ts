@@ -331,9 +331,10 @@ it('requires the same person and origin at approval, an exact resource, active m
     );
     expect((await decide(core, offer, {}, bearer)).status).toBe(403);
   }
-  expect((await decide(core, offer, {}, { origin: issuer, ...team.owner.session })).status).toBe(
-    400
-  );
+  const ended = { status: 409, body: { code: 'connection_offer_ended' } };
+  const choiceRefused = { status: 409, body: { code: 'connection_choice_refused' } };
+  const wrongPerson = await decide(core, offer, {}, { origin: issuer, ...team.owner.session });
+  expect(wrongPerson).toMatchObject(ended);
   for (const caller of [
     team.member.session,
     { ...team.member.session, origin: 'https://other.example.invalid' },
@@ -346,25 +347,29 @@ it('requires the same person and origin at approval, an exact resource, active m
     expiresAt: offer.expiresAt,
   };
   const other = ok(await core.call('workspace.create', { name: 'Closed' }, team.owner.session)).id;
+  for (const changed of [{ resource: issuer }, { consentToken: `${offer.consentToken}x` }])
+    expect(await decide(core, offer, changed)).toMatchObject(ended);
   for (const changed of [
-    { resource: issuer },
+    { workspaceIds: [team.workspaceId, other] },
+    { expiresAt: new Date(0).toISOString() },
+    { expiresAt: new Date(Date.parse(offer.expiresAt) + 1).toISOString() },
+  ]) {
+    const refused = await decide(core, offer, { choice: { ...choice, ...changed } });
+    expect(refused, JSON.stringify(changed)).toMatchObject(choiceRefused);
+    expect(refused.body.message).not.toBe(wrongPerson.body.message);
+  }
+  for (const changed of [
     { resource: undefined },
-    { consentToken: `${offer.consentToken}x` },
-    ...[
-      { workspaceIds: [] },
-      { workspaceIds: undefined },
-      { workspaceIds: [team.workspaceId, other] },
-      { expiresAt: new Date(0).toISOString() },
-      { expiresAt: new Date(Date.parse(offer.expiresAt) + 1).toISOString() },
-      { access: 'user' },
-    ].map((overrides) => ({ choice: { ...choice, ...overrides } })),
+    ...[{ workspaceIds: [] }, { workspaceIds: undefined }, { access: 'user' }].map((overrides) => ({
+      choice: { ...choice, ...overrides },
+    })),
   ])
     expect((await decide(core, offer, changed)).status).toBe(400);
   query.set('scope', 'workspace-readonly');
   const limited = ok(await core.call('mcp.oauth-preview', { query: query.toString() }, browser));
   expect(limited.canWrite).toBe(false);
-  expect((await decide(core, limited, { choice: { ...choice, access: 'write' } })).status).toBe(
-    400
+  expect(await decide(core, limited, { choice: { ...choice, access: 'write' } })).toMatchObject(
+    choiceRefused
   );
   expect(
     (
@@ -417,7 +422,10 @@ it('drops codes on restart, keeps the server registration and rechecks membershi
   const preview = ok(await at.call('mcp.oauth-preview', { query: query.toString() }, browser));
   const approved = ok(await decide(at, preview));
   await removeMember(at, team.workspaceId, team.owner, team.member);
-  expect((await decide(at, preview)).status).toBe(400);
+  expect(await decide(at, preview)).toMatchObject({
+    status: 409,
+    body: { code: 'connection_choice_refused' },
+  });
   expect((await exchange(at, approved.redirectTo)).body).toEqual({ error: 'invalid_grant' });
 });
 
@@ -630,12 +638,16 @@ it('limits outstanding codes and expires a code after one minute without ending 
   const { offer, exchange } = await connection(at, browser);
   const first = ok(await decide(at, offer));
   for (let i = 1; i < 128; i++) ok(await decide(at, offer));
-  expect((await decide(at, offer)).status).toBe(503);
+  const full = await decide(at, offer);
+  expect(full).toMatchObject({ status: 429, body: { code: 'temporarily_unavailable' } });
+  expect(full.body.redirectTo).toBeUndefined();
   await writeFile(clock, '');
   const expired = await exchange(at, first.redirectTo);
   expect([expired.status, expired.body]).toEqual([400, { error: 'invalid_grant' }]);
   const renewed = ok(await decide(at, offer));
   expect((await exchange(at, renewed.redirectTo)).status).toBe(200);
   await writeFile(`${clock}-end`, '');
-  expect((await decide(at, offer)).status).toBe(400);
+  const endedAfterExpiry = await decide(at, offer);
+  expect(endedAfterExpiry).toMatchObject({ status: 409, body: { code: 'connection_offer_ended' } });
+  expect(endedAfterExpiry.body.message).not.toBe(full.body.message);
 });

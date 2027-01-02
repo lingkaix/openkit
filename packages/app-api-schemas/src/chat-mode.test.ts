@@ -32,6 +32,44 @@ it('separates live-steer facts from ordinary busy target availability', () => {
     expect(ConversationTargetSchema.safeParse(invalid).success).toBe(false);
 });
 
+it('admits typed model unavailability codes beside prose and rejects incoherent combinations', () => {
+  const base = {
+    targetRef: 'internal-role:assistant',
+    kind: 'assistant' as const,
+    label: 'Assistant',
+    description: 'OpenKit Core Assistant.',
+    availability: 'unavailable' as const,
+    unavailableReason: 'Model "core" is temporarily unavailable. Wait a moment and try again.',
+    threadId: null,
+    profileId: null,
+    logicalModels: [],
+    defaultLogicalModelId: 'core',
+  };
+  for (const unavailableCode of [
+    'model_away',
+    'model_not_ready',
+    'model_catalog_unreadable',
+    'model_no_text_input',
+    null,
+  ] as const) {
+    expect(ConversationTargetSchema.safeParse({ ...base, unavailableCode }).success).toBe(true);
+  }
+  expect(
+    ConversationTargetSchema.safeParse({
+      ...base,
+      availability: 'available',
+      unavailableReason: null,
+      unavailableCode: null,
+    }).success
+  ).toBe(true);
+  for (const invalid of [
+    { ...base, unavailableCode: 'unknown_cause' },
+    { ...base, availability: 'available', unavailableReason: null, unavailableCode: 'model_away' },
+    { ...base, unavailableReason: null, unavailableCode: 'model_not_ready' },
+  ])
+    expect(ConversationTargetSchema.safeParse(invalid).success).toBe(false);
+});
+
 it('admits canonical submission effort and optional advertised control levels', () => {
   const input = {
     input: 'Run',

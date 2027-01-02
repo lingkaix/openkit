@@ -8,6 +8,7 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE } from '@openkit/protocol/retained';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
+import { pauseAgentWork } from '../test-support/agent-work-pause.js';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
@@ -1035,6 +1036,69 @@ describe('the files of a message', () => {
         expect((await repeat(input, files, requestId)).body.turn.id).toBe(body.turn.id);
       expect([provider.requests.length, host.turns.length]).toEqual(seen);
     }
+  });
+
+  it('are found again while agent work is paused, and the files of a new message are refused before and after upload', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { ask, send, frame, post, items } = await writer(core);
+    const files = [textFile('one.txt', 'Only merlin knows.')];
+    const messages = [
+      { input: 'Read it.' },
+      { input: 'Read it.', targetRef: NEW_TASK, fileHandoffConfirmed: true },
+    ];
+    const sent = [];
+    for (const input of messages) {
+      const requestId = randomUUID();
+      const { status, body } = await send(input, files, requestId);
+      expect(status).toBeLessThan(300);
+      if (body.outcome === 'accepted') await workOf(core, host, body);
+      sent.push({ input, requestId, turnId: body.turn.id });
+    }
+    await pauseAgentWork(core, seed.team.administrator, true);
+    const before = [await items(), provider.requests.length, host.turns.length];
+    for (const { input, requestId, turnId } of sent)
+      for (const repeat of [ask, send])
+        expect((await repeat(input, files, requestId)).body.turn?.id).toBe(turnId);
+    const refused = { status: 409, body: { code: 'agent_work_paused' } };
+    const requestId = randomUUID();
+    for (const input of messages)
+      for (const attempt of [ask, send])
+        expect(await attempt(input, files, requestId)).toMatchObject(refused);
+    expect([await items(), provider.requests.length, host.turns.length]).toEqual(before);
+    expect(await unfinishedUploads(core)).toEqual([]);
+
+    // Pause begins mid-upload (after the first check passes, before the second check stores anything).
+    await pauseAgentWork(core, seed.team.administrator, false);
+    const midUploadId = randomUUID();
+    const body = frame(messages[0]!, files, midUploadId);
+    let part = 0;
+    const pausedMidUpload = new ReadableStream({
+      async pull(controller) {
+        if (part === 0) {
+          controller.enqueue(body.subarray(0, -3));
+        } else if (part === 1) {
+          await eventually('the upload', async () => (await unfinishedUploads(core))[0]);
+          await pauseAgentWork(core, seed.team.administrator, true);
+          controller.enqueue(body.subarray(-3));
+        } else {
+          controller.close();
+        }
+        part += 1;
+      },
+    });
+    expect(await post(pausedMidUpload, midUploadId)).toMatchObject(refused);
+    await eventually(
+      'the end of the paused upload',
+      async () => (await unfinishedUploads(core)).length === 0 || undefined
+    );
+    expect([await items(), provider.requests.length, host.turns.length]).toEqual(before);
+
+    // Neither refused attempt stored anything, so the same requestId succeeds as a first message after the pause.
+    await pauseAgentWork(core, seed.team.administrator, false);
+    expect(await send(messages[0]!, files, requestId)).toMatchObject({
+      status: 200,
+      body: { outcome: 'answered' },
+    });
   });
 
   it('are exact when an earlier attempt of the same request left files behind', async () => {

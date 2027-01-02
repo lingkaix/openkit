@@ -2,6 +2,7 @@ import {
   type CONVERSATION_OPERATION_DEFINITIONS,
   type ConversationTargetCatalog,
   OPERATION_DEFINITIONS,
+  type OperationId,
   type SubmitConversationResponse,
 } from '@openkit/app-api-schemas';
 import type { Turn } from '@openkit/protocol';
@@ -23,7 +24,7 @@ import {
 } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { authorizeWorkspace } from '../policy/operation-authorizer.js';
-import { assertAgentWorkNotPaused } from '../runtime/agent-work-pause.js';
+import { requireAgentWorkNotPaused } from '../runtime/agent-work-pause.js';
 import type { TurnExecution } from '../runtime/turn-execution.js';
 import type { TurnAdmission } from '../turns/turn-admission.js';
 import { projectProductTurn } from '../turns/turn-error-presentation.js';
@@ -42,6 +43,7 @@ import {
   isGoalCoordinator,
   KNOWLEDGE_MANAGER_TARGET_REF,
   listConversationTargets,
+  resolveConversationTargetForSubmission,
 } from './targets.js';
 import { createWorkerMessages } from './worker-messages.js';
 
@@ -75,36 +77,49 @@ export function createConversationOperations(
     ...workspaceHistory(dataRoot, workspaceId, caller),
     signal,
   });
+  const targetRequestOf = (
+    workspaceId: string,
+    context: AdmittedOperationContext,
+    place: Awaited<ReturnType<typeof readConversationPlace>> | null
+  ) => ({
+    workspaceId,
+    userId: publicOperationActor(context).userId,
+    place,
+    may: (operationId: OperationId) => {
+      const { mutating, policyOperation } = OPERATION_DEFINITIONS[operationId];
+      return (
+        authorizeWorkspace(services.admission, publicOperationActor(context), workspaceId, {
+          mutating,
+          policyOperation,
+        }) !== null
+      );
+    },
+  });
   const targetsOf = (
     workspaceId: string,
     context: AdmittedOperationContext,
     place: Awaited<ReturnType<typeof readConversationPlace>> | null
   ): ConversationTargetCatalog =>
-    listConversationTargets(services, gateway, execution, {
-      workspaceId,
-      userId: publicOperationActor(context).userId,
-      place,
-      may: (operationId) => {
-        const { mutating, policyOperation } = OPERATION_DEFINITIONS[operationId];
-        return (
-          authorizeWorkspace(services.admission, publicOperationActor(context), workspaceId, {
-            mutating,
-            policyOperation,
-          }) !== null
-        );
-      },
-    });
+    listConversationTargets(
+      services,
+      gateway,
+      execution,
+      targetRequestOf(workspaceId, context, place)
+    );
 
   /** Checks a message against the facts of this moment. It stores nothing. */
   const checkMessage: CheckMessage = async ({ workspaceId, ...request }, context) => {
-    assertAgentWorkNotPaused(runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
     const actor = publicOperationActor(context);
     const place = await readConversationPlace(
       historyOf(workspaceId, context),
       request.threadId
     ).catch((error: unknown) => {
       if (error instanceof OperationError && error.code === 'not_found')
-        throw conflict('target_missing', 'Conversation Thread is unavailable.', error);
+        throw conflict(
+          'target_missing',
+          'This conversation is no longer available. Choose another conversation.',
+          error
+        );
       throw error;
     });
     if (place.thread.entryPath !== 'conversation')
@@ -126,7 +141,17 @@ export function createConversationOperations(
       ingress: context.ingress,
     };
     // A repeat gets the first result, also when the same message would be refused by now.
-    const required = () => requireTarget(targetsOf(workspaceId, context, place), request);
+    const required = () => {
+      requireAgentWorkNotPaused(runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
+      return requireTarget(
+        resolveConversationTargetForSubmission(services, gateway, execution, {
+          ...targetRequestOf(workspaceId, context, place),
+          targetRef: request.targetRef,
+          logicalModelId: request.logicalModelId ?? null,
+        }),
+        request
+      );
+    };
     if (request.targetRef === KNOWLEDGE_MANAGER_TARGET_REF) {
       return withAcceptedStatus(await roles.checkQuestion(message, required), context);
     }
@@ -189,30 +214,43 @@ export function createConversationOperations(
 
 /** Checks the choices of a new message against what its target offers now. */
 function requireTarget(
-  { targets }: ConversationTargetCatalog,
+  { target, modelNotAllowed }: ReturnType<typeof resolveConversationTargetForSubmission>,
   request: Parameters<Operations['conversation.submit']>[0] extends infer R
     ? Omit<R, 'workspaceId'>
     : never
 ): ConversationTargetCatalog['targets'][number] {
-  const target = targets.find(({ targetRef }) => targetRef === request.targetRef);
-  if (!target) throw conflict('target_missing', 'Conversation target no longer exists.');
-  if (target.availability !== 'available')
+  if (!target)
     throw conflict(
-      // The Thread has work: the message can go after it.
-      target.availability === 'busy' ? 'thread_busy' : 'target_unavailable',
+      'target_missing',
+      'This recipient is no longer available. Choose another recipient.'
+    );
+  // The Thread has work: the message can go after it.
+  if (target.availability === 'busy')
+    throw conflict(
+      'thread_busy',
       target.unavailableReason ?? 'Conversation target is unavailable.'
     );
   const { logicalModelId, reasoningEffort, workerStorageChoice } = request;
+  if (modelNotAllowed)
+    throw conflict(
+      'model_not_allowed',
+      'This model is not allowed for this recipient. Choose another model.'
+    );
+  if (target.availability !== 'available')
+    throw conflict(
+      'target_unavailable',
+      target.unavailableReason ?? 'Conversation target is unavailable.'
+    );
   if (logicalModelId && !target.logicalModels.some(({ id }) => id === logicalModelId))
     throw conflict(
       'model_not_allowed',
-      'The selected logical model is not admitted for this target.'
+      'This model is not allowed for this recipient. Choose another model.'
     );
   // Each of these roles has the model of its configuration, so nothing here could use the effort.
   if (reasoningEffort && ['knowledge-manager', 'goal-coordinator'].includes(target.kind))
     throw conflict(
       'model_not_allowed',
-      'A reasoning effort is not accepted for this conversation target.'
+      'A reasoning effort cannot be used with this recipient. Remove it or choose another recipient.'
     );
   if (workerStorageChoice && !['new-task-worker', 'warm-worker'].includes(target.kind))
     throw conflict(

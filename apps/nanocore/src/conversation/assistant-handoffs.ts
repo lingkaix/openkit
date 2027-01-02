@@ -33,7 +33,7 @@ import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-ta
 import type { TurnAdmission } from '../turns/turn-admission.js';
 
 /** Refusals of a server that starts no work now. Nothing was stored, so the person can ask again. */
-const NOT_NOW = ['scheduler_unavailable', 'agent_work_paused'];
+const NOT_NOW = ['scheduler_unavailable'];
 
 /**
  * The work that the Assistant hands to a Task or a Goal.

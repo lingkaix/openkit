@@ -109,13 +109,19 @@ export function inspectInternalRoleModel(input: InternalRoleModelInput) {
     input.profilesConfig.defaultLogicalModelId ??
     input.gatewayConfig.defaultLogicalModelId;
 
-  const catalog = resolveLogicalModelCatalog(
-    input.gatewayConfig,
-    input.providerRegistry,
-    input.providerSubscriptionAccountManager,
-    input.providerCredentialConfigured,
-    input.modelPresets ?? null
-  );
+  let catalog: ResolvedLogicalModel[] = [];
+  let catalogFailed = false;
+  try {
+    catalog = resolveLogicalModelCatalog(
+      input.gatewayConfig,
+      input.providerRegistry,
+      input.providerSubscriptionAccountManager,
+      input.providerCredentialConfigured,
+      input.modelPresets ?? null
+    );
+  } catch {
+    catalogFailed = true;
+  }
   const hasExplicitRoleSetting =
     input.requestedLogicalModelId !== undefined ||
     selectedProfileId !== undefined ||
@@ -157,13 +163,19 @@ export function inspectInternalRoleModel(input: InternalRoleModelInput) {
     input.gatewayConfig,
     chosenModelId,
     admittedIds,
-    !!logicalModel && hasSelectableAvailableLeaf(logicalModel)
+    !!logicalModel && hasSelectableAvailableLeaf(logicalModel),
+    {
+      catalogFailed,
+      model: logicalModel,
+    }
   );
   return {
     profile,
     logicalModels,
     chosenModelId,
+    unavailableCode: refusal?.code ?? null,
     unavailableReason: refusal?.message ?? null,
+    requestedModelNotAllowed: Boolean(input.requestedLogicalModelId && refusal?.notAllowed),
     selection: logicalModel ? { profile, logicalModel, logicalModels } : null,
   };
 }

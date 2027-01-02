@@ -29,6 +29,18 @@ export const ConversationModelChoiceSchema = z
   })
   .strict();
 
+/** Typed cause when a conversation target cannot start because of its model. */
+export const ConversationTargetUnavailableCodeSchema = z.enum([
+  'model_away',
+  'model_not_ready',
+  'model_catalog_unreadable',
+  'model_no_text_input',
+]);
+/** Typed cause when a conversation target cannot start because of its model. */
+export type ConversationTargetUnavailableCode = z.infer<
+  typeof ConversationTargetUnavailableCodeSchema
+>;
+
 /** Workspace-scoped conversation target projection. */
 export const ConversationTargetSchema = z
   .object({
@@ -45,6 +57,7 @@ export const ConversationTargetSchema = z
     description: z.string().min(1).nullable(),
     availability: z.enum(['available', 'busy', 'unavailable']),
     unavailableReason: z.string().min(1).nullable(),
+    unavailableCode: ConversationTargetUnavailableCodeSchema.nullable().optional(),
     threadId: ThreadIdSchema.nullable(),
     profileId: z.string().min(1).nullable(),
     /** Exact current Task only; a capability projection never authorizes dispatch. */
@@ -76,6 +89,16 @@ export const ConversationTargetSchema = z
       context.addIssue({
         code: 'custom',
         message: 'Unavailable live steer requires its safe reason.',
+      });
+    if (target.unavailableCode && target.availability === 'available')
+      context.addIssue({
+        code: 'custom',
+        message: 'An available target cannot carry an unavailability code.',
+      });
+    if (target.unavailableCode && target.unavailableReason === null)
+      context.addIssue({
+        code: 'custom',
+        message: 'An unavailability code requires its prose reason.',
       });
   });
 

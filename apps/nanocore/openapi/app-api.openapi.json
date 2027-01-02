@@ -201174,6 +201174,22 @@
                     }
                   ]
                 },
+                "unavailableCode": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "enum": [
+                        "model_away",
+                        "model_not_ready",
+                        "model_catalog_unreadable",
+                        "model_no_text_input"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "threadId": {
                   "anyOf": [
                     {
@@ -297834,5 +297850,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:b9977206c259b76b7553627133c9d89b763ffe4a0111f9e8a79d4e8192dce150"
+  "x-openkit-source-digest": "sha256:426fe1e825b8788581b1353ec8830716d741d8b491acd28ae995bc4f95912113"
 }

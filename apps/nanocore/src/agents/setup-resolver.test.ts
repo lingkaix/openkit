@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { AppDiagnosticsResponseSchema } from '@openkit/app-api-schemas';
 import {
   AgentEnvironmentPackageSchema,
   AuthoredAgentConfigSchema,
@@ -13,15 +14,24 @@ import {
 } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { computeBootReadinessSnapshot } from '../bootstrap/readiness.js';
 import {
   parseModelPresetsFromText,
   readSuppliedModelPresetsTemplate,
 } from '../config/model-presets.js';
+import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
+import {
+  listConversationTargets,
+  NEW_TASK_TARGET_REF,
+  resolveConversationTargetForSubmission,
+} from '../conversation/targets.js';
+import { createDiagnosticsOperationImplementations } from '../diagnostics/diagnostics-operations.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { resolveInternalRoleProfile } from '../internal-agents/profile-resolver.js';
 import { registerLocalSupplyProbe } from '../local-ai/supply.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { buildWorkerEnvironmentPackage } from '../runtime/worker-package.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import type { AuthoredAgentConfig } from './manifest.js';
 import {
@@ -2132,11 +2142,508 @@ describe('explicit Codex Login setup metadata', () => {
       providerCredentialConfigured: () => true,
     });
     expect(blockedCore.setup).toBeNull();
+    expect(blockedCore.unavailableCode).toBe('model_away');
+    expect(blockedCore.productRefusal).not.toContain('has no usable provider now');
     expect(blockedCore.diagnostics).toContainEqual(
       expect.objectContaining({
         code: 'agent_setup.logical_model_not_allowed',
-        message: expect.stringContaining('Model "core" has no usable provider now.'),
+        message: blockedCore.productRefusal,
       })
+    );
+  });
+
+  it('distinguishes away, not ready, unreadable catalog, and non-text models without leaking routes', () => {
+    const registry = new ProviderRegistry([
+      {
+        id: 'local-private-profile',
+        displayName: 'Local Private',
+        kind: 'local',
+        baseUrl: 'http://127.0.0.1:11434/v1',
+        models: ['local/chat', 'local/image-only'],
+        modelMetadata: {
+          'local/chat': {
+            limit: { context: 64_000, output: 8_192 },
+            modalities: { input: ['text'], output: ['text'] },
+          },
+          'local/image-only': {
+            limit: { context: 64_000, output: 8_192 },
+            modalities: { input: ['image'], output: ['text'] },
+          },
+        },
+        extensions: { openkit: { localBackend: { backendId: 'llama-cpp' } } },
+      },
+    ]);
+    const agent = agentConfig({
+      models: { preferredLogicalModelId: 'local-chat', allowedLogicalModelIds: 'all' },
+    });
+    const baseGateway: GatewayConfig = {
+      schemaVersion: 1,
+      enabled: true,
+      defaultLogicalModelId: 'local-chat',
+      requiredFeatures: ['gateway.routing.v1'],
+      logicalModels: [
+        {
+          id: 'local-chat',
+          displayName: 'Local Chat',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [
+            { id: 'r1', providerProfileId: 'local-private-profile', providerModel: 'local/chat' },
+          ],
+        },
+        {
+          id: 'image-only',
+          displayName: 'Image Only',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [
+            {
+              id: 'r1',
+              providerProfileId: 'local-private-profile',
+              providerModel: 'local/image-only',
+            },
+          ],
+        },
+      ],
+    };
+
+    const probeState: {
+      available: boolean;
+      reason: 'local_backend_starting' | 'local_model_not_downloaded' | null;
+    } = { available: false, reason: 'local_backend_starting' };
+    onTestFinished(() => registerLocalSupplyProbe(undefined));
+    registerLocalSupplyProbe(() =>
+      probeState.available
+        ? { available: true, reason: null, baseUrl: 'http://127.0.0.1:11434/v1' }
+        : { available: false, reason: probeState.reason!, baseUrl: null }
+    );
+
+    const away = resolveAgentSetup(agent, {
+      gatewayConfig: baseGateway,
+      providerRegistry: registry,
+    });
+    expect(away.setup).toBeNull();
+    expect(away.unavailableCode).toBe('model_away');
+    expect(away.productRefusal).not.toContain('local-private-profile');
+    expect(away.productRefusal).not.toContain('local/chat');
+
+    probeState.reason = 'local_model_not_downloaded';
+    const notReady = resolveAgentSetup(agent, {
+      gatewayConfig: baseGateway,
+      providerRegistry: registry,
+    });
+    expect(notReady.setup).toBeNull();
+    expect(notReady.unavailableCode).toBe('model_not_ready');
+    expect(notReady.productRefusal).not.toBe(away.productRefusal);
+
+    const unreadableGateway: GatewayConfig = {
+      ...baseGateway,
+      logicalModels: [
+        {
+          id: 'local-chat',
+          displayName: 'Local Chat',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [{ id: 'broken', logicalModelId: 'missing-nested' }],
+        },
+      ],
+    };
+    const unreadable = resolveAgentSetup(agent, {
+      gatewayConfig: unreadableGateway,
+      providerRegistry: registry,
+    });
+    expect(unreadable.setup).toBeNull();
+    expect(unreadable.unavailableCode).toBe('model_catalog_unreadable');
+    expect(unreadable.productRefusal).not.toBe(notReady.productRefusal);
+    expect(unreadable.productRefusal).not.toContain('has no usable provider now');
+
+    probeState.available = true;
+    probeState.reason = null;
+    const noText = resolveAgentSetup(
+      agentConfig({
+        models: { preferredLogicalModelId: 'image-only', allowedLogicalModelIds: 'all' },
+      }),
+      {
+        gatewayConfig: baseGateway,
+        providerRegistry: registry,
+      }
+    );
+    expect(noText.setup).toBeNull();
+    expect(noText.unavailableCode).toBe('model_no_text_input');
+    expect(noText.productRefusal).not.toContain('local-private-profile');
+    expect(noText.productRefusal).not.toContain('local/image-only');
+  });
+
+  it('evaluates an explicitly chosen starting Worker model separately from disallowed models and allows a ready alternative', () => {
+    const registry = new ProviderRegistry([
+      {
+        id: 'local-private-profile',
+        displayName: 'Local Private',
+        kind: 'local',
+        baseUrl: 'http://127.0.0.1:11434/v1',
+        models: ['local/a', 'local/b', 'local/c'],
+        modelMetadata: {
+          'local/a': {
+            limit: { context: 64_000, output: 8_192 },
+            modalities: { input: ['text'], output: ['text'] },
+          },
+          'local/b': {
+            limit: { context: 64_000, output: 8_192 },
+            modalities: { input: ['text'], output: ['text'] },
+          },
+          'local/c': {
+            limit: { context: 64_000, output: 8_192 },
+            modalities: { input: ['text'], output: ['text'] },
+          },
+        },
+        extensions: { openkit: { localBackend: { backendId: 'llama-cpp' } } },
+      },
+    ]);
+    const manifest = agentConfig({
+      models: { preferredLogicalModelId: 'modelA', allowedLogicalModelIds: ['modelA', 'modelB'] },
+    });
+    const gatewayConfig: GatewayConfig = {
+      schemaVersion: 1,
+      enabled: true,
+      defaultLogicalModelId: 'modelA',
+      requiredFeatures: ['gateway.routing.v1'],
+      logicalModels: [
+        {
+          id: 'modelA',
+          displayName: 'Model A',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [
+            { id: 'ra', providerProfileId: 'local-private-profile', providerModel: 'local/a' },
+          ],
+        },
+        {
+          id: 'modelB',
+          displayName: 'Model B',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [
+            { id: 'rb', providerProfileId: 'local-private-profile', providerModel: 'local/b' },
+          ],
+        },
+        {
+          id: 'modelC',
+          displayName: 'Model C',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [
+            { id: 'rc', providerProfileId: 'local-private-profile', providerModel: 'local/c' },
+          ],
+        },
+      ],
+    };
+    const snapshot = {
+      gatewayConfig,
+      modelPresets: null,
+      providerRegistry: registry,
+      agentManifests: [manifest],
+      workspaceConfigs: [],
+      userConfigs: [],
+      internalRoleProfiles: { schemaVersion: 1, defaultLogicalModelId: 'modelA', profiles: [] },
+      openKitConfig: { schemaVersion: 1, defaults: { defaultAgentId: manifest.id } },
+    } as unknown as RuntimeConfigSnapshot;
+    const services = {
+      runtimeConfig: { current: () => snapshot },
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    } as never;
+    const gateway = {
+      providerCredentialConfigured: () => true,
+      providerSubscriptionAccountManager: { gatewayUnavailableReason: () => null },
+    } as never;
+    const execution = { supportedFeatures: [] } as never;
+    const baseRequest = {
+      workspaceId: 'ws_test',
+      userId: 'usr_test',
+      place: null,
+      may: () => true,
+    };
+
+    let startingModel: string | null = null;
+    onTestFinished(() => registerLocalSupplyProbe(undefined));
+    registerLocalSupplyProbe((_backendId, modelId) =>
+      modelId === startingModel
+        ? { available: false, reason: 'local_backend_starting', baseUrl: null }
+        : { available: true, reason: null, baseUrl: 'http://127.0.0.1:11434/v1' }
+    );
+
+    const bothReady = listConversationTargets(
+      services,
+      gateway,
+      execution,
+      baseRequest
+    ).targets.find(({ targetRef }) => targetRef === NEW_TASK_TARGET_REF);
+    expect(bothReady?.availability).toBe('available');
+    expect(bothReady?.logicalModels.map(({ id }) => id)).toEqual(['modelA', 'modelB']);
+
+    // B alone is starting while preferred A is ready: explicit B gets wait, unknown/unpermitted get model_not_allowed.
+    startingModel = 'local/b';
+    const bStartingList = listConversationTargets(
+      services,
+      gateway,
+      execution,
+      baseRequest
+    ).targets.find(({ targetRef }) => targetRef === NEW_TASK_TARGET_REF);
+    expect(bStartingList?.availability).toBe('available');
+    expect(bStartingList?.logicalModels.map(({ id }) => id)).toEqual(['modelA']);
+
+    const explicitB = resolveConversationTargetForSubmission(services, gateway, execution, {
+      ...baseRequest,
+      targetRef: NEW_TASK_TARGET_REF,
+      logicalModelId: 'modelB',
+    });
+    expect(explicitB.modelNotAllowed).toBe(false);
+    expect(explicitB.target).toMatchObject({
+      availability: 'unavailable',
+      unavailableCode: 'model_away',
+    });
+    expect(explicitB.target?.unavailableReason).toMatch(/wait a moment/i);
+    expect(explicitB.target?.unavailableReason).not.toContain('local-private-profile');
+    expect(explicitB.target?.unavailableReason).not.toContain('local/b');
+
+    for (const disallowedId of ['unknown-model', 'modelC']) {
+      const denied = resolveConversationTargetForSubmission(services, gateway, execution, {
+        ...baseRequest,
+        targetRef: NEW_TASK_TARGET_REF,
+        logicalModelId: disallowedId,
+      });
+      expect(denied.modelNotAllowed).toBe(true);
+    }
+
+    // Conversely, when preferred A is starting while B is ready: explicit B is admitted, A waits, unknown is disallowed.
+    startingModel = 'local/a';
+    const aStartingList = listConversationTargets(
+      services,
+      gateway,
+      execution,
+      baseRequest
+    ).targets.find(({ targetRef }) => targetRef === NEW_TASK_TARGET_REF);
+    expect(aStartingList).toMatchObject({
+      availability: 'unavailable',
+      unavailableCode: 'model_away',
+      logicalModels: [],
+    });
+
+    const explicitReadyB = resolveConversationTargetForSubmission(services, gateway, execution, {
+      ...baseRequest,
+      targetRef: NEW_TASK_TARGET_REF,
+      logicalModelId: 'modelB',
+    });
+    expect(explicitReadyB.modelNotAllowed).toBe(false);
+    expect(explicitReadyB.target?.availability).toBe('available');
+    expect(explicitReadyB.target?.logicalModels.map(({ id }) => id)).toContain('modelB');
+
+    const explicitStartingA = resolveConversationTargetForSubmission(services, gateway, execution, {
+      ...baseRequest,
+      targetRef: NEW_TASK_TARGET_REF,
+      logicalModelId: 'modelA',
+    });
+    expect(explicitStartingA.modelNotAllowed).toBe(false);
+    expect(explicitStartingA.target).toMatchObject({
+      availability: 'unavailable',
+      unavailableCode: 'model_away',
+    });
+
+    for (const disallowedId of ['unknown-model', 'modelC']) {
+      const denied = resolveConversationTargetForSubmission(services, gateway, execution, {
+        ...baseRequest,
+        targetRef: NEW_TASK_TARGET_REF,
+        logicalModelId: disallowedId,
+      });
+      expect(denied.modelNotAllowed).toBe(true);
+    }
+  });
+
+  it('keeps diagnostics modelNotice tied to the default model across unrelated missing presets and catalog resolution failures', async () => {
+    const registry = new ProviderRegistry([
+      {
+        id: 'local-private-profile',
+        displayName: 'Local Private',
+        kind: 'local',
+        baseUrl: 'http://127.0.0.1:11434/v1',
+        models: ['local/a', 'local/b'],
+        modelMetadata: {
+          'local/a': {
+            limit: { context: 64_000, output: 8_192 },
+            modalities: { input: ['text'], output: ['text'] },
+          },
+          'local/b': {
+            limit: { context: 64_000, output: 8_192 },
+            modalities: { input: ['text'], output: ['text'] },
+          },
+        },
+        extensions: { openkit: { localBackend: { backendId: 'llama-cpp' } } },
+      },
+    ]);
+    const manifest = agentConfig({
+      models: { preferredLogicalModelId: 'modelA', allowedLogicalModelIds: ['modelA', 'modelB'] },
+    });
+    const makeSnapshot = (gatewayConfig: GatewayConfig) =>
+      ({
+        gatewayConfig,
+        modelPresets: null,
+        providerRegistry: registry,
+        providerDiagnostics: { summaries: [] },
+        agentManifests: [manifest],
+        workspaceConfigs: [],
+        userConfigs: [],
+        internalRoleProfiles: {
+          schemaVersion: 1,
+          defaultLogicalModelId: gatewayConfig.defaultLogicalModelId,
+          profiles: [],
+        },
+        openKitConfig: { schemaVersion: 1, defaults: { defaultAgentId: manifest.id } },
+      }) as unknown as RuntimeConfigSnapshot;
+
+    const inspect = async (snapshot: RuntimeConfigSnapshot) => {
+      const services = {
+        runtimeConfig: { current: () => snapshot },
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+      } as never;
+      const gateway = {
+        providerCredentialConfigured: () => true,
+        providerSubscriptionAccountManager: { gatewayUnavailableReason: () => null },
+      } as never;
+      const target = listConversationTargets(
+        services,
+        gateway,
+        { supportedFeatures: [] } as never,
+        {
+          workspaceId: 'ws_test',
+          userId: 'usr_test',
+          place: null,
+          may: () => true,
+        }
+      ).targets.find(({ targetRef }) => targetRef === NEW_TASK_TARGET_REF);
+
+      const impl = createDiagnosticsOperationImplementations({
+        dataRoot: null,
+        mode: 'local',
+        releaseIdentity: { releaseTag: null, sourceCommit: null },
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+        runtimeConfig: () => snapshot,
+        runtimeConfigManager: {
+          status: () => ({
+            currentVersion: 1,
+            loadedAt: new Date().toISOString(),
+            lastReload: null,
+            lastFailedReload: null,
+            pendingRestart: [],
+          }),
+        },
+        getBootReadiness: () => computeBootReadinessSnapshot({ bootId: 'boot_test' }),
+        gatewayUsageTracker: { snapshot: () => ({ summaries: [] }) },
+        observeSupply: async () => ({
+          modelsAvailable: true,
+          providerCredentialConfigured: () => true,
+          subscriptionAccounts: { gatewayUnavailableReason: () => null },
+        }),
+        readinessPorts: () => ({
+          dataRoot: null,
+          mode: 'server',
+          updateState: 'unconfigured',
+          isIdle: () => true,
+          hasOpenMaintenanceWork: () => false,
+          readExecutionHost: async () => ({
+            state: 'unconfigured',
+            observedAt: null,
+            observationAgeMs: null,
+            liveProbe: false,
+            freshEmpty: null,
+          }),
+        }),
+        securityPosturePorts: () => ({}) as never,
+      });
+      const diagnostics = AppDiagnosticsResponseSchema.parse(
+        await impl['diagnostics.app']({}, {
+          caller: CORE_CALLER,
+          signal: new AbortController().signal,
+        } as never)
+      );
+      return { target, diagnostics };
+    };
+
+    let probeMode: 'a-starting' | 'throw' = 'a-starting';
+    onTestFinished(() => registerLocalSupplyProbe(undefined));
+    registerLocalSupplyProbe((_backendId, modelId) => {
+      if (probeMode === 'throw') throw new Error('private-injected-observation-failure-7741');
+      return modelId === 'local/a'
+        ? { available: false, reason: 'local_backend_starting', baseUrl: null }
+        : { available: true, reason: null, baseUrl: 'http://127.0.0.1:11434/v1' };
+    });
+
+    // Unrelated flash tier with missing preset must not hide default modelA's wait advice.
+    const withUnrelatedPreset = makeSnapshot({
+      schemaVersion: 1,
+      enabled: true,
+      defaultLogicalModelId: 'modelA',
+      requiredFeatures: ['gateway.routing.v1'],
+      logicalModels: [
+        {
+          id: 'modelA',
+          displayName: 'Model A',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [
+            { id: 'ra', providerProfileId: 'local-private-profile', providerModel: 'local/a' },
+          ],
+        },
+        {
+          id: 'modelB',
+          displayName: 'Model B',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [
+            { id: 'rb', providerProfileId: 'local-private-profile', providerModel: 'local/b' },
+          ],
+        },
+        {
+          id: 'flash',
+          displayName: 'Flash',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: 'preset',
+        },
+      ],
+    });
+    const awayWithPreset = await inspect(withUnrelatedPreset);
+    expect(awayWithPreset.target).toMatchObject({
+      availability: 'unavailable',
+      unavailableCode: 'model_away',
+    });
+    expect(awayWithPreset.diagnostics.gateway.modelNotice).toBe(
+      awayWithPreset.target?.unavailableReason
+    );
+    expect(awayWithPreset.diagnostics.gateway.modelNotice).toMatch(/wait a moment/i);
+
+    // When the default model itself relies on a missing preset, preset guidance stays intact.
+    const defaultMissingPreset = makeSnapshot({
+      schemaVersion: 1,
+      enabled: true,
+      defaultLogicalModelId: 'flash',
+      requiredFeatures: ['gateway.routing.v1'],
+      logicalModels: [
+        {
+          id: 'flash',
+          displayName: 'Flash',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: 'preset',
+        },
+      ],
+    });
+    const presetMissing = await inspect(defaultMissingPreset);
+    expect(presetMissing.diagnostics.gateway.modelNotice).toBe(
+      'Configure model presets in Models and providers or author explicit Gateway routes.'
+    );
+
+    // When catalog resolution throws, diagnostics classifies unreadable catalog safely without throwing or leaking text.
+    probeMode = 'throw';
+    const unreadable = await inspect(withUnrelatedPreset);
+    expect(unreadable.target).toMatchObject({
+      availability: 'unavailable',
+      unavailableCode: 'model_catalog_unreadable',
+    });
+    expect(unreadable.diagnostics.gateway.modelNotice).toBe(unreadable.target?.unavailableReason);
+    expect(unreadable.diagnostics.gateway.modelNotice).not.toContain(
+      'private-injected-observation-failure-7741'
+    );
+    expect(unreadable.diagnostics.gateway.modelNotice).not.toContain(
+      'No model has a usable provider now'
     );
   });
 });

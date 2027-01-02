@@ -1,6 +1,8 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { formatSubscriptionInstanceId } from '@openkit/config-schema';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { pauseAgentWork } from '../test-support/agent-work-pause.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
   applyStandingConfig,
@@ -19,6 +21,7 @@ import {
   type ModelProvider,
   startModelProvider,
 } from '../test-support/model-provider-stub.js';
+import { placeVaultKey } from '../test-support/stored-credentials.js';
 import { contentDigest, importFile } from '../test-support/workspace-content.js';
 
 const targetRef = 'internal-role:assistant';
@@ -195,19 +198,83 @@ it('offers the Assistant in the private conversation, and no new shared one', as
     ok(await core.call('conversation.targets', { workspaceId, ...input }, owner.session));
   const { targets: inPrivate, defaultTargetRef } = await targets({ threadId: own.threadId });
   expect(defaultTargetRef).toBe(targetRef);
-  expect(inPrivate[0]).toMatchObject({ targetRef, availability: 'available' });
+  expect(inPrivate[0]).toMatchObject({
+    targetRef,
+    availability: 'available',
+    unavailableCode: null,
+  });
   const inShared = await targets({ threadId: shared.threadId });
-  expect(inShared.targets[0]).toMatchObject({ targetRef, availability: 'unavailable' });
+  expect(inShared.targets[0]).toMatchObject({
+    targetRef,
+    availability: 'unavailable',
+    unavailableCode: null,
+  });
 
-  for (const [input, code] of [
-    [{ ...shared, input: 'Hello' }, 'target_unavailable'],
-    [{ input: 'Hello', targetRef: 'warm-worker:unknown:' }, 'target_missing'],
-    [{ input: 'Hello', logicalModelId: 'unknown' }, 'model_not_allowed'],
-  ] as const)
-    expect(await submit(input)).toMatchObject({ status: 409, body: { code } });
+  const missingTarget = await submit({ input: 'Hello', targetRef: 'warm-worker:unknown:' });
+  const disallowedModel = await submit({ input: 'Hello', logicalModelId: 'unknown' });
+  expect(missingTarget).toMatchObject({ status: 409, body: { code: 'target_missing' } });
+  expect(disallowedModel).toMatchObject({ status: 409, body: { code: 'model_not_allowed' } });
+  expect(missingTarget.body.message).toMatch(/choose another recipient/i);
+  expect(disallowedModel.body.message).toMatch(/choose another model/i);
+  expect(missingTarget.body.message).not.toBe(disallowedModel.body.message);
+  expect(await submit({ ...shared, input: 'Hello' })).toMatchObject({
+    status: 409,
+    body: { code: 'target_unavailable' },
+  });
   expect(await submit({ input: 'Hello' }, randomUUID(), member)).toMatchObject({
     status: expect.toSatisfy((status: number) => status === 403 || status === 404),
   });
+});
+
+it('finds an earlier Assistant reply while agent work is paused and refuses a new send with 409 without storing it', async () => {
+  provider.answer = () => ({ text: 'Before the pause.' });
+  const storedRequestId = randomUUID();
+  const first = ok(await submit({ input: 'Remember this reply.' }, storedRequestId));
+  expect(first).toMatchObject({
+    outcome: 'answered',
+    item: { type: 'assistant-message', text: 'Before the pause.' },
+  });
+
+  await pauseAgentWork(core, team.administrator, true);
+  try {
+    const asked = provider.requests.length;
+    // A repeat of an already-stored message returns the original answer even while paused.
+    const repeat = await submit({ input: 'Remember this reply.' }, storedRequestId);
+    expect(repeat.status).toBe(200);
+    expect(repeat.body).toEqual(first);
+    expect(provider.requests).toHaveLength(asked);
+
+    // An unauthorized caller still gets access denial rather than a pause refusal.
+    expect(
+      await submit({ input: 'From another member.' }, randomUUID(), team.member)
+    ).toMatchObject({
+      status: expect.toSatisfy((status: number) => status === 403 || status === 404),
+    });
+
+    // A new send (or a check for a delayed first send that never arrived) is refused with 409 and stores nothing.
+    const delayedRequestId = randomUUID();
+    const pausedRefusal = await submit({ input: 'Delayed first message.' }, delayedRequestId);
+    expect(pausedRefusal).toMatchObject({
+      status: 409,
+      body: { code: 'agent_work_paused' },
+    });
+    expect(pausedRefusal.body.message).toMatch(/paused/i);
+    expect(provider.requests).toHaveLength(asked);
+
+    // Once the pause ends, that same requestId succeeds as a first message because the 409 stored nothing.
+    await pauseAgentWork(core, team.administrator, false);
+    provider.answer = () => ({ text: 'Arrived after pause.' });
+    const afterPause = await submit({ input: 'Delayed first message.' }, delayedRequestId);
+    expect(afterPause).toMatchObject({
+      status: 200,
+      body: {
+        outcome: 'answered',
+        item: { type: 'assistant-message', text: 'Arrived after pause.' },
+      },
+    });
+  } finally {
+    await pauseAgentWork(core, team.administrator, false);
+  }
 });
 
 it('explains why new-task-worker is unavailable when neither Workspace nor server sets a default Agent', async () => {
@@ -353,4 +420,326 @@ it('settles a recorded message with outcome refused when the model provider answ
     status: 'failed',
     error: { code: first.body.turn.error.code, message: first.body.turn.error.message },
   });
+});
+
+it('tells the person to wait for an explicitly chosen temporarily away Worker model and keeps unknown or unpermitted models as model_not_allowed', async () => {
+  const split = await seedTeam();
+  await placeVaultKey(split.dataRoot);
+  await arrangeConversationPolicy(split.dataRoot, split.administrator.userId);
+  const isolated = await startCore({ dataRoot: split.dataRoot, mode: 'server' });
+  const admin = split.administrator.session;
+  const owner = split.owner.session;
+  const { workspaceId } = split;
+
+  // Create a local ready provider (modelA, modelC) and a subscription provider (modelB) that turns
+  // transiently unavailable (`subscription_vault_unavailable`) when the Vault is locked.
+  const localProviderKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'provider',
+    instanceId: 'local-ready-a',
+  };
+  await applyStandingConfig(
+    isolated,
+    admin,
+    localProviderKey,
+    {
+      schemaVersion: 2,
+      id: 'local-ready-a',
+      displayName: 'Local Ready A',
+      kind: 'local',
+      baseUrl: provider.baseUrl,
+      models: ['local/model-a', 'local/model-c'],
+      defaultModel: 'local/model-a',
+      modelMetadata: {
+        'local/model-a': {
+          limit: { context: 64_000, output: 8_192 },
+          modalities: { input: ['text'], output: ['text'] },
+        },
+        'local/model-c': {
+          limit: { context: 64_000, output: 8_192 },
+          modalities: { input: ['text'], output: ['text'] },
+        },
+      },
+      credentialSource: { kind: 'none' },
+    },
+    await readStandingConfig(isolated, admin, localProviderKey),
+    'Publish local ready provider.'
+  );
+
+  ok(
+    await isolated.call(
+      'provider-subscription.account-create',
+      {
+        expectedReadSet: (
+          await readStandingConfig(isolated, admin, {
+            scopeKind: 'server',
+            ownerId: 'server',
+            kind: 'subscription',
+            instanceId: formatSubscriptionInstanceId('openai-codex', 'primary'),
+          })
+        ).readSet,
+        subscriptionProviderId: 'openai-codex',
+        accountSlotId: 'primary',
+        displayName: 'Codex primary',
+      },
+      admin
+    )
+  );
+  const subProviderKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'provider',
+    instanceId: 'codex-sub-private-b',
+  };
+  await applyStandingConfig(
+    isolated,
+    admin,
+    subProviderKey,
+    {
+      schemaVersion: 2,
+      id: 'codex-sub-private-b',
+      displayName: 'Codex Sub B',
+      kind: 'oauth',
+      vendor: 'openai-codex',
+      models: ['gpt-5-codex'],
+      modelMetadata: {
+        'gpt-5-codex': {
+          limit: { context: 128_000, output: 16_000 },
+          modalities: { input: ['text'], output: ['text'] },
+        },
+      },
+      credentialSource: {
+        kind: 'subscription',
+        subscriptionProviderId: 'openai-codex',
+        accountSlotId: 'primary',
+      },
+    },
+    await readStandingConfig(isolated, admin, subProviderKey),
+    'Publish subscription provider for modelB.'
+  );
+
+  const gatewayKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'gateway',
+    instanceId: 'default',
+  };
+  const gatewayCurrent = await readStandingConfig(isolated, admin, gatewayKey);
+  const gatewayDoc = { ...(gatewayCurrent.document ?? {}) };
+  delete gatewayDoc.titleLogicalModelId;
+  await applyStandingConfig(
+    isolated,
+    admin,
+    gatewayKey,
+    {
+      ...gatewayDoc,
+      defaultLogicalModelId: 'modelA',
+      logicalModels: [
+        {
+          id: 'modelA',
+          displayName: 'Model A',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [
+            { id: 'ra', providerProfileId: 'local-ready-a', providerModel: 'local/model-a' },
+          ],
+        },
+        {
+          id: 'modelB',
+          displayName: 'Model B',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [
+            { id: 'rb', providerProfileId: 'codex-sub-private-b', providerModel: 'gpt-5-codex' },
+          ],
+        },
+        {
+          id: 'modelC',
+          displayName: 'Model C',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [
+            { id: 'rc', providerProfileId: 'local-ready-a', providerModel: 'local/model-c' },
+          ],
+        },
+      ],
+    },
+    gatewayCurrent,
+    'Configure models A, B, and unpermitted C.'
+  );
+
+  const serverCurrent = await readStandingConfig(isolated, admin, SERVER_RUNTIME_KEY);
+  const defaultAgentId = String(serverCurrent.document?.defaults?.defaultAgentId ?? 'agent_codex');
+  const agentKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: defaultAgentId,
+  };
+  const agentCurrent = await readStandingConfig(isolated, admin, agentKey);
+  await applyStandingConfig(
+    isolated,
+    admin,
+    agentKey,
+    {
+      ...agentCurrent.document,
+      models: {
+        preferredLogicalModelId: 'modelA',
+        allowedLogicalModelIds: ['modelA', 'modelB'],
+      },
+    },
+    agentCurrent,
+    'Allow models A and B on the default Worker, preferring A.'
+  );
+
+  // Pin a second Worker preferring modelB (still allowing modelA and modelB) to test the converse.
+  const altAgentKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'agent',
+    instanceId: 'agent_alt_model_b',
+  };
+  await applyStandingConfig(
+    isolated,
+    admin,
+    altAgentKey,
+    {
+      ...agentCurrent.document,
+      id: 'agent_alt_model_b',
+      displayName: 'Worker Preferring B',
+      models: {
+        preferredLogicalModelId: 'modelB',
+        allowedLogicalModelIds: ['modelA', 'modelB'],
+      },
+    },
+    await readStandingConfig(isolated, admin, altAgentKey),
+    'Add Worker preferring modelB while allowing modelA.'
+  );
+  const workspaceKey = {
+    scopeKind: 'workspace' as const,
+    ownerId: workspaceId,
+    kind: 'workspace.settings',
+    instanceId: 'default',
+  };
+  const wsCurrent = await readStandingConfig(isolated, admin, workspaceKey);
+  await applyStandingConfig(
+    isolated,
+    admin,
+    workspaceKey,
+    {
+      ...wsCurrent.document,
+      agents: [{ agentId: 'agent_alt_model_b' }],
+    },
+    wsCurrent,
+    'Pin the alternate Worker in the Workspace.'
+  );
+
+  const sharedThread = ok(
+    await isolated.call(
+      'thread.create',
+      { workspaceId, name: 'Shared Worker Thread', visibility: 'workspace' },
+      owner
+    )
+  );
+
+  // Lock the Vault so modelB reports subscription_vault_unavailable (transient -> model_away) while modelA stays ready.
+  ok(await isolated.call('vault.lock', {}, admin));
+
+  const catalog = ok(
+    await isolated.call('conversation.targets', { workspaceId, threadId: sharedThread.id }, owner)
+  );
+  const newTask = catalog.targets.find(
+    (entry: { targetRef: string }) => entry.targetRef === 'new-task-worker'
+  );
+  expect(newTask).toMatchObject({ availability: 'available' });
+  expect(newTask.logicalModels.map((entry: { id: string }) => entry.id)).toEqual(['modelA']);
+
+  const warmWorker = catalog.targets.find((entry: { targetRef: string }) =>
+    entry.targetRef.startsWith('warm-worker:agent_alt_model_b:')
+  );
+  expect(warmWorker).toMatchObject({
+    availability: 'unavailable',
+    unavailableCode: 'model_away',
+    logicalModels: [],
+  });
+
+  const threadsBefore = ok(await isolated.call('thread.list', { workspaceId }, owner)).items;
+
+  // Submitting explicitly to modelB on new-task-worker tells the person to wait, with no private route details or new work.
+  const awaySubmit = await isolated.call(
+    'conversation.submit',
+    {
+      workspaceId,
+      threadId: sharedThread.id,
+      targetRef: 'new-task-worker',
+      logicalModelId: 'modelB',
+      input: 'Run with model B.',
+    },
+    owner
+  );
+  expect(awaySubmit).toMatchObject({ status: 409, body: { code: 'target_unavailable' } });
+  expect(awaySubmit.body.message).toMatch(/wait a moment/i);
+  expect(awaySubmit.body.message).not.toMatch(/choose another model/i);
+  expect(awaySubmit.raw).not.toContain('codex-sub-private-b');
+  expect(awaySubmit.raw).not.toContain('gpt-5-codex');
+
+  // Submitting an unknown model or an unpermitted server model returns the same model_not_allowed refusal.
+  const unknownSubmit = await isolated.call(
+    'conversation.submit',
+    {
+      workspaceId,
+      threadId: sharedThread.id,
+      targetRef: 'new-task-worker',
+      logicalModelId: 'unknown-model',
+      input: 'Run with unknown.',
+    },
+    owner
+  );
+  const unpermittedSubmit = await isolated.call(
+    'conversation.submit',
+    {
+      workspaceId,
+      threadId: sharedThread.id,
+      targetRef: 'new-task-worker',
+      logicalModelId: 'modelC',
+      input: 'Run with unpermitted C.',
+    },
+    owner
+  );
+  expect(unknownSubmit).toMatchObject({ status: 409, body: { code: 'model_not_allowed' } });
+  expect(unpermittedSubmit).toMatchObject({ status: 409, body: { code: 'model_not_allowed' } });
+  expect(unknownSubmit.body.message).toBe(unpermittedSubmit.body.message);
+  expect(unknownSubmit.body.message).toMatch(/choose another model/i);
+  expect(ok(await isolated.call('thread.list', { workspaceId }, owner)).items).toEqual(
+    threadsBefore
+  );
+
+  // On the Worker whose default modelB is away: unknown still gets model_not_allowed, while ready explicit modelA is accepted.
+  const warmUnknown = await isolated.call(
+    'conversation.submit',
+    {
+      workspaceId,
+      threadId: sharedThread.id,
+      targetRef: warmWorker.targetRef,
+      logicalModelId: 'unknown-model',
+      input: 'Run with unknown on warm worker.',
+    },
+    owner
+  );
+  expect(warmUnknown).toMatchObject({ status: 409, body: { code: 'model_not_allowed' } });
+  expect(ok(await isolated.call('thread.list', { workspaceId }, owner)).items).toEqual(
+    threadsBefore
+  );
+
+  const warmReadyA = await isolated.call(
+    'conversation.submit',
+    {
+      workspaceId,
+      threadId: sharedThread.id,
+      targetRef: warmWorker.targetRef,
+      logicalModelId: 'modelA',
+      input: 'Run with ready model A.',
+    },
+    owner
+  );
+  expect(warmReadyA.status, warmReadyA.raw).toBe(202);
+  expect(warmReadyA.body).toMatchObject({ outcome: 'accepted' });
 });

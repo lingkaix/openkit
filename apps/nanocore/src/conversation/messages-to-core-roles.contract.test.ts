@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
+import { pauseAgentWork } from '../test-support/agent-work-pause.js';
 import {
   type Core,
   disposeCores,
@@ -540,4 +541,45 @@ it('A-POL-53: an Artifact of a private conversation reaches the Knowledge Manage
   });
   expect(questions()[0]?.raw).toContain(input);
   expect(questions()[0]?.raw).toContain(title);
+});
+
+it('finds repeated messages to the Knowledge Manager and Goal Coordinator while paused and refuses new ones with 409', async () => {
+  const threadId = await openThread('private');
+  const kmRequestId = randomUUID();
+  const kmFirst = ok(
+    await say({ threadId, targetRef: KNOWLEDGE_MANAGER, input: QUESTION }, kmRequestId)
+  );
+
+  const { threadId: goalThreadId, targetRef: goalTargetRef } = await openGoal();
+  const goalRequestId = randomUUID();
+  const goalFirst = ok(
+    await say(
+      { threadId: goalThreadId, targetRef: goalTargetRef, input: 'Adjust the route.' },
+      goalRequestId
+    )
+  );
+
+  await pauseAgentWork(core, team.administrator, true);
+  try {
+    expect(
+      ok(await say({ threadId, targetRef: KNOWLEDGE_MANAGER, input: QUESTION }, kmRequestId))
+    ).toEqual(kmFirst);
+    expect(
+      ok(
+        await say(
+          { threadId: goalThreadId, targetRef: goalTargetRef, input: 'Adjust the route.' },
+          goalRequestId
+        )
+      )
+    ).toEqual(goalFirst);
+
+    expect(
+      await say({ threadId, targetRef: KNOWLEDGE_MANAGER, input: 'Another question.' })
+    ).toMatchObject({ status: 409, body: { code: 'agent_work_paused' } });
+    expect(
+      await say({ threadId: goalThreadId, targetRef: goalTargetRef, input: 'Another intent.' })
+    ).toMatchObject({ status: 409, body: { code: 'agent_work_paused' } });
+  } finally {
+    await pauseAgentWork(core, team.administrator, false);
+  }
 });

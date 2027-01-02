@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { handoffIds } from '../history/assistant-handoff.js';
+import { pauseAgentWork } from '../test-support/agent-work-pause.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
   applyStandingConfig,
@@ -740,4 +741,23 @@ it('cannot be answered by an administrator for the person, and nothing starts', 
   expect(await allWork(talking)).toEqual(before);
   // The question still waits for its person.
   ok(await talking.answer(item, 'Do not start'));
+});
+
+it('refuses a confirmed Worker handoff while agent work is paused and starts nothing', async () => {
+  const talking = await talk(core);
+  const before = await allWork(talking);
+  propose([task()]);
+  const item = await talking.ask();
+
+  await pauseAgentWork(core, seed.team.administrator, true);
+  try {
+    ok(await talking.answer(item, CONFIRM));
+    await expect
+      .poll(async () => titled(await talking.items(), 'Handoff refused'), { timeout: 20_000 })
+      .toMatchObject([{ level: 'warning', summary: expect.stringMatching(/paused/i) }]);
+    expect(titled(await talking.items(), 'Task Mode handoff')).toEqual([]);
+    expect(await allWork(talking)).toEqual(before);
+  } finally {
+    await pauseAgentWork(core, seed.team.administrator, false);
+  }
 });

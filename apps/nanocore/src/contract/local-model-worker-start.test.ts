@@ -446,7 +446,9 @@ it('surfaces model settings refusals and missing limit.context warnings through 
     (target: { kind: string }) => target.kind === 'new-task-worker'
   );
   expect(assistant.availability).toBe('available');
+  expect(assistant.unavailableCode).toBeNull();
   expect(newTask.availability).toBe('unavailable');
+  expect(newTask.unavailableCode).toBe('model_no_text_input');
   expect(newTask.unavailableReason).toContain('image-only');
   expect(newTask.unavailableReason).toContain('text input');
   expect(newTask.unavailableReason).not.toContain('local-custom');

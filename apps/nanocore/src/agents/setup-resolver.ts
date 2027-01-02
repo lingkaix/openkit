@@ -1,3 +1,4 @@
+import type { ConversationTargetUnavailableCode } from '@openkit/app-api-schemas';
 import type {
   AgentEnvironmentCredentialDeclaration,
   AgentEnvironmentCredentialRequirement,
@@ -81,6 +82,12 @@ export interface AgentSetupResolveResult {
    * (docs/core/mediation.md), or null when setup succeeded without blocking diagnostics.
    */
   productRefusal: string | null;
+  /** Typed cause when setup is blocked solely by model availability or input compatibility. */
+  unavailableCode: ConversationTargetUnavailableCode | null;
+  /** True when an explicit requestedLogicalModelId is missing or outside this Agent's allowlist. */
+  requestedModelNotAllowed: boolean;
+  /** Effective profile identifier resolved for this Agent even when setup is blocked. */
+  profileId: string | null;
   setup: ResolvedAgentSetup | null;
   preferredLogicalModelId: string;
 }
@@ -268,6 +275,7 @@ export function resolveAgentSetup(
   const { gatewayConfig } = dependencies;
   const isAllowed =
     allowedDeclaration === 'all' ? undefined : (id: string) => allowedDeclaration.includes(id);
+  let resolvedCatalog: ResolvedLogicalModel[] = [];
   let catalog: ResolvedLogicalModel[] = [];
   let catalogFailed = false;
   try {
@@ -275,21 +283,23 @@ export function resolveAgentSetup(
       if (config.runtime.adapter !== 'codex') {
         throw new Error('The codex-login consumer requires the Codex runtime adapter.');
       }
-      catalog = resolveHarnessLogicalModelCatalog(
+      resolvedCatalog = resolveHarnessLogicalModelCatalog(
         gatewayConfig,
         dependencies.providerRegistry,
         allowedDeclaration,
         dependencies.modelPresets ?? null
       );
+      catalog = resolvedCatalog;
     } else {
-      catalog = resolveLogicalModelCatalog(
+      resolvedCatalog = resolveLogicalModelCatalog(
         gatewayConfig,
         dependencies.providerRegistry,
         dependencies.subscriptionAccounts,
         dependencies.providerCredentialConfigured,
         dependencies.modelPresets ?? null,
         isAllowed
-      ).filter((model) => hasEligibleModelSupply(model, isAllowed));
+      );
+      catalog = resolvedCatalog.filter((model) => hasEligibleModelSupply(model, isAllowed));
     }
   } catch {
     catalogFailed = true;
@@ -314,24 +324,48 @@ export function resolveAgentSetup(
           }
           return model ? [model] : [];
         });
+  const preferredResolved = resolvedCatalog.find((model) => model.id === preferredLogicalModelId);
   const refusal = logicalModelRefusal(
     gatewayConfig,
     preferredLogicalModelId,
     allowedDeclaration,
-    allowedCandidates.some((model) => model.id === preferredLogicalModelId)
+    allowedCandidates.some((model) => model.id === preferredLogicalModelId),
+    {
+      catalogFailed,
+      model: preferredResolved,
+      isLogicalModelAllowed: isAllowed,
+    }
   );
+  let modelUnavailableCode: ConversationTargetUnavailableCode | null = null;
   if (refusal) {
-    diagnostics.push({
-      agentId: config.id,
-      code:
-        refusal.missing || catalogFailed
-          ? 'agent_setup.logical_model_not_found'
-          : !harnessLoginDeclared && !gatewayConfig.enabled
-            ? 'agent_setup.gateway_disabled'
-            : 'agent_setup.logical_model_not_allowed',
-      message: refusal.message,
-      severity: 'error',
-    });
+    const awayInputRefusal =
+      refusal.code === 'model_away' && preferredResolved
+        ? workerModelInputRefusalDetail(preferredResolved, dependencies.providerRegistry, isAllowed)
+        : null;
+    if (awayInputRefusal !== null) {
+      const diagnostic: AgentSetupDiagnostic = {
+        agentId: config.id,
+        code: 'agent_setup.model_incompatible_inputs',
+        message: awayInputRefusal.adminMessage,
+        severity: 'error',
+      };
+      diagnostics.push(diagnostic);
+      productMessages.set(diagnostic, awayInputRefusal.memberMessage);
+      modelUnavailableCode = 'model_no_text_input';
+    } else {
+      diagnostics.push({
+        agentId: config.id,
+        code:
+          refusal.missing || catalogFailed
+            ? 'agent_setup.logical_model_not_found'
+            : !harnessLoginDeclared && !gatewayConfig.enabled
+              ? 'agent_setup.gateway_disabled'
+              : 'agent_setup.logical_model_not_allowed',
+        message: refusal.message,
+        severity: 'error',
+      });
+      modelUnavailableCode = refusal.code;
+    }
   } else {
     const preferredModel = allowedCandidates.find((model) => model.id === preferredLogicalModelId);
     if (preferredModel) {
@@ -349,6 +383,7 @@ export function resolveAgentSetup(
         };
         diagnostics.push(diagnostic);
         productMessages.set(diagnostic, inputRefusal.memberMessage);
+        modelUnavailableCode = 'model_no_text_input';
       }
     }
   }
@@ -390,10 +425,27 @@ export function resolveAgentSetup(
     diagnostics
   );
 
+  const unavailableCodeOf = (): ConversationTargetUnavailableCode | null => {
+    if (diagnostics.length === 0) return null;
+    const isModelDiagnostic = (code: AgentSetupDiagnostic['code']) =>
+      code === 'agent_setup.logical_model_not_allowed' ||
+      code === 'agent_setup.logical_model_not_found' ||
+      code === 'agent_setup.model_incompatible_inputs' ||
+      code === 'agent_setup.gateway_disabled';
+    if (diagnostics.some((entry) => !isModelDiagnostic(entry.code))) return null;
+    return modelUnavailableCode ?? 'model_not_ready';
+  };
+  const requestedModelNotAllowed = Boolean(
+    dependencies.requestedLogicalModelId && refusal?.notAllowed && unavailableCodeOf() !== null
+  );
+
   if (diagnostics.length > 0) {
     return {
       diagnostics,
       productRefusal: productRefusalOf(),
+      unavailableCode: unavailableCodeOf(),
+      requestedModelNotAllowed,
+      profileId,
       setup: null,
       preferredLogicalModelId,
     };
@@ -419,6 +471,9 @@ export function resolveAgentSetup(
     return {
       diagnostics,
       productRefusal: productRefusalOf(),
+      unavailableCode: null,
+      requestedModelNotAllowed: false,
+      profileId,
       setup: null,
       preferredLogicalModelId,
     };
@@ -430,6 +485,9 @@ export function resolveAgentSetup(
   return {
     diagnostics: [],
     productRefusal: null,
+    unavailableCode: null,
+    requestedModelNotAllowed: false,
+    profileId,
     setup: { manifest, profileId, logicalModels: { preferredLogicalModelId, allowed } },
     preferredLogicalModelId,
   };

@@ -198,23 +198,95 @@ export interface ResolvedLogicalModel {
   };
 }
 
-/** Check the exact configured name before permission or supply. A disabled Gateway has an empty live catalog. */
+/** Typed unavailability cause owned by the model route classification table. */
+export type LogicalModelUnavailableCode =
+  | 'model_away'
+  | 'model_not_ready'
+  | 'model_catalog_unreadable';
+
+/** Safe model refusal produced by the single route-reason owner. */
+export interface LogicalModelRefusal {
+  readonly code: LogicalModelUnavailableCode;
+  readonly missing?: true;
+  readonly notAllowed?: true;
+  readonly summary?: string;
+  readonly message: string;
+}
+
+/** Whether any allowed reachable concrete route of a resolved model is only momentarily away. */
+function hasTransientReachableLeaf(
+  model: Pick<ResolvedLogicalModel, 'id' | 'routing' | 'routes' | 'preset'>,
+  isLogicalModelAllowed?: (logicalModelId: string) => boolean
+): boolean {
+  return walkReachableRouteMembers(model, { isLogicalModelAllowed }).contractLeaves.some(
+    (route) => !route.available && unavailableReasonClass(route.unavailableReason) === 'transient'
+  );
+}
+
+/**
+ * Single owner classifying why a logical model cannot serve right now:
+ * - `model_catalog_unreadable`: the model catalog could not be resolved.
+ * - `model_away`: an allowed reachable route is configured and only momentarily away (wait).
+ * - `model_not_ready`: no model chosen, missing, disallowed, or needs administrator setup.
+ */
 export function logicalModelRefusal(
   config: GatewayConfig,
   id: string | null | undefined,
   allowed: 'all' | readonly string[],
-  usable: boolean
-) {
-  if (!id) return { message: 'No model is chosen.' };
+  usable: boolean,
+  options?: {
+    readonly catalogFailed?: boolean;
+    readonly model?: Pick<ResolvedLogicalModel, 'id' | 'routing' | 'routes' | 'preset'> | undefined;
+    readonly isLogicalModelAllowed?: ((logicalModelId: string) => boolean) | undefined;
+  }
+): LogicalModelRefusal | null {
+  if (!id) {
+    return options?.catalogFailed
+      ? {
+          code: 'model_catalog_unreadable',
+          message:
+            'The model catalog could not be read. Try again, or ask an administrator to check the model configuration.',
+        }
+      : { code: 'model_not_ready', message: 'No model is chosen.' };
+  }
   if (!config.logicalModels.some((model) => model.id === id)) {
-    return { missing: true, message: `This server has no model named "${id}".` };
+    return {
+      code: 'model_not_ready',
+      missing: true,
+      notAllowed: true,
+      message: `This server has no model named "${id}".`,
+    };
   }
   if (allowed !== 'all' && !allowed.includes(id)) {
-    return { message: `Model "${id}" is not allowed for this Agent or role.` };
+    return {
+      code: 'model_not_ready',
+      notAllowed: true,
+      message: `Model "${id}" is not allowed for this Agent or role.`,
+    };
+  }
+  if (options?.catalogFailed) {
+    const summary = `The model catalog could not be read for "${id}".`;
+    return {
+      code: 'model_catalog_unreadable',
+      summary,
+      message: `${summary} Try again, or ask an administrator to check the model configuration.`,
+    };
   }
   if (!usable) {
+    if (
+      options?.model !== undefined &&
+      hasTransientReachableLeaf(options.model, options.isLogicalModelAllowed)
+    ) {
+      const summary = `Model "${id}" is temporarily unavailable.`;
+      return {
+        code: 'model_away',
+        summary,
+        message: `${summary} Wait a moment and try again.`,
+      };
+    }
     const summary = `Model "${id}" has no usable provider now.`;
     return {
+      code: 'model_not_ready',
       summary,
       message: `${summary} An administrator can connect or check one in Models and providers.`,
     };

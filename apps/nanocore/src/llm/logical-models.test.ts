@@ -13,6 +13,7 @@ import {
   collectEmptyPresetReasons,
   defaultUnstatedOutputLimit,
   hasSelectableAvailableLeaf,
+  logicalModelRefusal,
   mergeAdapterCostRates,
   resolveEffectiveModelMetadata,
   resolveHarnessLogicalModelCatalog,
@@ -2378,5 +2379,81 @@ describe('single reachable-members owner', () => {
     expect(() =>
       resolveLogicalModelCatalog(config, providers, undefined, undefined, SUPPLIED_MODEL_PRESETS)
     ).toThrow('Logical model context management exceeds a route limit: strict-parent.');
+  });
+
+  it('classifies model unavailability into away, not ready, and unreadable catalog from one route table', () => {
+    const localProfile = profile({
+      id: 'local-ollama',
+      kind: 'local',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      models: ['qwen3:8b'],
+      extensions: { openkit: { localBackend: { backendId: 'llama-cpp' } } },
+    });
+    const config: GatewayConfig = {
+      schemaVersion: 1,
+      enabled: true,
+      defaultLogicalModelId: 'local-chat',
+      requiredFeatures: ['gateway.routing.v1'],
+      logicalModels: [
+        {
+          id: 'local-chat',
+          displayName: 'Local Chat',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [{ id: 'r1', providerProfileId: 'local-ollama', providerModel: 'qwen3:8b' }],
+        },
+        {
+          id: 'picked-settings',
+          displayName: 'Picked Settings',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routing: { strategy: 'manual', pick: 'missing' },
+          routes: [
+            { id: 'missing', providerProfileId: 'missing-profile', providerModel: 'none' },
+            { id: 'starting', providerProfileId: 'local-ollama', providerModel: 'qwen3:8b' },
+          ],
+        },
+      ],
+    };
+    const providers = new ProviderRegistry([localProfile]);
+
+    const probeState: { reason: 'local_backend_starting' | 'local_model_not_downloaded' } = {
+      reason: 'local_backend_starting',
+    };
+    onTestFinished(() => registerLocalSupplyProbe(undefined));
+    registerLocalSupplyProbe(() => ({
+      available: false,
+      reason: probeState.reason,
+      baseUrl: null,
+    }));
+
+    const startingCatalog = resolveLogicalModelCatalog(config, providers);
+    const startingModel = startingCatalog.find((m) => m.id === 'local-chat')!;
+    const away = logicalModelRefusal(config, 'local-chat', 'all', false, { model: startingModel });
+    expect(away).toMatchObject({ code: 'model_away' });
+    expect(away?.message).not.toContain('local-ollama');
+    expect(away?.message).not.toContain('qwen3:8b');
+
+    // A transient route that manual pick excludes does not count as away.
+    const pickedModel = startingCatalog.find((m) => m.id === 'picked-settings')!;
+    const pickedRefusal = logicalModelRefusal(config, 'picked-settings', 'all', false, {
+      model: pickedModel,
+    });
+    expect(pickedRefusal).toMatchObject({ code: 'model_not_ready' });
+
+    probeState.reason = 'local_model_not_downloaded';
+    const notDownloadedCatalog = resolveLogicalModelCatalog(config, providers);
+    const notDownloadedModel = notDownloadedCatalog.find((m) => m.id === 'local-chat')!;
+    const notReady = logicalModelRefusal(config, 'local-chat', 'all', false, {
+      model: notDownloadedModel,
+    });
+    expect(notReady).toMatchObject({ code: 'model_not_ready' });
+    expect(away?.message).not.toBe(notReady?.message);
+
+    const unreadable = logicalModelRefusal(config, 'local-chat', 'all', false, {
+      catalogFailed: true,
+    });
+    expect(unreadable).toMatchObject({ code: 'model_catalog_unreadable' });
+    expect(unreadable?.message).not.toBe(notReady?.message);
+    expect(unreadable?.message).not.toBe(away?.message);
+    expect(unreadable?.message).not.toContain('has no usable provider now');
   });
 });

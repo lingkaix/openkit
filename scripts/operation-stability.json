@@ -565,7 +565,7 @@
     "conversation.targets": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:54436d3ed00ff26eede319425a15a69ba9f2faf160ffe6fc6937f01ef9b79367"
+      "digest": "sha256:869ce6578f48158597de0ae92c5560ba7e17c4945b3f6398162283b446ff7623"
     },
     "credential.list": {
       "stability": "release-coupled",

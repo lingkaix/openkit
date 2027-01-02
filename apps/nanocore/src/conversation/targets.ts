@@ -1,5 +1,6 @@
 import {
   type ConversationTargetCatalog,
+  type ConversationTargetUnavailableCode,
   type OperationId,
   RouteUnavailableReasonSchema,
   type StartWaitReason,
@@ -66,6 +67,14 @@ const NOT_STEERABLE = {
   steerUnavailableReason: 'steer_no_running_task',
 } as const;
 
+interface ConversationTargetsRequest {
+  readonly workspaceId: string;
+  readonly userId: string;
+  readonly place: ConversationPlace | null;
+  /** Whether this person may call an operation in this Workspace. */
+  readonly may: (operationId: OperationId) => boolean;
+}
+
 /**
  * Lists who can receive a message of this person, in one Thread or in a new one.
  *
@@ -76,37 +85,84 @@ export function listConversationTargets(
   services: CoreServices,
   gateway: GatewayModule,
   execution: TurnExecution | undefined,
-  request: {
-    readonly workspaceId: string;
-    readonly userId: string;
-    readonly place: ConversationPlace | null;
-    /** Whether this person may call an operation in this Workspace. */
-    readonly may: (operationId: OperationId) => boolean;
-  }
+  request: ConversationTargetsRequest
 ): ConversationTargetCatalog {
+  return buildConversationTargets(services, gateway, execution, request).catalog;
+}
+
+/**
+ * Evaluates one chosen recipient (and optional explicit model) through the same setup owners as
+ * `conversation.targets`, so an allowed model that is momentarily away reports wait while an
+ * unpermitted or unknown model stays `model_not_allowed` without disclosing server models.
+ */
+export function resolveConversationTargetForSubmission(
+  services: CoreServices,
+  gateway: GatewayModule,
+  execution: TurnExecution | undefined,
+  request: ConversationTargetsRequest & {
+    readonly targetRef: string;
+    readonly logicalModelId?: string | null;
+  }
+): { readonly target: Target | undefined; readonly modelNotAllowed: boolean } {
+  const { catalog, modelNotAllowedRefs } = buildConversationTargets(
+    services,
+    gateway,
+    execution,
+    request
+  );
+  const target = catalog.targets.find(({ targetRef }) => targetRef === request.targetRef);
+  return {
+    target,
+    modelNotAllowed: Boolean(target && modelNotAllowedRefs.has(target.targetRef)),
+  };
+}
+
+function buildConversationTargets(
+  services: CoreServices,
+  gateway: GatewayModule,
+  execution: TurnExecution | undefined,
+  request: ConversationTargetsRequest & { readonly logicalModelId?: string | null }
+): {
+  readonly catalog: ConversationTargetCatalog;
+  readonly modelNotAllowedRefs: ReadonlySet<string>;
+} {
   const { workspaceId, userId, place, may } = request;
+  const requestedLogicalModelId = request.logicalModelId ?? null;
   const threadId = place?.thread.id ?? null;
   const snapshot = services.runtimeConfig.current();
   const workspaceConfig = projectedWorkspaceSettings(snapshot, workspaceId)?.config;
   const userConfig = snapshot.userConfigs.find((entry) => entry.userId === userId)?.config;
   const { providerCredentialConfigured, providerSubscriptionAccountManager } = gateway;
+  const modelNotAllowedRefs = new Set<string>();
 
   const assistant = inspectRoleModel(services, gateway, {
     roleId: ASSISTANT_ROLE_ID,
     userId,
     workspaceId,
+    ...(requestedLogicalModelId ? { logicalModelId: requestedLogicalModelId } : {}),
   });
-  const assistantReason =
-    place?.thread.visibility === 'workspace' && !place.assistantAnswered
-      ? 'Use your private conversation for the Personal Assistant.'
-      : assistant.unavailableReason;
+  const sharedThreadAssistant =
+    place?.thread.visibility === 'workspace' && !place.assistantAnswered;
+  const assistantReason = sharedThreadAssistant
+    ? 'Use your private conversation for the Personal Assistant.'
+    : assistant.unavailableReason;
+  const assistantCode = sharedThreadAssistant ? null : assistant.unavailableCode;
+  if (
+    requestedLogicalModelId &&
+    !sharedThreadAssistant &&
+    (assistant.requestedModelNotAllowed ||
+      (assistant.unavailableReason === null &&
+        !assistant.logicalModels.some(({ id }) => id === requestedLogicalModelId)))
+  ) {
+    modelNotAllowedRefs.add(ASSISTANT_TARGET_REF);
+  }
   const assistantTarget: Target = {
     ...NOT_STEERABLE,
     targetRef: ASSISTANT_TARGET_REF,
     kind: 'assistant',
     label: 'Assistant',
     description: 'OpenKit Core Assistant.',
-    ...availability(assistantReason),
+    ...availability(assistantReason, assistantCode),
     threadId,
     profileId: assistant.profile?.id ?? null,
     logicalModels: assistant.logicalModels.map(modelChoice),
@@ -114,10 +170,13 @@ export function listConversationTargets(
   };
 
   /** Core stores a message to one of its own roles in this Thread, which takes one Turn at a time. */
-  const roleSupply = (reason: string | null) =>
+  const roleSupply = (
+    reason: string | null,
+    code: ConversationTargetUnavailableCode | null = null
+  ) =>
     place?.activeTurn
-      ? ({ availability: 'busy', unavailableReason: BUSY_THREAD } as const)
-      : availability(reason);
+      ? ({ availability: 'busy', unavailableReason: BUSY_THREAD, unavailableCode: null } as const)
+      : availability(reason, code);
   const knowledgeInspection = may('knowledge.ask')
     ? inspectRoleModel(services, gateway, {
         roleId: KNOWLEDGE_MANAGER_AGENT_ID,
@@ -132,7 +191,8 @@ export function listConversationTargets(
     label: 'Knowledge Manager',
     description: 'Answers from the Knowledge of this Workspace, in a Thread of its own.',
     ...roleSupply(
-      knowledgeInspection ? knowledgeInspection.unavailableReason : WORKSPACE_ACCESS_DENIED.message
+      knowledgeInspection ? knowledgeInspection.unavailableReason : WORKSPACE_ACCESS_DENIED.message,
+      knowledgeInspection ? knowledgeInspection.unavailableCode : null
     ),
     threadId,
     profileId: null,
@@ -169,22 +229,28 @@ export function listConversationTargets(
   const workerSupply = (agentId: string | null | undefined, selectedProfileId?: string | null) => {
     const manifest = snapshot.agentManifests.find(({ id }) => id === agentId);
     if (!manifest) return null;
-    const { setup, diagnostics, productRefusal, preferredLogicalModelId } = resolveAgentSetup(
-      manifest,
-      {
-        supportedRequiredFeatures: execution?.supportedFeatures ?? [],
-        releaseWorkerImage: services.releaseWorkerImage,
-        gatewayConfig: snapshot.gatewayConfig,
-        modelPresets: snapshot.modelPresets,
-        providerRegistry: snapshot.providerRegistry,
-        providerCredentialConfigured,
-        subscriptionAccounts: providerSubscriptionAccountManager,
-        selectedProfileId: selectedProfileId ?? null,
-        workspaceId,
-        ...(workspaceConfig ? { workspaceConfig } : {}),
-        ...(userConfig ? { userConfig } : {}),
-      }
-    );
+    const {
+      setup,
+      diagnostics,
+      productRefusal,
+      unavailableCode,
+      requestedModelNotAllowed,
+      profileId,
+      preferredLogicalModelId,
+    } = resolveAgentSetup(manifest, {
+      supportedRequiredFeatures: execution?.supportedFeatures ?? [],
+      releaseWorkerImage: services.releaseWorkerImage,
+      gatewayConfig: snapshot.gatewayConfig,
+      modelPresets: snapshot.modelPresets,
+      providerRegistry: snapshot.providerRegistry,
+      providerCredentialConfigured,
+      subscriptionAccounts: providerSubscriptionAccountManager,
+      selectedProfileId: selectedProfileId ?? null,
+      ...(requestedLogicalModelId ? { requestedLogicalModelId } : {}),
+      workspaceId,
+      ...(workspaceConfig ? { workspaceConfig } : {}),
+      ...(userConfig ? { userConfig } : {}),
+    });
     const { status } = computeReadiness(manifest);
     const reason = !execution
       ? NO_WORKER
@@ -193,13 +259,27 @@ export function listConversationTargets(
         : setup && diagnostics.length === 0
           ? null
           : productRefusal || 'The Worker is not ready.';
+    const code =
+      !execution || status === 'disabled' || (setup && diagnostics.length === 0)
+        ? null
+        : unavailableCode;
+    const modelNotAllowed = Boolean(
+      requestedLogicalModelId &&
+        execution &&
+        status !== 'disabled' &&
+        (requestedModelNotAllowed ||
+          (setup &&
+            diagnostics.length === 0 &&
+            !setup.logicalModels.allowed.some(({ id }) => id === requestedLogicalModelId)))
+    );
     return {
       manifest,
+      modelNotAllowed,
       facts: {
         ...NOT_STEERABLE,
-        ...availability(reason),
+        ...availability(reason, code),
         threadId: null,
-        profileId: setup?.profileId ?? manifest.defaultProfileId ?? null,
+        profileId: setup?.profileId ?? profileId ?? manifest.defaultProfileId ?? null,
         logicalModels: setup?.logicalModels.allowed.map(modelChoice) ?? [],
         defaultLogicalModelId: preferredLogicalModelId,
       },
@@ -215,11 +295,13 @@ export function listConversationTargets(
   const workers = [...pinned].flatMap((agentId): Target[] => {
     const supply = workerSupply(agentId);
     if (!supply) return [];
-    const { manifest, facts } = supply;
+    const { manifest, facts, modelNotAllowed } = supply;
+    const targetRef = `${WORKSPACE_WORKER}:${encodeURIComponent(agentId)}:${encodeURIComponent(facts.profileId ?? '')}`;
+    if (modelNotAllowed) modelNotAllowedRefs.add(targetRef);
     return [
       {
         ...facts,
-        targetRef: `${WORKSPACE_WORKER}:${encodeURIComponent(agentId)}:${encodeURIComponent(facts.profileId ?? '')}`,
+        targetRef,
         kind: 'warm-worker',
         // It starts a new Task, which the whole Workspace can see, as the target New Task does.
         requiresFileHandoffConfirmation: true,
@@ -232,24 +314,30 @@ export function listConversationTargets(
   const threadWorker = workerSupply(workerTurn?.agentId, workerTurn?.agentProfileId);
   const ownWorker: Target[] =
     place && threadWorker
-      ? [
-          {
-            ...threadWorker.facts,
-            // The same between messages, so that a person can write the next one while this one runs.
-            targetRef: `${THREAD_WORKER}:${encodeURIComponent(place.thread.id)}:${encodeURIComponent(threadWorker.manifest.id)}`,
-            kind: 'running-worker',
-            label: threadWorker.manifest.displayName,
-            description: 'The Worker of this Thread. It goes on with its earlier work.',
-            threadId: place.thread.id,
-            ...currentWork(place, execution, workspaceId, may('task.steer')),
-          },
-        ]
+      ? (() => {
+          const targetRef = `${THREAD_WORKER}:${encodeURIComponent(place.thread.id)}:${encodeURIComponent(threadWorker.manifest.id)}`;
+          if (threadWorker.modelNotAllowed) modelNotAllowedRefs.add(targetRef);
+          return [
+            {
+              ...threadWorker.facts,
+              // The same between messages, so that a person can write the next one while this one runs.
+              targetRef,
+              kind: 'running-worker',
+              label: threadWorker.manifest.displayName,
+              description: 'The Worker of this Thread. It goes on with its earlier work.',
+              threadId: place.thread.id,
+              ...currentWork(place, execution, workspaceId, may('task.steer')),
+            },
+          ];
+        })()
       : [];
   const defaultAgentId = resolveDefaultAgentId(snapshot, workspaceId, userId);
   const noWorkerReason =
     defaultAgentId === null
       ? 'No default Worker is set. Name one as the Workspace default (workspace.defaultAgentId) or the server default (defaults.defaultAgentId in Server settings).'
       : `The default Worker '${defaultAgentId}' is not a known Agent. Check your own Agent choice for this Workspace, the Workspace default (workspace.defaultAgentId) and the server default (defaults.defaultAgentId in Server settings).`;
+  const defaultWorkerSupply = workerSupply(defaultAgentId);
+  if (defaultWorkerSupply?.modelNotAllowed) modelNotAllowedRefs.add(NEW_TASK_TARGET_REF);
   const newTask: Target = {
     ...NOT_STEERABLE,
     ...availability(noWorkerReason),
@@ -257,7 +345,7 @@ export function listConversationTargets(
     profileId: null,
     logicalModels: [],
     defaultLogicalModelId: null,
-    ...workerSupply(defaultAgentId)?.facts,
+    ...defaultWorkerSupply?.facts,
     targetRef: NEW_TASK_TARGET_REF,
     kind: 'new-task-worker',
     requiresFileHandoffConfirmation: true,
@@ -278,6 +366,7 @@ export function listConversationTargets(
       : place && place.thread.status !== 'active'
         ? ARCHIVED_THREAD
         : null;
+  if (closed) modelNotAllowedRefs.clear();
   const targets = [
     assistantTarget,
     knowledgeManager,
@@ -287,14 +376,17 @@ export function listConversationTargets(
     newTask,
   ];
   return {
-    workspaceId,
-    threadId,
-    targets: closed ? targets.map((target) => ({ ...target, ...availability(closed) })) : targets,
-    defaultTargetRef:
-      assistant.unavailableReason && newTask.availability === 'available'
-        ? NEW_TASK_TARGET_REF
-        : ASSISTANT_TARGET_REF,
-    ...(transcription.configured ? { transcription: transcriptionSupply(transcription) } : {}),
+    catalog: {
+      workspaceId,
+      threadId,
+      targets: closed ? targets.map((target) => ({ ...target, ...availability(closed) })) : targets,
+      defaultTargetRef:
+        assistant.unavailableReason && newTask.availability === 'available'
+          ? NEW_TASK_TARGET_REF
+          : ASSISTANT_TARGET_REF,
+      ...(transcription.configured ? { transcription: transcriptionSupply(transcription) } : {}),
+    },
+    modelNotAllowedRefs,
   };
 }
 
@@ -312,6 +404,7 @@ function currentWork(
   const busy = {
     availability: 'busy',
     unavailableReason: 'This Worker works on a Turn. Wait for its end, or send it an instruction.',
+    unavailableCode: null,
   } as const;
   const turnId = activeTurn.id;
   const state = execution?.steerability({ workspaceId, threadId: thread.id, turnId });
@@ -340,8 +433,15 @@ function currentWork(
   };
 }
 
-function availability(reason: string | null): Pick<Target, 'availability' | 'unavailableReason'> {
-  return { availability: reason ? 'unavailable' : 'available', unavailableReason: reason };
+function availability(
+  reason: string | null,
+  code: ConversationTargetUnavailableCode | null = null
+): Pick<Target, 'availability' | 'unavailableReason' | 'unavailableCode'> {
+  return {
+    availability: reason ? 'unavailable' : 'available',
+    unavailableReason: reason,
+    unavailableCode: reason ? code : null,
+  };
 }
 
 /** A logical model without its private routes. */

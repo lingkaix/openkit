@@ -39,11 +39,7 @@ import type {
   ApprovalRequirement,
   OperationInvocationContext,
 } from './operation-contract.js';
-import {
-  OperationError,
-  TurnStartValidationError,
-  WORKSPACE_ACCESS_DENIED,
-} from './operation-error.js';
+import { OperationError, WORKSPACE_ACCESS_DENIED } from './operation-error.js';
 import {
   type ActionAuthorityCaller,
   actionConditionsWithDigests,
@@ -73,7 +69,7 @@ import {
   type WorkspaceAuthority,
 } from './policy/operation-authorizer.js';
 import { isActionConditionRight } from './policy/statements.js';
-import { assertAgentWorkNotPaused } from './runtime/agent-work-pause.js';
+import { requireAgentWorkNotPaused } from './runtime/agent-work-pause.js';
 import {
   type ClosedThreads,
   CORE_CALLER,
@@ -351,6 +347,13 @@ const AGENT_WORK: ReadonlySet<OperationId | null> = new Set<OperationId>([
   'memory.maintain',
   'knowledge.server.tell',
   'knowledge.server.maintain',
+]);
+
+/** Agent-work starts that check pause only after their authorized repeat lookup. */
+const PAUSE_AFTER_REPEAT_LOOKUP: ReadonlySet<OperationId | null> = new Set<OperationId>([
+  'conversation.submit',
+  'turn.start',
+  'task.start',
 ]);
 
 /** Reads that show Actions. Only who may call an Action now learns that it exists. */
@@ -993,7 +996,7 @@ async function admit(
       ?.lifecycleState;
     if (lifecycle && lifecycle !== 'active') throw frozenWorkspace(changed);
   }
-  if (AGENT_WORK.has(id)) requireAgentWork(owner);
+  if (AGENT_WORK.has(id) && !PAUSE_AFTER_REPEAT_LOOKUP.has(id)) requireAgentWork(owner);
 
   const { observeSuccessStatus } = entry;
   const admittedActorRef =
@@ -1106,13 +1109,7 @@ function modelRoleOf(entry: OwnedEntry): 'coordinator' | 'worker' | 'other' | nu
 }
 
 function requireAgentWork(owner: OperationAdmissionOwner): void {
-  try {
-    assertAgentWorkNotPaused(owner.runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
-  } catch (error) {
-    if (error instanceof TurnStartValidationError)
-      throw new OperationError(error.code, error.message, error.status, { cause: error });
-    throw error;
-  }
+  requireAgentWorkNotPaused(owner.runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
 }
 
 const isExposed = (owner: OperationAdmissionOwner, { exposure }: OperationDefinition): boolean =>
@@ -1500,7 +1497,7 @@ async function admitWorkspace(
   const { dataRoot } = owner;
   const admissionOp = admissionPolicyOperation(id, definition);
   let lineage = call.target.lineage;
-  let workspaceId = call.target.workspaceId;
+  const workspaceId = call.target.workspaceId;
   if (!workspaceId) throw denied();
   if (entry.kind === 'worker' && workspaceId !== entry.lineage.workspaceId) throw denied();
 

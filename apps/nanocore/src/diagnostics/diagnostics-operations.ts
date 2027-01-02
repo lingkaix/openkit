@@ -13,6 +13,7 @@ import {
   hasSelectableAvailableLeaf,
   isResolvedLogicalModelConcreteRoute,
   logicalModelRefusal,
+  type ResolvedLogicalModel,
   resolveLogicalModelCatalog,
   resolveTranscriptionRoute,
 } from '../llm/logical-models.js';
@@ -51,27 +52,43 @@ export function createDiagnosticsOperationImplementations(services: DiagnosticsO
       const config = services.runtimeConfig();
       const supply = await services.observeSupply(config);
       const boot = services.getBootReadiness();
-      const models = resolveLogicalModelCatalog(
-        config.gatewayConfig,
-        config.providerRegistry,
-        supply.subscriptionAccounts,
-        supply.providerCredentialConfigured,
-        config.modelPresets
-      );
+      let models: ResolvedLogicalModel[] = [];
+      let catalogFailed = false;
+      try {
+        models = resolveLogicalModelCatalog(
+          config.gatewayConfig,
+          config.providerRegistry,
+          supply.subscriptionAccounts,
+          supply.providerCredentialConfigured,
+          config.modelPresets
+        );
+      } catch {
+        catalogFailed = true;
+      }
       const defaultId = config.gatewayConfig.defaultLogicalModelId ?? null;
+      const defaultModel = models.find((model) => model.id === defaultId);
       const available = models.filter((model) => hasSelectableAvailableLeaf(model));
-      const missingPreset = models.some((model) => model.preset?.missingPreset);
+      const defaultMissingPreset = defaultModel?.preset?.missingPreset === true;
+      const anyMissingPreset = models.some((model) => model.preset?.missingPreset);
       const refusal = logicalModelRefusal(
         config.gatewayConfig,
         defaultId,
         'all',
-        available.some((model) => model.id === defaultId)
+        available.some((model) => model.id === defaultId),
+        { catalogFailed, model: defaultModel }
       );
-      const modelNotice = missingPreset
-        ? 'Configure model presets in Models and providers or author explicit Gateway routes.'
-        : available.length === 0
-          ? 'No model has a usable provider now. Connect a provider. To use one of your own, choose it in the route of a model.'
-          : (refusal?.summary ?? refusal?.message ?? null);
+      const modelNotice =
+        refusal === null
+          ? null
+          : refusal.code === 'model_catalog_unreadable' || refusal.code === 'model_away'
+            ? refusal.message
+            : defaultMissingPreset
+              ? 'Configure model presets in Models and providers or author explicit Gateway routes.'
+              : available.length === 0 && !catalogFailed
+                ? anyMissingPreset
+                  ? 'Configure model presets in Models and providers or author explicit Gateway routes.'
+                  : 'No model has a usable provider now. Connect a provider. To use one of your own, choose it in the route of a model.'
+                : (refusal.summary ?? refusal.message);
       const transcription = resolveTranscriptionRoute(
         config.gatewayConfig,
         config.providerRegistry,

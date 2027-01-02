@@ -1,7 +1,10 @@
 // openkit-test-platform: posix
+
+import { randomUUID } from 'node:crypto';
 import { setTimeout } from 'node:timers/promises';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { pauseAgentWork } from '../test-support/agent-work-pause.js';
+import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type CoordinatorView, dispatchFor, openGoal } from '../test-support/goal-work.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -29,6 +32,7 @@ let seed: WorkerSeed;
 beforeAll(async () => {
   provider = await startModelProvider();
   seed = await seedWorkers(provider);
+  await arrangeConversationPolicy(seed.team.dataRoot, seed.team.administrator.userId);
 }, 300_000);
 afterAll(async () => {
   await disposeCores();
@@ -60,6 +64,82 @@ describe('while the work of agents is paused', () => {
     await pauseAgentWork(next, administrator, false);
     expect(await endOfTask(next, host, task, owner)).toMatchObject({ status: 'completed' });
     expect(host.turns).toHaveLength(1);
+  }, 240_000);
+
+  it('a message that waits for a Worker is found again and starts once after the pause, and a new one is refused', async () => {
+    const { workspaceId, owner, administrator } = seed.team;
+    const { core, host } = await openBeforeTheHost(seed);
+    const threadId = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Talk', visibility: 'workspace' },
+        owner.session
+      )
+    ).id;
+    const submit = (input: string, requestId: string) =>
+      core.call(
+        'conversation.submit',
+        { workspaceId, threadId, targetRef: 'new-task-worker', input },
+        owner.session,
+        requestId
+      );
+    const requestId = randomUUID();
+    const first = ok(await submit('Do it once.', requestId));
+
+    const directThreadId = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Direct', visibility: 'workspace' },
+        owner.session
+      )
+    ).id;
+    const directRequestId = randomUUID();
+    const directFirst = ok(
+      await core.call(
+        'task.start',
+        { workspaceId, threadId: directThreadId, input: 'Direct once.' },
+        owner.session,
+        directRequestId
+      )
+    );
+
+    await pauseAgentWork(core, administrator, true);
+    expect(ok(await submit('Do it once.', requestId))).toMatchObject({
+      receivingThreadId: first.receivingThreadId,
+      turn: { id: first.turn.id, status: 'pending' },
+    });
+    expect(await submit('Do more.', randomUUID())).toMatchObject({
+      status: 409,
+      body: { code: 'agent_work_paused' },
+    });
+    expect(
+      ok(
+        await core.call(
+          'task.start',
+          { workspaceId, threadId: directThreadId, input: 'Direct once.' },
+          owner.session,
+          directRequestId
+        )
+      )
+    ).toMatchObject({ turn: { id: directFirst.turn.id, status: 'pending' } });
+    expect(
+      await core.call(
+        'task.start',
+        { workspaceId, threadId: directThreadId, input: 'Direct new.' },
+        owner.session,
+        randomUUID()
+      )
+    ).toMatchObject({ status: 409, body: { code: 'agent_work_paused' } });
+
+    await host.connect();
+    await moment();
+    expect(host.turns).toEqual([]);
+    await pauseAgentWork(core, administrator, false);
+    const task = { workspaceId, threadId: first.receivingThreadId, turnId: first.turn.id };
+    expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
+    const directTask = { workspaceId, threadId: directThreadId, turnId: directFirst.turn.id };
+    expect(await endOfTask(core, host, directTask, owner)).toMatchObject({ status: 'completed' });
+    expect(host.turns).toHaveLength(2);
   }, 240_000);
 
   it('a Turn can be stopped, and one that already has its place ends without its Worker', async () => {

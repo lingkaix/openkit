@@ -51,7 +51,7 @@ import { workspaceAuthority } from '../operation-admission.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { authorizeWorkspace, currentWorkspaceAuthority } from '../policy/operation-authorizer.js';
-import { assertAgentWorkNotPaused } from '../runtime/agent-work-pause.js';
+import { requireAgentWorkNotPaused } from '../runtime/agent-work-pause.js';
 import {
   type AdmittedTurn,
   TOO_MANY_WAIT,
@@ -168,6 +168,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
       const { code, message, status } = WORKSPACE_ACCESS_DENIED;
       throw new OperationError(code, message, status);
     }
+    requireAgentWorkNotPaused(runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
     if (needsRoom && !hasRoom()) {
       const { code, message, status } = TOO_MANY_WAIT;
       throw new OperationError(code, message, status);
@@ -182,9 +183,9 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
     workspaceId: string,
     request: WorkerTurnRequest
   ): WorkerTurnFacts {
-    const { supportedFeatures } = requireExecution();
     const snapshot = runtimeConfig.current();
-    assertAgentWorkNotPaused(snapshot.openKitConfig.security?.pauseAgentWork);
+    requireAgentWorkNotPaused(snapshot.openKitConfig.security?.pauseAgentWork);
+    const { supportedFeatures } = requireExecution();
     const workspaceConfig = projectedWorkspaceSettings(snapshot, workspaceId)?.config;
     const userConfig = snapshot.userConfigs.find((user) => user.userId === userId)?.config;
     const setupOf = (manifest: AgentManifest) =>
