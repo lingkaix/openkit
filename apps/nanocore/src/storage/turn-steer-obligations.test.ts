@@ -2,6 +2,10 @@ import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import {
+  claimWorkerTurnOffMain,
+  updateWorkerAttemptOffMain,
+} from '../runtime/execution-turn-storage-ops.js';
 import { submissionIdOf, withSubmissionMark } from '../runtime/submission-mark.js';
 import {
   readOpenInstructions,
@@ -21,18 +25,33 @@ let attemptId: string;
 let turnId: string;
 let sequence: number;
 
-beforeEach(() => {
-  fixture = createStorageFixture([allocateEntityId('usr')]);
+beforeEach(async () => {
+  const userId = allocateEntityId('usr');
+  fixture = createStorageFixture([userId]);
   attemptId = allocateEntityId('attempt');
   turnId = allocateEntityId('tu');
   sequence = 0;
-  fixture.core
-    .prepare(
-      `INSERT INTO scheduler_execution_attempts
-         (attempt_id, queue_entry_id, workspace_id, thread_id, turn_id, phase, disposition, created_at)
-       VALUES (?, 'queue_1', ?, ?, ?, 'open', 'accepted', '2026-12-23T00:00:00.000Z')`
-    )
-    .run(attemptId, fixture.workspaceId, allocateEntityId('th'), turnId);
+  await claimWorkerTurnOffMain(fixture.dataRoot, {
+    backendId: 'nanohost',
+    requestId: randomUUID(),
+    workspaceId: fixture.workspaceId,
+    threadId: allocateEntityId('th'),
+    turnId,
+    inputId: `in_${turnId}`,
+    inputDigest: 'a'.repeat(64),
+    triggerActor: { kind: 'user', id: userId },
+    requestedAgentId: 'codex-a',
+    attemptId,
+    workspaceRoots: [],
+    othersWaiting: null,
+  });
+  await updateWorkerAttemptOffMain(fixture.dataRoot, {
+    kind: 'accept',
+    attemptId,
+    bindingRef: 'sbind_1',
+    operationId: 'op_turn_1',
+    deadline: '2099-01-01T00:00:00.000Z',
+  });
 });
 afterEach(() => fixture.close());
 
@@ -107,7 +126,11 @@ it('ends only by the processing of exactly this input, and an equal text does no
 it('outlives its Turn and its attempt, and still takes the proof', async () => {
   const { sent, itemId, consumed } = instruction('Look at the tests');
   await hold(sent);
-  fixture.core.prepare("UPDATE scheduler_execution_attempts SET phase = 'closed'").run();
+  await updateWorkerAttemptOffMain(fixture.dataRoot, {
+    kind: 'close',
+    attemptId,
+    terminalCause: 'completed',
+  });
   expect(open()).toEqual([itemId]);
   // A closed attempt takes no other instruction, because no Worker can get it.
   await expect(hold(instruction('Too late').sent)).rejects.toMatchObject({ code: 'conflict' });

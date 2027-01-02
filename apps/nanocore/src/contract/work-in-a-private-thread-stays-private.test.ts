@@ -103,8 +103,8 @@ describe('the work of a Worker in a private Thread of a shared Workspace', () =>
       automationId,
     ];
 
-    /** Every read of one person that shows the file, the answer, or a name of the work. */
-    const seenBy = async ({ session }: Person): Promise<string[]> => {
+    /** Every read of one person and the raw reply map so content assertions verify file and answer visibility. */
+    const readReplies = async ({ session }: Person): Promise<Map<string, Reply>> => {
       const fixed = {
         ...work,
         artifactId,
@@ -126,18 +126,21 @@ describe('the work of a Worker in a private Thread of a shared Workspace', () =>
           );
       const file = { workspaceId, artifactId, artifactVersion: 1 };
       replies.set('artifact.download', await downloadFile(core, file, session));
-      return [...replies]
+      return replies;
+    };
+    const seenIn = (replies: Map<string, Reply>): string[] =>
+      [...replies]
         .filter(([, { raw }]) =>
           [TITLE, BYTES, ANSWER, ...names].some((text) => raw.includes(text))
         )
         .map(([operation]) => operation);
-    };
     for (const crash of [false, true]) {
       if (crash) {
         await core.kill();
         core = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
       }
-      expect(await seenBy(owner)).toEqual(
+      const ownerReplies = await readReplies(owner);
+      expect(seenIn(ownerReplies)).toEqual(
         expect.arrayContaining([
           'automation.list',
           'artifact.list',
@@ -148,7 +151,10 @@ describe('the work of a Worker in a private Thread of a shared Workspace', () =>
           'environment.snapshot-read',
         ])
       );
-      expect(await seenBy(member)).toEqual([]);
+      expect(ownerReplies.get('thread.items')?.raw).toContain(ANSWER);
+      expect(ownerReplies.get('artifact.read')?.raw).toContain(TITLE);
+      expect(ownerReplies.get('artifact.download')?.raw).toContain(BYTES);
+      expect(seenIn(await readReplies(member))).toEqual([]);
     }
   });
 });

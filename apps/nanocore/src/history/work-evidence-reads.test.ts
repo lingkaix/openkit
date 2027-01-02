@@ -112,13 +112,16 @@ it('leaves a server event of a private Thread out of the list of another member'
 
 it('gives every audit event once over the pages, newest first', async () => {
   const { dataRoot, workspaceId } = fixture;
-  for (let index = 0; index < 205; index += 1)
-    await recordWorkspaceAuditEvent(dataRoot, {
+  const recordedIds: string[] = [];
+  for (let index = 0; index < 205; index += 1) {
+    const recorded = await recordWorkspaceAuditEvent(dataRoot, {
       action: `probe.${index}`,
       outcome: 'succeeded',
       summary: 'Probe.',
       workspaceId,
     });
+    recordedIds.push(recorded.id);
+  }
   const list = createAuditOperations(dataRoot)['audit.workspace-list'];
   const whole = (await list({ workspaceId }, contextOf(OWNER))).auditEvents.map(({ id }) => id);
   const paged: string[] = [];
@@ -128,7 +131,10 @@ it('gives every audit event once over the pages, newest first', async () => {
     paged.push(...page.auditEvents.map(({ id }) => id));
     cursor = page.nextCursor ?? undefined;
   } while (cursor);
+  const recordedSet = new Set(recordedIds);
   expect(whole.length).toBeGreaterThanOrEqual(205);
+  expect(new Set(paged).size).toBe(paged.length);
+  expect(paged.filter((id) => recordedSet.has(id))).toEqual([...recordedIds].reverse());
   expect(paged).toEqual(whole);
   await expect(
     Promise.resolve(list({ workspaceId, cursor: 'x' }, contextOf(OWNER)))

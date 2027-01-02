@@ -3,6 +3,8 @@ import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { historyReadOperations, isViewerWaitingOnTurnInTx } from '../history/history-operations.js';
+import { workspaceHistory } from '../history/work-history.js';
+import { createThread } from '../history/work-history-writes.js';
 import { readViewerTurnOutcomesInTx } from '../history/work-lineage.js';
 import {
   createStorageOperationRegistry,
@@ -23,8 +25,8 @@ beforeEach(() => {
 afterEach(() => fixture.close());
 
 describe('#644 turn-outcome cursor (B-2) and unified viewer involvement (N5)', () => {
-  it('B-2: paginates past 200 outcomes without skipping rows and resets since > head to head', () => {
-    const { workspace, workspaceId } = fixture;
+  it('B-2: paginates past 200 outcomes without skipping rows and resets since > head to head', async () => {
+    const { dataRoot, workspace, workspaceId } = fixture;
     const threadId = allocateEntityId('th');
     const now = '2026-12-24T12:00:00.000Z';
     const ownerCaller = {
@@ -34,28 +36,17 @@ describe('#644 turn-outcome cursor (B-2) and unified viewer involvement (N5)', (
       closed: EMPTY_CLOSED_THREADS,
     };
 
-    workspace
-      .prepare(
-        `INSERT INTO control_threads (id, workspace_id, status, schema_version, revision, record_json)
-         VALUES (?, ?, 'active', 1, 1, ?)`
-      )
-      .run(
-        threadId,
-        workspaceId,
-        JSON.stringify(
-          writeRetainedV1({
-            id: threadId,
-            owner: { kind: 'workspace', workspaceId },
-            name: 'Busy thread',
-            preview: 'Busy thread',
-            status: 'active',
-            entryPath: 'conversation',
-            visibility: 'workspace',
-            createdAt: now,
-            updatedAt: now,
-          })
-        )
-      );
+    await createThread(workspaceHistory(dataRoot, workspaceId, ownerCaller), {
+      id: threadId,
+      owner: { kind: 'workspace', workspaceId },
+      name: 'Busy thread',
+      preview: 'Busy thread',
+      status: 'active',
+      entryPath: 'conversation',
+      visibility: 'workspace',
+      createdAt: now,
+      updatedAt: now,
+    });
 
     const insertTurn = workspace.prepare(
       `INSERT INTO control_turns (id, thread_id, status, admission_order, schema_version, revision, record_json)
@@ -113,6 +104,7 @@ describe('#644 turn-outcome cursor (B-2) and unified viewer involvement (N5)', (
     // 1. Page 1 reads the first 200 outcomes and stops its cursor at row 200 (never jumping to head).
     const page1 = readViewerTurnOutcomesInTx(tx, { workspaceId, afterCursor: 0 }, ownerCaller);
     expect(page1.events).toHaveLength(200);
+    expect(page1.hasMore).toBe(true);
     expect(page1.cursor).toBeLessThan(head);
     expect(page1.cursor).toBe(page1.events[199]!.cursor);
 
@@ -123,6 +115,7 @@ describe('#644 turn-outcome cursor (B-2) and unified viewer involvement (N5)', (
       ownerCaller
     );
     expect(page2.events).toHaveLength(5);
+    expect(page2.hasMore).toBe(false);
     expect(page2.cursor).toBe(head);
     expect([...page1.events, ...page2.events].map((e) => e.turnId)).toEqual(turnIds);
 
@@ -133,11 +126,12 @@ describe('#644 turn-outcome cursor (B-2) and unified viewer involvement (N5)', (
       ownerCaller
     );
     expect(afterRestore.events).toEqual([]);
+    expect(afterRestore.hasMore).toBe(false);
     expect(afterRestore.cursor).toBe(head);
   });
 
-  it('N5: history.turn.starts and readViewerTurnOutcomesInTx agree on viewerWaitsOn for last speaker and uninvolved member', () => {
-    const { workspace, workspaceId } = fixture;
+  it('N5: history.turn.starts and readViewerTurnOutcomesInTx agree on viewerWaitsOn for last speaker and uninvolved member', async () => {
+    const { dataRoot, workspace, workspaceId } = fixture;
     const threadId = allocateEntityId('th');
     const now = '2026-12-24T12:00:00.000Z';
     const ownerCaller = {
@@ -153,28 +147,17 @@ describe('#644 turn-outcome cursor (B-2) and unified viewer involvement (N5)', (
       closed: EMPTY_CLOSED_THREADS,
     };
 
-    workspace
-      .prepare(
-        `INSERT INTO control_threads (id, workspace_id, status, schema_version, revision, record_json)
-         VALUES (?, ?, 'active', 1, 1, ?)`
-      )
-      .run(
-        threadId,
-        workspaceId,
-        JSON.stringify(
-          writeRetainedV1({
-            id: threadId,
-            owner: { kind: 'workspace', workspaceId },
-            name: 'Shared thread',
-            preview: 'Shared thread',
-            status: 'active',
-            entryPath: 'conversation',
-            visibility: 'workspace',
-            createdAt: now,
-            updatedAt: now,
-          })
-        )
-      );
+    await createThread(workspaceHistory(dataRoot, workspaceId, ownerCaller), {
+      id: threadId,
+      owner: { kind: 'workspace', workspaceId },
+      name: 'Shared thread',
+      preview: 'Shared thread',
+      status: 'active',
+      entryPath: 'conversation',
+      visibility: 'workspace',
+      createdAt: now,
+      updatedAt: now,
+    });
 
     // Turn 1: OWNER posts a user-message in the Thread.
     const turn1Id = allocateEntityId('tu');
@@ -320,8 +303,8 @@ describe('#644 turn-outcome cursor (B-2) and unified viewer involvement (N5)', (
     expect(memberOutcomes.events).toEqual([]);
   });
 
-  it('N8-B2: resolves last-speaker sender from identity_json via control_items_thread_read_idx and skips viewerWaitsOn when not requested', () => {
-    const { workspace, workspaceId } = fixture;
+  it('N8-B2: resolves last-speaker sender from identity_json via control_items_thread_read_idx and skips viewerWaitsOn when not requested', async () => {
+    const { dataRoot, workspace, workspaceId } = fixture;
     const threadId = allocateEntityId('th');
     const now = '2026-12-24T12:00:00.000Z';
     const ownerCaller = {
@@ -337,28 +320,17 @@ describe('#644 turn-outcome cursor (B-2) and unified viewer involvement (N5)', (
       closed: EMPTY_CLOSED_THREADS,
     };
 
-    workspace
-      .prepare(
-        `INSERT INTO control_threads (id, workspace_id, status, schema_version, revision, record_json)
-         VALUES (?, ?, 'active', 1, 1, ?)`
-      )
-      .run(
-        threadId,
-        workspaceId,
-        JSON.stringify(
-          writeRetainedV1({
-            id: threadId,
-            owner: { kind: 'workspace', workspaceId },
-            name: 'Long message thread',
-            preview: 'Long message thread',
-            status: 'active',
-            entryPath: 'conversation',
-            visibility: 'workspace',
-            createdAt: now,
-            updatedAt: now,
-          })
-        )
-      );
+    await createThread(workspaceHistory(dataRoot, workspaceId, ownerCaller), {
+      id: threadId,
+      owner: { kind: 'workspace', workspaceId },
+      name: 'Long message thread',
+      preview: 'Long message thread',
+      status: 'active',
+      entryPath: 'conversation',
+      visibility: 'workspace',
+      createdAt: now,
+      updatedAt: now,
+    });
 
     // Turn 1 has triggerActor = MEMBER_ID, but its offloaded (non-inline) user-message Item
     // carries sender actor = OWNER_ID in identity_json. Reading identity_json must return OWNER_ID

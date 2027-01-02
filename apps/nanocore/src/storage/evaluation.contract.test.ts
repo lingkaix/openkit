@@ -604,8 +604,8 @@ describe('Evaluation public HTTP contract (docs/core/work-model.md, A-PRT-103..1
         owner.session,
         postArchiveReq
       );
-      expect(postArchiveCreate.status, postArchiveCreate.raw).toBeGreaterThanOrEqual(400);
-      expect(postArchiveCreate.status, postArchiveCreate.raw).not.toBe(503);
+      expect(postArchiveCreate.status, postArchiveCreate.raw).toBe(409);
+      expect(postArchiveCreate.body?.code, postArchiveCreate.raw).toBe('workspace_frozen');
     } finally {
       await core.stop();
     }

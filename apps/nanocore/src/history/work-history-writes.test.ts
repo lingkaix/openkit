@@ -418,9 +418,12 @@ it('commits a step completely or not at all', async () => {
   const turnId = await runningTurn(threadId);
   const good = text(threadId, turnId, 'good');
   const foreign = text(threadId, allocateEntityId('tu'), 'other Turn');
+  const beforeRefused = await stream(turnId);
   await expect(
     recordTurn(as(CORE_CALLER), turnId, { items: [good, foreign] })
   ).rejects.toMatchObject({ code: 'conflict' });
+  expect((await getTurn(as(MEMBER), turnId)).items).toEqual([]);
+  expect(await stream(turnId)).toEqual(beforeRefused);
   // The good Item is stored and published first; the sealed one refuses the end and takes it back.
   await recordTurn(as(CORE_CALLER), turnId, { items: [good] });
   const before = await stream(turnId);

@@ -177,10 +177,24 @@ describe('#644 Workspace Turn-outcome SSE stream contract', () => {
     });
     ownerReplayCtrl.abort();
 
-    // Uninvolved member must have received zero events during those two owner turns.
+    // Uninvolved member must have received zero events on both the live stream and a cursor replay.
+    const memberReplayCtrl = new AbortController();
+    const memberReplay = await openOutcomeStream(
+      `${baseUrl}?since=${primeCursor}`,
+      member.session.cookie!,
+      memberReplayCtrl.signal
+    );
+    expect(memberReplay.status).toBe(200);
+    const memberReplayEvent = await Promise.race([
+      memberReplay.nextEvent(),
+      new Promise<'timed-out'>((resolve) => setTimeout(() => resolve('timed-out'), 300)),
+    ]);
+    expect(memberReplayEvent).toBe('timed-out');
+    memberReplayCtrl.abort();
+
     const memberOutcome = await Promise.race([
       memberStream.nextEvent(),
-      new Promise<'timed-out'>((resolve) => setTimeout(() => resolve('timed-out'), 400)),
+      new Promise<'timed-out'>((resolve) => setTimeout(() => resolve('timed-out'), 300)),
     ]);
     expect(memberOutcome).toBe('timed-out');
 

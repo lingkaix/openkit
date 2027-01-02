@@ -135,10 +135,14 @@ describe('a person who watches a running Turn of the Assistant', () => {
 describe('a person who closes the page while the work runs', () => {
   it('finds the complete answer of the Assistant later', async () => {
     // A-FLT-85
-    const { turn, page } = await askAndWatch(team.owner);
+    const { turn, page, seen } = await askAndWatch(team.owner);
     page.abort();
-    // Core learns of a closed connection a moment later, and the answer must outlive that moment.
-    await setTimeout(1000);
+    // Wait until the client stream observes cancellation and a follow-up read completes on Core, then settle the model.
+    await expect
+      .poll(() => seen.failure !== undefined || seen.ended, { timeout: 5_000 })
+      .toBe(true);
+    expect(ok(await core.call('turn.read', turn, team.owner.session)).status).toBe('running');
+    await setTimeout(100);
     expect(provider.waiting()).toBe(1);
     provider.settle('complete');
 
@@ -160,7 +164,11 @@ describe('a person who closes the page while the work runs', () => {
     const seen = await watch(task, owner, page);
     await expect.poll(() => seen.text).not.toBe('');
     page.abort();
-    await setTimeout(1000);
+    await expect
+      .poll(() => seen.failure !== undefined || seen.ended, { timeout: 5_000 })
+      .toBe(true);
+    expect(ok(await core.call('turn.read', { ...task }, owner.session)).status).toBe('running');
+    await setTimeout(100);
 
     worker.say(ANSWER);
     accepted(await worker.finish());

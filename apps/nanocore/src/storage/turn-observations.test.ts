@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
+import { createModels, fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { TURN_OBSERVATION_LIMITS } from '../history/turn-observation-account.js';
@@ -11,7 +12,10 @@ import {
 } from '../history/turn-observations.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { endTurn } from '../history/work-history-writes.js';
-import { ModelCapture, ModelCaptureError } from '../llm/model-capture.js';
+import { ModelCapture } from '../llm/model-capture.js';
+import { PiAiGatewayClient } from '../llm/pi-ai-client.js';
+import { LLMGatewayProviderDispatcher } from '../llm/provider-dispatcher.js';
+import type { ResolvedLLMProviderConfig } from '../providers/llm-config.js';
 import { startPrivateTurn } from '../test-support/running-turn.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS, type StorageCaller } from './storage-caller.js';
@@ -93,24 +97,47 @@ const seen = (id: string, text = 'seen', obs: 'nanocore' | 'worker-shim' = 'nano
 const digest = (bytes: string | Buffer) =>
   `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 
-function capture(turn: { id: string; threadId: string }, secrets: string[] = []) {
-  return new ModelCapture(
-    {
-      owner: { scope: 'workspace', dataRoot: fixture.dataRoot, workspaceId: fixture.workspaceId },
-      threadId: turn.threadId,
-      turnId: turn.id,
-      corr: 'call-1',
+function captureContext(turn: { id: string; threadId: string }) {
+  return {
+    owner: {
+      scope: 'workspace' as const,
+      dataRoot: fixture.dataRoot,
+      workspaceId: fixture.workspaceId,
     },
-    secrets,
-    'provider-1'
-  );
+    threadId: turn.threadId,
+    turnId: turn.id,
+    corr: 'call-1',
+  };
+}
+
+function capture(turn: { id: string; threadId: string }, secrets: string[] = []) {
+  return new ModelCapture(captureContext(turn), secrets, 'provider-1');
+}
+
+const PROVIDER = {
+  id: 'provider-1',
+  displayName: 'Provider 1',
+  adapterId: 'provider-1',
+  apiKey: null,
+  baseUrl: null,
+  models: ['model-1'],
+  requiresApiKey: false,
+  gatewayCapabilities: { chatCompletions: 'native', responses: 'bridged' },
+} as unknown as ResolvedLLMProviderConfig;
+
+function fauxDispatcher(respond: () => ReturnType<typeof fauxAssistantMessage>) {
+  const faux = fauxProvider({ provider: 'provider-1', models: [{ id: 'model-1' }] });
+  const models = createModels();
+  models.setProvider(faux.provider);
+  faux.setResponses([respond]);
+  return new LLMGatewayProviderDispatcher({ piAiClient: new PiAiGatewayClient({ models }) });
 }
 
 const REQUEST = { model: 'model-1', instructions: 'Be brief.', input: 'What is due?' };
-const answer = (text: string) => ({
-  type: 'done',
-  message: { type: 'message', content: [{ type: 'text', text }] },
-});
+const CHAT_REQUEST = {
+  model: 'model-1',
+  messages: [{ role: 'user' as const, content: 'What is due?' }],
+};
 
 async function stored(turnId: string) {
   return (await listed(turnId)).map(({ type, payload, body }) => ({
@@ -278,24 +305,49 @@ it('keeps the largest part of a Worker, and a body that fills its row, in rows o
 
 it('keeps the request before the provider is asked, and the response when it ends', async () => {
   const turn = await runningTurn();
-  const call = capture(turn);
-  await call.request(REQUEST);
-  expect(await stored(turn.id)).toEqual([
+  let seenBeforeProvider: { type: string; event: unknown; content: unknown; text: unknown }[] = [];
+  const dispatcher = fauxDispatcher(() => {
+    const rows = fixture.workspace
+      .prepare(
+        'SELECT record_json FROM control_work_observations WHERE turn_id = ? ORDER BY sequence'
+      )
+      .all(turn.id) as { record_json: string }[];
+    seenBeforeProvider = rows.map(({ record_json }) => {
+      const rec = JSON.parse(record_json) as {
+        type: string;
+        payload: { event?: unknown; content?: unknown };
+        body?: { reference?: { body?: string } };
+      };
+      return {
+        type: rec.type,
+        event: rec.payload.event,
+        content: rec.payload.content,
+        text: rec.body?.reference?.body,
+      };
+    });
+    return fauxAssistantMessage('On Friday.');
+  });
+  const response = await dispatcher.createChatCompletion(PROVIDER, CHAT_REQUEST, {
+    capture: captureContext(turn),
+  });
+  expect(response.choices[0]?.message.content).toBe('On Friday.');
+  expect(seenBeforeProvider).toEqual([
     {
       type: 'model.observed',
       event: 'request',
       content: { state: 'kept' },
-      text: JSON.stringify(REQUEST),
+      text: JSON.stringify(CHAT_REQUEST),
     },
   ]);
-  await call.event({ type: 'text_delta', contentIndex: 0, delta: 'On Fri' });
-  await call.event(answer('On Friday.'));
-  expect((await stored(turn.id)).at(-1)).toEqual({
+  const kept = await stored(turn.id);
+  expect(kept).toHaveLength(2);
+  expect(kept[0]).toEqual(seenBeforeProvider[0]);
+  expect(kept[1]).toMatchObject({
     type: 'model.observed',
     event: 'done',
     content: { state: 'kept' },
-    text: JSON.stringify(answer('On Friday.').message),
   });
+  expect(JSON.parse(kept[1]!.text!).content).toEqual([{ type: 'text', text: 'On Friday.' }]);
 });
 
 it('keeps what arrived of a response that broke off', async () => {
@@ -416,18 +468,50 @@ it('keeps no content when capture is off, and never a credential', async () => {
 });
 
 it('asks no provider for a Turn that has ended, and fails no work over a lost response', async () => {
-  const turn = await runningTurn();
-  const call = capture(turn);
-  await call.request(REQUEST);
-  await endTurn(as(CORE_CALLER), turn.id, { outcome: 'interrupted' });
-  await expect(call.event(answer('Too late.'))).resolves.toBeUndefined();
-  await expect(capture(turn).request(REQUEST)).rejects.toBeInstanceOf(ModelCaptureError);
+  const ended = await runningTurn();
+  await endTurn(as(CORE_CALLER), ended.id, { outcome: 'interrupted' });
+  let providerReached = false;
+  const blocked = fauxDispatcher(() => {
+    providerReached = true;
+    return fauxAssistantMessage('Should not run.');
+  });
+  await expect(
+    blocked.createChatCompletion(PROVIDER, CHAT_REQUEST, { capture: captureContext(ended) })
+  ).rejects.toMatchObject({
+    name: 'ModelCaptureError',
+    code: 'model_capture_unavailable',
+  });
+  expect(providerReached).toBe(false);
 
+  const live = await runningTurn();
+  const afterEnd = fauxDispatcher(() => fauxAssistantMessage('Finished after end.'));
+  const endedResult = await afterEnd.createChatCompletion(PROVIDER, CHAT_REQUEST, {
+    capture: captureContext(live),
+    transport: {
+      onProviderHandoff: async () => {
+        await endTurn(as(CORE_CALLER), live.id, { outcome: 'interrupted' });
+      },
+    },
+  });
+  expect(endedResult.choices[0]?.message.content).toBe('Finished after end.');
+
+  const closed = await runningTurn();
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-  await fixture.close();
-  await expect(call.event(answer('Nowhere to go.'))).resolves.toBeUndefined();
-  warn.mockRestore();
-  fixture = createStorageFixture([OWNER.userId, OTHER.userId]);
+  try {
+    const afterClose = fauxDispatcher(() => fauxAssistantMessage('Finished without storage.'));
+    const closedResult = await afterClose.createChatCompletion(PROVIDER, CHAT_REQUEST, {
+      capture: captureContext(closed),
+      transport: {
+        onProviderHandoff: async () => {
+          await fixture.close();
+        },
+      },
+    });
+    expect(closedResult.choices[0]?.message.content).toBe('Finished without storage.');
+  } finally {
+    warn.mockRestore();
+    fixture = createStorageFixture([OWNER.userId, OTHER.userId]);
+  }
 });
 
 /** An observation of a Worker that announces content, and the parts of that content. */

@@ -296,6 +296,10 @@ it('shows the decision of a waiting Turn once, on that Turn', async () => {
   await change(id, 'archived');
   expect(closed(requestId)).toMatchObject({ delivery: 'closed-out', turn: turnId });
   expect(await listThreadTurns(core(), id)).toHaveLength(1);
+  expect((await getTurn(core(), turnId)).items).toMatchObject([
+    { type: 'approval-request', approvalRequestId: requestId },
+    { type: 'approval-decision', decision: 'denied', approvalRequestId: requestId },
+  ]);
 });
 
 it('archives by the command alone, and only in the name of the person who asked', async () => {

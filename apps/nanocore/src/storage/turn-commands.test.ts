@@ -106,11 +106,26 @@ it('refuses a second open Turn, a private Thread of another person and an Assist
   const threadId = await open();
   const requestId = randomUUID();
   await start(threadId, { requestId });
+  const counts = () => ({
+    turns: fixture.workspace.prepare('SELECT count(*) FROM control_turns').pluck().get(),
+    entries: fixture.workspace
+      .prepare('SELECT count(*) FROM control_product_entries')
+      .pluck()
+      .get(),
+    audits: fixture.workspace.prepare('SELECT count(*) FROM audit_events').pluck().get(),
+    receipts: fixture.workspace.prepare('SELECT count(*) FROM idempotency_requests').pluck().get(),
+    admissions: fixture.core
+      .prepare('SELECT count(*) FROM scheduler_admission_entries')
+      .pluck()
+      .get(),
+  });
+  const before = counts();
   await expect(start(threadId)).rejects.toMatchObject({ code: 'thread_busy' });
   // The same request id of another person is another request.
   await expect(start(threadId, { userId: MEMBER, requestId })).rejects.toMatchObject({
     code: 'thread_busy',
   });
+  expect(counts()).toEqual(before);
   await expect(start(await open('private'), { userId: MEMBER })).rejects.toMatchObject({
     code: 'not_found',
   });
@@ -342,17 +357,29 @@ it.each([
   const stopped = await interrupt(threadId, turn.id, OWNER, requestId);
   fixture.workspace.prepare('DELETE FROM idempotency_requests').run();
 
-  expect(await interrupt(threadId, turn.id, OWNER, requestId)).toEqual(stopped);
+  const replayed = await recordTurnInterruption(as(OWNER), {
+    ...from(OWNER),
+    threadId,
+    turnId: turn.id,
+    requestId,
+  });
+  expect(replayed).toEqual({ turn: stopped, replayed: true });
   expect(audits('turn.interrupt')).toHaveLength(1);
   // The Turn does not keep every choice of the person, so nothing proves that this asks for the same.
   await expect(start(threadId, { requestId: startId })).rejects.toMatchObject({
     code: 'idempotency_key_conflict',
   });
   // The same request id of another person is another request.
-  if (running)
-    expect(await interrupt(threadId, turn.id, MEMBER, requestId)).toMatchObject({
-      status: 'running',
+  if (running) {
+    const memberStop = await recordTurnInterruption(as(MEMBER), {
+      ...from(MEMBER),
+      threadId,
+      turnId: turn.id,
+      requestId,
     });
+    expect(memberStop).toMatchObject({ replayed: false, turn: { status: 'running' } });
+    expect(audits('turn.interrupt')).toHaveLength(2);
+  }
 });
 
 it('A-PRT-106: refuses a receipt whose dates contradict each other', async () => {

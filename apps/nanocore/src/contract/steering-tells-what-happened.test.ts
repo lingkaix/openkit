@@ -114,8 +114,18 @@ describe('an instruction to a running Worker', () => {
         status: 409,
         body: { code: 'recovery_required' },
       });
-    await new Promise((resolve) => setTimeout(resolve, 3000));
+    // Wait until the restarted Core settles the interrupted Turn and delivers a fresh instruction on the reconnected Host.
+    await expect
+      .poll(async () => (await readTask(next, task, seed.team.owner)).status, { timeout: 20_000 })
+      .toBe('interrupted');
+    host.answer = () => undefined;
+    const followUp = await startTask(next, seed.team.workspaceId, seed.team.owner);
+    await workerTurn(host, followUp);
+    expect(await steer(next, followUp, 'Fresh words', randomUUID())).toMatchObject({
+      status: 200,
+      body: { delivery: 'accepted' },
+    });
     expect(host.failure).toBeUndefined();
-    expect(delivered(host)).toEqual(['Accepted words', 'Words on their way']);
+    expect(delivered(host)).toEqual(['Accepted words', 'Words on their way', 'Fresh words']);
   });
 });

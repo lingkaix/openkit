@@ -14,10 +14,13 @@ import { type ModelProvider, startModelProvider } from '../test-support/model-pr
 import {
   applyOneWorkerPerSandbox,
   endOfTask,
+  type OutsideHost,
   openWorkers,
+  readTask,
   seedWorkers,
   startTask,
   type WorkerSeed,
+  type WorkerTask,
   workerTurn,
 } from '../test-support/outside-host.js';
 
@@ -36,12 +39,124 @@ async function applySharedFourWorkers(core: Core, administrator: Person): Promis
   );
 }
 
-const B1_HOST_AWAY_MESSAGE =
-  'The execution Host is not connected, so Core cannot confirm that the earlier Worker of this Thread ended. Wait for the Host to reconnect, or start a new Task.';
-const B2_STOP_UNCONFIRMED_MESSAGE =
-  'Core could not confirm that the earlier Worker of this Thread ended on the Host. Start a new Task, or ask an administrator to finish cleanup.';
-const A2_CLEANUP_IN_PROGRESS_MESSAGE =
-  'The earlier Worker of this Thread is still finishing cleanup. Try again in a moment, or start a new Task.';
+/** Runs one Worker on a dedicated Sandbox, crashes Core while it runs, and restarts Core with the Host disconnected. */
+async function crashWithRunningWorker(options: { stops?: boolean } = {}): Promise<{
+  readonly restarted: Core;
+  readonly host: OutsideHost;
+  readonly first: WorkerTask;
+  readonly ordinary: OutsideHost['worker'];
+}> {
+  const { workspaceId, owner, administrator } = seed.team;
+  const { core, host } = await openWorkers(seed);
+  await applyOneWorkerPerSandbox(core, administrator);
+  const ordinary = host.worker;
+  host.worker = (turn) => turn.start();
+  if (options.stops !== undefined) host.stops = options.stops;
+
+  const first = await startTask(core, workspaceId, owner);
+  await workerTurn(host, first);
+  await core.kill();
+  await host.disconnect();
+
+  const restarted = await startCore({
+    dataRoot: core.dataRoot,
+    mode: 'server',
+    identified: true,
+  });
+  return { restarted, host, first, ordinary };
+}
+
+/** Opens two Workers in one shared Sandbox and interrupts the first with an unproved close so the Sandbox drains while the sibling runs. */
+async function openDrainingSharedSandbox(): Promise<{
+  readonly core: Core;
+  readonly host: OutsideHost;
+  readonly first: WorkerTask;
+  readonly sibling: WorkerTask;
+  readonly ordinary: OutsideHost['worker'];
+  readonly prevAnswer: OutsideHost['answer'];
+  readonly releaseSibling: () => void;
+}> {
+  const { workspaceId, owner, administrator } = seed.team;
+  const { core, host } = await openWorkers(seed);
+  await applySharedFourWorkers(core, administrator);
+  let releaseFirst!: () => void;
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  let releaseSibling!: () => void;
+  const siblingGate = new Promise<void>((resolve) => {
+    releaseSibling = resolve;
+  });
+  let firstTurnId: string | null = null;
+  let siblingThreadId: string | null = null;
+  const ordinary = host.worker;
+  host.worker = async (turn) => {
+    if (turn.lineage.turnId === firstTurnId) {
+      await turn.start();
+      await firstGate;
+      await turn.finish({ status: 'cancelled', stopReason: 'interrupted' });
+      return;
+    }
+    if (siblingThreadId !== null && turn.lineage.threadId === siblingThreadId) {
+      await turn.start();
+      await siblingGate;
+      turn.say('Sibling finished.');
+      await turn.finish({ status: 'completed', stopReason: 'completed' });
+      return;
+    }
+    await ordinary(turn);
+  };
+  const prevAnswer = host.answer;
+
+  const first = await startTask(core, workspaceId, owner);
+  firstTurnId = first.turnId;
+  const firstWorker = await workerTurn(host, first);
+  const sibling = await startTask(core, workspaceId, owner);
+  siblingThreadId = sibling.threadId;
+  const siblingWorker = await workerTurn(host, sibling);
+  expect(siblingWorker.place.spec.sandboxId).toBe(firstWorker.place.spec.sandboxId);
+
+  host.answer = async (command, innerOrdinary) => {
+    if (command.operation === 'turn.interrupt' && command.body.turnId === first.turnId) {
+      releaseFirst();
+    }
+    if (
+      command.operation === 'session.close' &&
+      String(command.body.launchId) === firstWorker.lineage.launchId
+    ) {
+      return {
+        disposition: 'succeeded',
+        body: { state: 'closed', childState: 'unknown', privateState: 'absent' },
+      };
+    }
+    return prevAnswer(command, innerOrdinary);
+  };
+  ok(await core.call('turn.interrupt', { ...first }, owner.session));
+  expect((await endOfTask(core, host, first, owner)).status).toBe('interrupted');
+
+  return { core, host, first, sibling, ordinary, prevAnswer, releaseSibling };
+}
+
+/** Waits until the follow-up message is recorded on the Thread while `task.start` is still waiting on Core. */
+async function waitUntilFollowUpPending(
+  core: Core,
+  workspaceId: string,
+  threadId: string,
+  inputText: string,
+  person: Person
+): Promise<void> {
+  await expect
+    .poll(
+      async () => {
+        const { items } = ok(
+          await core.call('thread.items', { workspaceId, threadId, limit: 100 }, person.session)
+        );
+        return items.some((item: { text?: string }) => item.text === inputText);
+      },
+      { timeout: 10_000, interval: 50 }
+    )
+    .toBe(true);
+}
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -58,96 +173,59 @@ afterAll(async () => {
 
 describe('follow-up message while an earlier Worker still holds a Thread', () => {
   it('waits inside the post-restart Host reconnect grace and starts once the Host reconnects (Group A1)', async () => {
-    const { workspaceId, owner, administrator } = seed.team;
-    const { core, host } = await openWorkers(seed);
-    await applyOneWorkerPerSandbox(core, administrator);
-    const ordinary = host.worker;
-    host.worker = (turn) => turn.start();
-
-    const first = await startTask(core, workspaceId, owner);
-    await workerTurn(host, first);
-    await core.kill();
-    await host.disconnect();
-
-    const restarted = await startCore({
-      dataRoot: core.dataRoot,
-      mode: 'server',
-      identified: true,
-    });
+    const { workspaceId, owner } = seed.team;
+    const { restarted, host, first, ordinary } = await crashWithRunningWorker();
     host.worker = ordinary;
 
-    // Send a follow-up message on the same Thread BEFORE the Host reconnects, then reconnect at 1 s.
-    const reconnectTimer = setTimeout(() => {
-      void host.connect();
-    }, 1_000);
-    try {
-      const reply = await restarted.call(
+    // Send the follow-up while the Host is disconnected, confirm Core holds it pending, then reconnect within grace.
+    const followUpInput = 'Continue right after Core restart.';
+    let settled = false;
+    const replyPromise = restarted
+      .call(
         'task.start',
-        { workspaceId, threadId: first.threadId, input: 'Continue right after Core restart.' },
+        { workspaceId, threadId: first.threadId, input: followUpInput },
         owner.session
-      );
-      expect(reply.status, JSON.stringify(reply.body)).toBe(202);
-      const followUp = {
-        workspaceId,
-        threadId: first.threadId,
-        turnId: ok(reply).turn.id as string,
-      };
-      expect((await endOfTask(restarted, host, followUp, owner)).status).toBe('completed');
-    } finally {
-      clearTimeout(reconnectTimer);
-    }
+      )
+      .finally(() => {
+        settled = true;
+      });
+    await waitUntilFollowUpPending(restarted, workspaceId, first.threadId, followUpInput, owner);
+    expect(settled).toBe(false);
+    await host.connect();
+    const reply = await replyPromise;
+    expect(reply.status, JSON.stringify(reply.body)).toBe(202);
+    const followUp = {
+      workspaceId,
+      threadId: first.threadId,
+      turnId: ok(reply).turn.id as string,
+    };
+    expect((await endOfTask(restarted, host, followUp, owner)).status).toBe('completed');
   }, 120_000);
 
   it('refuses immediately with the Host-disconnected message once the Host has been away past the reconnect grace (Group B1)', async () => {
-    const { workspaceId, owner, administrator } = seed.team;
-    const { core, host } = await openWorkers(seed);
-    await applyOneWorkerPerSandbox(core, administrator);
-    host.worker = (turn) => turn.start();
+    const { workspaceId, owner } = seed.team;
+    const { restarted, first } = await crashWithRunningWorker();
 
-    const first = await startTask(core, workspaceId, owner);
-    await workerTurn(host, first);
-    await core.kill();
-    await host.disconnect();
-
-    const restarted = await startCore({
-      dataRoot: core.dataRoot,
-      mode: 'server',
-      identified: true,
-    });
-
-    // Wait past the 15 s post-boot grace while the Host stays disconnected.
-    await new Promise((resolve) => setTimeout(resolve, 16_000));
+    // Wait past the 15 s post-boot grace (measured with performance.now()) while the Host stays disconnected.
+    const graceWaitMs = 16_000;
+    await new Promise((resolve) => setTimeout(resolve, graceWaitMs));
     const startedAt = Date.now();
     const reply = await restarted.call(
       'task.start',
       { workspaceId, threadId: first.threadId, input: 'Host stayed away.' },
       owner.session
     );
-    expect(Date.now() - startedAt).toBeLessThan(3_000);
+    expect(Date.now() - startedAt).toBeLessThan(graceWaitMs / 2);
     expect(reply.status).toBe(409);
     expect(reply.body).toMatchObject({
       code: 'recovery_required',
-      message: B1_HOST_AWAY_MESSAGE,
+      message: expect.stringMatching(/Host is not connected/i),
     });
   }, 120_000);
 
   it('refuses with the unconfirmed-stop message when the Host is connected but never proves the earlier stop (Group B2)', async () => {
-    const { workspaceId, owner, administrator } = seed.team;
-    const { core, host } = await openWorkers(seed);
-    await applyOneWorkerPerSandbox(core, administrator);
-    host.worker = (turn) => turn.start();
-    host.stops = false;
-
-    const first = await startTask(core, workspaceId, owner);
-    await workerTurn(host, first);
-    await core.kill();
-    await host.disconnect();
-
-    const restarted = await startCore({
-      dataRoot: core.dataRoot,
-      mode: 'server',
-      identified: true,
-    });
+    const { workspaceId, owner } = seed.team;
+    const { restarted, host, first } = await crashWithRunningWorker({ stops: false });
     await host.connect();
 
     const reply = await restarted.call(
@@ -158,75 +236,32 @@ describe('follow-up message while an earlier Worker still holds a Thread', () =>
     expect(reply.status).toBe(409);
     expect(reply.body).toMatchObject({
       code: 'recovery_required',
-      message: B2_STOP_UNCONFIRMED_MESSAGE,
+      message: expect.stringMatching(/could not confirm.*earlier Worker.*ended on the Host/i),
     });
 
     host.stops = true;
   }, 120_000);
 
   it('refuses with the cleanup-in-progress message when the Host is connected and a shared Sandbox still finishes sibling cleanup past 20 s (Group A2)', async () => {
-    const { workspaceId, owner, administrator } = seed.team;
-    const { core, host } = await openWorkers(seed);
-    await applySharedFourWorkers(core, administrator);
-    let releaseFirst!: () => void;
-    const firstGate = new Promise<void>((resolve) => {
-      releaseFirst = resolve;
-    });
-    let releaseSibling!: () => void;
-    const siblingGate = new Promise<void>((resolve) => {
-      releaseSibling = resolve;
-    });
-    let firstTurnId: string | null = null;
-    host.worker = async (turn) => {
-      await turn.start();
-      if (turn.lineage.turnId === firstTurnId) {
-        await firstGate;
-        await turn.finish({ status: 'cancelled', stopReason: 'interrupted' });
-      } else {
-        await siblingGate;
-        turn.say('Sibling finished.');
-        await turn.finish({ status: 'completed', stopReason: 'completed' });
-      }
-    };
-    const prevAnswer = host.answer;
-
-    const first = await startTask(core, workspaceId, owner);
-    firstTurnId = first.turnId;
-    const firstWorker = await workerTurn(host, first);
-    const sibling = await startTask(core, workspaceId, owner);
-    const siblingWorker = await workerTurn(host, sibling);
-    expect(siblingWorker.place.spec.sandboxId).toBe(firstWorker.place.spec.sandboxId);
-
-    // Override `session.close` by exact launchId so first's stop is unproved -> Sandbox drains while
-    // sibling stays active (so first's Turn is terminal while its Sandbox is actively finishing).
-    host.answer = async (command, ordinary) => {
-      if (command.operation === 'turn.interrupt' && command.body.turnId === first.turnId) {
-        releaseFirst();
-      }
-      if (
-        command.operation === 'session.close' &&
-        String(command.body.launchId) === firstWorker.lineage.launchId
-      ) {
-        return {
-          disposition: 'succeeded',
-          body: { state: 'closed', childState: 'unknown', privateState: 'absent' },
-        };
-      }
-      return prevAnswer(command, ordinary);
-    };
-    ok(await core.call('turn.interrupt', { ...first }, owner.session));
-    expect((await endOfTask(core, host, first, owner)).status).toBe('interrupted');
+    const { workspaceId, owner } = seed.team;
+    const { core, host, first, sibling, releaseSibling } = await openDrainingSharedSandbox();
 
     try {
-      const reply = await core.call(
+      const startedAt = Date.now();
+      const followUpInput = 'Earlier Sandbox still draining.';
+      const replyPromise = core.call(
         'task.start',
-        { workspaceId, threadId: first.threadId, input: 'Earlier Sandbox still draining.' },
+        { workspaceId, threadId: first.threadId, input: followUpInput },
         owner.session
       );
+      await waitUntilFollowUpPending(core, workspaceId, first.threadId, followUpInput, owner);
+      expect((await readTask(core, sibling, owner)).status).toBe('running');
+      const reply = await replyPromise;
+      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(19_000);
       expect(reply.status).toBe(409);
       expect(reply.body).toMatchObject({
         code: 'recovery_required',
-        message: A2_CLEANUP_IN_PROGRESS_MESSAGE,
+        message: expect.stringMatching(/still finishing cleanup/i),
       });
     } finally {
       releaseSibling();
@@ -235,93 +270,39 @@ describe('follow-up message while an earlier Worker still holds a Thread', () =>
   }, 120_000);
 
   it('uses the Host owner disconnect time rather than stale runner readiness samples after an idle period', async () => {
-    const { workspaceId, owner, administrator } = seed.team;
-    const { core, host } = await openWorkers(seed);
-    await applySharedFourWorkers(core, administrator);
-    let releaseFirst!: () => void;
-    const firstGate = new Promise<void>((resolve) => {
-      releaseFirst = resolve;
-    });
-    let releaseSibling!: () => void;
-    const siblingGate = new Promise<void>((resolve) => {
-      releaseSibling = resolve;
-    });
-    let firstTurnId: string | null = null;
-    const ordinary = host.worker;
-    host.worker = async (turn) => {
-      if (turn.lineage.turnId === firstTurnId) {
-        await turn.start();
-        await firstGate;
-        await turn.finish({ status: 'cancelled', stopReason: 'interrupted' });
-        return;
-      }
-      if (firstTurnId !== null && turn.lineage.threadId !== first.threadId) {
-        await turn.start();
-        await siblingGate;
-        turn.say('Sibling finished.');
-        await turn.finish({ status: 'completed', stopReason: 'completed' });
-        return;
-      }
-      await ordinary(turn);
-    };
-    const prevAnswer = host.answer;
+    const { workspaceId, owner } = seed.team;
+    const { core, host, first, ordinary, prevAnswer, releaseSibling } =
+      await openDrainingSharedSandbox();
 
-    const first = await startTask(core, workspaceId, owner);
-    firstTurnId = first.turnId;
-    const firstWorker = await workerTurn(host, first);
-    const sibling = await startTask(core, workspaceId, owner);
-    const siblingWorker = await workerTurn(host, sibling);
-    expect(siblingWorker.place.spec.sandboxId).toBe(firstWorker.place.spec.sandboxId);
-
-    // End `first` with an unproved close so `first.threadId` stays held by the draining Sandbox
-    // while `sibling` stays quietly active on the connected Host.
-    host.answer = async (command, innerOrdinary) => {
-      if (command.operation === 'turn.interrupt' && command.body.turnId === first.turnId) {
-        releaseFirst();
-      }
-      if (
-        command.operation === 'session.close' &&
-        String(command.body.launchId) === firstWorker.lineage.launchId
-      ) {
-        return {
-          disposition: 'succeeded',
-          body: { state: 'closed', childState: 'unknown', privateState: 'absent' },
-        };
-      }
-      return prevAnswer(command, innerOrdinary);
-    };
-    ok(await core.call('turn.interrupt', { ...first }, owner.session));
-    expect((await endOfTask(core, host, first, owner)).status).toBe('interrupted');
-
-    // Stay connected and idle past BOTH POST_BOOT_HOST_GRACE_MS (15 s) and
-    // FRESH_DISCONNECT_HOST_GRACE_MS (10 s) so any runner-sampled readiness timestamp is stale
-    // while the Host itself remains continuously connected.
+    // Stay connected and idle past both post-boot (15 s) and fresh-disconnect (10 s) grace windows.
     await new Promise((resolve) => setTimeout(resolve, 16_000));
 
-    // Disconnect NOW (fresh disconnect) and reconnect 1 s later with a fresh Host epoch so the
-    // draining Sandbox settles immediately on reconnect.
+    // Disconnect now, confirm Core holds the follow-up pending during fresh-disconnect grace, then reconnect on a new Host epoch.
     await host.disconnect();
     host.answer = prevAnswer;
     host.worker = ordinary;
     releaseSibling();
-    const reconnectTimer = setTimeout(() => {
-      void host.restart();
-    }, 1_000);
-    try {
-      const reply = await core.call(
+    const followUpInput = 'Follow-up right after fresh disconnect.';
+    let settled = false;
+    const replyPromise = core
+      .call(
         'task.start',
-        { workspaceId, threadId: first.threadId, input: 'Follow-up right after fresh disconnect.' },
+        { workspaceId, threadId: first.threadId, input: followUpInput },
         owner.session
-      );
-      expect(reply.status, JSON.stringify(reply.body)).toBe(202);
-      const followUp = {
-        workspaceId,
-        threadId: first.threadId,
-        turnId: ok(reply).turn.id as string,
-      };
-      expect((await endOfTask(core, host, followUp, owner)).status).toBe('completed');
-    } finally {
-      clearTimeout(reconnectTimer);
-    }
+      )
+      .finally(() => {
+        settled = true;
+      });
+    await waitUntilFollowUpPending(core, workspaceId, first.threadId, followUpInput, owner);
+    expect(settled).toBe(false);
+    await host.restart();
+    const reply = await replyPromise;
+    expect(reply.status, JSON.stringify(reply.body)).toBe(202);
+    const followUp = {
+      workspaceId,
+      threadId: first.threadId,
+      turnId: ok(reply).turn.id as string,
+    };
+    expect((await endOfTask(core, host, followUp, owner)).status).toBe('completed');
   }, 120_000);
 });

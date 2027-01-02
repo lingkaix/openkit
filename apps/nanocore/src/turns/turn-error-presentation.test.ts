@@ -23,9 +23,12 @@ it.each([
 ])('classifies %s and preserves only the actions returned by its owner', (code, expected) => {
   const error = { code, message: 'A recorded failure, after earlier effects may have happened.' };
   const original = structuredClone(error);
-  const presentation = projectTurnErrorPresentation(error, [inspect]);
+  const inputAction = structuredClone(inspect);
+  const expectedAction = structuredClone(inspect);
+  const presentation = projectTurnErrorPresentation(error, [inputAction]);
   expect(presentation.class).toBe(expected);
-  expect(presentation.actions).toEqual([inspect]);
+  expect(presentation.actions).toEqual([expectedAction]);
+  expect(inputAction).toEqual(expectedAction);
   expect(presentation.summary).not.toMatch(/nothing (?:was )?changed|safe to retry|no effects/i);
   expect(error).toEqual(original);
   expect(projectTurnErrorPresentation(error).actions).toEqual([]);
@@ -77,10 +80,15 @@ it('lets an exact typed Git owner observation refine a generic worker failure wi
       evidence: { availability: 'partial', outputTruncated: false },
     },
   };
-  expect(projectTurnErrorPresentation(error, [inspect])).toMatchObject({
+  const refined = projectTurnErrorPresentation(error, [structuredClone(inspect)]);
+  expect(refined).toMatchObject({
     class: 'needs-you',
     actions: [inspect],
   });
+  expect(refined.summary).toBeTruthy();
+  expect(refined.summary).not.toMatch(
+    /nothing (?:was )?changed|safe to retry|no effects|policy|blocked by/i
+  );
   expect(
     projectTurnErrorPresentation(
       { ...error, explanation: { ...error.explanation, httpStatus: null } },

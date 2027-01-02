@@ -266,10 +266,10 @@ it('reports a partial list at the Turn observation cutoff', async () => {
 it('counts beyond the 32 shown, prioritizing running, failed, unknown, ended and then recency', async () => {
   const w = await worker();
   await w.coverage('collecting');
-  for (let i = 0; i < 32; i++) await w.origin(`child-${i}`, 'closed', 'root');
-  await w.origin('a', 'observed', 'root');
-  await w.origin('b', 'failed', 'root');
   await w.origin('c', 'running', 'root');
+  await w.origin('b', 'failed', 'root');
+  await w.origin('a', 'observed', 'root');
+  for (let i = 0; i < 32; i++) await w.origin(`child-${i}`, 'closed', 'root');
   const summary = await w.read();
   expect(summary).toMatchObject({
     reporting: 'complete',
@@ -283,7 +283,9 @@ it('counts beyond the 32 shown, prioritizing running, failed, unknown, ended and
     'unknown',
     'ended',
   ]);
-  expect(summary.children.at(-1)?.lastObservedAt).toBe(time(5));
+  expect(summary.children[0]?.lastObservedAt).toBe(time(2));
+  expect(summary.children[3]?.lastObservedAt).toBe(time(36));
+  expect(summary.children.at(-1)?.lastObservedAt).toBe(time(8));
 });
 
 it('allows a child without reported times and rejects invented identity or text in the App read', async () => {

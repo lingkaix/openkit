@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { listArtifacts } from '../files/artifacts.js';
+import { listArtifacts, outputArtifact } from '../files/artifacts.js';
 import { knowledgeWorkOperations } from '../knowledge/knowledge-work-operations.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -22,7 +22,7 @@ import {
   listThreads,
   workspaceHistory,
 } from './work-history.js';
-import { createThread } from './work-history-writes.js';
+import { createThread, createTurn, endTurn } from './work-history-writes.js';
 
 const USER = 'usr_00000000-0000-7000-8000-000000000001';
 const TIME = '2026-12-22T00:00:00.000Z';
@@ -83,11 +83,37 @@ it.each([false, true])(
 
 it('leaves every Thread out while the Policy of the Workspace cannot be read', async () => {
   const id = await shared('Open');
+  const turnId = allocateEntityId('tu');
+  await createTurn(core(), {
+    turn: {
+      id: turnId,
+      owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+      threadId: id,
+      triggerActor: { kind: 'user', id: USER },
+      error: null,
+      configVersion: null,
+      startedAt: null,
+      completedAt: null,
+      durationMs: null,
+    },
+    preview: 'Open output',
+    start: true,
+  });
+  const artifact = await outputArtifact(core(), {
+    turnId,
+    requestId: randomUUID(),
+    artifactId: allocateEntityId('ar'),
+    kind: 'summary',
+    title: 'Open plan',
+    content: { format: 'json', body: JSON.stringify({ note: 'Open plan' }) },
+  });
+  await endTurn(core(), turnId, { outcome: 'completed' });
   const reader = as(true, {
     threadIds: [],
     restrictedThreadIds: [],
     workspaceIds: [fixture.workspaceId],
   });
+  expect((await listArtifacts(as(false))).map(({ id: itemId }) => itemId)).toEqual([artifact.id]);
   expect(await listThreads(reader)).toEqual([]);
   expect(await listArtifacts(reader)).toEqual([]);
   await expect(getThread(reader, id)).rejects.toThrow('Thread not found');

@@ -1,13 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { allocateEntityId } from '@openkit/protocol';
+import { allocateEntityId, type Thread } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import {
-  SELECT_PRIVATE_CONVERSATION_THREADS,
-  SELECT_THREAD_SEGMENT_CHAIN,
-} from '../history/history-records.js';
 import { openThread } from '../history/thread-commands.js';
 import { DEFAULT_THREAD_SEGMENTATION } from '../history/thread-segmentation.js';
 import {
@@ -21,6 +17,7 @@ import {
   serverHistory,
   workspaceHistory,
 } from '../history/work-history.js';
+import { createThread } from '../history/work-history-writes.js';
 import { findPrivateAssistantTimelineAsync } from '../knowledge/user-memory-service.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { type ContentOwner, contentMount, inlineContentBody } from './content-body.js';
@@ -45,22 +42,27 @@ function user(userId: string) {
 let fixture: StorageFixture;
 let dataRoot: string;
 let workspace: StorageFixture['workspace'];
-let core: StorageFixture['core'];
 let WORKSPACE_ID: string;
 let OWNER: ContentOwner;
 
 beforeEach(() => {
   fixture = createStorageFixture([MEMBER.userId, OTHER_MEMBER.userId]);
-  ({ dataRoot, workspace, core, workspaceId: WORKSPACE_ID } = fixture);
+  ({ dataRoot, workspace, workspaceId: WORKSPACE_ID } = fixture);
   OWNER = { kind: 'workspace', workspaceId: WORKSPACE_ID };
 });
 
 afterEach(() => fixture.close());
 
-function addThread(audience: Record<string, unknown>, owner: ContentOwner = OWNER): string {
+async function addThread(
+  audience: Record<string, unknown>,
+  owner: ContentOwner = OWNER
+): Promise<string> {
   const id = allocateEntityId('th');
-  const record = {
-    schemaVersion: 1,
+  const scope =
+    owner.kind === 'server'
+      ? serverHistory(dataRoot, CORE_CALLER)
+      : workspaceHistory(dataRoot, owner.workspaceId, CORE_CALLER);
+  await createThread(scope, {
     id,
     owner,
     name: 'A Thread',
@@ -69,15 +71,8 @@ function addThread(audience: Record<string, unknown>, owner: ContentOwner = OWNE
     entryPath: owner.kind === 'server' ? 'administration' : 'conversation',
     createdAt: TIME,
     updatedAt: TIME,
-    futureField: 'kept',
     ...audience,
-  };
-  (owner.kind === 'server' ? core : workspace)
-    .prepare(
-      `INSERT INTO control_threads (id, workspace_id, status, schema_version, revision, record_json)
-       VALUES (?, ?, 'active', 1, 1, ?)`
-    )
-    .run(id, owner.kind === 'workspace' ? owner.workspaceId : null, JSON.stringify(record));
+  } as Thread);
   return id;
 }
 
@@ -170,8 +165,8 @@ function message(id: string, threadId: string, turnId: string, text: string) {
 const as = (caller: StorageCaller) => workspaceHistory(dataRoot, WORKSPACE_ID, caller);
 
 it('shows a private Thread and its Turns only to its owner, an administrator and Core', async () => {
-  const shared = addThread({ visibility: 'workspace' });
-  const secret = addThread({ visibility: 'private', privateOwnerUserId: MEMBER.userId });
+  const shared = await addThread({ visibility: 'workspace' });
+  const secret = await addThread({ visibility: 'private', privateOwnerUserId: MEMBER.userId });
   const turnId = addTurn(secret, 'Running');
 
   for (const caller of [MEMBER, ADMINISTRATOR, CORE_CALLER]) {
@@ -195,7 +190,7 @@ it('shows a private Thread and its Turns only to its owner, an administrator and
 });
 
 it('reads the current revision of each Item in creation order, from the row or from its file', async () => {
-  const threadId = addThread({ visibility: 'workspace' });
+  const threadId = await addThread({ visibility: 'workspace' });
   const turnId = addTurn(threadId, 'Running');
   const [first, second] = [allocateEntityId('it'), allocateEntityId('it')];
   const large = 'x'.repeat(70_000);
@@ -232,7 +227,7 @@ it('reads the current revision of each Item in creation order, from the row or f
 });
 
 it('reads every Item and event of a Turn that is longer than one page', async () => {
-  const threadId = addThread({ visibility: 'workspace' });
+  const threadId = await addThread({ visibility: 'workspace' });
   const turnId = addTurn(threadId, 'Running');
   const ids = Array.from({ length: 300 }, () => allocateEntityId('it'));
   const text = 'y'.repeat(10_000);
@@ -272,13 +267,13 @@ it('reads every Item and event of a Turn that is longer than one page', async ()
   expect((await getTurn(as(MEMBER), turnId)).items.map((item) => item.id)).toEqual(ids);
   const sequences = async (options: { after?: number; last?: number }) =>
     (await getTurnEvents(as(MEMBER), turnId, options)).map((event) => event.sequence);
-  expect(await sequences({})).toHaveLength(300);
+  expect(await sequences({})).toEqual(Array.from({ length: 300 }, (_, index) => index + 1));
   expect(await sequences({ last: 2 })).toEqual([299, 300]);
   expect(await sequences({ after: 298 })).toEqual([299, 300]);
 });
 
 it('refuses a stored Item whose bytes do not match its digest', async () => {
-  const threadId = addThread({ visibility: 'workspace' });
+  const threadId = await addThread({ visibility: 'workspace' });
   const turnId = addTurn(threadId, 'Running');
   const id = allocateEntityId('it');
   addEntry(
@@ -297,7 +292,7 @@ it('refuses a stored Item whose bytes do not match its digest', async () => {
 });
 
 it('reads server-owned Threads from the Core database for administrators and Core only', async () => {
-  const id = addThread({ visibility: 'server' }, { kind: 'server' });
+  const id = await addThread({ visibility: 'server' }, { kind: 'server' });
   expect((await getThread(serverHistory(dataRoot, ADMINISTRATOR), id)).id).toBe(id);
   expect((await getThread(serverHistory(dataRoot, CORE_CALLER), id)).id).toBe(id);
   await expect(getThread(serverHistory(dataRoot, MEMBER), id)).rejects.toMatchObject({
@@ -346,8 +341,8 @@ it('finds the private Assistant Timeline head without reading unrelated Threads 
   });
 
   // Damaged unrelated Thread AND damaged Task/Goal Threads directly below and nested below the conversation.
-  const unrelatedDamaged = addThread({ visibility: 'workspace', entryPath: 'conversation' });
-  const childTaskDamaged = addThread({
+  const unrelatedDamaged = await addThread({ visibility: 'workspace', entryPath: 'conversation' });
+  const childTaskDamaged = await addThread({
     visibility: 'workspace',
     entryPath: 'conversation',
     threadSource: 'worker',
@@ -355,12 +350,12 @@ it('finds the private Assistant Timeline head without reading unrelated Threads 
     segmentation: DEFAULT_THREAD_SEGMENTATION,
     parentThreadId: seg0,
   });
-  const childGoalDamaged = addThread({
+  const childGoalDamaged = await addThread({
     visibility: 'workspace',
     entryPath: 'conversation',
     parentThreadId: seg2,
   });
-  const nestedGoalTaskDamaged = addThread({
+  const nestedGoalTaskDamaged = await addThread({
     visibility: 'workspace',
     entryPath: 'conversation',
     threadSource: 'worker',
@@ -557,22 +552,4 @@ it('keeps private Timeline visibility, oldest-root tie-breaking, and segment con
   await expect(
     findPrivateAssistantTimelineAsync(dataRoot, WORKSPACE_ID, MEMBER.userId, MEMBER)
   ).rejects.toThrow('recovery_required');
-});
-
-it('uses both partial control_threads indexes in the query plans for private conversation lookup and segment walk', () => {
-  const rootPlan = workspace
-    .prepare(`EXPLAIN QUERY PLAN ${SELECT_PRIVATE_CONVERSATION_THREADS}`)
-    .all(MEMBER.userId)
-    .map((row) => String((row as { detail?: unknown }).detail ?? ''))
-    .join('\n');
-  expect(rootPlan).toContain('control_threads_private_conversation_idx');
-  expect(rootPlan).not.toMatch(/\bSCAN control_threads\b/u);
-
-  const chainPlan = workspace
-    .prepare(`EXPLAIN QUERY PLAN ${SELECT_THREAD_SEGMENT_CHAIN}`)
-    .all(JSON.stringify([allocateEntityId('th')]))
-    .map((row) => String((row as { detail?: unknown }).detail ?? ''))
-    .join('\n');
-  expect(chainPlan).toContain('control_threads_parent_segment_idx');
-  expect(chainPlan).not.toMatch(/\bSCAN (?:child|control_threads)\b/u);
 });

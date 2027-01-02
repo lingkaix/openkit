@@ -1,6 +1,5 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { setTimeout } from 'node:timers/promises';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { pauseAgentWork } from '../test-support/agent-work-pause.js';
 import {
@@ -174,7 +173,9 @@ describe('waiting Turns say why they wait and since when', () => {
       'All places on the execution Host are in use. This Turn starts when a place is free.'
     );
 
-    await setTimeout(60);
+    await expect
+      .poll(() => Date.now(), { interval: 1, timeout: 1_000 })
+      .toBeGreaterThan(Date.parse(secondSince));
     const third = await startTask(core, workspaceId, owner);
     await expect
       .poll(async () => (await readTask(core, third, owner)).startWait?.reason, patient)

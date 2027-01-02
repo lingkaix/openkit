@@ -85,6 +85,13 @@ describe('a Turn that did not end before Core stopped, and whose record is damag
     for (const task of waiting)
       expect(await endOfTask(next, host, task, owner)).toMatchObject({ status: 'completed' });
     expect(await next.call('turn.read', { ...damaged }, owner.session)).toMatchObject(RECOVERY);
+    expect(
+      await next.call(
+        'task.start',
+        { workspaceId, threadId: damaged.threadId, input: 'More work.' },
+        owner.session
+      )
+    ).toMatchObject(RECOVERY);
     expect(next.output()).toMatch(new RegExp(`turn_record_damaged[^}]*${damaged.turnId}`));
     await next.stop();
   });
@@ -120,6 +127,18 @@ describe('a Turn that did not end before Core stopped, and whose record is damag
         status: 'interrupted',
       });
       expect(await next.call('turn.read', damaged, owner.session)).toMatchObject(RECOVERY);
+      expect(
+        await next.call(
+          'conversation.submit',
+          {
+            workspaceId,
+            threadId: damaged.threadId,
+            targetRef: ASSISTANT,
+            input: 'Another question?',
+          },
+          owner.session
+        )
+      ).toMatchObject(RECOVERY);
       expect(next.output()).toMatch(new RegExp(`${logged}[^]*${damaged.turnId}`));
       await next.stop();
     }

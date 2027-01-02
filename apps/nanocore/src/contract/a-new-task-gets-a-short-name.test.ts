@@ -10,7 +10,7 @@ import {
   readStandingConfig,
   startCore,
 } from '../test-support/core-process.js';
-import { dispatchFor, openGoal, patient } from '../test-support/goal-work.js';
+import { dispatchFor, openGoal, patient, whenIdle } from '../test-support/goal-work.js';
 import {
   type ModelProvider,
   type ModelReply,
@@ -184,18 +184,46 @@ describe('the Thread of new work', () => {
   );
 
   it('is named also when it belongs to a Goal, and for each Task of that Goal', async () => {
-    title = (words) => ({ text: words === 'Write one file' ? 'One Finished File' : 'The Guide' });
-    const goal = await openGoal(seed, provider, (view) =>
-      view.record.tasks.length + view.results.length === 0
-        ? dispatchFor(view.record, 'Write the guide.')
-        : { text: 'Given.' }
+    const names: Record<string, string> = {
+      'Write one file': 'One Finished File',
+      'Write the guide.': 'The Guide',
+      'Check the examples.': 'The Examples',
+    };
+    title = (words) => ({ text: names[words] ?? 'Unexpected' });
+    const goal = await openGoal(seed, provider, (view) => {
+      const { cards, tasks } = view.record;
+      if (!view.results.length && tasks.length < cards.length) {
+        const card = cards.find(
+          ({ cardId }: { cardId: string }) =>
+            !tasks.some((task: { cardId: string }) => task.cardId === cardId)
+        );
+        if (card) {
+          return dispatchFor(view.record, card.description, {
+            cardId: card.cardId,
+            cardRevision: card.revision,
+          });
+        }
+      }
+      return { text: 'Given.' };
+    });
+    await goal.host.disconnect();
+    goal.host.capacity = 2;
+    await goal.host.connect();
+    await goal.selectCard('Write the guide.');
+    const first = await goal.worker();
+    await whenIdle(() =>
+      goal.call('goal.card.create', {
+        ...goal.address,
+        description: 'Check the examples.',
+        disposition: 'selected',
+      })
     );
-    await goal.selectCard();
-    const { lineage } = await goal.worker();
+    const second = await goal.worker([first]);
     const nameOf = async (id: string) =>
       ok(await goal.call('thread.list')).items.find((thread: { id: string }) => thread.id === id)
         ?.name;
     await expect.poll(() => nameOf(goal.address.threadId), patient).toBe('One Finished File');
-    await expect.poll(() => nameOf(lineage.threadId), patient).toBe('The Guide');
+    await expect.poll(() => nameOf(first.lineage.threadId), patient).toBe('The Guide');
+    await expect.poll(() => nameOf(second.lineage.threadId), patient).toBe('The Examples');
   }, 180_000);
 });

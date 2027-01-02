@@ -8,6 +8,10 @@ import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { openThread } from '../history/thread-commands.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createTurn, endTurn } from '../history/work-history-writes.js';
+import {
+  claimWorkerTurnOffMain,
+  updateWorkerAttemptOffMain,
+} from '../runtime/execution-turn-storage-ops.js';
 import { holdInstruction } from '../runtime/turn-steer-obligations.js';
 import { createWorkerHarnessBroker } from '../runtime/worker-harness-broker.js';
 import { besideResult } from '../test-support/outside-host.js';
@@ -200,12 +204,14 @@ it('takes the answer and the report after the end of the Turn has sealed the ins
   });
   const sealed = stored();
   expect(sealed).toMatchObject({ completions: 1, audits: [], receipts: [] });
-  expect(await store(ACCEPTED, reportOf('took it'))).toMatchObject({ result: ACCEPTED });
+  const report = reportOf('took it');
+  const { command: _command, ...keptReport } = report;
+  expect(await store(ACCEPTED, report)).toMatchObject({ result: ACCEPTED, report: keptReport });
   const after = stored();
   expect(after).toMatchObject({ completions: 1, audits: [{ outcome: 'succeeded' }] });
   expect(after.receipts).toHaveLength(1);
   expect(after.items.at(-1)!.read_metadata_json).toBe(sealed.items.at(-1)!.read_metadata_json);
-  expect(await repeat()).toMatchObject({ result: ACCEPTED });
+  expect(await repeat()).toMatchObject({ result: ACCEPTED, report: keptReport });
 });
 
 it('answers a repeat only while the evidence about the first request is whole', async () => {
@@ -281,46 +287,30 @@ it('runs dispatch and holdInstruction twice for the same instruction without cha
   const attemptId = allocateEntityId('attempt');
   const queueEntryId = 'q_repeat_1';
   const launchId = allocateEntityId('launch');
-  const now = new Date().toISOString();
-  fixture.core
-    .prepare(
-      `INSERT INTO scheduler_admission_entries (
-         backend_id, input_hash, queue_entry_id, request_id, trigger_actor_json,
-         server_admin_token_id, credential_ref_json, workspace_cwd, workspace_roots_json,
-         workspace_id, thread_id, turn_id, input_id, input_digest, requested_agent_id,
-         enqueued_at, status, schema_version
-       ) VALUES (?, ?, ?, ?, ?, NULL, NULL, '/workspace', '["/workspace"]', ?, ?, ?, ?, ?, 'codex-a', ?, 'dispatched', 1)`
-    )
-    .run(
-      'nanohost',
-      '6'.repeat(64),
-      queueEntryId,
-      `req_${queueEntryId}`,
-      JSON.stringify({ kind: 'user', id: OWNER }),
-      workspaceId,
-      input.threadId,
-      input.turnId,
-      `in_${queueEntryId}`,
-      '7'.repeat(64),
-      now
-    );
-  fixture.core
-    .prepare(
-      `INSERT INTO scheduler_execution_attempts (
-         attempt_id, queue_entry_id, workspace_id, thread_id, turn_id, launch_id, input_ref,
-         phase, disposition, deadline, created_at, schema_version
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', 'accepted', '2099-01-01T00:00:00.000Z', ?, 1)`
-    )
-    .run(
-      attemptId,
-      queueEntryId,
-      workspaceId,
-      input.threadId,
-      input.turnId,
-      launchId,
-      `in_${queueEntryId}`,
-      now
-    );
+  await claimWorkerTurnOffMain(dataRoot, {
+    queueEntryId,
+    backendId: 'nanohost',
+    requestId: `req_${queueEntryId}`,
+    workspaceId,
+    threadId: input.threadId,
+    turnId: input.turnId,
+    inputId: `in_${queueEntryId}`,
+    inputDigest: '7'.repeat(64),
+    triggerActor: { kind: 'user', id: OWNER },
+    requestedAgentId: 'codex-a',
+    attemptId,
+    launchId,
+    packageSnapshotId: `in_${queueEntryId}`,
+    workspaceRoots: [],
+    othersWaiting: null,
+  });
+  await updateWorkerAttemptOffMain(dataRoot, {
+    kind: 'accept',
+    attemptId,
+    bindingRef: 'sbind_steer_repeat',
+    operationId: 'op_turn_repeat',
+    deadline: '2099-01-01T00:00:00.000Z',
+  });
 
   // Open a fresh steer instruction on this Turn.
   const freshInput: SteerInput = {

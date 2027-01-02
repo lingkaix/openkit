@@ -8,6 +8,7 @@ import { afterEach, beforeEach, expect, it } from 'vitest';
 import { createAttentionOperations } from '../entry/attention.js';
 import { commitArtifactVersion, importArtifact, withUploadedFile } from '../files/artifacts.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
+import { executeControlMaterialCommand } from '../files/materials.js';
 import {
   getWorkspaceMaterialAsync,
   saveWorkspaceMaterialRevision,
@@ -116,16 +117,32 @@ async function review(proposal: ArtifactMaterialProposal | null = null, bytes?: 
 }
 
 /** Creates a Material whose first revision is `BASE`. */
-function material(): ArtifactMaterialProposal {
-  const materialId = deriveEntityId('mat', [randomUUID()]);
-  fixture.workspace
-    .prepare(
-      `INSERT INTO workspace_materials (
-         workspace_id, material_id, title, kind, sensitivity, current_revision_id,
-         last_mutation_request_id, created_at, updated_at
-       ) VALUES (?, ?, 'Plan', 'markdown', 'internal', NULL, 'create', ?, ?)`
-    )
-    .run(fixture.workspaceId, materialId, TIME, TIME);
+async function material(): Promise<ArtifactMaterialProposal> {
+  const requestId = randomUUID();
+  const created = await executeControlMaterialCommand(
+    { dataRoot: fixture.dataRoot, workspaceId: fixture.workspaceId },
+    {
+      mode: 'create',
+      input: {
+        requestId,
+        title: 'Plan',
+        kind: 'markdown',
+        sensitivity: 'internal',
+        acceptedAt: TIME,
+        actor: actor(OWNER),
+      },
+      receipt: {
+        command: 'material.create',
+        requestId,
+        scope: { workspaceId: fixture.workspaceId },
+        responseKind: 'material',
+        createdAt: TIME,
+        expiresAt: '2026-12-29T00:00:00.000Z',
+      },
+    },
+    as(OWNER).caller
+  );
+  const { materialId } = created.value;
   return {
     materialId,
     baseRevisionId: save(materialId, null, BASE),
@@ -207,7 +224,7 @@ it('keeps the first decision, answers it again, and refuses every other one', as
 });
 
 it('saves an accepted proposal as the next Material revision with the decision', async () => {
-  const proposal = material();
+  const proposal = await material();
   await review(proposal);
   await decide('accepted', {}, MEMBER);
   const { appliedMaterialRevisionId } = await stored();
@@ -223,7 +240,7 @@ it('saves an accepted proposal as the next Material revision with the decision',
 });
 
 it('saves the exact text of a proposed file', async () => {
-  const proposal = material();
+  const proposal = await material();
   const text = '\uFEFF# File\r\n';
   await review(proposal, Buffer.from(text));
   await decide('accepted');
@@ -235,13 +252,13 @@ it('saves the exact text of a proposed file', async () => {
 });
 
 it('leaves a proposal open when its file is not text', async () => {
-  await review(material(), Buffer.from([0x23, 0xff, 0xfe]));
+  await review(await material(), Buffer.from([0x23, 0xff, 0xfe]));
   await expect(decide('accepted')).rejects.toMatchObject({ code: 'invalid_request' });
   expect((await stored()).decision).toBeNull();
 });
 
 it('changes neither the Review nor the Material when the Material moved on', async () => {
-  const proposal = material();
+  const proposal = await material();
   await review(proposal);
   const newer = save(proposal.materialId, proposal.baseRevisionId, '# Newer\n');
   await expect(decide('accepted')).rejects.toMatchObject({ code: 'conflict' });
@@ -252,7 +269,7 @@ it('changes neither the Review nor the Material when the Material moved on', asy
 });
 
 it('accepts feedback on a range only for the exact text of the proposed base', async () => {
-  const proposal = material();
+  const proposal = await material();
   await review(proposal);
   const range = {
     materialId: proposal.materialId,

@@ -342,7 +342,20 @@ it('lists the files of an archive after it is unpacked, and never without the or
   const page = { workspaceId, artifactId, artifactVersion: 1, offset: 0 };
   expect(await readArtifactFolder(as(MEMBER), page)).toMatchObject({ reason: 'not_extracted' });
   const ready = await readArtifactFolder(as(OWNER), page, { admission });
-  expect(ready).toMatchObject({ status: 'ready', fileCount: 1, expandedBytes: 9 });
+  expect(ready).toMatchObject({
+    status: 'ready',
+    fileCount: 1,
+    directoryCount: 0,
+    expandedBytes: 9,
+    entries: [
+      {
+        relativePath: 'note.txt',
+        byteLength: 9,
+        contentDigest: 'sha256:15e2b0d3c33891ebb0f1ef609ec419420c20e320ce94c65fbc8c3312448eb225',
+      },
+    ],
+    nextOffset: null,
+  });
   expect(await readArtifactFolder(as(MEMBER), page)).toEqual(ready);
   await expect(readArtifactFolder(as(OUTSIDER), page)).rejects.toMatchObject({ status: 403 });
   writeFileSync(artifactFilePayloadPath(root(), artifactId, 1), Buffer.alloc(archive.byteLength));

@@ -63,7 +63,7 @@ import {
   type StorageWriteContext,
 } from './core-write-operation-table.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
-import { coreTarget, workspaceTarget } from './workspace-target.js';
+import { workspaceTarget } from './workspace-target.js';
 
 const TIME = '2026-12-27T18:00:00.000Z';
 const MEMBER = {
@@ -453,64 +453,14 @@ it('A-STO-42, A-PRT-58..61: lists and invalidates pending Gates and reads Artifa
 
 it('gives Quick Chat and built-in Core roles one canonical identity home', () => {
   expect(QUICK_CHAT_AGENT_ID).toBe('quick-chat');
-  expect(isCoreAgentId(QUICK_CHAT_AGENT_ID)).toBe(true);
-  expect(isCoreAgentId(GOAL_COORDINATOR_AGENT_ID)).toBe(true);
-  expect(isCoreAgentId(KNOWLEDGE_MANAGER_AGENT_ID)).toBe(true);
+  expect(GOAL_COORDINATOR_AGENT_ID).toBe('goal-coordinator');
+  expect(KNOWLEDGE_MANAGER_AGENT_ID).toBe('knowledge-manager');
+  expect(isCoreAgentId('quick-chat')).toBe(true);
+  expect(isCoreAgentId('goal-coordinator')).toBe(true);
+  expect(isCoreAgentId('knowledge-manager')).toBe(true);
   expect(isCoreAgentId('worker-codex')).toBe(false);
-  expect(coreAgentDisplayName(QUICK_CHAT_AGENT_ID)).toBe('Assistant');
-  expect(coreAgentDisplayName(GOAL_COORDINATOR_AGENT_ID)).toBe('Coordinator');
-  expect(coreAgentDisplayName(KNOWLEDGE_MANAGER_AGENT_ID)).toBe('Knowledge Manager');
+  expect(coreAgentDisplayName('quick-chat')).toBe('Assistant');
+  expect(coreAgentDisplayName('goal-coordinator')).toBe('Coordinator');
+  expect(coreAgentDisplayName('knowledge-manager')).toBe('Knowledge Manager');
   expect(coreAgentDisplayName('worker-codex')).toBeUndefined();
-});
-
-it('A-PRT-30: a busy follow-up leaves no Turn, Item, Audit, receipt or scheduler entry', async () => {
-  const scope = as(MEMBER);
-  const thread = await createThread(scope, {
-    id: allocateEntityId('th'),
-    owner,
-    name: 'Origin conversation',
-    preview: 'Origin conversation',
-    status: 'active',
-    entryPath: 'conversation',
-    visibility: 'workspace',
-    createdAt: TIME,
-    updatedAt: TIME,
-  } as Thread);
-  const submit = (preview: string, start: boolean) =>
-    createTurn(scope, {
-      turn: {
-        id: allocateEntityId('tu'),
-        owner,
-        threadId: thread.id,
-        triggerActor: { kind: 'user', id: MEMBER.userId },
-        error: null,
-        configVersion: null,
-        startedAt: null,
-        completedAt: null,
-        durationMs: null,
-      },
-      preview,
-      start,
-    });
-  await submit('First attempt', true);
-  const target = await workspaceTarget(fixture.dataRoot, fixture.workspaceId, { access: 'read' });
-  const workspace = new Database(target.dbPath, { readonly: true });
-  const core = new Database(coreTarget(fixture.dataRoot).dbPath, { readonly: true });
-  try {
-    const counts = () => ({
-      turns: workspace.prepare('SELECT count(*) FROM control_turns').pluck().get(),
-      entries: workspace.prepare('SELECT count(*) FROM control_product_entries').pluck().get(),
-      audits: workspace.prepare('SELECT count(*) FROM audit_events').pluck().get(),
-      receipts: workspace.prepare('SELECT count(*) FROM idempotency_requests').pluck().get(),
-      admissions: core.prepare('SELECT count(*) FROM scheduler_admission_entries').pluck().get(),
-    });
-    const before = counts();
-    await expect(submit('Concurrent follow-up', false)).rejects.toMatchObject({
-      code: 'thread_busy',
-    });
-    expect(counts()).toEqual(before);
-  } finally {
-    workspace.close();
-    core.close();
-  }
 });

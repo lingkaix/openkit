@@ -234,6 +234,9 @@ describe('#978 Cascade blast-radius contract', () => {
       )
     );
     expect(wsPreview.affected.hasRunningDescendants).toBe(true);
+    expect(wsPreview.affected.workers).toEqual([
+      expect.objectContaining({ threadId: task.threadId, turnId: task.turnId, running: true }),
+    ]);
     expect(wsPreview.affected.hiddenWorkNotice).toBeUndefined();
     expect(
       wsPreview.affected.threads.some(
@@ -1138,6 +1141,24 @@ describe('#978 Cascade blast-radius contract', () => {
     expect(memberPreview.affected.turns).toEqual([]);
     expect(memberPreview.affected.workers).toEqual([]);
     expect(memberPreview.affected.runningCount).toBe(0);
+    const visibleMemberCount =
+      memberPreview.affected.goals.length +
+      memberPreview.affected.cards.length +
+      memberPreview.affected.tasks.length +
+      memberPreview.affected.threads.length +
+      memberPreview.affected.turns.length +
+      memberPreview.affected.workers.length +
+      memberPreview.affected.pendingRequests.length;
+    expect(memberPreview.affected.totalAffectedCount).toBe(visibleMemberCount);
+    expect(memberPreview.affected.totalAffectedCount).toBeLessThan(
+      ownerPreview.affected.totalAffectedCount
+    );
+    expect(
+      memberPreview.affected.goals.every((entry: { running: boolean }) => entry.running === false)
+    ).toBe(true);
+    expect(
+      memberPreview.affected.cards.every((entry: { running: boolean }) => entry.running === false)
+    ).toBe(true);
     expect(memberPreview.affected.hasRunningDescendants).toBe(true);
     expect(memberPreview.confirmationRequired).toBe(true);
     expect(memberPreview.confirmationDigest).toBe(ownerPreview.confirmationDigest);

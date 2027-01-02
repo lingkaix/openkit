@@ -325,7 +325,12 @@ describe('a Worker whose entries are turned off', () => {
     const { core, host, owner, task, worker } = closed;
     worker.say('The harbor is chosen.');
     await worker.finish();
-    expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
+    expect(await endOfTask(core, host, task, owner)).toMatchObject({
+      status: 'completed',
+      items: expect.arrayContaining([
+        expect.objectContaining({ type: 'assistant-message', text: 'The harbor is chosen.' }),
+      ]),
+    });
   });
 });
 
