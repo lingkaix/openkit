@@ -85,11 +85,11 @@
         "owner": "test-author",
         "level": "L1",
         "enforced_by": [],
-        "traces": [],
+        "traces": ["A-FLT-99"],
         "premises": [],
         "status": "active"
       },
-      "anchors": ["unresolved:docs/core/architecture.md"],
+      "anchors": ["A-FLT-99"],
       "source": "tests/stories/first-install-from-release-assets.story.md"
     },
     {
@@ -221,11 +221,11 @@
         "owner": "test-author",
         "level": "L1",
         "enforced_by": [],
-        "traces": ["A-DOC-15", "A-WRK-29", "A-VLT-6"],
+        "traces": ["A-DOC-15", "A-WRK-29", "A-VLT-6", "A-FLT-99"],
         "premises": [],
         "status": "active"
       },
-      "anchors": ["A-DOC-15", "A-WRK-29", "A-VLT-6", "unresolved:docs/core/evidence.md"],
+      "anchors": ["A-DOC-15", "A-WRK-29", "A-VLT-6", "A-FLT-99"],
       "source": "tests/stories/review-diagnostics-and-health.story.md"
     },
     {
@@ -300,6 +300,12 @@
     },
     {
       "id": "A-FLT-87",
+      "kind": "promise",
+      "source": "docs/core/fault-tolerance.md",
+      "projection": true
+    },
+    {
+      "id": "A-FLT-99",
       "kind": "promise",
       "source": "docs/core/fault-tolerance.md",
       "projection": true
@@ -5044,50 +5050,80 @@
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
+      "to": "C-S1",
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:4815"
+    },
+    {
+      "kind": "test-tag",
+      "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
+      "to": "C-S2",
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:4828"
+    },
+    {
+      "kind": "test-tag",
+      "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
+      "to": "C-S4",
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:4819"
+    },
+    {
+      "kind": "test-tag",
+      "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
+      "to": "C-S6",
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:4838"
+    },
+    {
+      "kind": "test-tag",
+      "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
+      "to": "C-S8",
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:4851"
+    },
+    {
+      "kind": "test-tag",
+      "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
       "to": "C-S9",
-      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:3085"
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:3087"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
       "to": "C-V1",
-      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:269"
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:271"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
       "to": "C-V2",
-      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:384"
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:386"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
       "to": "C-V4",
-      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:3240"
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:3242"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
       "to": "C-V5",
-      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:406"
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:408"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
       "to": "C-V6",
-      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:573"
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:575"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
       "to": "C-V7",
-      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:495"
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:497"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
       "to": "C-V8",
-      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:543"
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:545"
     },
     {
       "kind": "test-tag",
@@ -5165,19 +5201,31 @@
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/goal-lifecycle.test.ts",
       "to": "C-K3",
-      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:457"
+      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:531"
+    },
+    {
+      "kind": "test-tag",
+      "from": "apps/nanocore/src/storage/goal-lifecycle.test.ts",
+      "to": "C-K5",
+      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:416"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/goal-lifecycle.test.ts",
       "to": "C-K6",
-      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:509"
+      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:583"
+    },
+    {
+      "kind": "test-tag",
+      "from": "apps/nanocore/src/storage/goal-lifecycle.test.ts",
+      "to": "C-K7",
+      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:416"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/goal-lifecycle.test.ts",
       "to": "C-V3",
-      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:1566"
+      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:1640"
     },
     {
       "kind": "test-tag",
@@ -5196,6 +5244,12 @@
       "from": "apps/nanocore/src/storage/hosts-storage-contract.test.ts",
       "to": "C-H2",
       "source": "apps/nanocore/src/storage/hosts-storage-contract.test.ts:365"
+    },
+    {
+      "kind": "test-tag",
+      "from": "apps/nanocore/src/storage/hosts-storage-contract.test.ts",
+      "to": "C-H3",
+      "source": "apps/nanocore/src/storage/hosts-storage-contract.test.ts:533"
     },
     {
       "kind": "test-tag",
@@ -5226,6 +5280,18 @@
       "from": "apps/nanocore/src/storage/shared-sandbox-lifecycle.contract.test.ts",
       "to": "C-S7",
       "source": "apps/nanocore/src/storage/shared-sandbox-lifecycle.contract.test.ts:3266"
+    },
+    {
+      "kind": "test-tag",
+      "from": "apps/nanocore/src/storage/turn-commands.test.ts",
+      "to": "C-T12",
+      "source": "apps/nanocore/src/storage/turn-commands.test.ts:257"
+    },
+    {
+      "kind": "test-tag",
+      "from": "apps/nanocore/src/storage/turn-commands.test.ts",
+      "to": "C-T3",
+      "source": "apps/nanocore/src/storage/turn-commands.test.ts:197"
     },
     {
       "kind": "test-tag",
@@ -5298,11 +5364,6 @@
     },
     {
       "kind": "unmarked-contract",
-      "id": "C-H3",
-      "source": "docs/core/lifecycle-contract.json"
-    },
-    {
-      "kind": "unmarked-contract",
       "id": "C-K1",
       "source": "docs/core/lifecycle-contract.json"
     },
@@ -5314,16 +5375,6 @@
     {
       "kind": "unmarked-contract",
       "id": "C-K4",
-      "source": "docs/core/lifecycle-contract.json"
-    },
-    {
-      "kind": "unmarked-contract",
-      "id": "C-K5",
-      "source": "docs/core/lifecycle-contract.json"
-    },
-    {
-      "kind": "unmarked-contract",
-      "id": "C-K7",
       "source": "docs/core/lifecycle-contract.json"
     },
     {
@@ -5393,62 +5444,9 @@
     },
     {
       "kind": "unmarked-contract",
-      "id": "C-S1",
-      "source": "docs/core/lifecycle-contract.json"
-    },
-    {
-      "kind": "unmarked-contract",
-      "id": "C-S2",
-      "source": "docs/core/lifecycle-contract.json"
-    },
-    {
-      "kind": "unmarked-contract",
-      "id": "C-S4",
-      "source": "docs/core/lifecycle-contract.json"
-    },
-    {
-      "kind": "unmarked-contract",
       "id": "C-S5",
       "source": "docs/core/lifecycle-contract.json"
-    },
-    {
-      "kind": "unmarked-contract",
-      "id": "C-S6",
-      "source": "docs/core/lifecycle-contract.json"
-    },
-    {
-      "kind": "unmarked-contract",
-      "id": "C-S8",
-      "source": "docs/core/lifecycle-contract.json"
-    },
-    {
-      "kind": "unmarked-contract",
-      "id": "C-T12",
-      "source": "docs/core/lifecycle-contract.json"
-    },
-    {
-      "kind": "unmarked-contract",
-      "id": "C-T3",
-      "source": "docs/core/lifecycle-contract.json"
-    },
-    {
-      "kind": "unresolved-citation",
-      "id": "unresolved:docs/core/architecture.md",
-      "story": "first-install-from-release-assets",
-      "source": "tests/stories/first-install-from-release-assets.story.md"
-    },
-    {
-      "kind": "unresolved-citation",
-      "id": "unresolved:docs/core/evidence.md",
-      "story": "review-diagnostics-and-health",
-      "source": "tests/stories/review-diagnostics-and-health.story.md"
     }
   ],
-  "orphans": [
-    {
-      "kind": "story-without-anchor",
-      "id": "first-install-from-release-assets",
-      "source": "tests/stories/first-install-from-release-assets.story.md"
-    }
-  ]
+  "orphans": []
 }

@@ -9,7 +9,7 @@ import { goalReaderOperations } from '../goals/goal-reader.js';
 import { StoredGoalV1Schema } from '../goals/goal-retained-v1.js';
 import { goalSettleOperations } from '../goals/goal-settle-operations.js';
 import { settleGoal, stopGoal } from '../goals/goal-stop.js';
-import { createTask } from '../goals/goal-tasks.js';
+import { createTask, settleTask, stopTask } from '../goals/goal-tasks.js';
 import { goalWakeOperations } from '../goals/goal-wake-operations.js';
 import { stopAgent } from '../history/agent-stop.js';
 import { gateStorageOperations } from '../history/gate.js';
@@ -343,6 +343,80 @@ it('a stopped Task Agent takes no new Turn, although its Task is active', async 
   });
   expect(turnCount()).toBe(before);
 });
+
+it.each(['Completed', 'Cancelled'] as const)(
+  'ends a stopped Task as %s, as its stop asked, once nothing works for it',
+  async (target) => {
+    const { dataRoot, workspaceId, workspace, core } = fixture;
+    const { goalId, threadId, client, target: storage } = await setup();
+    createNanoHostDatabase(core, dataRoot);
+    const owner = { kind: 'workspace' as const, workspaceId };
+    const store = controlStoreFor(workspace);
+    const { value: board } = await client.write(storage, goalOperations.ops['goal.card.create'], {
+      ...{ workspaceId, threadId, goalId, caller, actor },
+      operation: 'goal.card.create',
+      requestId: randomUUID(),
+      description: 'Survey the harbor',
+      disposition: 'selected',
+    });
+    const { value: taskThread } = await client.write(storage, threadCommandOperations.ops.open, {
+      ...{ owner, caller, userId },
+      contentRoot: fixture.dataRoot,
+      actor: { kind: 'user', id: userId },
+      authentication: null,
+      requestId: randomUUID(),
+      name: 'Harbor survey Task',
+      visibility: 'workspace',
+      conversationId: null,
+    });
+    const attempt = {
+      turnId: allocateEntityId('tu'),
+      continuesTurnId: null,
+      dependencies: [],
+      taskSequence: 1,
+      cardRevision: board.cards[0]!.revision,
+      intentRevision: 0,
+      role: 'worker' as const,
+      deliveryItemId: null,
+      requirementRevision: 0,
+      cadenceTickAt: null,
+    };
+    store.write((tx) =>
+      createTask(writerOf(tx, workspaceId), workspaceId, {
+        ...{ goalId, cardId: board.cards[0]!.cardId, threadId: taskThread.id },
+        ...attempt,
+        attempts: [attempt],
+      })
+    );
+    const key = { workspaceId, threadId: taskThread.id, taskId: taskThread.id };
+    const task = () => store.read((tx) => readTask(tx, key)!.fact);
+    const person = { kind: 'user' as const, id: userId };
+
+    store.write((tx) =>
+      stopTask(writerOf(tx, workspaceId), readTask(tx, key)!, {
+        ...{ actor: person, reason: 'Enough is known.', target },
+      })
+    );
+    expect(task()).toMatchObject({ state: 'Stopping', target_terminal: target });
+
+    // Settlement reads what Execution still holds, from Core and from the Hosts.
+    const hostDb = new Database(nanohostTarget(dataRoot).dbPath, { fileMustExist: true });
+    try {
+      controlStoreFor(core).read((coreTx) => {
+        controlStoreFor(hostDb).read((nanohostTx) => {
+          store.write((tx) => {
+            const writer = { ...writerOf(tx, workspaceId), coreTx, nanohostTx, dataRoot };
+            settleTask(writer, readTask(tx, key)!, person);
+          });
+        });
+      });
+    } finally {
+      hostDb.close();
+    }
+    // [C-K5, C-K7]
+    expect(task()).toMatchObject({ state: target, cleanup_unresolved: false, unresolvedIds: [] });
+  }
+);
 
 it('K3 refuses cleanup markers before terminal Task settlement and K5/K6/K7 require matching Execution evidence', async () => {
   const { workspaceId, workspace } = fixture;

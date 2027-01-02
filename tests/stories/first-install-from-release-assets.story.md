@@ -14,7 +14,7 @@ timeout_seconds: 1800
 requires_real_provider: false
 requires_real_codex: false
 anchors:
-  - unresolved:docs/core/architecture.md
+  - A-FLT-99
 ---
 
 ## Intent

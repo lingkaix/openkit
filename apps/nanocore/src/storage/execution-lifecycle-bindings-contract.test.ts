@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -16,6 +17,7 @@ import { mutateNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.
 import { OperationError } from '../operation-error.js';
 import { createExecutionAttentionSource } from '../runtime/execution-attention.js';
 import {
+  executionTurnStorageOperations,
   listOpenExecutionSandboxesOffMain,
   mutateExecutionSandboxLifecycleOffMain,
   selectEffectiveAttemptForTurnInTx,
@@ -75,8 +77,8 @@ import { applyNativeScopeMigrations, applyServerOwnerJournal } from './migrate.j
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { fenceHost } from './test-support/fenced-host.js';
 import { createStorageFixture } from './test-support/storage-fixture.js';
-import { recordNanoHostDatabase } from './user-database.js';
-import { workspaceTarget } from './workspace-target.js';
+import { createNanoHostDatabase, recordNanoHostDatabase } from './user-database.js';
+import { coreTarget, workspaceTarget } from './workspace-target.js';
 
 const roots: string[] = [];
 
@@ -4682,5 +4684,171 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
     } finally {
       await fixture.close();
     }
+  });
+});
+
+describe('the life of a Sandbox that its Worker joins or that ends before any Worker', () => {
+  const EPOCH = allocateEntityId('hepoch');
+  const RECEIPT_STORE = 'a'.repeat(64);
+  const AT = '2026-12-22T01:00:00.000Z';
+  const host = { targetId: 'nh_sbx', identityId: 'nh_sbx', deploymentId: 'dep_sbx' };
+  const opened: ReturnType<typeof createStorageFixture>[] = [];
+
+  afterEach(async () => {
+    for (const fixture of opened.splice(0)) await fixture.close();
+  });
+
+  /** A Sandbox that Core has asked an Online Host to make for one Turn, and the ways to change it. */
+  async function askForSandbox() {
+    const userId = allocateEntityId('usr');
+    const fixture = createStorageFixture([userId]);
+    opened.push(fixture);
+    const { dataRoot, workspaceId } = fixture;
+    createNanoHostDatabase(fixture.core, dataRoot);
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      ...{ kind: 'allocate', ...host, observedAt: AT },
+    });
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      ...{ kind: 'ready', ...host, connectionGeneration: 1, predecessorFenced: true, ready: true },
+      ...{ freshEmpty: true, physicalEpoch: EPOCH, receiptStoreId: RECEIPT_STORE },
+      ...{ hostSequence: 1, slotCount: 1, observedAt: AT },
+    });
+
+    const [sandboxRuntimeId, sandboxBindingRef] = [allocateEntityId('sbxi'), 'sbx_bind_1'];
+    const [threadId, turnId] = [allocateEntityId('th'), allocateEntityId('tu')];
+    const [launchId, attemptId, storageRef] = [
+      allocateEntityId('launch'),
+      `att_${randomUUID()}`,
+      allocateEntityId('wst'),
+    ];
+    const imageDigest = `sha256:${'b'.repeat(64)}`;
+    const layout: WorkerStorageLayout = {
+      ...{ family: 'openkit-base', version: '1', uid: 1000, gid: 1000 },
+      workingDirectory: '/workspace',
+      platform: { architecture: 'x86_64', os: 'linux' },
+      targets: [{ target: '/workspace' }],
+    };
+    const contributor = prepareWorkerStorageContributor(
+      { storageRef, workspaceId, contributors: [] },
+      { workspaceId, threadId, responsibleUserId: userId, layout, purpose: 'work' },
+      AT,
+      1
+    );
+    const reserved = await mutateWorkerStorageBindingOffMain(dataRoot, {
+      ...{ kind: 'create-and-reserve', storageRef, expectedRevision: 1, workspaceId, layout },
+      ...{ deploymentId: host.deploymentId, runtimeTargetId: host.targetId, threadId, launchId },
+      ...{ responsibleUserId: userId, purpose: 'work', sandboxBindingRef },
+      authorizedContributorRefs: [contributor.contributorRef],
+      hostStoreId: RECEIPT_STORE,
+      sandboxAllocation: {
+        ...{ sandboxRuntimeId, sandboxBindingRef, imageDigest, originPhysicalEpoch: EPOCH },
+        sandboxIntegrationBindingRef: 'sbx_int_1',
+        sandboxCompatibilityKey: 'compat_1',
+        createRequestId: 'creq_1',
+        allocDeadlineAt: '2099-01-01T00:00:00.000Z',
+        maxActiveTurns: 1,
+      },
+    });
+    const change = (input: Parameters<typeof mutateExecutionSandboxLifecycleOffMain>[1]) =>
+      mutateExecutionSandboxLifecycleOffMain(dataRoot, input);
+
+    return {
+      dataRoot,
+      stored: async () =>
+        (await listOpenExecutionSandboxesOffMain(dataRoot)).map((sandbox) => ({
+          state: sandbox.lifecycleState,
+          members: sandbox.participants.map((participant) => participant.state),
+        })),
+      reportReady: () =>
+        change({
+          ...{ kind: 'sandbox-ready', sandboxRuntimeId, physicalEpoch: EPOCH },
+          ...{ receiptStoreId: RECEIPT_STORE, createRequestId: 'creq_1' },
+        }),
+      stop: () =>
+        change({
+          ...{ kind: 'begin-stop', sandboxRuntimeId, stopRequestId: 'stop_1' },
+          stopDeadlineAt: '2099-01-01T00:00:00.000Z',
+        }),
+      async joinFirstWorker() {
+        await getCoreStorageClient(dataRoot).write(
+          coreTarget(dataRoot),
+          executionTurnStorageOperations.ops.claimTurn,
+          {
+            ...{ caller: CORE_CALLER, workspaceId, threadId, turnId, attemptId, launchId },
+            queueEntryId: `qe_${randomUUID()}`,
+            backendId: 'nanohost',
+            requestId: randomUUID(),
+            inputId: `in_${randomUUID()}`,
+            inputDigest: 'b'.repeat(64),
+            triggerActor: { kind: 'user', id: userId },
+            requestedAgentId: 'worker-default',
+            packageSnapshotId: `pkg_${randomUUID()}`,
+            workspaceRoots: [],
+            othersWaiting: null,
+          }
+        );
+        await mutateWorkerStorageBindingOffMain(dataRoot, {
+          ...{ kind: 'activate', storageRef, expectedRevision: reserved.revision },
+          ...{ attachmentGeneration: reserved.attachmentGeneration, sandboxBindingRef },
+          targets: reserved.targets.map((target) => ({ ...target, initialized: true })),
+          createOriginPhysicalEpoch: EPOCH,
+        });
+        await change({
+          ...{ kind: 'join-participant', sandboxRuntimeId, sandboxBindingRef, workspaceId },
+          ...{ threadId, turnId, attemptId, launchId, imageDigest, storageRef },
+          ...{ agentId: 'worker-default', principalId: userId, participantId: 'sp_1' },
+          ...{ adapterId: 'codex', adapterVersion: '0.180.0', runtimeFamily: 'codex' },
+          attachmentGeneration: reserved.attachmentGeneration,
+          workSlotRef: contributor.workSlotRef,
+          harnessInstanceId: 'hinst_1',
+          harnessHandleId: 'hnd_1',
+        });
+      },
+    };
+  }
+
+  it('is ready when its Host reports it, and in use once its first Worker joins', async () => {
+    const sandbox = await askForSandbox();
+    expect(await sandbox.stored()).toEqual([{ state: 'allocating', members: [] }]);
+
+    await sandbox.reportReady();
+    // [C-S1]
+    expect(await sandbox.stored()).toEqual([{ state: 'open', members: [] }]);
+
+    await sandbox.joinFirstWorker();
+    // [C-S4]
+    expect(await sandbox.stored()).toEqual([{ state: 'open', members: ['claimed'] }]);
+  });
+
+  it('stops when Core gives it up before its Host reports it', async () => {
+    const sandbox = await askForSandbox();
+    expect(await sandbox.stored()).toEqual([{ state: 'allocating', members: [] }]);
+
+    await sandbox.stop();
+    // [C-S2]
+    expect(await sandbox.stored()).toEqual([{ state: 'closing', members: [] }]);
+  });
+
+  it('stops when Core ends it while it is ready and nobody is in it', async () => {
+    const sandbox = await askForSandbox();
+    await sandbox.reportReady();
+    expect(await sandbox.stored()).toEqual([{ state: 'open', members: [] }]);
+
+    await sandbox.stop();
+    // [C-S6]
+    expect(await sandbox.stored()).toEqual([{ state: 'closing', members: [] }]);
+  });
+
+  it('is lost when the Host of a ready Sandbox becomes unreachable', async () => {
+    const sandbox = await askForSandbox();
+    await sandbox.reportReady();
+    expect(await sandbox.stored()).toEqual([{ state: 'open', members: [] }]);
+
+    await mutateNanoHostRuntimeTargetOffMain(sandbox.dataRoot, {
+      ...{ kind: 'lease-expired', targetId: host.targetId, expectedPhysicalEpoch: EPOCH },
+      observedAt: '2026-12-22T01:05:00.000Z',
+    });
+    // [C-S8]
+    expect(await sandbox.stored()).toEqual([{ state: 'lost', members: [] }]);
   });
 });

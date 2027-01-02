@@ -17,7 +17,7 @@ anchors:
   - A-DOC-15
   - A-WRK-29
   - A-VLT-6
-  - unresolved:docs/core/evidence.md
+  - A-FLT-99
 ---
 
 ## Intent

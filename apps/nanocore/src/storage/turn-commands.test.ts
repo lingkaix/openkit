@@ -3,6 +3,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import type { CoreServices } from '../composition/core-module.js';
 import { submitConversationTurn } from '../history/conversation-turns.js';
+import { readTurnRow } from '../history/history-records.js';
 import { openThread } from '../history/thread-commands.js';
 import { type StartCommand, workerInputId } from '../history/turn-command-operations.js';
 import { getTurn, listThreadTurns, workspaceHistory } from '../history/work-history.js';
@@ -13,6 +14,7 @@ import type { TurnExecution } from '../runtime/turn-execution.js';
 import { projectTask } from '../turns/task-projection.js';
 import { createTurnAdmission } from '../turns/turn-admission.js';
 import { admitStartedTurn, recordTurnInterruption } from '../turns/turn-commands.js';
+import { controlStoreFor } from './control-store.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 
@@ -189,8 +191,10 @@ it('tells how a Task stands, with its answer and its evidence', async () => {
 it('ends a queued Turn at once and lets the Thread go on', async () => {
   const threadId = await open();
   const { turn } = await start(threadId);
+  expect(turn.status).toBe('pending');
   const requestId = randomUUID();
   const stopped = await interrupt(threadId, turn.id, OWNER, requestId);
+  // [C-T3]
   expect(stopped).toMatchObject({ status: 'cancelled', completedAt: expect.any(String) });
   expect(await interrupt(threadId, turn.id, OWNER, requestId)).toEqual(stopped);
   expect(audits('turn.interrupt')).toEqual([{ turn_id: turn.id }]);
@@ -246,7 +250,12 @@ async function runTool(threadId: string): Promise<string> {
 it('A-FLT-59: a stop decides the end of a Turn whose Tool may have acted already', async () => {
   const threadId = await open();
   const late = await runTool(threadId);
+  const lifecycleState = () =>
+    controlStoreFor(fixture.workspace).read((tx) => readTurnRow(tx, core().owner, late)?.state);
+  expect(lifecycleState()).toBe('Running');
   expect(await interrupt(threadId, late)).toMatchObject({ status: 'running', completedAt: null });
+  // [C-T12]
+  expect(lifecycleState()).toBe('Cancelling');
   const failure = { code: 'late', message: 'The Worker failed.' };
   expect(await endTurn(core(), late, { outcome: 'failed', error: failure })).toMatchObject({
     status: 'interrupted',

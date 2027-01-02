@@ -512,6 +512,28 @@ describe('Hosts shared off-Main storage contract', () => {
     ).rejects.toMatchObject({ code: 'runtime_target_refused', status: 409 });
   });
 
+  it('fences an Online Host for good on the word of an administrator', async () => {
+    const { dataRoot } = createHostsFixture();
+    const host = { targetId: 'nh_1', identityId: 'nh_1', deploymentId: 'dep_1' };
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      ...{ kind: 'allocate', ...host, observedAt: '2026-12-22T01:00:00.000Z' },
+    });
+    const physicalEpoch = allocateEntityId('hepoch');
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      ...{ kind: 'ready', ...host, connectionGeneration: 1, predecessorFenced: true },
+      ...{ ready: true, freshEmpty: true, physicalEpoch, receiptStoreId: 'a'.repeat(64) },
+      ...{ hostSequence: 1, slotCount: 1, observedAt: '2026-12-22T01:01:00.000Z' },
+    });
+    const stored = () => readNanoHostRuntimeTargetOffMain(dataRoot, host.targetId);
+    const online = await stored();
+    expect(online).toMatchObject({ ready: true, physicalEpoch });
+    expect(online).not.toHaveProperty('fenced');
+
+    await fenceHost(dataRoot, host.targetId);
+    // [C-H3]
+    expect(await stored()).toMatchObject({ ready: false, fenced: true, physicalEpoch: null });
+  });
+
   it('enforces openkit-worker-v2 contract, supported adapter pairs, features, and continuity (RG-B7)', () => {
     const valid = requireCompatibleWorkerContract(
       {
