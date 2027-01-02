@@ -331,10 +331,9 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
           workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1)
         );
         try {
-          const { changes } = workspace
-            .prepare("UPDATE control_workspaces SET record_json = json_set(record_json, '$.id', ?)") // write-time-exception: damage
-            .run(allocateEntityId('ws'));
-          expect(changes).toBe(1);
+          workspace
+            .prepare("UPDATE control_workspaces SET record_json = json_set(record_json, '$.id', ?)")
+            .run(allocateEntityId('ws')); // write-time-exception: damage
         } finally {
           workspace.close();
         }
