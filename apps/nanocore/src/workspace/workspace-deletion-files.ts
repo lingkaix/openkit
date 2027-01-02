@@ -1,6 +1,7 @@
 import { lstatSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
 import { syncCanonicalDirectory } from '@openkit/storage';
+import { isWorkspaceBackupExcludedPath } from '../storage/backup-set.js';
 import { WorkerTaskError } from '../storage/file-worker-error.js';
 import {
   readDataRootLayoutMarker,
@@ -19,7 +20,7 @@ import {
   verifyServerWorkspaceBackupSealSync,
   workspaceBackupDir,
 } from './workspace-backup-bundle.js';
-import { LEFT_OUT_OF_COPIES, verifyReadableBackup } from './workspace-backup-files.js';
+import { verifyReadableBackup } from './workspace-backup-files.js';
 import { type BundleShelf, backupsOf, bundlesOn, removeBundle } from './workspace-backup-shelf.js';
 import {
   createWorkspaceDeletionClosure,
@@ -148,10 +149,9 @@ function foreignFiles(
   database: string,
   lastCopy: ServerWorkspaceBackupManifest | null
 ): string[] {
-  const isLeftOut = (path: string) => LEFT_OUT_OF_COPIES.has(path.split('/')[0]!);
   const links: string[] = [];
   const { files } = measureTree(root, {
-    unchanged: (path) => (isLeftOut(path) ? 'left out' : undefined),
+    unchanged: (path) => (isWorkspaceBackupExcludedPath(path) ? 'left out' : undefined),
     other: (path) => links.push(path),
   });
   const paths = [...links, ...files.map(({ path }) => path)];
@@ -168,7 +168,7 @@ function foreignFiles(
     // A Workspace whose creation failed has no copy. It holds only what Core wrote.
     (lastCopy ? copied.get(path) === sha256 : ownersOf(WORKSPACE_RECORDS, path).length === 1);
   const known = new Set(files.filter(isOfWorkspace).map(({ path }) => path));
-  return paths.filter((path) => !isLeftOut(path) && !known.has(path));
+  return paths.filter((path) => !isWorkspaceBackupExcludedPath(path) && !known.has(path));
 }
 
 /**

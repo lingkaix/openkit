@@ -81,6 +81,17 @@ export const WorkspaceExportManifestSchema = RecordEnvelopeSchema.safeExtend({
 /** Workspace export manifest record. */
 export type WorkspaceExportManifest = z.infer<typeof WorkspaceExportManifestSchema>;
 
+/** One explicit omission entry on a Data Root backup manifest (A-FLT-70). */
+export const DataRootBackupOmissionSchema = z
+  .object({
+    what: z.string().min(1),
+    reason: z.string().min(1),
+  })
+  .strict();
+
+/** One explicit omission entry on a Data Root backup manifest (A-FLT-70). */
+export type DataRootBackupOmission = z.infer<typeof DataRootBackupOmissionSchema>;
+
 /** Data-root backup manifest record. */
 export const DataRootBackupManifestSchema = RecordEnvelopeSchema.safeExtend({
   id: DataRootBackupIdSchema,
@@ -93,6 +104,8 @@ export const DataRootBackupManifestSchema = RecordEnvelopeSchema.safeExtend({
   consistency: z.enum(['clean', 'crash-consistent']),
   backupFormatVersion: z.literal(DATA_ROOT_BACKUP_FORMAT_VERSION),
   contentInventory: z.array(WorkspaceExportInventoryEntrySchema),
+  /** Explicit coverage omissions outside the backup set (A-FLT-70); omitted on earlier v1 backups. */
+  omissions: z.array(DataRootBackupOmissionSchema).optional(),
 }).superRefine((value, ctx) => {
   if (value.backupCompletedAt < value.backupStartedAt) {
     ctx.addIssue({

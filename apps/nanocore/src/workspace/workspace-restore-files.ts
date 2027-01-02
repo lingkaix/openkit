@@ -32,6 +32,7 @@ import {
   type PolicyRestorePlan,
   planPolicyRestoreNarrowing,
 } from '../policy/policy-revision-sql.js';
+import { admitSealedWorkspaceBackupPath } from '../storage/backup-set.js';
 import { WorkerTaskError } from '../storage/file-worker-error.js';
 import {
   ensureWorkspaceLayoutRoot,
@@ -165,9 +166,16 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
   mkdirSync(stageDir, { mode: 0o700 });
   const databasePath = workspaceGenerationPath(stageDir, input.workspaceId, input.nextGeneration);
   const { inventory, directories } = verified.manifest;
+  const admittedDatabases = new Set<string>([
+    PORTABLE_WORKSPACE_DB_RELATIVE_PATH,
+    ...inventory.map(({ path }) => path).filter(isLiveLightAppBackupDbPath),
+  ]);
   const copied = new Map<string, { readonly state: string; readonly sha256: string }>();
   let copiedBytes = 0;
   for (const entry of inventory) {
+    if (!admitSealedWorkspaceBackupPath(entry.path, { kind: 'file', admittedDatabases })) {
+      continue;
+    }
     const isDatabase = entry.path === PORTABLE_WORKSPACE_DB_RELATIVE_PATH;
     const target = isDatabase ? `${databasePath}.creating` : join(stageDir, entry.path);
     ensureCanonicalDirectory(dirname(target));
@@ -191,7 +199,11 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
       );
     }
   }
-  for (const { path } of directories) ensureCanonicalDirectory(join(stageDir, path));
+  for (const { path } of directories) {
+    if (admitSealedWorkspaceBackupPath(path, { kind: 'directory', admittedDatabases })) {
+      ensureCanonicalDirectory(join(stageDir, path));
+    }
+  }
   ensureWorkspaceLayoutRoot(stageDir);
 
   const interruptedTurnIds: string[] = [];
@@ -364,8 +376,11 @@ export async function stageWorkspaceRestoreTreeAsync(input: {
   } else restore(null);
 
   // The deepest directories come first, because a directory of the person can be read-only.
-  for (const { path, mode } of [...directories].sort((a, b) => b.path.length - a.path.length))
-    chmodSync(join(stageDir, path), mode);
+  for (const { path, mode } of [...directories].sort((a, b) => b.path.length - a.path.length)) {
+    if (admitSealedWorkspaceBackupPath(path, { kind: 'directory', admittedDatabases })) {
+      chmodSync(join(stageDir, path), mode);
+    }
+  }
   syncTreeBottomUpSync(stageDir);
   syncCanonicalDirectory(slotDir);
 

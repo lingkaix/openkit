@@ -351,3 +351,8 @@ Configuration writes now carry the full reviewed read set. For a single edit use
 ## Operational local telemetry budget
 
 - `diagnostics.app` `sha256:d404f798c65dab489b1dafed40ac46edfc37dc4f453bde63ac358501f22d0492` → `sha256:aee1bd735dc33a4d7459c66dc35ebb2063e623d211ff398bd7c43c00fc960414` — Add the optional, nullable `process.telemetry.local` snapshot. It reports `usedBytes`, `limitBytes`, `todayBytes`, `dailyLimitBytes` and `droppedRequests`. The two usage counts can be null when the files cannot be measured. Removes `OPENKIT_TELEMETRY_LOCAL_MAX_AGE_SECONDS` and moves local telemetry to the sibling `<dataRoot>.telemetry` directory (older `<dataRoot>/server/logs/telemetry` files are left untouched for manual removal).
+
+## Non-rebuildable deployment backup omissions
+
+- `backup.create` `sha256:c1e277add3cb282114146a9ec777deedb7781e57618b2e014515cc42951df263` → `sha256:cdcdf9ed5e905f1683c20e47260536e9039251ded0447a5a3731c3a8dcc8fb12` — Add optional `manifest.omissions` (`Array<{ what, reason }>`) to v1 Data Root backup manifests reporting A-FLT-70 external dependencies (`vault-master-key`, `channel-connections`, retained Host volumes) and excluded earlier Workspace backup counts. Earlier v1 manifests without `omissions` remain valid.
+- `backup.verify` `sha256:c696539496f179356a0ea33f42eaf449593ea3c56bc1c9ae6d3570978c632188` → `sha256:34f804a56ea94d1a6bd0dc05edeae00c93127c9a84a62938d577778eb5dd142a` — Add optional `manifest.omissions` (`Array<{ what, reason }>`) to verified v1 Data Root backup manifests reporting A-FLT-70 external dependencies and excluded earlier Workspace backup counts. Earlier v1 manifests without `omissions` remain valid.

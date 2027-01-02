@@ -24,6 +24,10 @@ import type Database from 'better-sqlite3';
 import { assertEarlierReleaseRootRefused } from '../config/boot-config.js';
 import { OperationError } from '../operation-error-core.js';
 import { writeFileAtomic } from '../storage/atomic-file-write.js';
+import {
+  buildDataRootBackupOmissions,
+  inventoryContainsForbiddenChannelState,
+} from '../storage/backup-set.js';
 import { canonicalDatabasesAreAtRest } from '../storage/cold-databases.js';
 import {
   assertCoreJournalSupportsThisRelease,
@@ -44,12 +48,14 @@ import {
   assertNativeBaseline,
   backupVersionMismatchMessage,
   isCapturedWorkspaceDatabasePath,
+  readWorkspaceLegalHoldIdsInGenerationReadOnly,
   SPLIT_STORAGE_JOURNALS,
   type SplitStorageOwner,
   type StorageMigrationScope,
   scrubCapturedWorkspaceCopy,
   upgradeRestoreCopy,
   verifyPortableSqliteIntegrity,
+  withReadOnlySqliteInWorker,
 } from '../storage/migrate.js';
 import type { CapturedDataRoot } from './data-root-capture.js';
 
@@ -57,15 +63,6 @@ import type { CapturedDataRoot } from './data-root-capture.js';
 export const DATA_ROOT_BACKUP_MANIFEST_FILE = 'openkit-data-root-backup.json';
 
 export type DataRootInventory = DataRootBackupManifest['contentInventory'];
-
-/** A-STO-123: a restored deployment must not inherit a program key or a Channel session. */
-export const CHANNEL_STATE_DIRECTORY = 'server/extensions/channels';
-
-function includesChannelState(inventory: DataRootInventory): boolean {
-  return inventory.some(
-    ({ path }) => path === CHANNEL_STATE_DIRECTORY || path.startsWith(`${CHANNEL_STATE_DIRECTORY}/`)
-  );
-}
 
 /** A backup whose files and databases were checked. */
 export interface VerifiedDataRootBackup {
@@ -172,6 +169,9 @@ export async function sealDataRootBackup({
   let contentInventory = [...captured.files]
     .map(([path, { bytes, digest }]) => ({ bytes, digest, path }))
     .sort((left, right) => compareCodeUnits(left.path, right.path));
+  const legalHoldWorkspaceIds = new Set<string>();
+  const retainedWorkerVolumes: string[] = [];
+  const excludedWorkspaceIds = new Set(Object.keys(captured.excludedWorkspaceBackups.byWorkspace));
   try {
     if (!(await canonicalDatabasesAreAtRest(backupRoot))) {
       throw new WorkerTaskError(
@@ -180,8 +180,14 @@ export async function sealDataRootBackup({
       );
     }
     assertEarlierReleaseRootRefused(backupRoot);
-    await assertDatabasesAdmitted(backupRoot, contentInventory, 'seal');
+    await assertDatabasesAdmitted(backupRoot, contentInventory, 'seal', {
+      captured,
+      excludedWorkspaceIds,
+      legalHoldWorkspaceIds,
+      retainedWorkerVolumes,
+    });
   } catch (cause) {
+    if (cause instanceof WorkerTaskError) throw cause;
     if (cause instanceof OperationError) {
       throw new WorkerTaskError('recovery_required', cause.message, { cause });
     }
@@ -243,6 +249,11 @@ export async function sealDataRootBackup({
   }
   // The thread also serves secrets, so it does other work between two files.
   await syncCanonicalTreeAsync(backupRoot);
+  const omissions = buildDataRootBackupOmissions({
+    excludedBackups: captured.excludedWorkspaceBackups,
+    legalHoldWorkspaceIds,
+    retainedWorkerVolumes,
+  });
   const completedAt = new Date().toISOString();
   const manifest: DataRootBackupManifest = {
     schemaVersion: 1,
@@ -264,6 +275,7 @@ export async function sealDataRootBackup({
     consistency: 'crash-consistent',
     backupFormatVersion: DATA_ROOT_BACKUP_FORMAT_VERSION,
     contentInventory,
+    omissions,
   };
   const path = join(backupRoot, DATA_ROOT_BACKUP_MANIFEST_FILE);
   writeFileAtomic(path, `${JSON.stringify(manifest, null, 2)}\n`);
@@ -305,7 +317,7 @@ export async function verifyDataRootInventory(backupRoot: string): Promise<Verif
   // The writer hashes its stored field order, which the schema parser can change.
   if (manifest.contentDigest !== digestText(JSON.stringify(original.contentInventory)))
     throw new Error('Backup manifest content digest does not match its inventory.');
-  if (includesChannelState(manifest.contentInventory))
+  if (inventoryContainsForbiddenChannelState(manifest.contentInventory))
     throw new Error('Cannot restore a backup that contains Channel state.');
   const expected = new Set(manifest.contentInventory.map(({ path }) => path));
   for (const entry of await readdir(backupRoot, { recursive: true, withFileTypes: true })) {
@@ -440,7 +452,7 @@ export async function summarizeDataRootBackups(
         manifest.contentDigest !== digestText(JSON.stringify(original.contentInventory)) ||
         manifest.sourceDeploymentId !== deploymentId ||
         readDataRootLayoutMarker(backupRoot).deploymentId !== manifest.sourceDeploymentId ||
-        includesChannelState(manifest.contentInventory) ||
+        inventoryContainsForbiddenChannelState(manifest.contentInventory) ||
         !entries.has(CORE_DB_BACKUP_PATH)
       ) {
         items.push({ kind: 'invalid', sortAt: manifest.backupCompletedAt || fallbackSortAt });
@@ -505,7 +517,13 @@ export function prepareStagedDatabases(
 async function assertDatabasesAdmitted(
   root: string,
   inventory: DataRootInventory,
-  purpose: 'seal' | 'verify' | 'restore'
+  purpose: 'seal' | 'verify' | 'restore',
+  sealContext?: {
+    readonly captured: CapturedDataRoot;
+    readonly excludedWorkspaceIds: ReadonlySet<string>;
+    readonly legalHoldWorkspaceIds: Set<string>;
+    readonly retainedWorkerVolumes: string[];
+  }
 ): Promise<void> {
   const options = { requireCurrent: purpose === 'seal' };
   const entries = new Map(inventory.map((entry) => [entry.path, entry]));
@@ -561,7 +579,26 @@ async function assertDatabasesAdmitted(
         upgradeRestoreCopy(dbPath, scope);
         if (purpose === 'restore' && live) upgradeRestoreCopy(join(root, path), scope);
       }
-      if ('owner' in binding) continue;
+      if ('owner' in binding) {
+        if (sealContext && binding.owner === 'nanohost') {
+          withReadOnlySqliteInWorker(dbPath, (nhSqlite) => {
+            const hasVolumes =
+              nhSqlite
+                .prepare(
+                  "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'worker_storage_bindings'"
+                )
+                .get() !== undefined;
+            if (!hasVolumes) return;
+            const rows = nhSqlite
+              .prepare(
+                "SELECT storage_ref AS storageRef FROM worker_storage_bindings WHERE state <> 'purged' ORDER BY storage_ref"
+              )
+              .all() as Array<{ readonly storageRef: string }>;
+            for (const row of rows) sealContext.retainedWorkerVolumes.push(row.storageRef);
+          });
+        }
+        continue;
+      }
       // Read-only SQLite opens can leave -wal/-shm beside a WAL-mode database, so inspect only the private copy.
       sqlite = openSupportedScopeReadOnlySqlite(dbPath, binding.scope);
       if (binding.scope === 'core') {
@@ -572,6 +609,27 @@ async function assertDatabasesAdmitted(
           const ownerPath = serverOwnerRelativePath(owner);
           if (recorded && !entries.has(ownerPath)) {
             throw new MissingRecordedServerOwnerError(ownerPath);
+          }
+        }
+        if (sealContext) {
+          const deletedRows = sqlite
+            .prepare(
+              "SELECT workspace_id FROM workspace_registry WHERE status = 'deleted' OR lifecycle_state = 'deleted'"
+            )
+            .all() as Array<{ readonly workspace_id: string }>;
+          for (const { workspace_id: deletedWorkspaceId } of deletedRows) {
+            const prefix = `workspaces/${deletedWorkspaceId}`;
+            const hasUncleanedDir =
+              sealContext.captured.directories.has(prefix) ||
+              [...sealContext.captured.files.keys()].some((filePath) =>
+                filePath.startsWith(`${prefix}/`)
+              );
+            if (hasUncleanedDir) {
+              throw new WorkerTaskError(
+                'recovery_required',
+                `Backup copy contains an uncleaned deleted Workspace directory: ${prefix}.`
+              );
+            }
           }
         }
         // Consume the single shared non-deleted Workspace registry selection and fs-layout path owner.
@@ -602,6 +660,17 @@ async function assertDatabasesAdmitted(
         continue;
       }
       assertNativeBaseline(sqlite, binding.scope);
+      if (sealContext && binding.scope === 'workspace') {
+        const wsMatch = /^workspaces\/([^/]+)\/db\//.exec(path);
+        const workspaceId = wsMatch?.[1];
+        if (
+          workspaceId &&
+          sealContext.excludedWorkspaceIds.has(workspaceId) &&
+          readWorkspaceLegalHoldIdsInGenerationReadOnly(dbPath, workspaceId).length > 0
+        ) {
+          sealContext.legalHoldWorkspaceIds.add(workspaceId);
+        }
+      }
       if (binding.scope !== 'app' || !path.endsWith('/data.sqlite')) continue;
       const appPath = dirname(path);
       const row = sqlite
@@ -610,6 +679,7 @@ async function assertDatabasesAdmitted(
       assertCapturedAppDefinition(root, appPath, row);
     } catch (error) {
       if (
+        error instanceof WorkerTaskError ||
         error instanceof MissingRecordedServerOwnerError ||
         error instanceof MissingRecordedWorkspaceError
       ) {
@@ -655,6 +725,15 @@ export async function assertTargetOwnersCovered(
       if (!entries.has(path))
         throw new Error(`Restore backup is missing the target's existing Server owner: ${path}.`);
     }
+  }
+}
+
+/** Whether a Data Root path is one of the canonical SQLite databases admitted by OpenKit. */
+export function isAdmittedDataRootDatabasePath(path: string): boolean {
+  try {
+    return databaseBinding(path) !== undefined;
+  } catch {
+    return false;
   }
 }
 

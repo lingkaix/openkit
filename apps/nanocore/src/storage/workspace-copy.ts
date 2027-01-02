@@ -252,11 +252,6 @@ export function removeUnacceptedFiles(
   for (const { removeUnaccepted } of all) removeUnaccepted?.(tx, root);
 }
 
-/** Directories at the top of a Workspace that no copy holds. */
-export function leftOutOfCopies(all: readonly WorkspaceRecords[]): ReadonlySet<string> {
-  return new Set(all.flatMap(({ leftOut = [] }) => leftOut));
-}
-
 /** The tables and files of a copy that no owner reads. Nobody could tell whether they are good. */
 export function withoutOwner(
   all: readonly WorkspaceRecords[],

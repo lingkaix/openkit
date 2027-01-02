@@ -68,6 +68,25 @@ After each fault, all of these must also hold:
 - The runtime target becomes ready again with a higher connection generation, and a new Task completes.
 - The containers, networks and firewall rules of the system Docker are the same as before, except for what the restart of the machine itself renews.
 
+## Cold Backup Of A Persistent Host
+
+NanoCore backups exclude NanoHost runtime state because NanoHost owns its own host directories. Before taking an operator cold backup of a persistent enrolled host, stop `openkit-nanohost.service` so no epoch processes write while copying.
+
+Keep only the non-rebuildable host state:
+
+- `/var/lib/openkit/nanohost-work`: retained Worker working volumes.
+- `/var/lib/openkit/nanohost-workspace-scan`: collection baselines.
+- `/var/lib/openkit/nanohost-receipts`: `.store-identity.json` and retained execution receipts (`apps/nanohost/src/main.rs:461-470`, `apps/nanohost/src/exec_core/receipt_store.rs:845-920`).
+- Non-secret `/etc/openkit/nanohost.env` and the configured TLS CA trust file (secrets stay in protected credential storage under `A-STO-31` and `A-POL-73`).
+
+Exclude rebuildable runtime state and operational logs:
+
+- `/var/lib/openkit/nanohost` and `/run/openkit/nanohost`: containerd snapshots and live runtime state rebuilt on start by `prepare_epoch_rebuild` and `EpochCoordinator::start` (`apps/nanohost/src/main.rs:348-489`).
+- `/var/lib/openkit/nanohost-images`: cached Worker image store; after restoring a host without this directory, re-pull or re-import the configured Worker images (or re-run the host image provisioning step) before admitting new Turns until automatic missing-image re-fetch lands.
+- `/var/lib/openkit/nanohost-recovery`, `/run/openkit/nanohost-recovery`, and host service logs.
+
+On the NanoCore Data Root side, deployment backups preserve `server/quarantine/**`, `users/*/quarantine/**`, and `workspaces/*/quarantine/**`, while omitting earlier Workspace backups under `server/backups/workspaces/**` — including sealed damaged originals such as `server/backups/workspaces/<ws>/<id>/found.tar`. Keep any operator archive of earlier Workspace backups separately if long-term retention of those bundles is required.
+
 ## Retained Result
 
 Retain the later two-cycle verifier's redacted result at:

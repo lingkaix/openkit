@@ -5,6 +5,7 @@ import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { readConfigHeadInTx } from '../config/config-spine-sql.js';
 import { decisions } from '../policy/policy-copy.js';
 import { readPolicyHeadIdInTx, readPolicyRevisionInTx } from '../policy/policy-revision-sql.js';
+import { WORKSPACE_BACKUP_EXCLUDED_DIRS } from '../storage/backup-set.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 import type { WorkspaceRecords, WorkspaceRestore } from '../storage/workspace-copy.js';
 import { readWorkspaceIdentityInTx } from '../storage/workspace-identity-read.js';
@@ -135,9 +136,8 @@ const settings: WorkspaceRecords = {
 const requests: WorkspaceRecords = {
   name: 'request history',
   tables: ['idempotency_requests', 'lifecycle_original_commits'],
-  paths: ['db'],
-  // Core builds search indexes again, and it keeps no record that rests on a log.
-  leftOut: ['indexes', 'logs', 'projections'],
+  paths: ['db', 'quarantine'],
+  leftOut: WORKSPACE_BACKUP_EXCLUDED_DIRS,
   verify: (copy) => {
     for (const { scope_json } of copy.rows<{ readonly scope_json: string }>(
       'idempotency_requests',
@@ -155,6 +155,7 @@ const requests: WorkspaceRecords = {
       idempotency_requests: 'Only this deployment answers a request of its people again.',
       lifecycle_original_commits: 'Only this deployment answers a request of its people again.',
       db: 'The export holds the records of the database, and not the database.',
+      quarantine: 'Quarantined damaged storage files stay on the source deployment.',
     },
   },
 };

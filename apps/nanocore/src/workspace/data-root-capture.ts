@@ -3,11 +3,18 @@ import { chmod, copyFile, lstat, mkdir, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { measureCanonicalFileAsync } from '@openkit/storage';
+import {
+  classifyDataRootBackupPath,
+  collectExcludedWorkspaceBackupSummary,
+  type ExcludedWorkspaceBackupSummary,
+} from '../storage/backup-set.js';
 import { WorkerTaskError } from '../storage/file-worker-error.js';
-import { CHANNEL_STATE_DIRECTORY, DATA_ROOT_BACKUP_MANIFEST_FILE } from './data-root-backup.js';
+import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
+import { isAdmittedDataRootDatabasePath } from './data-root-backup.js';
+import { verifyServerWorkspaceBackupSealSync } from './workspace-backup-bundle.js';
 
 /*
- * Copies a whole Data Root as it is at one moment.
+ * Copies the non-rebuildable backup set of a Data Root as it is at one moment.
  *
  * The first pass copies while people work. The caller then closes every database, and further passes
  * copy only what is different, until one pass finds every file as the pass before it did. At the time
@@ -21,10 +28,11 @@ interface CapturedFile {
   readonly digest: string;
 }
 
-/** What a copy holds: its files, and the mode of each directory. */
+/** What a copy holds: its files, directory modes, and excluded earlier Workspace backups. */
 export interface CapturedDataRoot {
   readonly directories: ReadonlyMap<string, number>;
   readonly files: ReadonlyMap<string, CapturedFile>;
+  readonly excludedWorkspaceBackups: ExcludedWorkspaceBackupSummary;
 }
 
 export interface CaptureDataRootInput {
@@ -36,14 +44,6 @@ export interface CaptureDataRootInput {
   readonly isHeld: boolean;
 }
 
-/** Skip whole directories before descent, including the Channel extension's state (A-STO-123). */
-const LEFT_OUT: ReadonlySet<string> = new Set([
-  CHANNEL_STATE_DIRECTORY,
-  'server/runtime/nanocore.lock',
-  DATA_ROOT_BACKUP_MANIFEST_FILE,
-]);
-/** Core goes on writing its own diagnostics, and no record names them. */
-const DIAGNOSTICS = 'server/logs/';
 /** Two changes of a file within one tick of the file system clock can look the same. */
 const CLOCK_TICK_NS = 20_000_000n;
 const SETTLE_MS = 20_000;
@@ -58,35 +58,90 @@ async function unlessGone<T>(work: Promise<T>): Promise<T | undefined> {
   }
 }
 
-/** Lists the deployment. A file that changed just now gets no mark, so the next pass copies it again. */
+/** Lists the deployment backup set through storage/backup-set.ts, excluding rebuildable and operational paths. */
 async function list(dataRoot: string) {
   const settledBefore = BigInt(Date.now()) * 1_000_000n - CLOCK_TICK_NS;
-  const files = new Map<string, string | null>();
+  const rawFiles = new Map<string, string | null>();
   const directories = new Map([['', (await lstat(dataRoot)).mode & 0o7777]]);
   const visit = async (directory: string): Promise<void> => {
     const names = (await unlessGone(readdir(join(dataRoot, directory)))) ?? [];
     await Promise.all(
       names.map(async (name) => {
         const path = directory ? `${directory}/${name}` : name;
-        if (LEFT_OUT.has(path)) return;
         const stat = await unlessGone(lstat(join(dataRoot, path), { bigint: true }));
         if (!stat) return;
         if (stat.isDirectory()) {
+          const decision = classifyDataRootBackupPath(path, { kind: 'directory' });
+          if (decision.action === 'refuse') {
+            throw new WorkerTaskError(
+              'recovery_required',
+              `The deployment contains an unresolved restore state: ${path}`
+            );
+          }
+          if (decision.action === 'exclude') return;
+          if (path === 'workspaces/.restore') {
+            // Empty restore namespace is normal after completed Workspace restores; visit inside so any leftover slot refuses.
+            await visit(path);
+            return;
+          }
           directories.set(path, Number(stat.mode & 0o7777n));
           await visit(path);
         } else if (stat.isFile()) {
+          const decision = classifyDataRootBackupPath(path, { kind: 'file' });
+          if (decision.action === 'refuse') {
+            throw new WorkerTaskError(
+              'recovery_required',
+              `The deployment contains an unresolved restore state: ${path}`
+            );
+          }
+          if (decision.action === 'exclude') return;
           const { ctimeNs, ino, mode, size } = stat;
-          files.set(path, ctimeNs < settledBefore ? `${ino}:${mode}:${size}:${ctimeNs}` : null);
-        } else
+          rawFiles.set(path, ctimeNs < settledBefore ? `${ino}:${mode}:${size}:${ctimeNs}` : null);
+        } else {
           throw new WorkerTaskError(
             'recovery_required',
             `The deployment holds a link or a special file: ${path}`
           );
+        }
       })
     );
   };
   await visit('');
-  return { directories, files };
+
+  const admittedDatabases = new Set<string>(
+    [...rawFiles.keys()].filter(isAdmittedDataRootDatabasePath)
+  );
+  const files = new Map<string, string | null>();
+  for (const [path, mark] of rawFiles) {
+    const decision = classifyDataRootBackupPath(path, { kind: 'file', admittedDatabases });
+    if (decision.action !== 'include') continue;
+    files.set(path, mark);
+  }
+  let deploymentId: string | null = null;
+  try {
+    deploymentId = readDataRootLayoutMarker(dataRoot).deploymentId;
+  } catch {
+    deploymentId = null;
+  }
+  const excludedWorkspaceBackups = collectExcludedWorkspaceBackupSummary(
+    dataRoot,
+    ({ workspaceId, backupId, bundleDir }) => {
+      if (!deploymentId) return null;
+      const { manifest } = verifyServerWorkspaceBackupSealSync({
+        bundleDir,
+        expectedWorkspaceId: workspaceId,
+        expectedBackupId: backupId,
+        expectedDeploymentId: deploymentId,
+        mayBeAsFound: true,
+      });
+      return {
+        purpose: manifest.purpose,
+        asFound: manifest.asFound,
+        request: manifest.request,
+      };
+    }
+  );
+  return { directories, files, excludedWorkspaceBackups };
 }
 
 /** Makes the copy like the deployment, and tells whether it had to change anything. */
@@ -94,7 +149,7 @@ async function follow(
   { backupRoot, dataRoot }: CaptureDataRootInput,
   earlier: CapturedDataRoot
 ): Promise<{ readonly captured: CapturedDataRoot; readonly isUnchanged: boolean }> {
-  const { directories, files } = await list(dataRoot);
+  const { directories, files, excludedWorkspaceBackups } = await list(dataRoot);
   const captured = new Map<string, CapturedFile>();
   let isUnchanged = true;
   for (const path of [...earlier.files.keys(), ...earlier.directories.keys()])
@@ -110,7 +165,7 @@ async function follow(
       captured.set(path, known);
       continue;
     }
-    if (!path.startsWith(DIAGNOSTICS)) isUnchanged = false;
+    isUnchanged = false;
     const copy = join(backupRoot, path);
     await rm(copy, { force: true });
     const source = join(dataRoot, path);
@@ -121,11 +176,14 @@ async function follow(
     const { byteLength: bytes, contentDigest: digest } = await measureCanonicalFileAsync(copy);
     captured.set(path, { mark, bytes, digest });
   }
-  return { captured: { directories, files: captured }, isUnchanged };
+  return {
+    captured: { directories, files: captured, excludedWorkspaceBackups },
+    isUnchanged,
+  };
 }
 
 /**
- * Copies the Data Root to a place outside of it, or brings an earlier copy up to date.
+ * Copies the Data Root backup set to a place outside of it, or brings an earlier copy up to date.
  *
  * With every database closed it ends when the copy is the deployment at one moment. It fails when
  * files go on changing.
@@ -136,7 +194,11 @@ export async function captureDataRoot(input: CaptureDataRootInput): Promise<Capt
     await rm(backupRoot, { force: true, recursive: true });
     await mkdir(backupRoot, { recursive: true, mode: 0o700 });
   }
-  let captured = earlier ?? { directories: new Map(), files: new Map() };
+  let captured: CapturedDataRoot = earlier ?? {
+    directories: new Map(),
+    files: new Map(),
+    excludedWorkspaceBackups: { total: 0, manual: 0, asFound: 0, unreadable: 0, byWorkspace: {} },
+  };
   const deadline = Date.now() + SETTLE_MS;
   for (;;) {
     const pass = await follow(input, captured);

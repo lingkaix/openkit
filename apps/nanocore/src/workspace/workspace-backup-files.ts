@@ -10,6 +10,10 @@ import {
   syncCanonicalDirectory,
   verifyPrivateFileCopy,
 } from '@openkit/storage';
+import {
+  admitSealedWorkspaceBackupPath,
+  classifyWorkspaceBackupPath,
+} from '../storage/backup-set.js';
 import { WorkerTaskError } from '../storage/file-worker-error.js';
 import {
   readDataRootLayoutMarker,
@@ -36,7 +40,6 @@ import {
 } from '../storage/stored-trees.js';
 import {
   type LostWorkerFile,
-  leftOutOfCopies,
   removeUnacceptedFiles,
   UnreadableWorkspaceRecordsError,
   verifyWorkspaceCopy,
@@ -64,8 +67,6 @@ import {
   WORKSPACE_BACKUP_SEAL_FILE,
   workspaceBackupDir,
 } from './workspace-backup-bundle.js';
-
-export const LEFT_OUT_OF_COPIES = leftOutOfCopies(WORKSPACE_RECORDS);
 
 export interface WalkedWorkspaceBackupSource {
   readonly workspaceRoot: string;
@@ -165,25 +166,26 @@ export function walkWorkspaceSourceForBackupSync(input: {
           `Workspace tree contains a symbolic link: ${childRel}.`
         );
       }
-      // Top-level checks: explicit disposable projections vs forbidden restore/staging debris.
-      if (relPrefix === '') {
-        if (
-          entry.name === '.restore' ||
-          entry.name.startsWith('.restore-stage-gen') ||
-          entry.name.startsWith('.restore-predecessor-gen')
-        ) {
-          throw new WorkerTaskError(
-            'recovery_required',
-            `Workspace contains unresolved restore staging directory: ${entry.name}.`
-          );
-        }
-        if (meta.isDirectory() && LEFT_OUT_OF_COPIES.has(entry.name)) {
-          omissions.push({
-            what: `projection:${entry.name}`,
-            reason: 'reconstructible-projection',
-          });
-          continue;
-        }
+      if (!meta.isDirectory() && !meta.isFile()) {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Workspace tree contains unsupported special file: ${childRel}.`
+        );
+      }
+      // Unresolved restore/staging and rebuildable exclusions via the single backup-set owner.
+      const decision = classifyWorkspaceBackupPath(childRel, {
+        kind: meta.isDirectory() ? 'directory' : 'file',
+        admittedDatabases: selectedWsDbSet,
+      });
+      if (decision.action === 'refuse') {
+        throw new WorkerTaskError(
+          'recovery_required',
+          `Workspace contains unresolved restore staging directory: ${entry.name}.`
+        );
+      }
+      if (decision.action === 'exclude') {
+        if (decision.omission) omissions.push(decision.omission);
+        continue;
       }
       // Strict `db/` ownership: only the selected generation file and its exact SQLite sidecars.
       if (relPrefix === 'db' || childRel.startsWith('db/')) {
@@ -391,12 +393,15 @@ export async function verifyReadableBackup(
       verifySqlite: verifyPortableSqliteIntegrity,
     });
     const { inventory, omissions } = verified.manifest;
+    const admittedDatabases = new Set<string>([
+      PORTABLE_WORKSPACE_DB_RELATIVE_PATH,
+      ...inventory.map(({ path }) => path).filter(isLiveLightAppBackupDbPath),
+    ]);
+    const readableInventoryPaths = inventory
+      .map(({ path }) => path)
+      .filter((path) => admitSealedWorkspaceBackupPath(path, { kind: 'file', admittedDatabases }));
     await requireReadableCopy(
-      portableCopy(
-        input.expectedWorkspaceId,
-        verified.bundleDir,
-        inventory.map(({ path }) => path)
-      ),
+      portableCopy(input.expectedWorkspaceId, verified.bundleDir, readableInventoryPaths),
       omissions
     );
     return verified;

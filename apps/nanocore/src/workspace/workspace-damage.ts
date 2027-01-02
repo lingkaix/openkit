@@ -5,6 +5,7 @@ import { pipeline } from 'node:stream/promises';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { measureCanonicalFile } from '@openkit/storage';
 import { type Header, type Pack, pack } from 'tar-stream';
+import { isWorkspaceBackupExcludedPath } from '../storage/backup-set.js';
 import {
   ControlStoreBusyError,
   isTemporaryStorageRefusal,
@@ -41,7 +42,6 @@ import {
 import {
   type BackupIdentity,
   isUnreadableSource,
-  LEFT_OUT_OF_COPIES,
   publishWorkspaceBackup,
   requireNamedWorkerLosses,
   type UnreadableSourceFile,
@@ -161,7 +161,7 @@ export async function findWorkspaceDamage(
         (path) =>
           path !== database &&
           !isProvenSqliteSidecarPath(path, databases) &&
-          !LEFT_OUT_OF_COPIES.has(path.split('/')[0]!)
+          !isWorkspaceBackupExcludedPath(path)
       );
     const lostWorkerFiles = await readWorkspaceCopyDatabase(join(root, database), async (tx) => {
       const copy = new WorkspaceCopy(

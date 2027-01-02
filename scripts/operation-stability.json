@@ -275,12 +275,12 @@
     "backup.create": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:c1e277add3cb282114146a9ec777deedb7781e57618b2e014515cc42951df263"
+      "digest": "sha256:cdcdf9ed5e905f1683c20e47260536e9039251ded0447a5a3731c3a8dcc8fb12"
     },
     "backup.verify": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:c696539496f179356a0ea33f42eaf449593ea3c56bc1c9ae6d3570978c632188"
+      "digest": "sha256:34f804a56ea94d1a6bd0dc05edeae00c93127c9a84a62938d577778eb5dd142a"
     },
     "bootstrap.consume": {
       "stability": "settled",

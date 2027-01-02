@@ -1,0 +1,39 @@
+[
+  {
+    "scope": "production",
+    "symbol": "LEFT_OUT",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "LEFT_OUT_OF_COPIES",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "leftOutOfCopies",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "CHANNEL_STATE_DIRECTORY",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "includesChannelState",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "literal": "['indexes', 'logs', 'projections']",
+    "allowedModules": ["apps/nanocore/src/storage/backup-set.ts"],
+    "message": "Workspace backup exclusion list belongs only in apps/nanocore/src/storage/backup-set.ts."
+  },
+  {
+    "scope": "production",
+    "literal": "server/extensions/channels",
+    "allowedModules": ["apps/nanocore/src/storage/backup-set.ts"],
+    "message": "backup channel-state exclusion path belongs only in apps/nanocore/src/storage/backup-set.ts."
+  }
+]

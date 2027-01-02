@@ -4,7 +4,6 @@ import fsPromises from 'node:fs/promises';
 import { basename, dirname, join, parse, resolve, sep } from 'node:path';
 import { compareCodeUnits } from '@openkit/protocol';
 import {
-  copyBackupTree,
   ensureCanonicalDirectory,
   readLayoutDirectory,
   syncCanonicalDirectory,
@@ -22,6 +21,7 @@ import {
   releaseReplacedDataRootLock,
   retainDataRootLock,
 } from '../bootstrap/lock.js';
+import { classifyDataRootBackupPath } from '../storage/backup-set.js';
 import {
   canonicalDatabasesAreAtRest,
   findUncleanDatabaseScopes,
@@ -37,6 +37,7 @@ import { measurePeakSqliteFamilyBytes } from '../storage/migrate.js';
 import {
   assertTargetOwnersCovered,
   DATA_ROOT_BACKUP_MANIFEST_FILE,
+  isAdmittedDataRootDatabasePath,
   prepareStagedDatabases,
   type VerifiedDataRootBackup,
   verifyDataRootBackup,
@@ -314,13 +315,22 @@ export async function restoreAdmittedDataRootBackup(
 
       // Remove any leftover staging tree from an interrupted copy before measuring free disk space.
       fsSync.rmSync(stagingRoot, { recursive: true, force: true });
+      const admittedDatabases = new Set<string>(
+        verified.manifest.contentInventory
+          .map(({ path }) => path)
+          .filter(isAdmittedDataRootDatabasePath)
+      );
+      const stagedInventory = verified.manifest.contentInventory.filter(
+        ({ path }) =>
+          classifyDataRootBackupPath(path, { kind: 'file', admittedDatabases }).action === 'include'
+      );
       await assertRestoreFreeSpace(
         stagingParent,
         backupRoot,
-        verified,
+        stagedInventory,
         replacesSource.replacedPath
       );
-      copyBackupTree(backupRoot, stagingRoot);
+      copyFilteredDataRootBackupTree(backupRoot, stagingRoot, admittedDatabases);
 
       try {
         if (
@@ -328,9 +338,9 @@ export async function restoreAdmittedDataRootBackup(
           verified.manifest.sourceDeploymentId
         )
           throw new Error('Backup manifest deployment does not match the staged Data Root.');
-        await prepareStagedDatabases(stagingRoot, verified.manifest.contentInventory);
+        await prepareStagedDatabases(stagingRoot, stagedInventory);
         if (replacesSource.mode === 'target') {
-          await assertTargetOwnersCovered(verified.manifest.contentInventory, input.dataRoot);
+          await assertTargetOwnersCovered(stagedInventory, input.dataRoot);
         }
         if (replacesSource.lockDistinctPath) {
           assertPathOutsideRoot(
@@ -527,12 +537,12 @@ export async function restoreAdmittedDataRootBackup(
 async function assertRestoreFreeSpace(
   stagingParent: string,
   backupRoot: string,
-  verified: VerifiedDataRootBackup,
+  stagedInventory: readonly { readonly bytes: number }[],
   replacedRoot: string | null
 ): Promise<void> {
   const manifestPath = join(backupRoot, DATA_ROOT_BACKUP_MANIFEST_FILE);
   const manifestBytes = BigInt(fsSync.lstatSync(manifestPath).size);
-  const backupBytes = verified.manifest.contentInventory.reduce(
+  const backupBytes = stagedInventory.reduce(
     (sum, entry) => sum + BigInt(entry.bytes),
     manifestBytes
   );
@@ -835,5 +845,81 @@ async function resolveRestorePath(path: string): Promise<string> {
     const parent = dirname(path);
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || parent === path) throw error;
     return join(await resolveRestorePath(parent), basename(path));
+  }
+}
+
+/**
+ * Copies only the non-rebuildable backup set from a verified backup tree into staging, preserving
+ * regular-file and directory modes while stripping legacy excluded directories, exact DB -shm
+ * sidecars, and empty bootstrap-token files from released v1 backups through storage/backup-set.ts.
+ */
+function copyFilteredDataRootBackupTree(
+  sourceRoot: string,
+  destinationRoot: string,
+  admittedDatabases: ReadonlySet<string>
+): void {
+  const source = resolve(sourceRoot);
+  const destination = resolve(destinationRoot);
+  const rootStat = fsSync.lstatSync(source);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error(`Copy source must be a real directory: ${source}`);
+  }
+  fsSync.rmSync(destination, { recursive: true, force: true });
+  fsSync.mkdirSync(dirname(destination), { recursive: true });
+  fsSync.mkdirSync(destination, { mode: 0o700 });
+  fsSync.chmodSync(destination, 0o700);
+
+  const directories: Array<{ readonly path: string; readonly mode: number }> = [
+    { path: destination, mode: rootStat.mode & 0o7777 },
+  ];
+
+  const visit = (relDir: string): void => {
+    const srcDir = relDir ? join(source, relDir) : source;
+    const names = fsSync.readdirSync(srcDir).sort(compareCodeUnits);
+    for (const name of names) {
+      const relPath = relDir ? `${relDir}/${name}` : name;
+      const srcPath = join(source, relPath);
+      const destPath = join(destination, relPath);
+      const stat = fsSync.lstatSync(srcPath);
+      if (stat.isSymbolicLink()) {
+        throw new Error(`Copy source contains symbolic link: ${srcPath}`);
+      }
+      if (stat.isDirectory()) {
+        const decision = classifyDataRootBackupPath(relPath, {
+          kind: 'directory',
+          admittedDatabases,
+        });
+        if (decision.action === 'refuse') {
+          throw new Error(`Cannot restore unresolved backup path: ${relPath}`);
+        }
+        if (decision.action === 'exclude') continue;
+        if (relPath === 'workspaces/.restore') {
+          // Empty restore namespace in an older backup is harmless; visit inside so any leftover slot refuses.
+          visit(relPath);
+          continue;
+        }
+        fsSync.mkdirSync(destPath, { mode: 0o700 });
+        directories.push({ path: destPath, mode: stat.mode & 0o7777 });
+        visit(relPath);
+      } else if (stat.isFile()) {
+        const decision = classifyDataRootBackupPath(relPath, {
+          kind: 'file',
+          admittedDatabases,
+        });
+        if (decision.action === 'refuse') {
+          throw new Error(`Cannot restore unresolved backup path: ${relPath}`);
+        }
+        if (decision.action === 'exclude') continue;
+        fsSync.copyFileSync(srcPath, destPath);
+        fsSync.chmodSync(destPath, stat.mode & 0o7777);
+      } else {
+        throw new Error(`Copy source contains unsupported file type: ${srcPath}`);
+      }
+    }
+  };
+  visit('');
+
+  for (const directory of directories.reverse()) {
+    fsSync.chmodSync(directory.path, directory.mode);
   }
 }

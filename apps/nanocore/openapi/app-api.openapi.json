@@ -285036,6 +285036,27 @@
                   ],
                   "additionalProperties": false
                 }
+              },
+              "omissions": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "what": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "reason": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "required": [
+                    "what",
+                    "reason"
+                  ],
+                  "additionalProperties": false
+                }
               }
             },
             "required": [
@@ -285289,6 +285310,27 @@
                     "path",
                     "digest",
                     "bytes"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "omissions": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "what": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "reason": {
+                      "type": "string",
+                      "minLength": 1
+                    }
+                  },
+                  "required": [
+                    "what",
+                    "reason"
                   ],
                   "additionalProperties": false
                 }
@@ -297909,5 +297951,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:2b0a3a8f07a9e6929fdbe26236a37d5c3f556c7bc8f0812cc0b023cb3d39bd5f"
+  "x-openkit-source-digest": "sha256:7fb99bcca1ba3efc0576de9584af3d5ed3f7a65b9f135e994d5bc58e302bdaac"
 }
