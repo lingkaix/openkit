@@ -236,6 +236,17 @@ describe('documentation model validator', () => {
     );
   });
 
+  it('refuses a link of the operations Skill to a file that its package does not hold', () => {
+    const root = fixture();
+    const guide = 'skills/openkit-ops/references/operating.en.md';
+    write(root, 'docs/core/model.md', '# Model\n');
+    write(root, guide, '# Operating\n\n[Model](../../../docs/core/model.md)\n');
+    const outside = (error) => error.startsWith(guide) && error.includes('packaged without');
+    assert.ok(validateDocModel(root).some(outside));
+    write(root, guide, '# Operating\n\n[Model](https://example.com/docs/core/model.md)\n');
+    assert.ok(!validateDocModel(root).some(outside));
+  });
+
   it('resolves escaped source filenames and fragments in top-level guides', () => {
     const root = fixture();
     write(

@@ -22,7 +22,7 @@ import {
   parseOpenShellRelease,
   parseVersionTag,
 } from './release-preflight.mjs';
-import { listInlineMarkdownLinkTargets } from './validate-doc-model.mjs';
+import { linksOutsideSkillPackage, listInlineMarkdownLinkTargets } from './validate-doc-model.mjs';
 
 const NANOHOST_FILES = [
   'MANIFEST.json',
@@ -244,10 +244,9 @@ export function verifyOperationsSkillArchive(input) {
   for (const filePath of listMarkdownFiles(skillRoot)) {
     const relativeFile = relative(envelopePath, filePath).split('\\').join('/');
     const content = readFileSync(filePath, 'utf8');
+    for (const target of linksOutsideSkillPackage(content))
+      throw new Error(`${relativeFile}: packaged reference is not inside the archive: ${target}`);
     for (const target of listInlineMarkdownLinkTargets(content)) {
-      if (target.startsWith('/') || target.startsWith('docs/') || target.startsWith('../')) {
-        throw new Error(`${relativeFile}: packaged reference is not inside the archive: ${target}`);
-      }
       const resolvedPath = resolve(dirname(filePath), target);
       const relativeResolved = relative(envelopePath, resolvedPath).split('\\').join('/');
       if (relativeResolved.startsWith('../') || relativeResolved === '..') {

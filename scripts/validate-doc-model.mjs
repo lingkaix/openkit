@@ -177,6 +177,11 @@ export function validateDocModel(repoRoot, options = {}) {
 
     validateDocumentationLinkExistence(repoRoot, path, links, errors, guidePaths);
 
+    if (path.startsWith('skills/openkit-ops/')) {
+      for (const target of linksOutsideSkillPackage(content))
+        errors.push(`${path}: the Skill is packaged without this file; use its address: ${target}`);
+    }
+
     const metadata = parseFrontmatter(content, { type });
     const fieldErrors =
       metadata.kind === 'invalid' ? metadata.errors : validateFields(type, metadata.fields);
@@ -513,6 +518,18 @@ export function listInlineMarkdownLinkTargets(content) {
   }
 
   return targets;
+}
+
+/**
+ * Lists the links of a guide in the operations Skill that its package cannot hold.
+ *
+ * @param {string} content Markdown content.
+ * @returns {string[]} Link destinations outside the package, in source order.
+ */
+export function linksOutsideSkillPackage(content) {
+  return listInlineMarkdownLinkTargets(content).filter((target) =>
+    /^(?:\/|docs\/|\.\.\/)/u.test(target)
+  );
 }
 
 /**
