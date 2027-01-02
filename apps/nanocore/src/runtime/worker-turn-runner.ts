@@ -2,11 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { StartWaitReason, TurnStartWait } from '@openkit/app-api-schemas';
-import {
-  AGENT_CONNECTORS_FEATURE,
-  type AgentEnvironmentPackage,
-  NANO_HOST_DEFAULT_MAX_ACTIVE_TURNS,
-} from '@openkit/config-schema';
+import { AGENT_CONNECTORS_FEATURE, type AgentEnvironmentPackage } from '@openkit/config-schema';
 import {
   allocateEntityId,
   type Item,
@@ -172,6 +168,13 @@ import {
   type LaunchRefusal,
 } from './launch-permission.js';
 import { createReportedTurns } from './reported-turns.js';
+import {
+  configuredMaxActiveTurnsFromRuntimeConfig,
+  creatorSandboxMaxActiveTurns,
+  hasLiveSandboxPlaceForJoin,
+  hasSandboxPlaceForJoin,
+  sharingAllowedByRuntimeConfig,
+} from './sandbox-join-place.js';
 import {
   computeSandboxCompatibilityKeyV2,
   evaluateCreatorSharingEnvelope,
@@ -3545,7 +3548,7 @@ export function createWorkerTurnRunner(deps: {
     threadId: string | undefined,
     imageDigest: string | null | undefined
   ): boolean {
-    if (!workspaceId) return false;
+    if (!workspaceId || !sharingAllowedByRuntimeConfig(runtimeConfig)) return false;
     return [...liveSandboxes.values()].some(
       (live) =>
         live.ready &&
@@ -3555,7 +3558,7 @@ export function createWorkerTurnRunner(deps: {
         !live.draining &&
         !live.fenced &&
         !live.wholeStopping &&
-        Math.max(live.activeTurnIds.size, live.storedOpenParticipants.size) < live.maxActiveTurns &&
+        hasLiveSandboxPlaceForJoin(live, runtimeConfig) &&
         (!threadId ||
           ![...live.storedOpenParticipants.values()].some((w) => w.threadId === threadId))
     );
@@ -4316,13 +4319,8 @@ export function createWorkerTurnRunner(deps: {
     if (offline) return 'waiting';
 
     const imageDefaults = imageEnv.defaults;
-    const maxActiveTurnsPerSandbox = Math.max(
-      1,
-      runtimeConfig.current().openKitConfig.nanohost?.maxActiveTurnsPerSandbox ??
-        NANO_HOST_DEFAULT_MAX_ACTIVE_TURNS
-    );
-    const allowSharingCandidate =
-      maxActiveTurnsPerSandbox > 1 && isJobSharingCandidate({ start, storedTurn });
+    const jobCanShare = isJobSharingCandidate({ start, storedTurn });
+    const allowSharingCandidate = () => jobCanShare && sharingAllowedByRuntimeConfig(runtimeConfig);
     const adapterKind = agent.runtime.adapter ?? agent.runtime.kind;
     workerKind = adapterKind;
     const contributorUserId = responsibleUserId ?? 'usr_system';
@@ -4335,7 +4333,7 @@ export function createWorkerTurnRunner(deps: {
       attachedBindRef: string,
       runtimeTargetId: string
     ): boolean => {
-      if (!allowSharingCandidate) return false;
+      if (!allowSharingCandidate()) return false;
       const live = liveSandboxByBindingRef.get(attachedBindRef);
       return Boolean(
         live &&
@@ -4346,8 +4344,7 @@ export function createWorkerTurnRunner(deps: {
           !live.draining &&
           !live.fenced &&
           !live.wholeStopping &&
-          Math.max(live.activeTurnIds.size, live.storedOpenParticipants.size) <
-            live.maxActiveTurns &&
+          hasLiveSandboxPlaceForJoin(live, runtimeConfig) &&
           ![...live.storedOpenParticipants.values()].some((w) => w.threadId === threadId)
       );
     };
@@ -4392,7 +4389,7 @@ export function createWorkerTurnRunner(deps: {
     try {
       source = await readSource();
       assertAdmittedSource(claim.workspaceRootsJson, source);
-      place = await selectPlace(allowSharingCandidate);
+      place = await selectPlace(allowSharingCandidate());
       clearActiveWaitReason(turnId, 'earlier_worker_ending');
       assertSourceFitsFiles(source, place.cursor, place);
     } catch (error) {
@@ -4417,7 +4414,7 @@ export function createWorkerTurnRunner(deps: {
           workspaceId,
           threadId,
           imageDigest,
-          preferWarmSharedSandbox: allowSharingCandidate,
+          preferWarmSharedSandbox: allowSharingCandidate(),
         })
       );
     } catch (error) {
@@ -4585,7 +4582,7 @@ export function createWorkerTurnRunner(deps: {
                 workspaceId,
                 threadId,
                 imageDigest,
-                preferWarmSharedSandbox: allowSharingCandidate,
+                preferWarmSharedSandbox: allowSharingCandidate(),
               });
               if (next && currentSession(next)) {
                 if (![...absent.values()].every(currentSession)) throw error;
@@ -4617,7 +4614,7 @@ export function createWorkerTurnRunner(deps: {
               workspaceId,
               threadId,
               imageDigest,
-              preferWarmSharedSandbox: allowSharingCandidate,
+              preferWarmSharedSandbox: allowSharingCandidate(),
             });
             if (await recheckAuthority()) {
               throw new TurnEndedBeforePlacementError({ cause: error });
@@ -4674,7 +4671,7 @@ export function createWorkerTurnRunner(deps: {
             workspaceId,
             threadId,
             imageDigest,
-            preferWarmSharedSandbox: allowSharingCandidate,
+            preferWarmSharedSandbox: allowSharingCandidate(),
           });
           if (await recheckAuthority()) return null;
         }
@@ -5023,8 +5020,9 @@ export function createWorkerTurnRunner(deps: {
     let participantJoined = false;
     let waitedInStep5a = false;
 
-    const allowSharingForPackage =
-      allowSharingCandidate && !isRestrictedPlacement(environmentPackage);
+    const packageCanShare = jobCanShare && !isRestrictedPlacement(environmentPackage);
+    const allowSharingForPackage = () =>
+      packageCanShare && sharingAllowedByRuntimeConfig(runtimeConfig);
 
     /**
      * Releases a stored joiner participant that was rejected before T1 (same-tick race, pre-T1
@@ -5227,7 +5225,7 @@ export function createWorkerTurnRunner(deps: {
     //     coalesce briefly with any compatible allocating Sandbox in this Workspace and attempt
     //     to join an open accepting Sandbox with identical static & live reach before allocating
     //     a new Sandbox (A-SBX-14, A-SBX-18).
-    if (allowSharingForPackage) {
+    if (allowSharingForPackage()) {
       const allocatingDeadline = deadlineFromTimeoutMs(
         Math.min(remaining(), ALLOCATING_JOIN_WAIT_MS)
       );
@@ -5249,8 +5247,7 @@ export function createWorkerTurnRunner(deps: {
             !candidate.draining &&
             !candidate.fenced &&
             !candidate.wholeStopping &&
-            Math.max(candidate.activeTurnIds.size, candidate.storedOpenParticipants.size) <
-              candidate.maxActiveTurns &&
+            hasLiveSandboxPlaceForJoin(candidate, runtimeConfig) &&
             (place.storage === null || place.storage.storageRef === candidate.storageRef)
           ) {
             waitedInStep5a = true;
@@ -5306,8 +5303,7 @@ export function createWorkerTurnRunner(deps: {
               candidate.runtimeTargetId !== slot.targetId ||
               candidate.workspaceId !== workspaceId ||
               candidate.imageDigest !== imageDigest ||
-              Math.max(candidate.activeTurnIds.size, candidate.storedOpenParticipants.size) >=
-                candidate.maxActiveTurns
+              !hasLiveSandboxPlaceForJoin(candidate, runtimeConfig)
             ) {
               continue;
             }
@@ -5444,7 +5440,12 @@ export function createWorkerTurnRunner(deps: {
                 !candidate.wholeStopping &&
                 !candidate.draining &&
                 !candidate.fenced &&
-                candidate.activeTurnIds.size < candidate.maxActiveTurns;
+                hasSandboxPlaceForJoin({
+                  sandboxMaxActiveTurns: candidate.maxActiveTurns,
+                  configuredMaxActiveTurns:
+                    configuredMaxActiveTurnsFromRuntimeConfig(runtimeConfig),
+                  occupiedPlaces: candidate.activeTurnIds.size,
+                });
               if (!stillAcceptingInProcess) {
                 needsPostJoinRelease = true;
                 return;
@@ -5687,22 +5688,8 @@ export function createWorkerTurnRunner(deps: {
           return refuseWorkPlace(error);
         }
       }
-      if (allowSharingForPackage) {
-        try {
-          requirePreparation();
-          creatorSharing = await waitForRead(
-            evaluateCreatorSharingEnvelope({
-              owner: { dataRoot, runtimeConfig },
-              creator: candidateContext,
-            }),
-            preparationSignal
-          );
-        } catch (error) {
-          if (preparationSignal.aborted || expired()) return failPreparation(error);
-          throw error;
-        }
-      }
-      effectiveMaxActiveTurns = creatorSharing ? maxActiveTurnsPerSandbox : 1;
+      let creatorSharingEvaluated = false;
+      let creatorSharingEnvelope: Awaited<ReturnType<typeof evaluateCreatorSharingEnvelope>> = null;
 
       const creatorLayout = await ensureReadyEpochAndImageLayout({
         forceReadyCheck: waitedInStep5a,
@@ -5720,6 +5707,31 @@ export function createWorkerTurnRunner(deps: {
       let creatorCompatibilityKey = candidateCompatibilityKey;
       const saturatedTargetIds = new Set<string>();
       for (;;) {
+        if (allowSharingForPackage()) {
+          if (!creatorSharingEvaluated) {
+            try {
+              requirePreparation();
+              creatorSharingEnvelope = await waitForRead(
+                evaluateCreatorSharingEnvelope({
+                  owner: { dataRoot, runtimeConfig },
+                  creator: candidateContext,
+                }),
+                preparationSignal
+              );
+              creatorSharingEvaluated = true;
+            } catch (error) {
+              if (preparationSignal.aborted || expired()) return failPreparation(error);
+              throw error;
+            }
+          }
+          creatorSharing = creatorSharingEnvelope;
+        } else {
+          creatorSharing = null;
+        }
+        effectiveMaxActiveTurns = creatorSandboxMaxActiveTurns({
+          allowSharing: Boolean(creatorSharing),
+          runtimeConfig,
+        });
         creatorManifest = {
           workspaceId,
           dbGeneration: selection.generation,
@@ -5874,7 +5886,7 @@ export function createWorkerTurnRunner(deps: {
                 workspaceId,
                 threadId,
                 imageDigest,
-                preferWarmSharedSandbox: allowSharingCandidate,
+                preferWarmSharedSandbox: allowSharingCandidate(),
               });
               if (alternative && alternative.targetId !== slot.targetId) {
                 const refreshedLayout = await ensureReadyEpochAndImageLayout({
@@ -7863,12 +7875,9 @@ export function createWorkerTurnRunner(deps: {
         targetProjections.map(({ readiness }) => readiness.targetId)
       );
       const canJobJoinOpenSharedSandbox = (item: QueuedWorkerJob): boolean => {
-        const maxTurns = Math.max(
-          1,
-          runtimeConfig.current().openKitConfig.nanohost?.maxActiveTurnsPerSandbox ??
-            NANO_HOST_DEFAULT_MAX_ACTIVE_TURNS
-        );
-        if (maxTurns <= 1 || !isJobSharingCandidate(item)) return false;
+        if (!sharingAllowedByRuntimeConfig(runtimeConfig) || !isJobSharingCandidate(item)) {
+          return false;
+        }
         return [...liveSandboxes.values()].some(
           (live) =>
             live.ready &&
@@ -7877,8 +7886,7 @@ export function createWorkerTurnRunner(deps: {
             !live.draining &&
             !live.fenced &&
             !live.wholeStopping &&
-            Math.max(live.activeTurnIds.size, live.storedOpenParticipants.size) <
-              live.maxActiveTurns &&
+            hasLiveSandboxPlaceForJoin(live, runtimeConfig) &&
             ![...live.storedOpenParticipants.values()].some(
               (w) => w.threadId === item.turn.threadId
             )

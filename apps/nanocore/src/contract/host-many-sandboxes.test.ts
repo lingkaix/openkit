@@ -14,6 +14,7 @@ import {
   applyOneWorkerPerSandbox,
   COMPLETED,
   endOfTask,
+  type OutsideHost,
   openBeforeTheHost,
   openWorkers,
   readTask,
@@ -91,6 +92,19 @@ async function applyMaxSandboxes(
   return applied;
 }
 
+/** Keeps each Worker at work until the case ends it, and returns how to end the Worker of each Turn. */
+function holdWorkers(host: OutsideHost): Map<string, () => void> {
+  const ends = new Map<string, () => void>();
+  host.worker = async (turn) => {
+    const mayEnd = new Promise<void>((resolve) => ends.set(turn.lineage.turnId, resolve));
+    await turn.start();
+    await mayEnd;
+    turn.say('The work is done.');
+    await turn.finish(COMPLETED);
+  };
+  return ends;
+}
+
 describe('many Sandboxes on one NanoHost', () => {
   it('runs more than two Sandboxes concurrently and applies nanohost.maxSandboxes from 1 up with machine-ceiling clamping', async () => {
     const { core, host } = await openWorkers(seed);
@@ -99,14 +113,7 @@ describe('many Sandboxes on one NanoHost', () => {
 
     await host.disconnect();
     host.capacity = 6;
-    const ends = new Map<string, () => void>();
-    host.worker = async (turn) => {
-      const mayEnd = new Promise<void>((resolve) => ends.set(turn.lineage.turnId, resolve));
-      await turn.start();
-      await mayEnd;
-      turn.say('The work is done.');
-      await turn.finish(COMPLETED);
-    };
+    const ends = holdWorkers(host);
     await host.connect();
 
     const setupDefault = ok(await core.call('diagnostics.setup', {}, administrator.session));
@@ -203,14 +210,7 @@ describe('many Sandboxes on one NanoHost', () => {
     await applyMaxSandboxes(core, administrator, 2, { maxActiveTurnsPerSandbox: 1 });
 
     host.capacity = 6;
-    const ends = new Map<string, () => void>();
-    host.worker = async (turn) => {
-      const mayEnd = new Promise<void>((resolve) => ends.set(turn.lineage.turnId, resolve));
-      await turn.start();
-      await mayEnd;
-      turn.say('The work is done.');
-      await turn.finish(COMPLETED);
-    };
+    const ends = holdWorkers(host);
     await host.connect();
 
     // Startup limit 2 is offered at admission and applied at Ready.
@@ -247,4 +247,86 @@ describe('many Sandboxes on one NanoHost', () => {
     }
     expect(host.failure).toBeUndefined();
   }, 120_000);
+});
+
+describe('the limit of Workers in one Sandbox', () => {
+  /** Opens a Host with this many places, whose Workers work until the case ends them. */
+  async function openPlaces(places: number) {
+    const { core, host } = await openWorkers(seed);
+    const { workspaceId, owner, administrator } = seed.team;
+    await host.disconnect();
+    host.capacity = places;
+    const ends = holdWorkers(host);
+    await host.connect();
+    return {
+      core,
+      host,
+      setLimit: (maxActiveTurnsPerSandbox: number) =>
+        applyMaxSandboxes(core, administrator, undefined, { maxActiveTurnsPerSandbox }),
+      start: () => startTask(core, workspaceId, owner),
+      sandboxOf: async (task: WorkerTask) =>
+        (await workerTurn(host, task)).place.spec.incarnationId,
+      complete: async (tasks: readonly WorkerTask[]) => {
+        for (const task of tasks) ends.get(task.turnId)?.();
+        for (const task of tasks)
+          expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
+        expect(host.failure).toBeUndefined();
+      },
+    };
+  }
+
+  it('also holds for a Sandbox that runs already when it is lowered, and ends none of its Workers', async () => {
+    // Lifecycle contract: a join needs fewer Workers inside than the configured limit, and lowering it evicts nobody.
+    const { setLimit, start, sandboxOf, complete } = await openPlaces(3);
+    const first = await start();
+    const shared = await sandboxOf(first);
+    const second = await start();
+    expect(await sandboxOf(second)).toBe(shared);
+
+    await setLimit(2);
+    const third = await start();
+    expect(await sandboxOf(third)).not.toBe(shared);
+    await complete([first, second, third]);
+  }, 120_000);
+
+  it('lets the next Worker wait when it is lowered and the Host has no other place', async () => {
+    const { core, host, setLimit, start, sandboxOf, complete } = await openPlaces(1);
+    const first = await start();
+    const shared = await sandboxOf(first);
+    const second = await start();
+    expect(await sandboxOf(second)).toBe(shared);
+
+    await setLimit(2);
+    const third = await start();
+    await expect
+      .poll(async () => (await readTask(core, third, seed.team.owner)).startWait?.reason, {
+        timeout: 30_000,
+      })
+      .toBe('host_places_in_use');
+    expect(host.turns).toHaveLength(2);
+    await complete([first, second]);
+    expect(await sandboxOf(third)).not.toBe(shared);
+    await complete([third]);
+  }, 120_000);
+
+  it.each([1, 2])(
+    'lets a Sandbox that was made for %i take no more when it is raised',
+    async (places) => {
+      const { setLimit, start, sandboxOf, complete } = await openPlaces(2);
+      await setLimit(places);
+      const inside = [await start()];
+      const sandbox = await sandboxOf(inside[0]!);
+      while (inside.length < places) {
+        const next = await start();
+        expect(await sandboxOf(next)).toBe(sandbox);
+        inside.push(next);
+      }
+
+      await setLimit(4);
+      const next = await start();
+      expect(await sandboxOf(next)).not.toBe(sandbox);
+      await complete([...inside, next]);
+    },
+    120_000
+  );
 });

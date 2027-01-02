@@ -58,6 +58,10 @@ import {
 } from './execution-turn-storage-ops.js';
 import { OPENKIT_WORK_TOOLS } from './openkit-work-supply.js';
 import {
+  configuredMaxActiveTurnsFromRuntimeConfig,
+  hasSandboxPlaceForJoin,
+} from './sandbox-join-place.js';
+import {
   mayUseToolServerCredentialGrant,
   type ToolServerOperation,
 } from './team-tool-credentials.js';
@@ -1787,7 +1791,13 @@ export async function evaluateSandboxSharingAdmission(input: {
   if (sandbox.tokenFenced) return separate('sandbox-token-fenced');
 
   const openParticipantRows = sandbox.participants.filter((p) => p.state !== 'disposed');
-  if (openParticipantRows.length >= sandbox.maxActiveTurns) {
+  if (
+    !hasSandboxPlaceForJoin({
+      sandboxMaxActiveTurns: sandbox.maxActiveTurns,
+      configuredMaxActiveTurns: configuredMaxActiveTurnsFromRuntimeConfig(owner.runtimeConfig),
+      occupiedPlaces: openParticipantRows.length,
+    })
+  ) {
     return separate('sandbox-capacity-full');
   }
   if (openParticipantRows.some((p) => p.threadId === candidate.threadId)) {

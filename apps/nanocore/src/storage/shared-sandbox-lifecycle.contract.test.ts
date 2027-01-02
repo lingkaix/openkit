@@ -20,6 +20,8 @@ import { hashPassword } from 'better-auth/crypto';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { readBetterAuthOffMain, writeBetterAuthOffMain } from '../auth/identity-storage.js';
+import { serverRuntimeKindDescriptor } from '../config/config-kind-descriptors.js';
+import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
 import {
   recordUnavailableWorkerFiles,
   type WorkspaceCollectionIdentity,
@@ -2153,6 +2155,328 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     expect(afterSbx2.participants.map((p) => p.participantId)).toEqual([
       'sp_owned_c',
       'sp_owned_d',
+    ]);
+  });
+
+  it('decides a join against the limit of Workers that is in force when the join is written', async () => {
+    // The lifecycle contract, admission predicate: a new claim needs fewer claims than the configured limit.
+    const userId = allocateEntityId('usr');
+    const fixture = createStorageFixture([userId]);
+    cleanupFns.push(() => fixture.close());
+    attachNanoHost(fixture);
+    seedActiveUser(fixture.core, userId);
+    const tokenId = allocateEntityId('tok');
+    const { dataRoot, workspaceId } = fixture;
+    seedAccessToken(fixture.core, { tokenId, ownerUserId: userId, workspaceIds: [workspaceId] });
+    const credentialRef = { kind: 'token' as const, id: tokenId };
+    const agents = ['limit-a', 'limit-b', 'limit-c'] as const;
+    const workers: ({ agentId: string } & Awaited<ReturnType<typeof seedAdmittedAttempt>>)[] = [];
+    for (const agentId of agents)
+      workers.push({
+        agentId,
+        ...(await seedAdmittedAttempt(fixture, { userId, agentId, credentialRef })),
+      });
+    const sbx = await setupOnlineHostAndReadySandbox(fixture, {
+      userId,
+      creator: workers[0]!,
+      maxActiveTurns: 3,
+    });
+    const inside = async () =>
+      (await listOpenExecutionSandboxesOffMain(dataRoot)).find(
+        ({ sandboxRuntimeId }) => sandboxRuntimeId === sbx.sandboxRuntimeId
+      )!;
+    /** The join of one Worker as Core prepares it from what it reads now. */
+    const prepareJoin = async ({ agentId, ...worker }: (typeof workers)[number]) => ({
+      kind: 'join-participant' as const,
+      sandboxRuntimeId: sbx.sandboxRuntimeId,
+      sandboxBindingRef: sbx.sandboxBindingRef,
+      workspaceId,
+      threadId: worker.threadId,
+      turnId: worker.turnId,
+      attemptId: worker.attemptId,
+      launchId: worker.launchId,
+      agentId,
+      principalId: userId,
+      adapterId: 'codex',
+      adapterVersion: '0.180.0',
+      runtimeFamily: 'codex',
+      imageDigest: IMAGE_DIGEST,
+      storageRef: sbx.storageRef,
+      attachmentGeneration: sbx.attachmentGeneration,
+      workSlotRef: `slot_${agentId}`,
+      harnessInstanceId: `hinst_${agentId}`,
+      harnessHandleId: `hnd_${agentId}`,
+      participantId: `sp_${agentId}`,
+      sharing: {
+        expectedMembershipRevision: (await inside()).membershipRevision,
+        expectedCompatibilityKey: sbx.compatKey,
+        sharingGroup: SHARING_GROUP_TOKEN,
+        exposureDigest: EXPOSURE_DIGEST_SHARED,
+        exposureVersion: '2' as const,
+        launchSpecDigest: LAUNCH_SPEC_DIGEST,
+      },
+    });
+    await mutateExecutionSandboxLifecycleOffMain(dataRoot, await prepareJoin(workers[0]!));
+    const second = await prepareJoin(workers[1]!);
+    await mutateExecutionSandboxLifecycleOffMain(dataRoot, second);
+    const third = await prepareJoin(workers[2]!);
+
+    const key = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'server.runtime',
+      instanceId: 'default',
+    } as const;
+    const { document } = serverRuntimeKindDescriptor.parseDocument(
+      { schemaVersion: 1, nanohost: { maxActiveTurnsPerSandbox: 2 } },
+      key
+    );
+    initializeConfigRevisionInTx(
+      {
+        get: <T = Record<string, unknown>>(sql: string, ...values: unknown[]) =>
+          fixture.core.prepare(sql).get(...values) as T | undefined,
+        all: <T = Record<string, unknown>>(sql: string, ...values: unknown[]) =>
+          fixture.core.prepare(sql).all(...values) as T[],
+        run: (sql: string, ...values: unknown[]) => ({
+          changes: fixture.core.prepare(sql).run(...values).changes,
+        }),
+      },
+      serverRuntimeKindDescriptor,
+      {
+        key,
+        origin: 'shipped-defaults',
+        document,
+        auditEventId: allocateEntityId('aud'),
+        publishedAt: BASE_TIME,
+        targetGeneration: '1',
+      }
+    );
+
+    const before = await inside();
+    await expect(mutateExecutionSandboxLifecycleOffMain(dataRoot, third)).rejects.toMatchObject({
+      code: 'worker_storage_fenced',
+    });
+    // The Workers inside keep their places, and a repeat of a join that was written still succeeds.
+    await mutateExecutionSandboxLifecycleOffMain(dataRoot, second);
+    expect(await inside()).toEqual(before);
+    expect(before.participants.map(({ participantId }) => participantId)).toEqual([
+      'sp_limit-a',
+      'sp_limit-b',
+    ]);
+  });
+
+  it('refuses a new join with recovery_required when Server runtime configuration evidence is damaged while keeping exact replay', async () => {
+    const userId = allocateEntityId('usr');
+    const fixture = createStorageFixture([userId]);
+    cleanupFns.push(() => fixture.close());
+    attachNanoHost(fixture);
+    seedActiveUser(fixture.core, userId);
+    const tokenId = allocateEntityId('tok');
+    const { dataRoot, workspaceId } = fixture;
+    seedAccessToken(fixture.core, { tokenId, ownerUserId: userId, workspaceIds: [workspaceId] });
+    const credentialRef = { kind: 'token' as const, id: tokenId };
+    const agents = ['dmg-a', 'dmg-b', 'dmg-c'] as const;
+    const workers: ({ agentId: string } & Awaited<ReturnType<typeof seedAdmittedAttempt>>)[] = [];
+    for (const agentId of agents)
+      workers.push({
+        agentId,
+        ...(await seedAdmittedAttempt(fixture, { userId, agentId, credentialRef })),
+      });
+    const sbx = await setupOnlineHostAndReadySandbox(fixture, {
+      userId,
+      creator: workers[0]!,
+      maxActiveTurns: 3,
+    });
+    const inside = async () =>
+      (await listOpenExecutionSandboxesOffMain(dataRoot)).find(
+        ({ sandboxRuntimeId }) => sandboxRuntimeId === sbx.sandboxRuntimeId
+      )!;
+    const prepareJoin = async ({ agentId, ...worker }: (typeof workers)[number]) => ({
+      kind: 'join-participant' as const,
+      sandboxRuntimeId: sbx.sandboxRuntimeId,
+      sandboxBindingRef: sbx.sandboxBindingRef,
+      workspaceId,
+      threadId: worker.threadId,
+      turnId: worker.turnId,
+      attemptId: worker.attemptId,
+      launchId: worker.launchId,
+      agentId,
+      principalId: userId,
+      adapterId: 'codex',
+      adapterVersion: '0.180.0',
+      runtimeFamily: 'codex',
+      imageDigest: IMAGE_DIGEST,
+      storageRef: sbx.storageRef,
+      attachmentGeneration: sbx.attachmentGeneration,
+      workSlotRef: `slot_${agentId}`,
+      harnessInstanceId: `hinst_${agentId}`,
+      harnessHandleId: `hnd_${agentId}`,
+      participantId: `sp_${agentId}`,
+      sharing: {
+        expectedMembershipRevision: (await inside()).membershipRevision,
+        expectedCompatibilityKey: sbx.compatKey,
+        sharingGroup: SHARING_GROUP_TOKEN,
+        exposureDigest: EXPOSURE_DIGEST_SHARED,
+        exposureVersion: '2' as const,
+        launchSpecDigest: LAUNCH_SPEC_DIGEST,
+      },
+    });
+    await mutateExecutionSandboxLifecycleOffMain(dataRoot, await prepareJoin(workers[0]!));
+    const second = await prepareJoin(workers[1]!);
+    await mutateExecutionSandboxLifecycleOffMain(dataRoot, second);
+    const third = await prepareJoin(workers[2]!);
+
+    const key = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'server.runtime',
+      instanceId: 'default',
+    } as const;
+    const { document } = serverRuntimeKindDescriptor.parseDocument(
+      { schemaVersion: 1, nanohost: { maxActiveTurnsPerSandbox: 2 } },
+      key
+    );
+    initializeConfigRevisionInTx(
+      {
+        get: <T = Record<string, unknown>>(sql: string, ...values: unknown[]) =>
+          fixture.core.prepare(sql).get(...values) as T | undefined,
+        all: <T = Record<string, unknown>>(sql: string, ...values: unknown[]) =>
+          fixture.core.prepare(sql).all(...values) as T[],
+        run: (sql: string, ...values: unknown[]) => ({
+          changes: fixture.core.prepare(sql).run(...values).changes,
+        }),
+      },
+      serverRuntimeKindDescriptor,
+      {
+        key,
+        origin: 'shipped-defaults',
+        document,
+        auditEventId: allocateEntityId('aud'),
+        publishedAt: BASE_TIME,
+        targetGeneration: '1',
+      }
+    );
+
+    const before = await inside();
+    // Simulate a lost mandatory server.runtime head with revision history and body still retained.
+    fixture.core.exec('DROP TRIGGER IF EXISTS config_heads_no_delete'); // write-time-exception: damage of a stored record cannot be written through its owner
+    fixture.core
+      .prepare(
+        "DELETE FROM config_heads WHERE scope_kind = 'server' AND owner_id = 'server' AND kind = 'server.runtime' AND instance_id = 'default'"
+      )
+      .run(); // write-time-exception: damage of a stored record cannot be written through its owner
+    fixture.core.exec(
+      "CREATE TRIGGER IF NOT EXISTS config_heads_no_delete BEFORE DELETE ON config_heads BEGIN SELECT RAISE(ABORT, 'config_heads rows cannot be deleted.'); END"
+    ); // write-time-exception: damage of a stored record cannot be written through its owner
+
+    await expect(mutateExecutionSandboxLifecycleOffMain(dataRoot, third)).rejects.toMatchObject({
+      code: 'recovery_required',
+    });
+    await mutateExecutionSandboxLifecycleOffMain(dataRoot, second);
+    expect(await inside()).toEqual(before);
+    expect(before.participants.map(({ participantId }) => participantId)).toEqual([
+      'sp_dmg-a',
+      'sp_dmg-b',
+    ]);
+
+    // Simulate an incomplete config spine where the runtime body table is absent.
+    fixture.core.exec('DROP TABLE config_server_runtime_bodies'); // write-time-exception: damage of a stored record cannot be written through its owner
+
+    await expect(mutateExecutionSandboxLifecycleOffMain(dataRoot, third)).rejects.toMatchObject({
+      code: 'recovery_required',
+    });
+    await mutateExecutionSandboxLifecycleOffMain(dataRoot, second);
+    expect(await inside()).toEqual(before);
+
+    // A valid server.runtime document omitting optional nanohost.maxActiveTurnsPerSandbox still uses the default.
+    const defaultFixture = createStorageFixture([userId]);
+    cleanupFns.push(() => defaultFixture.close());
+    attachNanoHost(defaultFixture);
+    seedActiveUser(defaultFixture.core, userId);
+    seedAccessToken(defaultFixture.core, {
+      tokenId,
+      ownerUserId: userId,
+      workspaceIds: [defaultFixture.workspaceId],
+    });
+    const defaultWorkers: ({ agentId: string } & Awaited<
+      ReturnType<typeof seedAdmittedAttempt>
+    >)[] = [];
+    for (const agentId of ['def-a', 'def-b', 'def-c'])
+      defaultWorkers.push({
+        agentId,
+        ...(await seedAdmittedAttempt(defaultFixture, { userId, agentId, credentialRef })),
+      });
+    const defaultSbx = await setupOnlineHostAndReadySandbox(defaultFixture, {
+      userId,
+      creator: defaultWorkers[0]!,
+      maxActiveTurns: 3,
+    });
+    const { document: omittedLimitDoc } = serverRuntimeKindDescriptor.parseDocument(
+      { schemaVersion: 1 },
+      key
+    );
+    initializeConfigRevisionInTx(
+      {
+        get: <T = Record<string, unknown>>(sql: string, ...values: unknown[]) =>
+          defaultFixture.core.prepare(sql).get(...values) as T | undefined,
+        all: <T = Record<string, unknown>>(sql: string, ...values: unknown[]) =>
+          defaultFixture.core.prepare(sql).all(...values) as T[],
+        run: (sql: string, ...values: unknown[]) => ({
+          changes: defaultFixture.core.prepare(sql).run(...values).changes,
+        }),
+      },
+      serverRuntimeKindDescriptor,
+      {
+        key,
+        origin: 'shipped-defaults',
+        document: omittedLimitDoc,
+        auditEventId: allocateEntityId('aud'),
+        publishedAt: BASE_TIME,
+        targetGeneration: '1',
+      }
+    );
+    for (const { agentId, ...worker } of defaultWorkers) {
+      const current = (await listOpenExecutionSandboxesOffMain(defaultFixture.dataRoot)).find(
+        ({ sandboxRuntimeId }) => sandboxRuntimeId === defaultSbx.sandboxRuntimeId
+      )!;
+      await mutateExecutionSandboxLifecycleOffMain(defaultFixture.dataRoot, {
+        kind: 'join-participant',
+        sandboxRuntimeId: defaultSbx.sandboxRuntimeId,
+        sandboxBindingRef: defaultSbx.sandboxBindingRef,
+        workspaceId: defaultFixture.workspaceId,
+        threadId: worker.threadId,
+        turnId: worker.turnId,
+        attemptId: worker.attemptId,
+        launchId: worker.launchId,
+        agentId,
+        principalId: userId,
+        adapterId: 'codex',
+        adapterVersion: '0.180.0',
+        runtimeFamily: 'codex',
+        imageDigest: IMAGE_DIGEST,
+        storageRef: defaultSbx.storageRef,
+        attachmentGeneration: defaultSbx.attachmentGeneration,
+        workSlotRef: `slot_${agentId}`,
+        harnessInstanceId: `hinst_${agentId}`,
+        harnessHandleId: `hnd_${agentId}`,
+        participantId: `sp_${agentId}`,
+        sharing: {
+          expectedMembershipRevision: current.membershipRevision,
+          expectedCompatibilityKey: defaultSbx.compatKey,
+          sharingGroup: SHARING_GROUP_TOKEN,
+          exposureDigest: EXPOSURE_DIGEST_SHARED,
+          exposureVersion: '2' as const,
+          launchSpecDigest: LAUNCH_SPEC_DIGEST,
+        },
+      });
+    }
+    const defaultAfter = (await listOpenExecutionSandboxesOffMain(defaultFixture.dataRoot)).find(
+      ({ sandboxRuntimeId }) => sandboxRuntimeId === defaultSbx.sandboxRuntimeId
+    )!;
+    expect(defaultAfter.participants.map(({ participantId }) => participantId)).toEqual([
+      'sp_def-a',
+      'sp_def-b',
+      'sp_def-c',
     ]);
   });
 

@@ -82,6 +82,10 @@ import { CORE_CALLER, parseStorageCaller, type StorageCaller } from '../storage/
 import type { ApprovedStorageRefusalCode } from '../storage/storage-refusals.js';
 import { readAgentEnvironmentPackageSnapshotByIdOffMain } from './aep-snapshot-store.js';
 import {
+  hasSandboxPlaceForJoin,
+  readConfiguredMaxActiveTurnsInCoreTx,
+} from './sandbox-join-place.js';
+import {
   parseSchedulerWorkerStorageChoice,
   SchedulerCredentialRefSchema,
   StoredSchedulerWorkspaceRootV1Schema,
@@ -4404,9 +4408,16 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           refuseExecution('worker_storage_fenced', 'sandbox-join-not-accepting', 'execute');
         }
         const dbGeneration = readWorkspaceDbGeneration(ctx.coreTx, input.workspaceId);
+        const configuredMaxActiveTurns = readConfiguredMaxActiveTurnsInCoreTx(ctx.coreTx);
         const allParticipants = readAllParticipantsForSandbox(ctx.readTx, input.sandboxRuntimeId);
         const openParticipants = allParticipants.filter((p) => p.state !== 'disposed');
-        if (openParticipants.length >= sandbox.maxActiveTurns) {
+        if (
+          !hasSandboxPlaceForJoin({
+            sandboxMaxActiveTurns: sandbox.maxActiveTurns,
+            configuredMaxActiveTurns,
+            occupiedPlaces: openParticipants.length,
+          })
+        ) {
           refuseExecution('worker_storage_fenced', 'sandbox-join-capacity-full', 'execute');
         }
         if (
