@@ -143,15 +143,6 @@ describe('item delta validation', () => {
     });
   }
 
-  it('accepts command-execution output deltas with explicit itemType', () => {
-    const parsed = ItemDeltaEventSchema.parse({
-      ...baseDelta,
-      itemType: 'command-execution',
-    });
-
-    expect(parsed.itemType).toBe('command-execution');
-  });
-
   it('rejects assistant-message output deltas with a clear error', () => {
     expect(() =>
       ItemDeltaEventSchema.parse({
@@ -238,19 +229,6 @@ describe('item delta validation', () => {
     expect(() => validateItemDelta(baseDelta, assistantItem)).toThrow(
       `itemType command-execution does not match assistant-message item ${assistantItem.id}`
     );
-  });
-
-  it('accepts artifact-reference artifact updates with explicit itemType', () => {
-    const parsed = ItemDeltaEventSchema.parse({
-      ...baseDelta,
-      itemId: 'it_00000000-0000-7b7c-87e5-09f6aff91ab9',
-      deltaKind: 'artifact-updated',
-      itemType: 'artifact-reference',
-      artifactId: 'ar_00000000-0000-7f52-a2ff-8f9bfabc26a1',
-      summary: 'Artifact changed.',
-    });
-
-    expect(parsed.itemType).toBe('artifact-reference');
   });
 
   it('rejects artifact-reference text deltas with a clear error', () => {

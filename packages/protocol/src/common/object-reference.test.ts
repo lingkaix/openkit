@@ -72,16 +72,8 @@ describe('scope-qualified reference contract', () => {
     'page',
     'page/server/extra',
     'page/user',
-    'page/user/user_',
-    'page/user/ws_00000000-0000-7075-8a5a-74c8c6e85b6e',
-    `page/user/${'a'.repeat(31)}`,
-    `page/user/${'a'.repeat(32)}`,
-    `page/user/${'a'.repeat(33)}`,
-    `page/user/${'-'.repeat(32)}`,
     'page/user/usr_00000000-0000-7ed7-bc55-952204fd7048/extra',
     'page/workspace',
-    'page/workspace/ws_',
-    'page/workspace/th_00000000-0000-7d53-83f1-7e7cac9ae169',
     'page/workspace/ws_00000000-0000-7075-8a5a-74c8c6e85b6e/extra',
     'page/thread/th_00000000-0000-7d53-83f1-7e7cac9ae169',
     'unknown/server',
@@ -133,8 +125,10 @@ describe('scope-qualified reference contract', () => {
       objectId: traceId,
     };
     expect(RetrievalTraceReferenceSchema.parse(reference)).toEqual(reference);
+    const pageScope = `page/server/${knowledgeBaseId}`;
+    expect(ReferenceScopeIdSchema.parse(pageScope)).toBe(pageScope);
     expect(
-      RetrievalTraceReferenceSchema.safeParse({ ...reference, scopeId: 'page/server' }).success
+      RetrievalTraceReferenceSchema.safeParse({ ...reference, scopeId: pageScope }).success
     ).toBe(false);
     for (const objectId of [
       '',

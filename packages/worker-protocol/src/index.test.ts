@@ -11,8 +11,6 @@ import {
   WorkerCapabilityCallSummarySchema,
   WorkerControlHeartbeatRequestReaderSchema,
   WorkerControlHeartbeatRequestSchema,
-  WorkerControlHeartbeatStatusSchema,
-  WorkerControlOperationSchema,
   WorkerControlRequestEnvelopeReaderSchema,
   WorkerControlRequestEnvelopeSchema,
   WorkerControlResponseEnvelopeReaderSchema,
@@ -167,15 +165,6 @@ describe('worker observation events', () => {
     { ...observation, fact: { ...observation.fact, phase: undefined } },
     { ...observation, fact: { ...observation.fact, messageRef: undefined } },
     { ...observation, fact: { ...observation.fact, representation: undefined } },
-    {
-      ...observation,
-      fact: {
-        kind: 'origin',
-        runtimeOriginRef: 'origin_1',
-        parentRuntimeOriginRef: 'origin_1',
-        phase: 'started',
-      },
-    },
     {
       ...observation,
       fact: {
@@ -366,14 +355,10 @@ describe('worker protocol schemas', () => {
   it('accepts complete worker lineage and rejects missing scope fields', () => {
     expect(WorkerLineageSchema.parse(lineage)).toEqual(lineage);
 
-    expect(() =>
-      WorkerLineageSchema.parse({
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-        packageSnapshotId: 'aep_demo',
-      })
-    ).toThrow();
+    for (const field of ['workspaceId', 'threadId', 'turnId', 'launchId'])
+      expect(
+        WorkerLineageSchema.safeParse({ ...lineage, [field]: undefined }).error?.issues
+      ).toEqual([expect.objectContaining({ path: [field] })]);
   });
 
   it('accepts canonical event append records with closed event types', () => {
@@ -659,13 +644,21 @@ describe('worker protocol schemas', () => {
     expect(() => WorkerCanonicalEventRecordSchema.parse({ ...record, schemaVersion: 2 })).toThrow();
   });
 
-  it('rejects retired control operations', () => {
-    expect(WorkerControlOperationSchema.parse('final_status')).toBe('final_status');
-    expect(() => WorkerControlOperationSchema.parse('command_poll')).toThrow();
-    expect(() => WorkerControlOperationSchema.parse('command_ack')).toThrow();
-    expect(() => WorkerControlHeartbeatStatusSchema.parse('awaiting_command')).toThrow();
-    expect(() => WorkerControlOperationSchema.parse('knowledge_proposal_summary')).toThrow();
-    expect(() => WorkerControlOperationSchema.parse('terminal_result')).toThrow();
+  it.each([
+    ['writer', WorkerControlHeartbeatRequestSchema],
+    ['reader', WorkerControlHeartbeatRequestReaderSchema],
+  ])('accepts only a known heartbeat status through the %s', (_name, schema) => {
+    const heartbeat = (status: string) => ({
+      body: { message: null, status },
+      lineage,
+      operation: 'heartbeat',
+      schemaVersion: 2,
+      sequence: 1,
+    });
+    expect(schema.safeParse(heartbeat('running')).success).toBe(true);
+    expect(schema.safeParse(heartbeat('awaiting_command')).error?.issues).toEqual([
+      expect.objectContaining({ path: ['body', 'status'] }),
+    ]);
   });
 
   it('requires the sequence-zero heartbeat to commit one process key hash', () => {
@@ -823,7 +816,11 @@ describe('worker protocol schemas', () => {
     };
 
     for (const candidate of [
-      { ...manifest, primaryStreamRef: '../native-thread.jsonl' },
+      {
+        ...manifest,
+        primaryStreamRef: '../native-thread.jsonl',
+        streams: [{ ...stream, streamRef: '../native-thread.jsonl' }],
+      },
       { ...manifest, streams: [stream, stream] },
       { ...manifest, streams: [{ ...stream, sourceKind: 'runtime-thread' }] },
       { ...manifest, streams: [{ ...stream, sha256: 'sha256:short' }] },

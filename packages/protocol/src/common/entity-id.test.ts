@@ -12,10 +12,7 @@ import {
 const turnId = 'tu_01890f3e-0000-7000-8000-000000000001';
 
 describe('canonical entity identifiers', () => {
-  it('keeps one compiled pattern for each kind', () => {
-    for (const kind of ENTITY_KINDS) {
-      expect(entityIdPattern(kind)).toBe(entityIdPattern(kind));
-    }
+  it('refuses a kind that does not exist, also the name of an inherited property', () => {
     expect(() => entityIdPattern('not-a-kind' as (typeof ENTITY_KINDS)[number])).toThrow(
       'Unknown entity kind'
     );

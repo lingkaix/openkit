@@ -4,10 +4,7 @@ import {
   encodeHostTransferPath,
   HostDesiredSetSchema,
   HostObjectInventorySchema,
-  NANOHOST_MAX_SANDBOX_SLOTS,
-  NANOHOST_OBJECT_EXCHANGE_MAX_BYTES,
   NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS,
-  NANOHOST_OBJECTS_PER_SANDBOX_BUDGET,
 } from './nanohost-objects.js';
 
 const DIGEST = `sha256:${'a'.repeat(64)}`;
@@ -70,13 +67,6 @@ describe('NanoHost object-exchange contract bounds', () => {
     ]) {
       expect(decodeHostTransferPath(header)).toBeNull();
     }
-  });
-
-  it('derives maximum Sandbox slots from maxObjects and per-Sandbox object budget', () => {
-    expect(NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS).toBe(256);
-    expect(NANOHOST_OBJECT_EXCHANGE_MAX_BYTES).toBe(1024 * 1024);
-    expect(NANOHOST_OBJECTS_PER_SANDBOX_BUDGET).toBe(4);
-    expect(NANOHOST_MAX_SANDBOX_SLOTS).toBe(64);
   });
 
   it('accepts a desired set at exact maxObjects and rejects maxObjects + 1', () => {

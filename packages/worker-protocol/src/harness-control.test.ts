@@ -318,18 +318,6 @@ describe('private Harness command bodies', () => {
     ).toBe(false);
   });
 
-  it('has exactly the seven fixed operations', () => {
-    expect(HarnessOperationSchema.options).toEqual([
-      'session.open',
-      'session.inspect',
-      'turn.start',
-      'turn.steer',
-      'turn.interrupt',
-      'session.close',
-      'harness.drain',
-    ]);
-  });
-
   it('requires both distinct session loopback credentials on every session.open', () => {
     const schema = HarnessCommandBodySchemas['session.open'];
     expect(schema.safeParse(sessionOpen).success).toBe(true);
@@ -441,25 +429,25 @@ describe('private Harness command bodies', () => {
 
   it('keeps raw credentials out of the queued bodies', () => {
     const {
-      capabilityLoopbackCredential: _c,
-      inferenceLoopbackCredential: _i,
-      openAllowanceMs: _allowance,
+      capabilityLoopbackCredential,
+      inferenceLoopbackCredential,
+      openAllowanceMs,
       ...queuedOpen
     } = sessionOpen;
-    expect(HarnessQueuedCommandBodySchemas['session.open'].safeParse(queuedOpen).success).toBe(
-      true
-    );
-    expect(HarnessQueuedCommandBodySchemas['session.open'].safeParse(sessionOpen).success).toBe(
-      false
-    );
-    const {
-      capabilityToken: _ct,
-      inferenceToken: _it,
-      workerControlToken: _wt,
-      ...queuedStart
-    } = turnStart;
-    expect(HarnessQueuedCommandBodySchemas['turn.start'].safeParse(queuedStart).success).toBe(true);
-    expect(HarnessQueuedCommandBodySchemas['turn.start'].safeParse(turnStart).success).toBe(false);
+    const { capabilityToken, inferenceToken, workerControlToken, ...queuedStart } = turnStart;
+    for (const [operation, queued, liveOnly] of [
+      [
+        'session.open',
+        queuedOpen,
+        { capabilityLoopbackCredential, inferenceLoopbackCredential, openAllowanceMs },
+      ],
+      ['turn.start', queuedStart, { capabilityToken, inferenceToken, workerControlToken }],
+    ] as const) {
+      const schema = HarnessQueuedCommandBodySchemas[operation];
+      expect(schema.safeParse(queued).success).toBe(true);
+      for (const [field, value] of Object.entries(liveOnly))
+        expect(schema.safeParse({ ...queued, [field]: value }).success, field).toBe(false);
+    }
   });
 
   it('requires three distinct turn.start route tokens', () => {

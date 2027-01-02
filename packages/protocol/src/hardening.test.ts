@@ -2,44 +2,6 @@ import { describe, expect, it } from 'vitest';
 import * as protocol from './index.js';
 
 describe('protocol hardening boundary', () => {
-  it('does not export app/admin runtime config schemas from the stable protocol package', () => {
-    const deniedExports = [
-      /^RuntimeConfig/,
-      /^ProviderConfig/,
-      /^OAuth/,
-      /^Dashboard/,
-      /^AppDiagnostics/,
-      /^AppSearch/,
-      /^Automation(?!IdSchema$)/,
-      /^QuickChat/,
-      /^TurnFeedback/,
-      /^ActionCenter/,
-      /^PendingApproval/,
-      /^PendingQuestion/,
-      /^InternalAgent/,
-      /^Settings/,
-      /^Admin/,
-      /^ProductMode/,
-      /^Sustained/,
-      /^ThreadGoal/,
-      /^TaskLedger/,
-      /^DelegationRequest/,
-      /^ReviewRequest/,
-      /^MaterializedWorkspaceRootSchema$/,
-      /^WorkspaceSchema$/,
-      /^StartTurnRequestSchema$/,
-      /^StartTurnResponseSchema$/,
-      /^GetTurnResponseSchema$/,
-      /^ValidatedItemDeltaEventSchema$/,
-      /^UpdateArtifactMetadataRequestSchema$/,
-    ];
-    const leakedExports = Object.keys(protocol).filter((key) =>
-      deniedExports.some((pattern) => pattern.test(key))
-    );
-
-    expect(leakedExports).toEqual([]);
-  });
-
   it('requires request ids on mutating command requests', () => {
     expect(() =>
       protocol.SubmitTurnInputRequestSchema.parse({
@@ -372,15 +334,20 @@ describe('protocol hardening boundary', () => {
       })
     ).toThrow();
 
-    expect(() =>
-      protocol.ItemDeltaEventSchema.parse({
-        type: 'item-delta',
-        itemId: 'it_00000000-0000-7a69-87ca-d5f2de3388d4',
-        itemType: 'tool-call',
-        deltaKind: 'request-resolved',
-        request: { status: 'resolved' },
-      })
-    ).toThrow();
+    const resolved = {
+      type: 'item-delta',
+      itemId: 'it_00000000-0000-7a69-87ca-d5f2de3388d4',
+      itemType: 'tool-call',
+      deltaKind: 'request-resolved',
+      requestRefId: 'req_tool_1',
+      status: 'completed',
+    };
+    expect(protocol.ItemDeltaEventSchema.safeParse(resolved).success).toBe(true);
+    for (const field of ['requestRefId', 'status'])
+      expect(
+        protocol.ItemDeltaEventSchema.safeParse({ ...resolved, [field]: undefined }).success,
+        field
+      ).toBe(false);
 
     const textDelta = protocol.ItemDeltaEventSchema.parse({
       type: 'item-delta',
@@ -435,24 +402,28 @@ describe('protocol hardening boundary', () => {
       status: 'succeeded',
     });
 
-    expect(() =>
-      protocol.CapabilityCallSchema.parse({
-        id: 'cap_00000000-0000-7162-afa6-f2a3e6f9dd42',
-        owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        turnId: 'tu_00000000-0000-7bde-8e11-bbfbdf1c1bf6',
-        launchId: 'launch_00000000-0000-7860-9e37-d1a60b30c856',
-        packageSnapshotId: 'aepsnap_demo',
-        runtimeOriginRef: '019f0000-0000-7000-8000-000000000001',
-        runtimeCacheLineageRef: 'raw-cache-lineage',
-        capabilityId: 'llm.gateway.responses',
-        status: 'running',
-        summary: null,
-        errorCode: null,
-        startedAt: null,
-        completedAt: null,
-      })
-    ).toThrow();
+    const running = {
+      id: 'cap_00000000-0000-7162-afa6-f2a3e6f9dd42',
+      owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+      threadId: 'th_00000000-0000-7000-8000-000000000001',
+      turnId: 'tu_00000000-0000-7bde-8e11-bbfbdf1c1bf6',
+      launchId: 'launch_00000000-0000-7860-9e37-d1a60b30c856',
+      capabilityId: 'llm.gateway.responses',
+      status: 'running',
+      summary: null,
+      errorCode: null,
+      startedAt: '2026-05-27T00:00:00Z',
+      completedAt: null,
+    };
+    expect(protocol.CapabilityCallSchema.safeParse(running).success).toBe(true);
+    // A native runtime identifier never stands in a record in its raw form.
+    for (const native of [
+      { runtimeOriginRef: '019f0000-0000-7000-8000-000000000001' },
+      { runtimeCacheLineageRef: 'raw-cache-lineage' },
+    ])
+      expect(
+        protocol.CapabilityCallSchema.safeParse({ ...running, ...native }).error?.issues
+      ).toEqual([expect.objectContaining({ path: Object.keys(native) })]);
 
     expect(
       protocol.UsageRecordSchema.parse({

@@ -264,6 +264,10 @@ describe('Artifact binary client bindings', () => {
     async (name, value) => {
       const cancel = vi.fn();
       const headers = new Headers(downloadHeaders());
+      // A wrong length stands alone, so that no comparison with the other header can refuse it.
+      if (name === 'content-length' && value !== String(original.size + 1))
+        headers.delete('x-openkit-byte-length');
+      if (name === 'x-openkit-byte-length') headers.delete('content-length');
       if (value === null) headers.delete(name!);
       else headers.set(name!, value);
       const client = createCoreClient({

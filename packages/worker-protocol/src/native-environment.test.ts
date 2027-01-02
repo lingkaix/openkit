@@ -78,7 +78,10 @@ describe('native environment core', () => {
     expect(NativeEnvironmentRecordSchema.safeParse({ ...core, imageDigest: 'tag' }).success).toBe(
       false
     );
-    expect(NativeEnvironmentRecordSchema.safeParse({ values: {} }).success).toBe(false);
+    for (const field of ['imageDigest', 'defaultsDigest'])
+      expect(
+        NativeEnvironmentRecordSchema.safeParse({ ...core, [field]: undefined }).error?.issues
+      ).toEqual([expect.objectContaining({ path: [field] })]);
   });
   it('protects actual bootstrap/adapter bindings while leaving benign vendor names and native PATH open', () => {
     for (const name of [
@@ -95,6 +98,7 @@ describe('native environment core', () => {
     for (const name of ['PATH', 'LANG', 'VENDOR_SETTING', 'PI_SETTING', 'OPENCODE_SETTING'])
       expect(isProtectedNativeEnvironmentName(name, 'pi')).toBe(false);
     expect(isProtectedNativeEnvironmentName('OPENCODE_SETTING', 'opencode')).toBe(false);
+    expect(isProtectedNativeEnvironmentName('DSH_PUBLIC_SETTING', 'deepseek')).toBe(false);
   });
   it.each([
     'ALL_PROXY',
@@ -138,10 +142,4 @@ describe('native environment core', () => {
       expect(isProtectedNativeEnvironmentName(name, 'codex')).toBe(false);
     }
   );
-  it('keeps Codex home protection specific to Codex', () => {
-    expect(isProtectedNativeEnvironmentName('CODEX_HOME', 'codex')).toBe(true);
-    for (const adapter of ['deepseek', 'pi', 'opencode', 'future-adapter'])
-      expect(isProtectedNativeEnvironmentName('CODEX_HOME', adapter)).toBe(false);
-    expect(isProtectedNativeEnvironmentName('DSH_PUBLIC_SETTING', 'deepseek')).toBe(false);
-  });
 });

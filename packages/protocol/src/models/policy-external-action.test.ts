@@ -4,7 +4,6 @@ import {
   PolicyResourceV1Schema,
 } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
-import { z } from 'zod';
 
 const workspaceId = allocateEntityId('ws');
 const adminId = allocateEntityId('usr');
@@ -53,7 +52,7 @@ describe('external-action PolicyResourceV1 schema contract (ENG-SPC-RULES-1227, 
     }
   });
 
-  it('rejects incomplete, extra-field, or invalid-origin external-action resources and fails closed on pre-extension strict readers', () => {
+  it('rejects incomplete, extra-field, or invalid-origin external-action resources', () => {
     const valid = {
       kind: 'external-action' as const,
       workspaceId,
@@ -82,12 +81,6 @@ describe('external-action PolicyResourceV1 schema contract (ENG-SPC-RULES-1227, 
       false
     );
 
-    // DA-2 closed core / fail-closed older strict reader without external-action.
-    const olderStrictResourceSchema = z.discriminatedUnion('kind', [
-      z.object({ kind: z.literal('container') }).strict(),
-      z.object({ kind: z.literal('mcp-tool') }).strict(),
-    ]);
-    expect(olderStrictResourceSchema.safeParse(valid).success).toBe(false);
     const source = {
       kind: 'action',
       workspaceId,
@@ -97,7 +90,6 @@ describe('external-action PolicyResourceV1 schema contract (ENG-SPC-RULES-1227, 
       memberName: null,
     };
     expect(PolicyResourceV1Schema.parse(source)).toEqual(source);
-    expect(olderStrictResourceSchema.safeParse(source).success).toBe(false);
   });
 
   it('distinguishes exact literals and explicit whole sources, enforcing each origin domain', () => {

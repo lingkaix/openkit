@@ -192,7 +192,7 @@ describe('generated JSON Schema event parity', () => {
     expect(validate(envelope)).toBe(false);
   });
 
-  it('rejects the removed awaiting_human turn status', () => {
+  it('requires a trigger actor and a known status on a Turn', () => {
     const validate = createValidator(turnSchemaUrl);
     const baseTurn = {
       id: 'tu_00000000-0000-7bde-8e11-bbfbdf1c1bf6',
@@ -211,8 +211,7 @@ describe('generated JSON Schema event parity', () => {
 
     expect(validate({ ...turnWithoutTriggerActor, status: 'running' })).toBe(false);
     expect(validate({ ...baseTurn, status: 'running' })).toBe(true);
-    expect(validate({ ...baseTurn, status: 'awaiting_human' })).toBe(false);
-    expect(validate({ ...baseTurn, status: 'awaiting_approval' })).toBe(false);
+    expect(validate({ ...baseTurn, status: 'unknown-status' })).toBe(false);
   });
 
   it('accepts terminal turn completion records with stop reasons', () => {

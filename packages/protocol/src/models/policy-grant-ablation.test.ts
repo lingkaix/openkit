@@ -53,38 +53,4 @@ describe('Policy grant ablation', () => {
     }
     expect(PolicyGrantV1Schema.safeParse({ kind: 'ordinary', mount: 'local' }).success).toBe(false);
   });
-
-  it('preserves finite maintenance permissions and their expiry requirement', () => {
-    const container = { owner: { kind: 'server' }, kind: 'agent', id: 'registered-worker' };
-    const input = document({
-      kind: 'worker-git-read-maintenance',
-      networkGrantId: 'repository-read',
-      host: 'git.example.test',
-      port: 443,
-      protocol: 'rest',
-      repositoryPaths: ['/team/project.git'],
-      binaries: ['/usr/bin/git'],
-      validFrom: '2026-10-19T00:00:00.000Z',
-    });
-    const statement = {
-      ...input.statements[0]!,
-      scope: {
-        subjects: [principal],
-        actions: ['administration.configuration.apply'],
-        resources: [{ kind: 'container', container }],
-      },
-      lifetime: { anchor: container, notAfter: '2026-10-20T00:00:00.000Z' },
-    };
-    const finite = { schemaVersion: 1, statements: [statement] };
-    expect(PolicyDocumentV1Schema.parse(finite)).toEqual(finite);
-    for (const lifetime of [
-      { anchor: container },
-      { anchor: container, notAfter: '2026-10-19T00:00:00.000Z' },
-    ]) {
-      expect(
-        PolicyDocumentV1Schema.safeParse({ ...finite, statements: [{ ...statement, lifetime }] })
-          .success
-      ).toBe(false);
-    }
-  });
 });

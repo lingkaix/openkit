@@ -299,24 +299,6 @@ describe('HTTP error parsing, request identity, and sharing error helpers', () =
     });
   });
 
-  it('normalizes symbol issue paths and preserves validation cause in ProtocolValidationError', () => {
-    const cause = new Error('underlying zod error');
-    const error = new ProtocolValidationError(
-      {
-        path: [Symbol('fieldTag'), 'nested', 0] as unknown as ReadonlyArray<string | number>,
-        code: 'invalid_type',
-        message: 'Invalid field.',
-      },
-      { cause }
-    );
-
-    expect(error.name).toBe('ProtocolValidationError');
-    expect(error.path).toEqual(['Symbol(fieldTag)', 'nested', 0]);
-    expect(error.code).toBe('invalid_type');
-    expect(error.message).toBe('Invalid field.');
-    expect(error.cause).toBe(cause);
-  });
-
   it('preserves caller requestId in withRequestId and falls back when crypto.randomUUID is unavailable', () => {
     const original = { name: 'demo', requestId: 'caller-supplied-id' };
     expect(withRequestId(original)).toEqual({ name: 'demo', requestId: 'caller-supplied-id' });

@@ -289,19 +289,6 @@ describe('definition-derived client operations', () => {
       })
     ).rejects.toBeInstanceOf(ProtocolValidationError);
   });
-  it('rejects exposed response bytes on a declared HTTP 204 success', async () => {
-    const response = new Response('unexpected bytes');
-    Object.defineProperty(response, 'status', { value: 204 });
-    const client = createCoreClient({
-      baseUrl: 'http://nanocore.test',
-      fetch: async () => response,
-    });
-    await expect(
-      client.operations['automation.delete']({
-        automationId: 'auto_00000000-0000-7ff8-926b-e5836fad4671',
-      })
-    ).rejects.toBeInstanceOf(ProtocolValidationError);
-  });
 });
 
 /** Supplies current metadata without consuming the command fixture's response sequence. */

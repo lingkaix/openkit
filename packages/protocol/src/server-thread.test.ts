@@ -121,7 +121,18 @@ it('validates Server-owned thread, turn, and record-less transcript events while
     {
       ...baseEnvelope,
       event: 'workspace.updated',
-      data: { type: 'workspace-updated', workspace: {} },
+      data: {
+        type: 'workspace-updated',
+        workspace: {
+          id: workspaceId,
+          name: 'Workspace',
+          kind: 'general',
+          status: 'active',
+          counts: { threadCount: 0, artifactCount: 0, knowledgeEntryCount: 0 },
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        },
+      },
     },
   ]) {
     expect(ServerTurnEventEnvelopeSchema.safeParse(invalid).success).toBe(false);

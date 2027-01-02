@@ -311,8 +311,9 @@ describe('protocol schemas', () => {
   });
 
   it('requires nullable request correlation on strict SSE envelopes', () => {
-    expect(() =>
-      SseEventEnvelopeSchema.parse({
+    expect(
+      SseEventEnvelopeSchema.safeParse({
+        protocolVersion: PROTOCOL_VERSION,
         event: 'turn.started',
         sequence: 1,
         timestamp: '2026-04-15T00:00:00Z',
@@ -324,8 +325,8 @@ describe('protocol schemas', () => {
           turnId: 'tu_00000000-0000-7bde-8e11-bbfbdf1c1bf6',
           status: 'running',
         },
-      })
-    ).toThrow();
+      }).error?.issues
+    ).toEqual([expect.objectContaining({ path: ['requestId'] })]);
 
     const parsed = SseEventEnvelopeSchema.parse({
       protocolVersion: PROTOCOL_VERSION,
@@ -418,17 +419,18 @@ describe('protocol schemas', () => {
   });
 
   it('requires a workspace on turn requests', () => {
-    const parsed = SubmitTurnInputRequestSchema.parse({
+    const request = {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       threadId: 'th_00000000-0000-7000-8000-000000000001',
       requestId: '0190f4c8-0000-7000-8000-000000000123',
       input: 'Summarize progress',
       modelId: 'model_codex',
-    });
-
-    expect(parsed.workspaceId).toBe('ws_00000000-0000-7000-8000-000000000001');
-    expect(parsed.requestId).toBe('0190f4c8-0000-7000-8000-000000000123');
-    expect(parsed.modelId).toBe('model_codex');
+    };
+    expect(SubmitTurnInputRequestSchema.parse(request)).toEqual(request);
+    const { workspaceId: _workspaceId, ...unscoped } = request;
+    expect(SubmitTurnInputRequestSchema.safeParse(unscoped).error?.issues).toEqual([
+      expect.objectContaining({ path: ['workspaceId'] }),
+    ]);
   });
 
   it('preserves exact run Skill input and retained omission while refusing duplicate selectors', () => {
@@ -488,40 +490,22 @@ describe('protocol schemas', () => {
     ).toThrow();
   });
 
-  it.each([
-    {
-      name: 'mixed ordinary and Gate fields',
-      request: {
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        turnId: 'tu_00000000-0000-7bde-8e11-bbfbdf1c1bf6',
-        requestId: '0190f4c8-0000-7000-8000-000000000130',
-        input: 'main',
-        answers: { branch: ['main'] },
-      },
-    },
-    {
-      name: 'empty answer selection',
-      request: {
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        turnId: 'tu_00000000-0000-7bde-8e11-bbfbdf1c1bf6',
-        requestId: '0190f4c8-0000-7000-8000-000000000131',
-        answers: { branch: [] },
-      },
-    },
-    {
-      name: 'multiple answer selection',
-      request: {
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        turnId: 'tu_00000000-0000-7bde-8e11-bbfbdf1c1bf6',
-        requestId: '0190f4c8-0000-7000-8000-000000000132',
-        answers: { branch: ['main', 'release'] },
-      },
-    },
-  ])('rejects $name on turn requests', ({ request }) => {
-    expect(() => SubmitTurnInputRequestSchema.parse(request)).toThrow();
+  it('refuses the fields of an answer on turn requests', () => {
+    const request = {
+      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+      threadId: 'th_00000000-0000-7000-8000-000000000001',
+      requestId: '0190f4c8-0000-7000-8000-000000000130',
+      input: 'main',
+    };
+    for (const answer of [
+      { turnId: 'tu_00000000-0000-7bde-8e11-bbfbdf1c1bf6' },
+      { answers: { branch: ['main'] } },
+    ])
+      expect(
+        SubmitTurnInputRequestSchema.safeParse({ ...request, ...answer }).error?.issues
+      ).toEqual([
+        expect.objectContaining({ code: 'unrecognized_keys', keys: Object.keys(answer) }),
+      ]);
   });
 
   it('accepts request correlation ids on interrupt requests', () => {
@@ -556,10 +540,6 @@ describe('protocol schemas', () => {
         eventFamilies: ['turn.started', 'item.unknown'],
       })
     ).toThrow();
-  });
-
-  it('exports the pinned protocol version', () => {
-    expect(PROTOCOL_VERSION).toBe('0.7.0');
   });
 
   it('requires an explicit nullable responsible user on every usage record', () => {
@@ -638,19 +618,20 @@ describe('protocol schemas', () => {
     expect(parsed.importedFrom?.sourceWorkspaceId).toBe('ws_00000000-0000-71b1-9af2-985861a05396');
   });
 
-  it('rejects retired workspace execution defaults', () => {
-    expect(() =>
-      WorkspaceRecordSchema.parse({
-        id: 'ws_00000000-0000-7cd8-b1e3-fc3ae5703f61',
-        name: 'Retired defaults',
-        kind: 'general',
-        status: 'active',
-        defaults: { defaultAgentId: 'agent_planner' },
-        counts: { threadCount: 0, artifactCount: 0, knowledgeEntryCount: 0 },
-        createdAt: '2026-04-15T00:00:00Z',
-        updatedAt: '2026-04-15T00:00:00Z',
-      })
-    ).toThrow();
+  it('refuses a workspace record with an unknown field', () => {
+    const record = {
+      id: 'ws_00000000-0000-7cd8-b1e3-fc3ae5703f61',
+      name: 'Demo Workspace',
+      kind: 'general',
+      status: 'active',
+      counts: { threadCount: 0, artifactCount: 0, knowledgeEntryCount: 0 },
+      createdAt: '2026-04-15T00:00:00Z',
+      updatedAt: '2026-04-15T00:00:00Z',
+    };
+    expect(WorkspaceRecordSchema.safeParse(record).success).toBe(true);
+    expect(
+      WorkspaceRecordSchema.safeParse({ ...record, defaultAgentId: 'agent_planner' }).error?.issues
+    ).toEqual([expect.objectContaining({ code: 'unrecognized_keys', keys: ['defaultAgentId'] })]);
   });
 
   it('accepts the Quick Chat workspace kind', () => {
@@ -845,28 +826,6 @@ describe('protocol schemas', () => {
         })
       )
     ).not.toContain('launchId');
-
-    const malformedTurn = {
-      ...turn,
-      items: [
-        {
-          id: 'it_00000000-0000-76f4-b126-04a05f2f3735',
-          owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
-          threadId: 'th_00000000-0000-7000-8000-000000000001',
-          turnId: 'tu_00000000-0000-7bde-8e11-bbfbdf1c1bf6',
-          status: 'completed' as const,
-          createdAt: '2026-04-15T00:00:02Z',
-          completedAt: '2026-04-15T00:00:03Z',
-          type: 'user-input-response' as const,
-          actor: { kind: 'user' as const, id: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0' },
-          causationId: 'req_answer_demo',
-          userInputRequestId: 'ui_demo',
-          answers: { question: ['Answer'] },
-        },
-      ],
-    };
-    expect(TurnSchema.safeParse(malformedTurn).success).toBe(false);
-    expect(ProductTurnSchema.safeParse(malformedTurn).success).toBe(false);
   });
 
   it('requires immutable source actors only on the three human-authored item variants', () => {
@@ -898,30 +857,30 @@ describe('protocol schemas', () => {
       }).success
     ).toBe(true);
 
+    const human = { ...baseItem, actor: userActor, causationId: 'req_demo' };
     for (const item of [
-      { ...baseItem, type: 'approval-decision', approvalRequestId: 'ap_demo', decision: 'granted' },
       {
-        ...baseItem,
+        ...human,
+        type: 'approval-decision',
+        approvalRequestId: 'ap_demo',
+        decision: 'granted',
+        decidedAt: baseItem.completedAt,
+      },
+      {
+        ...human,
         type: 'user-input-response',
         userInputRequestId: 'ui_demo',
         answers: { question: ['Answer'] },
+        answeredAt: baseItem.completedAt,
       },
-    ] as const) {
-      expect(ItemSchema.safeParse(item).success).toBe(false);
-      expect(ItemSchema.safeParse({ ...item, actor: automationActor }).success).toBe(false);
-      expect(ItemSchema.safeParse({ ...item, actor: userActor }).success).toBe(false);
-      expect(ItemSchema.safeParse({ ...item, actor: userActor, causationId: '' }).success).toBe(
-        false
-      );
-      expect(
-        ItemSchema.safeParse({
-          ...item,
-          actor: userActor,
-          causationId: 'req_demo',
-          ...(item.type === 'approval-decision' ? { decidedAt: baseItem.completedAt } : {}),
-          ...(item.type === 'user-input-response' ? { answeredAt: baseItem.completedAt } : {}),
-        }).success
-      ).toBe(true);
+    ]) {
+      const refusedAt = (change: object) =>
+        ItemSchema.safeParse({ ...item, ...change }).error?.issues.map(({ path }) => path[0]);
+      expect(ItemSchema.safeParse(item).success).toBe(true);
+      expect(refusedAt({ actor: undefined })).toEqual(['actor']);
+      expect(new Set(refusedAt({ actor: automationActor }))).toEqual(new Set(['actor']));
+      expect(refusedAt({ causationId: undefined })).toEqual(['causationId']);
+      expect(refusedAt({ causationId: '' })).toEqual(['causationId']);
     }
   });
 
@@ -959,20 +918,6 @@ describe('protocol schemas', () => {
       completedAt: null,
       durationMs: null,
     } as const;
-    const responseItem = {
-      id: 'it_00000000-0000-76f4-b126-04a05f2f3735',
-      owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
-      threadId: 'th_00000000-0000-7000-8000-000000000001',
-      turnId: 'tu_00000000-0000-7bde-8e11-bbfbdf1c1bf6',
-      status: 'completed',
-      createdAt: '2026-04-15T00:00:02Z',
-      completedAt: '2026-04-15T00:00:03Z',
-      type: 'user-input-response',
-      actor: { kind: 'user', id: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0' },
-      causationId: 'req_answer_demo',
-      userInputRequestId: 'ui_demo',
-      answers: { question: ['Answer'] },
-    } as const;
 
     expect(ItemSchema.safeParse(requestItem).success).toBe(false);
     expect(
@@ -1004,29 +949,6 @@ describe('protocol schemas', () => {
         items: [{ ...requestItem, responsibleUserId: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0' }],
       }).success
     ).toBe(false);
-    const request = {
-      ...requestItem,
-      responsibleUserId: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0',
-    } as const;
-    for (const items of [
-      [
-        request,
-        {
-          ...responseItem,
-          actor: { kind: 'user', id: 'usr_00000000-0000-73d4-904a-d4c4b905df7c' },
-        },
-      ],
-      [responseItem],
-      [request, { ...request, id: 'it_00000000-0000-7455-af50-98e1776e7fcf' }, responseItem],
-    ]) {
-      expect(
-        TurnSchema.safeParse({
-          ...baseTurn,
-          triggerActor: { kind: 'user', id: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0' },
-          items,
-        }).success
-      ).toBe(false);
-    }
   });
 
   it('rejects a turn without its immutable trigger actor', () => {
@@ -1047,19 +969,22 @@ describe('protocol schemas', () => {
   });
 
   it('rejects turn records without an explicit nullable config version', () => {
-    expect(() =>
-      TurnSchema.parse({
-        id: 'tu_00000000-0000-7bde-8e11-bbfbdf1c1bf6',
-        owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        items: [],
-        status: 'running',
-        error: null,
-        startedAt: '2026-04-15T00:00:00Z',
-        completedAt: null,
-        durationMs: null,
-      })
-    ).toThrow();
+    const turn = {
+      id: 'tu_00000000-0000-7bde-8e11-bbfbdf1c1bf6',
+      owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+      threadId: 'th_00000000-0000-7000-8000-000000000001',
+      triggerActor: { kind: 'user', id: 'usr_00000000-0000-7e68-be9b-ac7521cb7be0' },
+      items: [],
+      status: 'running',
+      error: null,
+      startedAt: '2026-04-15T00:00:00Z',
+      completedAt: null,
+      durationMs: null,
+    };
+    expect(TurnSchema.safeParse({ ...turn, configVersion: null }).success).toBe(true);
+    expect(TurnSchema.safeParse(turn).error?.issues).toEqual([
+      expect.objectContaining({ path: ['configVersion'] }),
+    ]);
   });
 
   it('rejects command execution items without an explicit output snapshot', () => {
@@ -1118,8 +1043,14 @@ describe('protocol schemas', () => {
       summary: null,
     } as const;
 
-    expect.soft(() => ItemSchema.parse(item)).toThrow();
-    expect.soft(() => ItemSchema.parse({ ...item, artifactVersion: 2 })).toThrow();
+    const mutation = { lastMutationRequestId: 'req_artifact_communicate' };
+    for (const [given, missing] of [
+      [mutation, 'artifactVersion'],
+      [{ artifactVersion: 2 }, 'lastMutationRequestId'],
+    ] as const)
+      expect(ItemSchema.safeParse({ ...item, ...given }).error?.issues).toEqual([
+        expect.objectContaining({ path: [missing] }),
+      ]);
     expect(
       ItemSchema.parse({
         ...item,

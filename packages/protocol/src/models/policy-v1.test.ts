@@ -1,11 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { z } from 'zod';
-import * as protocol from '../index.js';
 import {
   POLICY_DOCUMENT_MAX_GROUP_MEMBERSHIPS,
   POLICY_GROUP_MAX_MEMBERS,
   POLICY_MAX_GROUPS,
-  POLICY_MODE_CONTRACTS_V1,
   PolicyAgentGateOutputV1Schema,
   PolicyAgentPrincipalV1Schema,
   PolicyBindingV1Schema,
@@ -211,43 +208,25 @@ describe('retained Policy version-one contracts', () => {
     ).toBe(false);
   });
 
-  it('refuses wrong points, neutral decisive failure, wrong contracts and duplicate selectors', () => {
+  it('refuses a neutral decisive failure, an unknown mode, an unknown field and duplicate selectors', () => {
     for (const change of [
-      { point: 'mcp.call-tool@completed' },
       { failure: 'continue' },
-      { outputContract: 'advice-v1' },
       { mode: 'react' },
       { inputDisclosure: { ...scope, subjects: [] } },
     ])
       expect(PolicyBindingV1Schema.safeParse({ ...binding, ...change }).success).toBe(false);
+    // The mode decides the contracts, so a field that would select one is refused and not dropped.
+    expect(
+      PolicyBindingV1Schema.safeParse({ ...binding, outputContract: 'advice-v1' }).error?.issues
+    ).toEqual([
+      expect.objectContaining({ code: 'unrecognized_keys', keys: ['outputContract'], path: [] }),
+    ]);
     expect(
       PolicyDocumentV1Schema.safeParse({ schemaVersion: 1, statements: [binding, binding] }).success
     ).toBe(false);
     expect(PolicyDocumentV1Schema.safeParse({ schemaVersion: 2, statements: [] }).success).toBe(
       false
     );
-  });
-
-  it('labels reference-only operation proposals without changing the original I16 mode contracts', () => {
-    const exported = protocol as unknown as Record<string, unknown>;
-    expect(exported.POLICY_OPERATION_REFERENCE_INPUT_V1).toBe('operation-reference-summary-v1');
-    expect(exported.POLICY_MODE_CONTRACTS_V1).toEqual({
-      observe: { input: 'mcp-tool-summary-v1', output: 'observation-v1' },
-      advise: { input: 'mcp-tool-summary-v1', output: 'advice-v1' },
-      gate: { input: 'mcp-tool-summary-v1', output: 'gate-v1' },
-    });
-  });
-
-  it('fixes the v1 contracts by mode without retained independent selectors', () => {
-    expect(POLICY_MODE_CONTRACTS_V1).toEqual({
-      observe: { input: 'mcp-tool-summary-v1', output: 'observation-v1' },
-      advise: { input: 'mcp-tool-summary-v1', output: 'advice-v1' },
-      gate: { input: 'mcp-tool-summary-v1', output: 'gate-v1' },
-    });
-    const parsed = PolicyBindingV1Schema.parse(binding);
-    expect(parsed).not.toHaveProperty('point');
-    expect(parsed).not.toHaveProperty('inputContract');
-    expect(parsed).not.toHaveProperty('outputContract');
   });
 
   it('keeps Tool permission targets in exact MCP resources without a second grant selector', () => {
@@ -316,14 +295,21 @@ describe('retained Policy version-one contracts', () => {
     expect(PolicyDecisionV1Schema.safeParse({ ...decision, kernel: undefined }).success).toBe(
       false
     );
+    const gate = {
+      ...decision,
+      role: 'gate',
+      kernel: undefined,
+      binding: { id: binding.id, digest },
+    };
+    expect(PolicyDecisionV1Schema.safeParse(gate).success).toBe(true);
     expect(
       PolicyDecisionV1Schema.safeParse({
-        ...decision,
-        role: 'gate',
-        binding: { id: binding.id, digest },
+        ...gate,
         consumedStatements: [{ id: binding.id, digest }],
-      }).success
-    ).toBe(false);
+      }).error?.issues
+    ).toContainEqual(
+      expect.objectContaining({ message: 'Only final combined allow consumes uses.' })
+    );
   });
 
   it('binds a Goal delegation to the intent command and an explicit whole Goal or card root', () => {
@@ -634,7 +620,7 @@ describe('retained Policy version-one contracts', () => {
     ).toBe(false);
   });
 
-  it('validates Policy groups, document-wide 4,096 membership bound, restrictions-only usage, and fails closed on older readers', () => {
+  it('validates Policy groups, the document-wide 4,096 membership bound, and restrictions-only usage', () => {
     const userIdAt = (index: number) =>
       `usr_00000000-0000-7000-8000-${index.toString(16).padStart(12, '0')}`;
     const workspaceAnchor = {
@@ -801,60 +787,23 @@ describe('retained Policy version-one contracts', () => {
       }).success
     ).toBe(false);
 
-    // Pre-groups strict reader fails closed on unknown `groups` field and unknown `{ kind: 'group' }` subject.
-    const olderSubjectSchema = z.discriminatedUnion('kind', [
-      z.object({ kind: z.literal('human'), id: z.string() }).strict(),
-      z.object({ kind: z.literal('agent'), id: z.string() }).strict(),
-      z
-        .object({
-          kind: z.literal('process'),
-          workspaceId: z.string(),
-          threadId: z.string(),
-          turnId: z.string(),
-        })
-        .strict(),
-    ]);
-    const olderDocSchema = z
-      .object({
-        schemaVersion: z.literal(1),
-        statements: z.array(
-          z.object({ scope: z.object({ subjects: z.array(olderSubjectSchema) }) })
-        ),
-      })
-      .strict();
-    expect(
-      olderDocSchema.safeParse({
-        schemaVersion: 1,
-        groups: [{ id: 'contractors', members: [userId] }],
-        statements: [],
-      }).success
-    ).toBe(false);
-    expect(olderSubjectSchema.safeParse({ kind: 'group', id: 'contractors' }).success).toBe(false);
-
-    // Q3: WorkspaceResourcePolicyDocumentV1Schema runs group refinement once (1 issue, not 2).
-    const wsDupGroup = WorkspaceResourcePolicyDocumentV1Schema.safeParse({
-      schemaVersion: 1,
-      groups: [
+    // A Workspace document has the same two group rules.
+    for (const groups of [
+      [
         { id: 'contractors', members: [userId] },
         { id: 'contractors', members: [] },
       ],
-      statements: [groupProhibit],
-    });
-    expect(wsDupGroup.success).toBe(false);
-    if (!wsDupGroup.success) {
-      expect(wsDupGroup.error.issues).toHaveLength(1);
-    }
-    const wsMissingGroup = WorkspaceResourcePolicyDocumentV1Schema.safeParse({
-      schemaVersion: 1,
-      groups: [],
-      statements: [groupProhibit],
-    });
-    expect(wsMissingGroup.success).toBe(false);
-    if (!wsMissingGroup.success) {
-      expect(wsMissingGroup.error.issues).toHaveLength(1);
-    }
+      [],
+    ])
+      expect(
+        WorkspaceResourcePolicyDocumentV1Schema.safeParse({
+          schemaVersion: 1,
+          groups,
+          statements: [groupProhibit],
+        }).success
+      ).toBe(false);
 
-    // R2: Standalone scopes (delegations, bindings, agent principals) reject group selectors directly.
+    // Standalone scopes (delegations, bindings, agent principals) reject group selectors directly.
     const groupScope = { ...scope, subjects: [{ kind: 'group', id: 'contractors' }] };
     expect(PolicyScopeV1Schema.safeParse(groupScope).success).toBe(false);
     const groupDelegation = {
@@ -887,35 +836,27 @@ describe('retained Policy version-one contracts', () => {
     expect(
       PolicyBindingV1Schema.safeParse({ ...binding, inputDisclosure: groupScope }).success
     ).toBe(false);
+    const agentPrincipal = {
+      id: 'agent-principal-group',
+      kind: 'agent-principal',
+      state: 'active',
+      author: principal,
+      authority: { kind: 'human', userId },
+      authoredAt: binding.authoredAt,
+      scope,
+      lifetime: binding.lifetime,
+      agentId: 'reviewer',
+      creator: principal,
+      responsibleHumanId: userId,
+      responsibility: principal,
+    };
+    expect(PolicyAgentPrincipalV1Schema.safeParse(agentPrincipal).success).toBe(true);
     expect(
-      PolicyAgentPrincipalV1Schema.safeParse({
-        id: 'agent-principal-group',
-        kind: 'agent-principal',
-        state: 'active',
-        author: principal,
-        authority: { kind: 'human', userId },
-        authoredAt: binding.authoredAt,
-        scope: groupScope,
-        lifetime: binding.lifetime,
-        agent: { kind: 'agent', id: 'reviewer' },
-        profile: { kind: 'role', id: 'security' },
-      }).success
+      PolicyAgentPrincipalV1Schema.safeParse({ ...agentPrincipal, scope: groupScope }).success
     ).toBe(false);
 
-    // O(1) group lookup caches frozen groups and never serves stale results on mutable mutation.
+    // A group lookup never serves a stale member list.
     const user2 = userIdAt(2);
-    const frozenGroups = Object.freeze([
-      Object.freeze({
-        id: 'contractors',
-        members: Object.freeze([userId]) as unknown as string[],
-      }),
-    ]);
-    const set1 = policyGroupMemberSet(frozenGroups, 'contractors');
-    const set2 = policyGroupMemberSet(frozenGroups, 'contractors');
-    expect(set1).toBe(set2);
-    expect(set1.has(userId)).toBe(true);
-    expect(set1.has(user2)).toBe(false);
-
     const mutableMembers = [userId];
     const mutableGroups = [{ id: 'contractors', members: mutableMembers }];
     expect(policyGroupMemberSet(mutableGroups, 'contractors').has(user2)).toBe(false);

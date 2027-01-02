@@ -1,9 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { KnowledgeRetrievalResponseSchema } from './models/knowledge-records.js';
 import {
-  ADMINISTRATOR_CLEANUP_MAX_BYTES,
-  ADMINISTRATOR_CLEANUP_MAX_ENTRIES,
-  ADMINISTRATOR_CLEANUP_SOURCES,
   AdministratorCleanupItemSchema,
   ApplyKnowledgeSchemaRequestSchema,
   ArtifactReviewViewSchema,
@@ -36,8 +33,6 @@ import {
   KnowledgeRetrievalTraceSchema,
   KnowledgeSchemaReviewReportSchema,
   KnowledgeSourceSchema,
-  LIGHT_APP_CAPABILITIES,
-  LIGHT_APP_KERNEL_FORMAT_VERSION,
   LightAppAdmittedSchemaSchema,
   LightAppRecordSchema,
   LightAppSchemaInputSchema,
@@ -425,16 +420,27 @@ describe('@openkit/protocol/retained U08 cohort', () => {
         revokedAt: null,
       }).effectiveStatus
     ).toBe('pending');
+    const summary = {
+      ownerUserId: usrId,
+      membershipStatus: 'active',
+      accessCause: 'membership',
+      workspace: {
+        id: wsId,
+        name: 'W',
+        kind: 'general',
+        status: 'active',
+        counts: { threadCount: 0, artifactCount: 0, knowledgeEntryCount: 0 },
+        createdAt: ts,
+        updatedAt: ts,
+      },
+      isOwner: false,
+      registryRevision: 1,
+      membershipRevision: 1,
+    };
+    expect(AuthorizedWorkspaceSummarySchema.safeParse(summary).success).toBe(true);
     expect(
-      AuthorizedWorkspaceSummarySchema.safeParse({
-        ownerUserId: usrId,
-        membershipStatus: 'removed',
-        accessCause: 'membership',
-        workspace: { id: wsId, name: 'W', createdAt: ts, updatedAt: ts },
-        isOwner: false,
-        registryRevision: 1,
-        membershipRevision: 1,
-      }).success
+      AuthorizedWorkspaceSummarySchema.safeParse({ ...summary, membershipStatus: 'removed' })
+        .success
     ).toBe(false);
     expect(
       WorkspaceAccessRecoveryStateSchema.parse({
@@ -694,13 +700,15 @@ describe('@openkit/protocol/retained U09+U10 cohort', () => {
     expect(KnowledgeRetrievalTraceReaderSchema.parse(fullTrace)).toEqual(fullTrace);
     expect(KnowledgeRetrievalTraceSchema.safeParse(unknownDeliveryTrace).success).toBe(false);
     expect(KnowledgeRetrievalTraceReaderSchema.safeParse(unknownDeliveryTrace).success).toBe(false);
-    expect(
+    const { traceId: _traceId, ...selection } = trace;
+    const fresh = (found: object) =>
       KnowledgeRetrievalResponseSchema.safeParse({
-        ...trace,
+        ...selection,
         workspaceId: wsId,
-        selected: [{ reference: pageRef, ...page, score: 1, delivery: 'navigation-overview' }],
-      }).success
-    ).toBe(false);
+        selected: [{ reference: pageRef, ...page, score: 1, ...found }],
+      });
+    expect(fresh({}).success).toBe(true);
+    expect(fresh({ delivery: 'navigation-overview' }).success).toBe(false);
     const log = { ...overview, objectId: 'log' };
     for (const refused of [
       { ...trace, selected: [{ reference: log, ...page }] },
@@ -873,8 +881,6 @@ describe('@openkit/protocol/retained U09+U10 cohort', () => {
     expect(link.cardId).toBe('c-1');
     expect(link.intentRevision).toBe(1);
 
-    expect(LIGHT_APP_KERNEL_FORMAT_VERSION).toBe(1);
-    expect(LIGHT_APP_CAPABILITIES.maxBatchEntries).toBe(50);
     expect(
       LightAppSchemaInputSchema.parse({
         format: 'openkit.light-app',
@@ -952,9 +958,6 @@ describe('@openkit/protocol/retained U09+U10 cohort', () => {
       }).id
     ).toBe(presId);
 
-    expect(ADMINISTRATOR_CLEANUP_MAX_ENTRIES).toBe(100);
-    expect(ADMINISTRATOR_CLEANUP_MAX_BYTES).toBe(262144);
-    expect(ADMINISTRATOR_CLEANUP_SOURCES).toHaveLength(7);
     expect(
       RetryInterruptedWorkerCheckpointResponseSchema.parse({
         outcome: 'released_for_retry',

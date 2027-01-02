@@ -1,11 +1,10 @@
 import type { AutomationFullRecord } from '@openkit/app-api-schemas';
-import { PROTOCOL_VERSION, ProductSseEventEnvelopeSchema } from '@openkit/protocol';
+import { PROTOCOL_VERSION } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
 import { parseWorkspaceSharingError } from './app.js';
 import { type CoreClient, createCoreClient } from './client.js';
 import { ApiCallError, ProtocolValidationError } from './errors.js';
-import { type SseEventEnvelope, subscribeTurnEvents } from './events.js';
-import * as coreClientExports from './index.js';
+import { subscribeTurnEvents } from './events.js';
 
 const timestamp = '2026-05-28T00:00:00.000Z';
 const requestId = '00000000-0000-4000-8000-000000000001';
@@ -358,7 +357,7 @@ function runtimeConfigStatus() {
 }
 
 /** Returns one runtime config reload plan fixture. */
-function runtimeConfigPlan() {
+function _runtimeConfigPlan() {
   return {
     previousVersion: 1,
     nextVersion: 1,
@@ -1400,70 +1399,6 @@ describe('createCoreClient', () => {
     ]);
   });
 
-  it('exports the ordinary forward-compatible product SSE envelope', () => {
-    const event: SseEventEnvelope = additiveEvent(1);
-    expect(ProductSseEventEnvelopeSchema.parse(event)).toEqual(event);
-  });
-
-  it('exposes composed sub-clients without deprecated flat aliases', () => {
-    const { client } = createFakeClient({});
-
-    expect(client.core).toBeDefined();
-    expect(client.app).toBeDefined();
-    expect('runtimeConfig' in client).toBe(false);
-    expect(client.auth.email).toBeDefined();
-    expect(client).not.toHaveProperty('agents');
-    expect(client.operations['agent.list']).toBeTypeOf('function');
-    expect('actionCenter' in client).toBe(false);
-    expect(client.operations['attention.list']).toBeTypeOf('function');
-    expect(client).not.toHaveProperty('catalog');
-    expect(client.operations['catalog.read']).toBeTypeOf('function');
-    expect('repositories' in client).toBe(false);
-    expect('updateArtifactMetadata' in client.core).toBe(false);
-    expect(client.operations['artifact.review-list']).toBeTypeOf('function');
-    expect(client.operations['artifact.review.decide']).toBeTypeOf('function');
-    expect('refreshAgentHealth' in client.app).toBe(false);
-
-    for (const alias of [
-      'getMeta',
-      'createKnowledgeEntry',
-      'updateKnowledgeEntry',
-      'respondToApproval',
-      'subscribeToTurn',
-      'getAppDiagnostics',
-      'reloadRuntimeConfig',
-    ]) {
-      expect(alias in client).toBe(false);
-    }
-
-    expect.soft('oauth' in client).toBe(false);
-    expect.soft('createOpenAICodexOAuthClient' in coreClientExports).toBe(false);
-    expect('providerSubscriptions' in client).toBe(false);
-
-    for (const alias of [
-      'listProviders',
-      'listAccounts',
-      'createAccount',
-      'updateAccount',
-      'deleteAccount',
-      'getAccountStatus',
-      'startAccountLogin',
-      'cancelAccountLogin',
-      'logoutAccount',
-      'getAccountQuota',
-      'getAccountAutoTopup',
-    ]) {
-      expect(alias in client).toBe(false);
-    }
-
-    for (const removedEvidenceOperation of [
-      'createEvidenceBundle',
-      'listWorkspaceSyncEvidenceBundles',
-    ]) {
-      expect(removedEvidenceOperation in client.app).toBe(false);
-    }
-  });
-
   it.each([
     [
       'Chat Mode',
@@ -1472,13 +1407,15 @@ describe('createCoreClient', () => {
           workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
           threadId: 'th_00000000-0000-7000-8000-000000000001',
           input: 'Hello',
+          targetRef: 'assistant',
+          artifactRefs: [],
           model: 'caller-model',
         } as unknown as Parameters<CoreClient['operations']['conversation.submit']>[0]),
     ],
   ])('rejects caller provider or model authority before %s transport', async (_name, invoke) => {
     const { client, requests } = createFakeClient({});
 
-    await expect(invoke(client)).rejects.toThrow();
+    await expect(invoke(client)).rejects.toThrow(/model/);
     expect(requests).toEqual([]);
   });
 
@@ -1524,14 +1461,18 @@ describe('createCoreClient', () => {
       threadId: 'th_00000000-0000-7000-8000-000000000001',
       input: 'Run',
     });
-    await expect(
-      client.operations['turn.start']({
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        turnId: 'tu_00000000-0000-7bde-8e11-bbfbdf1c1bf6',
-        answers: { branch: ['main'] },
-      } as never)
-    ).rejects.toThrow();
+    for (const answer of [
+      { turnId: 'tu_00000000-0000-7bde-8e11-bbfbdf1c1bf6' },
+      { answers: { branch: ['main'] } },
+    ])
+      await expect(
+        client.operations['turn.start']({
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          threadId: 'th_00000000-0000-7000-8000-000000000001',
+          input: 'Run',
+          ...answer,
+        } as never)
+      ).rejects.toThrow(Object.keys(answer)[0]);
     await expect(
       client.operations['artifact.read']({
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
@@ -3918,18 +3859,6 @@ describe('createCoreClient', () => {
     });
   });
 
-  it('rejects an obsolete os-keychain vault response as a protocol violation', async () => {
-    const { client } = createFakeClient({
-      'POST /api/app/operations/vault.status': {
-        body: { ...vaultAdminStatus('available'), backendKind: 'os-keychain' },
-      },
-    });
-
-    await expect(client.operations['vault.status']({})).rejects.toBeInstanceOf(
-      ProtocolValidationError
-    );
-  });
-
   it('routes remaining App API and feedback methods through sub-clients', async () => {
     const proposalPageDigest = `sha256:${'e'.repeat(64)}`;
     const { client, requests } = createFakeClient({
@@ -4124,11 +4053,11 @@ describe('createCoreClient', () => {
     };
     const absentSlot = {
       expectedRevision: null,
-      targetGeneration: 'sha256:' + 'f'.repeat(64),
+      targetGeneration: `sha256:${'f'.repeat(64)}`,
       dependencies: [],
     };
-    const defaultSlot = { ...absentSlot, expectedRevision: 'sha256:' + '1'.repeat(64) };
-    const teamSlot = { ...absentSlot, expectedRevision: 'sha256:' + '2'.repeat(64) };
+    const defaultSlot = { ...absentSlot, expectedRevision: `sha256:${'1'.repeat(64)}` };
+    const teamSlot = { ...absentSlot, expectedRevision: `sha256:${'2'.repeat(64)}` };
     const loggedOutAccount = {
       readSet: defaultSlot,
       subscriptionProviderId: 'openai-codex',

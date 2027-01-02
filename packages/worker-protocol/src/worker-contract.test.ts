@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   canonicalWorkerLiveReport,
@@ -152,15 +153,25 @@ describe('worker contract v2 live report', () => {
     expect(canonicalWorkerLiveReport(left)).toBe(canonicalWorkerLiveReport(right));
   });
 
-  it('publishes the exact tested adapter pairs and live steering support', () => {
+  it('supports each adapter at the version that the Worker image installs, with its steering', () => {
+    const installed = JSON.parse(
+      readFileSync(
+        new URL('../../../containers/worker-runtimes/versions.json', import.meta.url),
+        'utf8'
+      )
+    );
     expect(WORKER_SUPPORTED_ADAPTER_PAIRS).toEqual([
-      { kind: 'codex', nativeVersion: '0.180.0', features: ['turn.steer'] },
-      { kind: 'opencode', nativeVersion: '2.4.3', features: [] },
-      { kind: 'pi', nativeVersion: '1.11.0', features: ['turn.steer'] },
+      { kind: 'codex', nativeVersion: installed.codex.version, features: ['turn.steer'] },
+      { kind: 'opencode', nativeVersion: installed.opencode.version, features: [] },
+      { kind: 'pi', nativeVersion: installed.pi.version, features: ['turn.steer'] },
     ]);
-    expect(findSupportedWorkerAdapterPair('codex', '0.180.0')?.features).toEqual(['turn.steer']);
-    expect(findSupportedWorkerAdapterPair('opencode', '2.4.3')?.features).toEqual([]);
-    expect(findSupportedWorkerAdapterPair('pi', '1.11.0')?.features).toEqual(['turn.steer']);
-    expect(findSupportedWorkerAdapterPair('codex', '0.168.0')).toBeUndefined();
+  });
+
+  it('finds the features of an adapter only for its exact tested version', () => {
+    for (const pair of WORKER_SUPPORTED_ADAPTER_PAIRS) {
+      expect(findSupportedWorkerAdapterPair(pair.kind, pair.nativeVersion)).toEqual(pair);
+      expect(findSupportedWorkerAdapterPair(pair.kind, `${pair.nativeVersion}1`)).toBeUndefined();
+    }
+    expect(WORKER_SUPPORTED_ADAPTER_PAIRS.length).toBeGreaterThan(0);
   });
 });
