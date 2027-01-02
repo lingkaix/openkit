@@ -304,11 +304,6 @@ const StoredTurnBaseV1Schema = z
   })
   .strip();
 
-/** Turn metadata admits no Item payloads; native loading reconstructs and validates Item relationships. */
-export const StoredTurnV1Schema = StoredTurnBaseV1Schema.superRefine((turn, context) =>
-  validateDelegatedByRelationship(turn.triggerActor, turn.delegatedBy, context)
-);
-
 /** The native column is the only lifecycle state. Event snapshots use the public view above. */
 export const TurnStateSchema = z.enum([
   'Queued',
@@ -612,12 +607,3 @@ export function refineStoredArtifactV1(
     });
   }
 }
-
-/** Artifact metadata retains immutable origin proofs; native I/O separately verifies original bytes. */
-export const StoredArtifactV1Schema = z
-  .object({
-    schemaVersion: z.literal(RETAINED_FORMAT_VERSION),
-    ...StoredArtifactPayloadV1Shape,
-  })
-  .strip()
-  .superRefine(refineStoredArtifactV1);

@@ -120,22 +120,6 @@ export const OPENKIT_WORKER_CONTROL_POST_PATHS = [
 export { WORKER_RUNTIME_PROVENANCE_FEATURE } from '@openkit/worker-protocol';
 
 /**
- * Field classes used by Agent Environment Package schema documentation.
- */
-export const AgentEnvironmentFieldClassSchema = z.enum([
-  'authored',
-  'resolved',
-  'materialized',
-  'derived',
-  'secret',
-  'secret-ref',
-  'audit',
-  'static',
-  'dynamic',
-  'backend-private',
-]);
-
-/**
  * Backend kinds that can materialize an agent environment package.
  */
 export const WorkerGovernanceBackendKindSchema = z.enum([
@@ -714,17 +698,6 @@ export const AgentEnvironmentCapabilitiesSchema = z.discriminatedUnion('mode', [
       ]),
     })
     .strict(),
-]);
-
-/**
- * Worker credential declaration visibility classes resolved before launch.
- */
-export const AgentEnvironmentCredentialVisibilitySchema = z.enum([
-  'sandbox-provider',
-  'runtime-file',
-  'runtime-env',
-  'runtime-token',
-  'external-handle',
 ]);
 
 /** Exact admitted native target; request input never supplies this authority. */

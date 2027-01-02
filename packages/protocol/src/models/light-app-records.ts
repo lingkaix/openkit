@@ -496,11 +496,6 @@ export const CreateLightAppResponseSchema = GetLightAppResponseSchema.extend({
   schemaDigest: LightAppCatalogItemSchema.shape.schemaDigest.unwrap(),
 }).strict();
 
-/** Canonical RFC3339 millisecond UTC timestamp used by date fields. */
-export const LightAppDateValueSchema = z
-  .string()
-  .regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
-
 /** JSON value admitted for one Kernel field. */
 export const LightAppFieldValueSchema = z.union([z.string(), z.number(), z.boolean(), z.null()]);
 

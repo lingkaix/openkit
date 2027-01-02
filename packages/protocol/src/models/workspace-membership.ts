@@ -31,15 +31,6 @@ export const WorkspaceAccessRelationSchema = z
     }
   });
 
-/** Current invitation outcome, including the computed expired projection. */
-export const WorkspaceInvitationEffectiveStatusSchema = z.enum([
-  'pending',
-  'expired',
-  'accepted',
-  'declined',
-  'revoked',
-]);
-
 /** Positive revision used by Workspace sharing compare-and-set mutations. */
 export const WorkspaceRevisionSchema = z.number().int().positive();
 
@@ -318,10 +309,6 @@ export type WorkspaceMembershipStatus = z.infer<typeof WorkspaceMembershipStatus
 export type WorkspaceAccessCause = z.infer<typeof WorkspaceAccessCauseSchema>;
 /** Actual retained relationship and current access cause. */
 export type WorkspaceAccessRelation = z.infer<typeof WorkspaceAccessRelationSchema>;
-/** Current invitation outcome, including the computed expired projection. */
-export type WorkspaceInvitationEffectiveStatus = z.infer<
-  typeof WorkspaceInvitationEffectiveStatusSchema
->;
 /** Closed projection returned after one canonical user is disabled. */
 export type UserLifecycleSummary = z.infer<typeof UserLifecycleSummarySchema>;
 /** Authorized Workspace projection returned to one current caller. */

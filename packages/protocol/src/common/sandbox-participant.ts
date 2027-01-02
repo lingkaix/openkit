@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import {
-  LaunchIdSchema,
   SandboxIncarnationIdSchema,
   SandboxParticipantIdSchema,
   WorkspaceIdSchema,
@@ -92,114 +91,6 @@ export const SandboxParticipantFrozenCensusKeySchema = SandboxParticipantIncarna
       'Original member set must not contain duplicates.'
     ),
 });
-
-const CensusMember = SandboxParticipantSubjectSchema.extend({
-  admissionProofRef: Ref.optional(),
-  physicalGroupId: Ref.optional(),
-  closureProofRef: Ref.optional(),
-}).refine((member) => member.admissionProofRef || member.closureProofRef, {
-  message: 'A census member requires an admission or closure observation.',
-});
-
-/**
- * Independent Host evidence for the frozen original, carried alongside (not inside) S6 Stop.
- * A consumer must still reconcile this report with the original claims and issuer evidence.
- */
-export const SandboxParticipantFrozenCensusResultSchema =
-  SandboxParticipantFrozenCensusKeySchema.extend({
-    requestId: RequestId,
-    state: z.literal('censused'),
-    wholeIngressFenceRef: Ref,
-    joinedOrFencedMutationsRef: Ref,
-    continuityProofRef: Ref,
-    physicalObservationRef: Ref,
-    revocationObservation: SandboxParticipantRevocationObservationSchema.optional(),
-    participants: z.array(CensusMember),
-    unattributedActivity: z.array(
-      z.strictObject({ physicalGroupId: Ref, parentPhysicalGroupId: Ref.optional() })
-    ),
-  });
-
-const LaunchCommand = SandboxParticipantSubjectSchema.extend({
-  originalLaunchRef: Ref,
-  launchSpecDigest: DiskDigest,
-  // A locator in a command, not a physical observation.
-  physicalGroupId: Ref,
-  launchId: LaunchIdSchema,
-  agentId: Ref,
-  threadId: Ref,
-  turnId: Ref,
-  taskId: Ref.nullable(),
-  goalId: Ref.nullable(),
-  role: z.enum(['harness', 'worker']),
-  principalId: Ref,
-  sharingGroup: Ref,
-  authorityRef: Ref,
-  exposureDigest: DiskDigest,
-  exposureVersion: Ref,
-  volumeId: Ref.optional(),
-  volumeGeneration: Generation.optional(),
-  attachmentGeneration: Generation.optional(),
-}).refine((value) => {
-  const count = [value.volumeId, value.volumeGeneration, value.attachmentGeneration].filter(
-    (field) => field !== undefined
-  ).length;
-  return count === 0 || count === 3;
-});
-const ExecCommand = SandboxParticipantCommandKeySchema.extend({
-  receiver: Ref,
-  payloadDigest: DiskDigest,
-  argv: z.array(z.string().max(16_384)).min(1).max(256),
-});
-const CloseCommand = SandboxParticipantSubjectSchema.extend({
-  closeRef: Ref,
-  closeDeadlineAt: z.iso.datetime(),
-  cause: Ref,
-  revocation: SandboxParticipantRevocationSchema.optional(),
-}).refine((value) => !value.revocation || value.revocation.scope === 'member');
-const FrozenCensusCommand = SandboxParticipantFrozenCensusKeySchema.extend({
-  revocation: SandboxParticipantRevocationSchema.optional(),
-}).refine((value) => !value.revocation || value.revocation.scope === 'whole');
-
-/** Closed vocabulary of participant commands carried by NanoHost's authenticated effect transport. */
-export const SandboxParticipantCommandSchemas = {
-  'participant.launch': LaunchCommand,
-  'participant.exec': ExecCommand,
-  'participant.close': CloseCommand,
-  'participant.census': FrozenCensusCommand,
-} as const;
-
-const LaunchReply = SandboxParticipantSubjectSchema.extend({
-  requestId: RequestId,
-  originalLaunchRef: Ref,
-});
-const ExecReply = SandboxParticipantCommandKeySchema.extend({
-  requestId: RequestId,
-  admissionProofRef: Ref,
-});
-
-/** Positive launch and command results require original proof references, not a transport ACK alone. */
-export const SandboxParticipantResultSchemas = {
-  'participant.launch': z.discriminatedUnion('state', [
-    LaunchReply.extend({
-      state: z.literal('launched'),
-      physicalGroupId: Ref,
-      groupProofRef: Ref,
-    }),
-    LaunchReply.extend({ state: z.literal('launch-unproved'), admissionProofRef: Ref }),
-  ]),
-  'participant.exec': z.discriminatedUnion('state', [
-    ExecReply.extend({
-      state: z.literal('completed'),
-      resultRef: Ref,
-      durableOutputOffset: z.number().int().nonnegative().safe(),
-      durableOutputRef: Ref,
-    }),
-    ExecReply.extend({ state: z.literal('unknown'), evidenceRef: Ref }),
-  ]),
-  'participant.close': SandboxParticipantCloseResultSchema,
-  'participant.census': SandboxParticipantFrozenCensusResultSchema,
-} as const;
 
 export type SandboxParticipantSubject = z.infer<typeof SandboxParticipantSubjectSchema>;
 

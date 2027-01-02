@@ -3,28 +3,8 @@ import { createHash } from 'node:crypto';
 import { type BigIntStats, constants, type Stats } from 'node:fs';
 import { access, lstat, open, readFile, realpath, stat } from 'node:fs/promises';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
-import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
-import { removePrivateTree, withStagedMediaSource } from '@openkit/storage';
+import { removePrivateTree } from '@openkit/storage';
 import { z } from 'zod';
-import {
-  type MediaByteSource,
-  MediaProcessFailure,
-  type MediaResourceProfile,
-  type MediaStageReservation,
-  validMediaSource as validSource,
-} from './media-process.js';
-
-/** Media types converted to derived plain text by the sandboxed Weavon document reader. */
-export const WEAVON_DOCUMENT_MEDIA_TYPES = Object.freeze({
-  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
-  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
-  'application/vnd.oasis.opendocument.text': 'odt',
-  'application/epub+zip': 'epub',
-  'text/html': 'html',
-} as const);
-
-export type WeavonDocumentMediaType = keyof typeof WEAVON_DOCUMENT_MEDIA_TYPES;
-export type WeavonDocumentFormat = (typeof WEAVON_DOCUMENT_MEDIA_TYPES)[WeavonDocumentMediaType];
 
 /** Pinned Weavon release and extracted static binary SHA-256 digests; mirrored with scripts/document-reader-tools.json. */
 export const WEAVON_PINNED_RELEASE = Object.freeze({
@@ -39,14 +19,11 @@ export const WEAVON_PINNED_RELEASE = Object.freeze({
   }),
 } as const);
 
-const WEAVON_FORMATS = new Set<string>(Object.values(WEAVON_DOCUMENT_MEDIA_TYPES));
-const WEAVON_REPRESENTATION_ID_PATTERN = /^weavon-plain-v1:sha256:[a-f0-9]{64}$/;
 /** Minimal sterile environment shared across all Weavon child invocations. */
 export const WEAVON_CHILD_ENV = Object.freeze({ LC_ALL: 'C', LANG: 'C', TZ: 'UTC' } as const);
 const MAX_DIAGNOSTICS_BYTES = 65_536;
 const MAX_VERSION_BYTES = 4_096;
 const HASH_CHUNK_BYTES = 65_536;
-const MIN_MEMORY_BYTES = 1_048_576;
 const SYSTEM_PRLIMIT_PATHS = Object.freeze(['/usr/bin/prlimit', '/bin/prlimit'] as const);
 
 interface VerifiedBinaryIdentity {
@@ -63,20 +40,6 @@ export interface VerifiedWeavonBinary {
 }
 
 const verifiedBinaryCache = new Map<string, VerifiedBinaryIdentity & { readonly sha256: string }>();
-
-/** Maps an Artifact media type to its Weavon input format, or undefined when unsupported. */
-export function weavonFormatForMediaType(mediaType: string): WeavonDocumentFormat | undefined {
-  if (!Object.hasOwn(WEAVON_DOCUMENT_MEDIA_TYPES, mediaType)) return undefined;
-  return WEAVON_DOCUMENT_MEDIA_TYPES[mediaType as WeavonDocumentMediaType];
-}
-
-/** True when a retained representation ID identifies a Weavon derived plain-text representation. */
-export function isWeavonPlainRepresentationId(representationId: string): boolean {
-  return WEAVON_REPRESENTATION_ID_PATTERN.test(representationId);
-}
-
-/** An authorized immutable source. Emit at most 64 KiB per chunk, honor cancellation and recheck access. */
-export type WeavonDocumentTextSource = MediaByteSource;
 
 /** Hard parent-enforced ceilings, including native child address-space enforcement via prlimit. */
 export interface WeavonDocumentTextLimits {
@@ -95,80 +58,12 @@ export const WEAVON_DOCUMENT_TEXT_LIMITS: Readonly<WeavonDocumentTextLimits> = O
   wallTimeMs: 20_000,
 });
 
-/** Output identity includes every setting that can change the derived plain-text bytes. */
-export interface WeavonDocumentTextProcessor extends MediaResourceProfile {
-  id: 'weavon-plain-text-v1';
-  weavonVersion: string;
-  configuration: WeavonDocumentTextLimits & {
-    format: WeavonDocumentFormat;
-    encoding: 'UTF-8';
-    outputFormat: 'plain';
-    sandbox: true;
-    noConfig: true;
-    memoryScope: 'address-space';
-  };
-}
-
-/** Derived UTF-8 plain text with separate original and representation identities; no page locators. */
-export interface WeavonDocumentTextDerivative {
-  schema: 'weavon-plain-text-v1';
-  source: Omit<WeavonDocumentTextSource, 'open'>;
-  processor: WeavonDocumentTextProcessor;
-  cacheKey: string;
-  representationId: string;
-  representationDigest: string;
-  text: string;
-  coverage: {
-    kind: 'weavon-plain';
-    complete: true;
-    /** Always false: plain-text conversion cannot prove absence of text inside embedded images. */
-    provesCompleteBodyAbsence: false;
-  };
-}
-
-/** Failures contain a closed reason only: no host path, stderr text, source bytes or fabricated representation. */
-export type WeavonDocumentTextResult =
-  | { status: 'available'; derivative: WeavonDocumentTextDerivative }
-  | {
-      status: 'unavailable';
-      reason:
-        | 'invalid-source'
-        | 'invalid-format'
-        | 'invalid-limits'
-        | 'dependency-unavailable'
-        | 'source-unavailable'
-        | 'source-changed'
-        | 'encrypted'
-        | 'invalid-document'
-        | 'resource-limited'
-        | 'cancelled'
-        | 'cleanup-unavailable';
-      complete: false;
-      provesCompleteBodyAbsence: false;
-    };
-
-type FailureReason = Extract<WeavonDocumentTextResult, { status: 'unavailable' }>['reason'];
+type FailureReason = 'dependency-unavailable' | 'resource-limited';
 
 class ProcessorFailure extends Error {
   constructor(readonly reason: FailureReason) {
     super(reason);
   }
-}
-
-/** Source adapters own package publication and current-audience validation, not this processor. */
-export interface ProcessWeavonDocumentTextInput {
-  source: WeavonDocumentTextSource;
-  format: WeavonDocumentFormat;
-  /** Private source-owned staging parent. It must not be a caller-selected public path. */
-  temporaryRoot: string;
-  signal?: AbortSignal;
-  limits?: Partial<WeavonDocumentTextLimits>;
-  /** Explicit absolute executable path for tests; still subject to pinned SHA-256 verification. */
-  executable?: string;
-  /** @internal Test-only candidate list for system prlimit resolution; production uses fixed system paths only. */
-  systemPrlimitPaths?: readonly string[];
-  /** Reserve this exact staging forecast through the existing shared disk-admission owner. */
-  reserveTemporaryBytes(bytes: number): MediaStageReservation;
 }
 
 const DiagnosticSchema = z.object({
@@ -232,132 +127,6 @@ export async function resolveVerifiedWeavonBinary(
   }
   if (!candidate) return undefined;
   return verifyWeavonBinary(candidate, expectedSha256);
-}
-
-/** Processes only verified private bytes through a short-lived, memory-bounded sandboxed Weavon child. */
-export async function processWeavonDocumentText(
-  input: ProcessWeavonDocumentTextInput
-): Promise<WeavonDocumentTextResult> {
-  const limits = { ...WEAVON_DOCUMENT_TEXT_LIMITS, ...input.limits };
-  const unavailable = (reason: FailureReason): WeavonDocumentTextResult => ({
-    status: 'unavailable',
-    reason,
-    complete: false,
-    provesCompleteBodyAbsence: false,
-  });
-  if (!validSource(input.source)) return unavailable('invalid-source');
-  if (!WEAVON_FORMATS.has(input.format)) return unavailable('invalid-format');
-  if (!validLimits(limits)) return unavailable('invalid-limits');
-  if (input.source.byteLength > limits.maxInputBytes) return unavailable('resource-limited');
-  const original = { ...input.source, open: input.source.open.bind(input.source) };
-  const signal = AbortSignal.any([
-    ...(input.signal ? [input.signal] : []),
-    AbortSignal.timeout(limits.wallTimeMs),
-  ]);
-  try {
-    checkSignal(signal, input.signal);
-    const verified = await resolveVerifiedWeavonBinary(input.executable);
-    if (!verified) throw new ProcessorFailure('dependency-unavailable');
-    const prlimit = await resolveSystemPrlimitExecutable(input.systemPrlimitPaths);
-    if (!prlimit) throw new ProcessorFailure('dependency-unavailable');
-    const weavonVersion = await probeWeavonVersion(prlimit, verified, limits, signal);
-    checkSignal(signal, input.signal);
-    return await withStagedMediaSource(
-      original,
-      input.temporaryRoot,
-      input.reserveTemporaryBytes,
-      signal,
-      'weavon-doc-text-',
-      async (sourcePath) => {
-        const configuration: WeavonDocumentTextProcessor['configuration'] = {
-          ...limits,
-          format: input.format,
-          encoding: 'UTF-8',
-          outputFormat: 'plain',
-          sandbox: true,
-          noConfig: true,
-          memoryScope: 'address-space',
-        };
-        const processor: WeavonDocumentTextProcessor = {
-          id: 'weavon-plain-text-v1',
-          resourceProfileDigest: `sha256:${sha256CanonicalJson({
-            weavonVersion,
-            configuration,
-            invocation: {
-              command: 'prlimit',
-              arguments: buildWeavonPrlimitArguments(
-                limits.memoryBytes,
-                'weavon',
-                childArguments(input.format, '/private-source')
-              ),
-              environment: WEAVON_CHILD_ENV,
-            },
-          })}`,
-          weavonVersion,
-          configuration,
-        };
-        const text = await runWeavonChild(
-          prlimit,
-          verified,
-          input.format,
-          sourcePath,
-          limits,
-          signal
-        );
-        const source = {
-          sourceKey: original.sourceKey,
-          revision: original.revision,
-          originalDigest: original.originalDigest,
-          byteLength: original.byteLength,
-        };
-        const representationId = `weavon-plain-v1:sha256:${sha256CanonicalJson(processor)}`;
-        const result: WeavonDocumentTextResult = {
-          status: 'available',
-          derivative: {
-            schema: 'weavon-plain-text-v1',
-            source,
-            processor,
-            representationId,
-            cacheKey: `sha256:${sha256CanonicalJson({ source, processor })}`,
-            representationDigest: `sha256:${sha256Hex(text)}`,
-            text,
-            coverage: {
-              kind: 'weavon-plain',
-              complete: true,
-              provesCompleteBodyAbsence: false,
-            },
-          },
-        };
-        checkSignal(signal, input.signal);
-        return result;
-      },
-      MediaProcessFailure
-    );
-  } catch (error) {
-    return unavailable(
-      signal.aborted
-        ? input.signal?.aborted
-          ? 'cancelled'
-          : 'resource-limited'
-        : error instanceof ProcessorFailure || error instanceof MediaProcessFailure
-          ? error.reason
-          : 'source-unavailable'
-    );
-  }
-}
-
-/** Fixed sandboxed CLI arguments; no include or resource-path flags are ever passed. */
-function childArguments(format: WeavonDocumentFormat, sourcePath: string): string[] {
-  return [
-    '--sandbox',
-    '--no-config',
-    '--diagnostics=json',
-    '-f',
-    format,
-    '-t',
-    'plain',
-    sourcePath,
-  ];
 }
 
 /** Fixed sandboxed PDF per-page CLI arguments; no include or resource-path flags are ever passed. */
@@ -616,98 +385,6 @@ export async function probeWeavonVersion(
   });
 }
 
-/** Runs one short-lived sandboxed Weavon child under prlimit, enforcing memory, output, stderr and wall ceilings. */
-async function runWeavonChild(
-  prlimit: string,
-  verified: VerifiedWeavonBinary,
-  format: WeavonDocumentFormat,
-  sourcePath: string,
-  limits: WeavonDocumentTextLimits,
-  signal: AbortSignal
-): Promise<string> {
-  await assertVerifiedBinaryUnchanged(verified);
-  return new Promise<string>((resolve, reject) => {
-    if (signal.aborted) {
-      reject(new ProcessorFailure('resource-limited'));
-      return;
-    }
-    const child = spawn(
-      prlimit,
-      buildWeavonPrlimitArguments(
-        limits.memoryBytes,
-        verified.path,
-        childArguments(format, sourcePath)
-      ),
-      {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: WEAVON_CHILD_ENV,
-        cwd: '/',
-      }
-    );
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    let outputBytes = 0;
-    let errorBytes = 0;
-    let failure: ProcessorFailure | undefined;
-    let settled = false;
-    const finish = (error?: ProcessorFailure, value?: string) => {
-      if (settled) return;
-      settled = true;
-      signal.removeEventListener('abort', stop);
-      if (error) reject(error);
-      else resolve(value!);
-    };
-    const stop = () => {
-      failure ??= new ProcessorFailure('resource-limited');
-      child.kill('SIGKILL');
-    };
-    signal.addEventListener('abort', stop, { once: true });
-    child.stdout.on('data', (chunk: Buffer) => {
-      outputBytes += chunk.byteLength;
-      if (outputBytes > limits.maxOutputBytes) stop();
-      else stdoutChunks.push(chunk);
-    });
-    child.stderr.on('data', (chunk: Buffer) => {
-      errorBytes += chunk.byteLength;
-      if (errorBytes > MAX_DIAGNOSTICS_BYTES) stop();
-      else stderrChunks.push(chunk);
-    });
-    child.on('error', () => {
-      failure ??= new ProcessorFailure('dependency-unavailable');
-      finish(failure);
-    });
-    child.on('close', (code, terminationSignal) => {
-      if (failure) return finish(failure);
-      if (terminationSignal || code === 62) return finish(new ProcessorFailure('resource-limited'));
-      const stderrBuffer = Buffer.concat(stderrChunks);
-      const diagnostics = parseDiagnostics(stderrBuffer);
-      if (code !== 0) {
-        return finish(new ProcessorFailure(classifyFailure(code, diagnostics, stderrBuffer)));
-      }
-      if (
-        format === 'html' &&
-        diagnostics.some((diagnostic) => diagnostic.code === 'W_NOT_UTF8_ENCODED')
-      ) {
-        return finish(new ProcessorFailure('invalid-document'));
-      }
-      const rawOutput = Buffer.concat(stdoutChunks);
-      if (format === 'html' && rawOutput.includes(0)) {
-        return finish(new ProcessorFailure('invalid-document'));
-      }
-      try {
-        const text = new TextDecoder('utf-8', { fatal: true }).decode(rawOutput);
-        if (Buffer.byteLength(text, 'utf8') > limits.maxOutputBytes) {
-          return finish(new ProcessorFailure('resource-limited'));
-        }
-        finish(undefined, text);
-      } catch {
-        finish(new ProcessorFailure('invalid-document'));
-      }
-    });
-    if (signal.aborted) stop();
-  });
-}
-
 export type WeavonPdfPageResult =
   | { status: 'ok'; text: string }
   | {
@@ -888,23 +565,4 @@ function classifyFailure(
     return 'resource-limited';
   }
   return 'dependency-unavailable';
-}
-
-/** Preserves caller cancellation separately from the total processing deadline. */
-function checkSignal(signal: AbortSignal, caller?: AbortSignal): void {
-  if (signal.aborted)
-    throw new ProcessorFailure(caller?.aborted ? 'cancelled' : 'resource-limited');
-}
-
-/** Allows stricter invocation budgets without widening the release processor ceilings. */
-function validLimits(limits: WeavonDocumentTextLimits): boolean {
-  return Object.entries(WEAVON_DOCUMENT_TEXT_LIMITS).every(([key, ceiling]) => {
-    const value = limits[key as keyof WeavonDocumentTextLimits];
-    return (
-      Number.isSafeInteger(value) &&
-      value > 0 &&
-      value <= ceiling &&
-      (key !== 'memoryBytes' || value >= MIN_MEMORY_BYTES)
-    );
-  });
 }

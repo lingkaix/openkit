@@ -13,7 +13,7 @@ This directory makes what a model reads: the messages of an internal Agent from 
 - `bounded-source-view.ts` gives a preview or a range of a text, with the place to go on.
 - `pdf-text-layer.ts` gives the text of a PDF page by page. `pdf-text-layer-child.ts` cuts the file into pages, and the pinned program `weavon` reads each page. A page without text is named; that does not prove that it is empty.
 - `vision-view.ts` gives a JPEG of an image or of one PDF page, whole or cut, made by `vision-view-child.ts`.
-- `weavon-document-text.ts` starts `weavon` for a file. It can also read DOCX, PPTX, ODT, EPUB and HTML, but no production code uses that part.
+- `weavon-document-text.ts` verifies the pinned `weavon` binary and runs it under `prlimit` for one PDF page at a time.
 - `media-process.ts` holds what they share.
 
 The rules for all of them:
