@@ -5,6 +5,7 @@ import {
   RequestIdSchema,
   WorkspaceIdSchema,
 } from '@openkit/protocol';
+import type { ApiOperationId } from '@openkit/protocol/operations';
 import {
   KnowledgeManagerDraftedProposalSchema,
   KnowledgePageObjectIdSchema,
@@ -45,7 +46,7 @@ import {
   ReadKnowledgeProposalRequestSchema,
   ReadKnowledgeProposalResponseSchema,
 } from './knowledge-proposal-preview.js';
-import { defineApiOperations } from './operation-contract.js';
+import { defineApiOperations, type OperationStability } from './operation-contract.js';
 
 /** User ownership is resolved by current authentication, never selected by a Memory request. */
 export const MemoryOwnerSchema = KnowledgeUserOwnerScopeSchema;
@@ -153,39 +154,89 @@ export const SearchMemoryRequestSchema = RetrieveKnowledgeRequestSchema.omit({
   sourceScope: true,
 }).extend({ workspaceId: WorkspaceIdSchema });
 
-const credentials = ['local-user', 'user-session', 'deployment-administrator'] as const;
-const self = {
-  credentials,
+/** Access class of a personal Memory operation that a User client may call. */
+export type MemoryClientOperationClass = 'read' | 'create';
+
+/** Single home for personal Memory client operation names and their read/create class. */
+export const MEMORY_CLIENT_OPERATIONS = {
+  'memory.source.list': 'read',
+  'memory.source.read': 'read',
+  'memory.list': 'read',
+  'memory.read': 'read',
+  'memory.create': 'create',
+} as const satisfies Record<string, MemoryClientOperationClass>;
+
+/** Client operation names that a User bearer may use on their own Memory. */
+export type MemoryClientOperationId = keyof typeof MEMORY_CLIENT_OPERATIONS;
+
+/** Returns the personal Memory client class of an operation, or undefined for non-client operations. */
+export function memoryClientOperationClass(
+  id: string | null | undefined
+): MemoryClientOperationClass | undefined {
+  return id && Object.hasOwn(MEMORY_CLIENT_OPERATIONS, id)
+    ? MEMORY_CLIENT_OPERATIONS[id as MemoryClientOperationId]
+    : undefined;
+}
+
+const selfCredentials = ['local-user', 'user-session', 'deployment-administrator'] as const;
+const clientCredentials = [...selfCredentials, 'user-bearer'] as const;
+const selfProjection = {
   target: { kind: 'user' },
   returnsOneTimeSecret: false,
   successStatus: 200,
 } as const;
 
-// Only the User's own page creation and page/Source reads have a client projection.
-const clientRead = {
-  ...self,
-  credentials: [...credentials, 'user-bearer'],
-} as const;
+type MemoryOperationSpec = {
+  readonly stability: OperationStability;
+  readonly description: string;
+  readonly inputSchema: z.ZodObject;
+  readonly outputSchema: z.ZodType;
+};
+
+type MemoryOperationImplementation<Id extends string, Spec extends MemoryOperationSpec> = Spec &
+  typeof selfProjection & {
+    readonly credentials: Id extends MemoryClientOperationId
+      ? typeof clientCredentials
+      : typeof selfCredentials;
+  };
+
+function defineMemoryOperations<
+  const T extends Record<string, MemoryOperationSpec> &
+    Record<MemoryClientOperationId, MemoryOperationSpec>,
+>(specs: T & Record<Exclude<keyof T, ApiOperationId>, never>) {
+  // Only the User's own page creation and page/Source reads have a client projection, derived from MEMORY_CLIENT_OPERATIONS.
+  const implementations = Object.fromEntries(
+    Object.entries<MemoryOperationSpec>(specs).map(([id, spec]) => [
+      id,
+      {
+        ...spec,
+        ...selfProjection,
+        credentials: memoryClientOperationClass(id) ? clientCredentials : selfCredentials,
+      },
+    ])
+  ) as { readonly [Id in keyof T & string]: MemoryOperationImplementation<Id, T[Id]> } & Record<
+    Exclude<keyof T & string, ApiOperationId>,
+    never
+  >;
+  return defineApiOperations(implementations);
+}
 
 /** Explicit self Memory and literal Source management; no Worker, automatic capture or caller-selected owner is admitted. */
-export const MEMORY_OPERATION_DEFINITIONS = defineApiOperations({
+export const MEMORY_OPERATION_DEFINITIONS = defineMemoryOperations({
   'memory.ask': {
     stability: 'release-coupled',
-    ...self,
     description: 'Ask the current User Memory Knowledge Manager from a private Assistant Timeline.',
     inputSchema: KnowledgeAskRequestSchema,
     outputSchema: KnowledgeAskResponseSchema,
   },
   'memory.tell': {
     stability: 'release-coupled',
-    ...self,
     description: 'Send explicit personal information to one bounded User Memory maintenance run.',
     inputSchema: KnowledgeTellRequestSchema,
     outputSchema: KnowledgeMaintenanceResponseSchema,
   },
   'memory.maintain': {
     stability: 'release-coupled',
-    ...self,
     description:
       'Request bounded maintenance of current self Memory without learning from other Workspaces.',
     inputSchema: KnowledgeMaintainRequestSchema,
@@ -193,7 +244,6 @@ export const MEMORY_OPERATION_DEFINITIONS = defineApiOperations({
   },
   'memory.proposal.read': {
     stability: 'release-coupled',
-    ...self,
     description:
       'Inspect the exact current self Memory candidate and its bounded diff before Review.',
     inputSchema: z
@@ -211,7 +261,6 @@ export const MEMORY_OPERATION_DEFINITIONS = defineApiOperations({
   },
   'memory.proposal.decide': {
     stability: 'release-coupled',
-    ...self,
     description: 'Record the current User decision on an exact fixed-base Memory candidate.',
     inputSchema: SubmitKnowledgeProposalDecisionRequestSchema.extend({
       proposalId: z.string().min(1),
@@ -220,7 +269,6 @@ export const MEMORY_OPERATION_DEFINITIONS = defineApiOperations({
   },
   'memory.search': {
     stability: 'settled',
-    ...self,
     description:
       'Search current self Memory with a separate budget in the existing private Timeline.',
     inputSchema: SearchMemoryRequestSchema,
@@ -228,21 +276,18 @@ export const MEMORY_OPERATION_DEFINITIONS = defineApiOperations({
   },
   'memory.source.register': {
     stability: 'settled',
-    ...self,
     description: 'Capture one exact literal document in the authenticated User Source scope.',
     inputSchema: RegisterUserMemorySourceRequestSchema,
     outputSchema: z.object({ source: UserMemorySourceSchema }),
   },
   'memory.source.list': {
     stability: 'settled',
-    ...clientRead,
     description: 'List explicit User Source metadata under current self authority.',
     inputSchema: z.object({}).strict(),
     outputSchema: z.object({ items: z.array(UserMemorySourceSchema) }),
   },
   'memory.source.read': {
     stability: 'settled',
-    ...clientRead,
     description: 'Read the exact captured bytes of one currently authorized User Source.',
     inputSchema: z.object({ sourceId: KnowledgeSourceIdSchema }).strict(),
     outputSchema: z.object({
@@ -251,7 +296,6 @@ export const MEMORY_OPERATION_DEFINITIONS = defineApiOperations({
   },
   'memory.list': {
     stability: 'release-coupled',
-    ...clientRead,
     description: 'List current admitted Memory without disclosing suppressed entries.',
     inputSchema: z.object({}).strict(),
     outputSchema: z.object({
@@ -261,7 +305,6 @@ export const MEMORY_OPERATION_DEFINITIONS = defineApiOperations({
   },
   'memory.read': {
     stability: 'release-coupled',
-    ...clientRead,
     description: 'Read one current admitted Memory page.',
     inputSchema: z.object({ pageId: PageIdSchema }).strict(),
     outputSchema: z.object({
@@ -273,35 +316,30 @@ export const MEMORY_OPERATION_DEFINITIONS = defineApiOperations({
   },
   'memory.create': {
     stability: 'release-coupled',
-    ...clientRead,
     description: 'Save exact personally authored Memory under a new page identity.',
     inputSchema: CreateMemoryPageRequestSchema,
     outputSchema: MemoryPublicationSchema,
   },
   'memory.update': {
     stability: 'release-coupled',
-    ...self,
     description: 'Edit exact personally authored Memory at its current notebook base.',
     inputSchema: ChangeMemoryPageRequestSchema,
     outputSchema: MemoryPublicationSchema,
   },
   'memory.notebook.history': {
     stability: 'release-coupled',
-    ...self,
     description: 'Inspect currently authorized Memory history with forgotten details unavailable.',
     inputSchema: KnowledgeNotebookHistoryRequestSchema,
     outputSchema: KnowledgeNotebookHistoryResponseSchema,
   },
   'memory.notebook.diff': {
     stability: 'release-coupled',
-    ...self,
     description: 'Compare admitted Memory revisions without exposing suppressed content.',
     inputSchema: KnowledgeNotebookDiffRequestSchema,
     outputSchema: KnowledgeNotebookDiffResponseSchema,
   },
   'memory.notebook.restore': {
     stability: 'release-coupled',
-    ...self,
     description:
       'Restore admitted Memory content as a new fixed-base revision without deleting pages.',
     inputSchema: RestoreKnowledgeNotebookRequestSchema.omit({ confirmRemoval: true }),
@@ -309,7 +347,6 @@ export const MEMORY_OPERATION_DEFINITIONS = defineApiOperations({
   },
   'memory.forget': {
     stability: 'release-coupled',
-    ...self,
     description:
       'Permanently forget one personal Memory page for its signed-in person after confirming its references and quoted-text notice.',
     inputSchema: ForgetMemoryPageRequestSchema,

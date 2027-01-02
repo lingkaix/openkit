@@ -1,4 +1,5 @@
 import {
+  memoryClientOperationClass,
   OPERATION_DEFINITIONS,
   type OperationDefinition,
   type OperationId,
@@ -367,15 +368,6 @@ const SHOWS_ACTIONS: ReadonlySet<OperationId | null> = new Set<OperationId>([
   'action.search',
   'action.describe',
 ]);
-
-/** Operations that a personal memory client may use on its own person's memory. */
-const MEMORY_CLIENT: Readonly<Partial<Record<OperationId, 'read' | 'create'>>> = {
-  'memory.create': 'create',
-  'memory.read': 'read',
-  'memory.list': 'read',
-  'memory.source.read': 'read',
-  'memory.source.list': 'read',
-};
 
 /** Mutations that change the lifecycle of the Workspace itself, so it need not be active. */
 const LIFECYCLE_MUTATIONS: ReadonlySet<OperationId | null> = new Set<OperationId>([
@@ -942,7 +934,7 @@ function identify<Entry extends OwnedEntry>(
       : null;
   if (actor.kind === 'token' && token?.ownerUserId !== actor.userId) throw denied();
   // A memory client acts for its person's own memory only. Each call gets its own actor for that.
-  const memory = id ? MEMORY_CLIENT[id] : undefined;
+  const memory = memoryClientOperationClass(id);
   const isMemoryClient =
     memory && entry.kind === 'public' && token?.scope === 'user' && token.principalRef;
   return {

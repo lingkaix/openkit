@@ -1,6 +1,11 @@
 import { allocateEntityId } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
-import { ForgetMemoryPageRequestSchema, MEMORY_OPERATION_DEFINITIONS } from './memory.js';
+import {
+  ForgetMemoryPageRequestSchema,
+  MEMORY_CLIENT_OPERATIONS,
+  MEMORY_OPERATION_DEFINITIONS,
+  memoryClientOperationClass,
+} from './memory.js';
 
 describe('explicit self Memory contracts', () => {
   it('keeps KM ask and tell bound to self, with no model-selected scope or publication authority', () => {
@@ -67,5 +72,27 @@ describe('explicit self Memory contracts', () => {
       expect(operation.credentials).not.toContain('worker-package');
       expect(operation.credentials).not.toContain('coordinator');
     }
+  });
+
+  it('derives client bearer admission from the single personal Memory client class table', () => {
+    expect(MEMORY_CLIENT_OPERATIONS).toEqual({
+      'memory.source.list': 'read',
+      'memory.source.read': 'read',
+      'memory.list': 'read',
+      'memory.read': 'read',
+      'memory.create': 'create',
+    });
+    for (const [id, operation] of Object.entries(MEMORY_OPERATION_DEFINITIONS)) {
+      const clientClass = memoryClientOperationClass(id);
+      expect(operation.credentials.includes('user-bearer' as never)).toBe(
+        clientClass !== undefined
+      );
+    }
+    expect(memoryClientOperationClass('memory.update')).toBeUndefined();
+    expect(memoryClientOperationClass('memory.forget')).toBeUndefined();
+    expect(memoryClientOperationClass('memory.source.register')).toBeUndefined();
+    expect(memoryClientOperationClass('toString')).toBeUndefined();
+    expect(memoryClientOperationClass(null)).toBeUndefined();
+    expect(memoryClientOperationClass(undefined)).toBeUndefined();
   });
 });
