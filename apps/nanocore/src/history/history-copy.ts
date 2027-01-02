@@ -21,7 +21,6 @@ import {
 } from '../storage/workspace-copy.js';
 import { AgentDeliveryReceiptSchema, agentDeliveryRequestDigest } from '../turns/agent-delivery.js';
 import { settleRestoredWork } from '../workspace/workspace-drain.js';
-import { listArtifactReviewRecords } from './artifact-review-storage-operations.js';
 import {
   listArtifactVersions,
   listCurrentArtifacts,
@@ -29,6 +28,7 @@ import {
   removeUnacceptedVersions,
   requireAcceptedVersions,
 } from './artifact-version-records.js';
+import { listArtifactReviewRecords } from './artifacts.js';
 import { rowToGateRecord } from './gate.js';
 import {
   type HistoryReader,

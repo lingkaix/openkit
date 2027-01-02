@@ -15,7 +15,7 @@ import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { keepConfigurationOutcome, openArtifactContent, readArtifact } from '../files/artifacts.js';
-import { configurationOutcomeArtifactId } from '../history/artifact-storage-operations.js';
+import { configurationOutcomeArtifactId } from '../history/artifacts.js';
 import {
   getThread,
   getThreadAudience,

@@ -8,6 +8,7 @@ This directory owns Threads, Turns, Items, their events, Artifacts, and requests
 - `work-history-writes.ts` writes Threads, Turns, Items, and Turn lifecycle changes off the main thread.
 - `history-tx.ts` is the public in-transaction entry for other modules running inside an existing Workspace or Core storage transaction (`A-STO-10`, `A-STO-42`).
 - `artifact-tx.ts` is the public in-transaction entry for Artifact and Review reads and writes.
+- `artifacts.ts` is the public entry for Artifact and Artifact Review in-transaction helpers and Artifact command input types.
 - `core-agent-ids.ts` is the single owner home for built-in Core agent identifiers (`QUICK_CHAT_AGENT_ID`, `GOAL_COORDINATOR_AGENT_ID`, `KNOWLEDGE_MANAGER_AGENT_ID`).
 - `administration-invocation.ts` accepts a private Policy command or settles an admitted Administration Tool with its original Item and reference. `policy-proposal-proof.ts` verifies the original version and evidence inside the publishing transaction.
 - `gate.ts` admits pending requests and decisions onto a Thread.

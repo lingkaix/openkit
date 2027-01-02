@@ -14,7 +14,7 @@ import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { evaluateOpenKitAccessTokenUsability } from '../auth/access-token.js';
 import type { OpenKitAccessTokenRecord } from '../auth/access-token-store.js';
-import { grantChannelToken, readChannelTokens } from '../auth/channel-token-storage.js';
+import { grantChannelToken, readChannelTokens } from '../auth/channel-tokens.js';
 import type { Actor } from '../auth/identity.js';
 import {
   lookupActiveDisplayNamesOffMain,

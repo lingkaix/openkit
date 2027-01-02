@@ -6,7 +6,7 @@ import { afterAll, beforeAll, expect, it } from 'vitest';
 import { providerKindDescriptor } from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { readConfigHeadInTx } from '../config/config-spine-sql.js';
-import { configurationOutcomeArtifactId } from '../history/artifact-storage-operations.js';
+import { configurationOutcomeArtifactId } from '../history/artifacts.js';
 import { recordConfigApplyStartOffMain } from '../policy/policy-storage.js';
 import {
   type Core,

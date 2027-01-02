@@ -11,7 +11,7 @@ import { compareCodeUnits } from '@openkit/protocol';
 import { readToolServersOffMain } from '../catalog/supply-storage.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { projectedWorkspaceSettings } from '../config/workspace-config-lookup.js';
-import { filesSyncStorageOperations } from '../files/files-storage-operations.js';
+import { listUncollectedRunLaunches } from '../files/run-file-records.js';
 import { mayUseThread } from '../history/thread-access.js';
 import { getThreadAudience, workspaceHistory } from '../history/work-history.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
@@ -20,9 +20,7 @@ import {
   listOpenExecutionSandboxesOffMain,
   openSandboxLaunchesOf,
 } from '../runtime/execution-turn-storage-ops.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { workspaceTarget } from '../storage/workspace-target.js';
 import { isHolderEndProofKnown } from './program-place.js';
 import type { VaultReferenceRecord, VaultUseRecord } from './vault-native-codecs.js';
 import {
@@ -668,17 +666,8 @@ export async function buildWithdrawalPreview(input: {
 
   if (!hasUncollectedOrActiveValueHolders && inspected.withValueLaunchIds.size > 0) {
     try {
-      const wsTarget = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
-      const uncollected = (await getCoreStorageClient(dataRoot).read(
-        wsTarget,
-        filesSyncStorageOperations.ops.captureRead,
-        {
-          workspaceId,
-          caller: CORE_CALLER,
-          query: { kind: 'uncollected-launches' },
-        }
-      )) as { readonly launchIds: readonly string[] };
-      hasUncollectedOrActiveValueHolders = uncollected.launchIds.some((launchId) =>
+      const launchIds = await listUncollectedRunLaunches(dataRoot, workspaceId);
+      hasUncollectedOrActiveValueHolders = launchIds.some((launchId) =>
         inspected.withValueLaunchIds.has(launchId)
       );
     } catch {

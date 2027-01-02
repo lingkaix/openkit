@@ -45,18 +45,20 @@ import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import { mayReadThreadRecord } from '../storage/storage-caller.js';
 import { artifactReferenceItemId } from './artifact-reference-id.js';
 import {
-  artifactReference,
-  artifactRequestShape,
-  artifactStore,
   commandTurnId,
-  createArtifact,
-  parseArtifactInput,
   presentInThread,
   presentingEffects,
   referenceEffect,
   refuseArtifact,
 } from './artifact-storage-operations.js';
 import { contentDigestOf, readInitialArtifactAcceptance } from './artifact-version-records.js';
+import {
+  artifactReference,
+  artifactRequestShape,
+  artifactStore,
+  createArtifact,
+  parseArtifactInput,
+} from './artifacts.js';
 import { conversationMessageId } from './core-run-turns.js';
 import { decodeStoredItem, readStoredItem } from './history-events.js';
 import { putItem } from './history-items.js';

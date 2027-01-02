@@ -1,9 +1,8 @@
 import type { AGENT_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import type { CoreServices } from '../composition/core-module.js';
-import { agentOperations } from '../history/agent-storage.js';
+import { startAgent } from '../history/agent-start.js';
 import type { AdmittedOperationContext, FamilyImplementations } from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { projectAgentCatalogEntries } from './catalog-projection.js';
 
@@ -26,14 +25,12 @@ export function createAgentOperationImplementations({ dataRoot, runtimeConfig }:
         signal: context.signal,
       });
       await context.recheckAdmission?.();
-      return (
-        await getCoreStorageClient(dataRoot).write(
-          target,
-          agentOperations.ops.start,
-          { ...input, caller: context.caller },
-          { signal: context.signal }
-        )
-      ).value;
+      return startAgent(
+        dataRoot,
+        target,
+        { ...input, caller: context.caller },
+        { signal: context.signal }
+      );
     },
     'agent.list': (_, context) => ({ items: visible(context) }),
     'agent.read': ({ agentId }, context) => {

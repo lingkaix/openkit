@@ -39,12 +39,12 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { artifactReferenceItemId } from '../history/artifact-reference-id.js';
-import { artifactReference, createArtifact } from '../history/artifact-storage-operations.js';
 import {
   contentDigestOf,
   currentArtifactVersion,
   readArtifactVersion,
 } from '../history/artifact-version-records.js';
+import { artifactReference, createArtifact } from '../history/artifacts.js';
 import type { HistoryReader, HistoryWriter } from '../history/history-events.js';
 import { putItems } from '../history/history-items.js';
 import {

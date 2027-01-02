@@ -8,13 +8,11 @@ import type {
 } from '@openkit/protocol/retained';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { workspaceFilesRoot } from '../files/artifacts.js';
-import { filesSyncStorageOperations } from '../files/files-storage-operations.js';
+import { recordRunInputHandoff } from '../files/run-file-records.js';
 import type { WorkspaceHandoff } from '../files/workspace-handoff-read.js';
 import type { WorkspaceHistoryScope } from '../history/work-history.js';
 import { OperationError } from '../operation-error.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { fileWorkerMeasureFiles, fileWorkerReadText } from '../storage/file-worker-client.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   AgentEnvironmentSnapshotReadError,
@@ -118,16 +116,14 @@ export async function recordInputHandoff(
 ): Promise<void> {
   const { workspaceId } = environmentPackage.scope;
   const handoffs = handoffsOf(environmentPackage, place);
-  await getCoreStorageClient(dataRoot).write(
-    await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal }),
-    filesSyncStorageOperations.ops.backendHandoffRecord,
+  await recordRunInputHandoff(
+    dataRoot,
     {
       workspaceId,
-      caller: CORE_CALLER,
       inputSnapshots: handoffs.map(({ input }) => input),
       materializationRecords: handoffs.map(({ materialization }) => materialization),
     },
-    { signal }
+    signal
   );
 }
 

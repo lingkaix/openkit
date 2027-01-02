@@ -12,8 +12,8 @@ import {
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import { mayReadThreadRecord, type StorageCaller } from '../storage/storage-caller.js';
 import { type ActorNameFacts, actorsOfRun, readActorNames } from './actor-names.js';
-import { isReviewBackingArtifact } from './artifact-storage-operations.js';
 import { currentArtifactVersion } from './artifact-version-records.js';
+import { isReviewBackingArtifact } from './artifacts.js';
 
 import { type GateRecord, gateForDisplay, OPEN_REQUESTS_PER_THREAD } from './gate.js';
 import { SELECT_GATE_COLUMNS } from './gate-records.js';

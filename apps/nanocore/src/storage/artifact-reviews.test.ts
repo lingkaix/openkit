@@ -13,13 +13,13 @@ import {
   getWorkspaceMaterialAsync,
   saveWorkspaceMaterialRevision,
 } from '../files/workspace-materials.js';
-import { createArtifactReview } from '../history/artifact-review-storage-operations.js';
 import {
   decideArtifactReview,
   listArtifactReviews,
   listOpenArtifactReviews,
   selectReviewCandidate,
 } from '../history/artifact-reviews.js';
+import { createArtifactReview } from '../history/artifacts.js';
 import { artifactReviewAttention } from '../history/history-attention.js';
 import { openThread } from '../history/thread-commands.js';
 import { workspaceHistory } from '../history/work-history.js';

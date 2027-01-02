@@ -4,7 +4,6 @@ import {
   ArtifactIdSchema,
   type ArtifactVersionRecord,
   deriveEntityId,
-  readRetainedV1,
   responsibleUserIdForActor,
   writeRetainedV1,
 } from '@openkit/protocol';
@@ -15,17 +14,12 @@ import {
   type ArtifactReviewRangeFeedback,
   ArtifactReviewRangeFeedbackSchema,
   type ArtifactReviewView,
-  type JudgementRecord,
-  JudgementRecordSchema,
   type SubmitArtifactReviewDecisionResponse,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { MAX_ARTIFACT_MATERIAL_TEXT_BYTES, readArtifactFileText } from '../files/file-records.js';
 import {
   assertWorkspaceMaterialRange,
-  getWorkspaceMaterial,
-  getWorkspaceMaterialRevision,
-  mapMaterialErrorToStorageRefusal,
   queueProposalBase,
   saveWorkspaceMaterialRevision,
 } from '../files/materials.js';
@@ -34,7 +28,6 @@ import type {
   StorageReadContext,
   StorageReadTx,
   StorageWriteContext,
-  StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
 import {
   compareWithEarlier,
@@ -43,19 +36,30 @@ import {
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import { authorizeWorkspaceCaller } from '../storage/storage-caller.js';
 import { artifactReferenceItemId } from './artifact-reference-id.js';
-import { StoredArtifactReviewV1Schema } from './artifact-review-v1.js';
+import {
+  type ArtifactReviewRecord,
+  addReviewJudgement,
+  iterateOpenArtifactReviewRecords,
+  listArtifactReviewsForArtifact,
+  readArtifactReview,
+  recordArtifactReviewDecision,
+  reviewIdOf,
+  withMaterial,
+} from './artifact-review-records.js';
+import {
+  parseArtifactCommand,
+  refuseArtifact,
+  requireArtifactVersion,
+} from './artifact-storage-operations.js';
+import { currentArtifactVersion } from './artifact-version-records.js';
 import {
   type ArtifactRequest,
   artifactReference,
   artifactRequestShape,
   isReviewBackingArtifact,
   mayReadArtifact,
-  parseArtifactCommand,
   parseArtifactInput,
-  refuseArtifact,
-  requireArtifactVersion,
-} from './artifact-storage-operations.js';
-import { currentArtifactVersion } from './artifact-version-records.js';
+} from './artifacts.js';
 import { putItems } from './history-items.js';
 import { readThreadRow } from './history-records.js';
 import {
@@ -66,78 +70,6 @@ import {
 } from './turn-command-operations.js';
 
 type Artifact = ArtifactVersionRecord['artifact'];
-
-/** One stored Review, with the request that decided it and with every field that a reader ignores. */
-export type ArtifactReviewRecord = z.output<typeof StoredArtifactReviewV1Schema> & {
-  readonly decisionRequestId: string | null;
-};
-
-interface ReviewRow {
-  readonly schemaVersion: number;
-  readonly proposalMaterialId: string | null;
-  readonly proposalBaseRevisionId: string | null;
-  readonly proposalBaseContentDigest: string | null;
-  readonly rangeFeedbackJson: string | null;
-  readonly judgementsJson: string;
-  readonly decisionRequestId: string | null;
-  readonly [column: string]: string | number | null;
-}
-
-const SELECT_REVIEW = `SELECT schema_version AS schemaVersion,
-  workspace_id AS workspaceId, review_id AS reviewId, artifact_id AS artifactId,
-  artifact_version AS artifactVersion, content_digest AS contentDigest,
-  source_thread_id AS sourceThreadId, source_turn_id AS sourceTurnId,
-  source_agent_id AS sourceAgentId, proposal_material_id AS proposalMaterialId,
-  proposal_base_revision_id AS proposalBaseRevisionId,
-  proposal_base_content_digest AS proposalBaseContentDigest,
-  decision, decision_actor_id AS decisionActorId, decision_request_id AS decisionRequestId,
-  feedback, range_feedback AS rangeFeedbackJson, judgements AS judgementsJson,
-  decided_at AS decidedAt, follow_up_turn_id AS followUpTurnId,
-  applied_material_revision_id AS appliedMaterialRevisionId, created_at AS createdAt
-FROM artifact_reviews`;
-
-/** Reads a stored Review. A row that no longer has the shape of a Review needs recovery. */
-function readRow(row: ReviewRow): ArtifactReviewRecord {
-  try {
-    const { rangeFeedbackJson, judgementsJson, decisionRequestId, ...columns } = row;
-    readRetainedV1(row, (value) => value);
-    const review = StoredArtifactReviewV1Schema.parse({
-      ...columns,
-      materialProposal:
-        row.proposalMaterialId === null
-          ? null
-          : {
-              materialId: row.proposalMaterialId,
-              baseRevisionId: row.proposalBaseRevisionId,
-              baseContentDigest: row.proposalBaseContentDigest,
-            },
-      rangeFeedback: rangeFeedbackJson === null ? null : JSON.parse(rangeFeedbackJson),
-      judgements: JSON.parse(judgementsJson),
-    });
-    return { ...review, decisionRequestId };
-  } catch (cause) {
-    return refuseArtifact('recovery_required', 'artifact-review-row', { cause });
-  }
-}
-
-/** Lists every Review of the Workspace, for its owner's own work and for an export. */
-export function listArtifactReviewRecords(tx: StorageReadTx): ArtifactReviewRecord[] {
-  return tx.all<ReviewRow>(`${SELECT_REVIEW} ORDER BY artifact_id, artifact_version`).map(readRow);
-}
-
-/** Reads the Review of one exact version, or null when that version has none. */
-export function readArtifactReview(
-  tx: StorageReadTx,
-  artifactId: string,
-  artifactVersion: number
-): ArtifactReviewRecord | null {
-  const row = tx.get<ReviewRow>(
-    `${SELECT_REVIEW} WHERE artifact_id = ? AND artifact_version = ?`,
-    artifactId,
-    artifactVersion
-  );
-  return row ? readRow(row) : null;
-}
 
 /** What a client sees. Stored additions and the deciding request stay with their owner. */
 export function projectArtifactReview(record: ArtifactReviewRecord): ArtifactReviewView {
@@ -183,102 +115,6 @@ export function projectArtifactReview(record: ArtifactReviewRecord): ArtifactRev
     appliedMaterialRevisionId: record.appliedMaterialRevisionId,
     createdAt: record.createdAt,
   };
-}
-
-function reviewIdOf(
-  workspaceId: string,
-  { artifactId, artifactVersion }: { readonly artifactId: string; readonly artifactVersion: number }
-): string {
-  return deriveEntityId('arev', [workspaceId, artifactId, artifactVersion]);
-}
-
-function mediaTypeOf({ content }: Artifact): string {
-  switch (content.format) {
-    case 'file':
-      return content.mediaType;
-    case 'markdown':
-      return 'text/markdown';
-    case 'text':
-      return 'text/plain';
-    case 'json':
-      return 'application/json';
-  }
-}
-
-/** Calls the Material owner; its refusals keep their meaning. */
-function withMaterial<T>(work: () => T): T {
-  try {
-    return work();
-  } catch (error) {
-    return mapMaterialErrorToStorageRefusal(error, 'load');
-  }
-}
-
-/**
- * Opens the Review of a version that was accepted in the same transaction, or that already exists.
- *
- * A proposal is checked here, once: its base revision must exist with that digest, and the version
- * must have the media type of the Material. Neither can change later. The caller proves that the
- * Turn received that base revision.
- */
-export function createArtifactReview(
-  tx: StorageWriteTx,
-  { workspaceId }: ArtifactRequest,
-  input: {
-    readonly record: ArtifactVersionRecord;
-    readonly agentId: string | null;
-    readonly proposal: ArtifactMaterialProposal | null;
-  }
-): void {
-  const { artifact, version } = input.record;
-  const { proposal } = input;
-  if (proposal) {
-    const materials = { tx, workspaceId };
-    const [material, base] = withMaterial(() => [
-      getWorkspaceMaterial(materials, proposal.materialId),
-      getWorkspaceMaterialRevision(materials, proposal.materialId, proposal.baseRevisionId),
-    ]);
-    if (
-      base.contentDigest !== proposal.baseContentDigest ||
-      mediaTypeOf(artifact) !== (material.kind === 'markdown' ? 'text/markdown' : 'text/plain')
-    )
-      refuseArtifact('invalid_request', 'material-proposal');
-  }
-  tx.run(
-    `INSERT INTO artifact_reviews (
-       schema_version, workspace_id, review_id, artifact_id, artifact_version, content_digest,
-       source_thread_id, source_turn_id, source_agent_id,
-       proposal_material_id, proposal_base_revision_id, proposal_base_content_digest, created_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    writeRetainedV1({}).schemaVersion,
-    workspaceId,
-    reviewIdOf(workspaceId, { artifactId: artifact.id, artifactVersion: artifact.version }),
-    artifact.id,
-    artifact.version,
-    artifact.contentDigest,
-    version.threadId,
-    version.turnId,
-    input.agentId,
-    proposal?.materialId ?? null,
-    proposal?.baseRevisionId ?? null,
-    proposal?.baseContentDigest ?? null,
-    artifact.updatedAt
-  );
-}
-
-/** Adds a person's assessment to the Review of the version that it names. */
-export function addReviewJudgement(tx: StorageWriteTx, judgement: JudgementRecord): void {
-  const { target } = judgement;
-  if (target.kind !== 'artifact-version') refuseArtifact('invalid_request', 'judgement-target');
-  const added = tx.run(
-    `UPDATE artifact_reviews SET judgements = json_insert(judgements, '$[#]', json(?))
-      WHERE artifact_id = ? AND artifact_version = ? AND content_digest = ?`,
-    JSON.stringify(JudgementRecordSchema.parse(judgement)),
-    target.artifactId,
-    target.artifactVersion,
-    target.contentDigest
-  );
-  if (added.changes !== 1) refuseArtifact('stale', 'artifact-review');
 }
 
 /** One Review that waits for a person, with the version that it is about. */
@@ -488,12 +324,7 @@ export const artifactReviewStorageOperations = defineOwnerStorageOperations('His
     validateOutput: (value: unknown) => value as ArtifactReviewView[],
     handler: (ctx: StorageReadContext, input: z.output<typeof ListInput>) =>
       mayReadArtifact(ctx.tx, input, input.artifactId)
-        ? ctx.tx
-            .all<ReviewRow>(
-              `${SELECT_REVIEW} WHERE artifact_id = ? ORDER BY artifact_version`,
-              input.artifactId
-            )
-            .map((row) => projectArtifactReview(readRow(row)))
+        ? listArtifactReviewsForArtifact(ctx.tx, input.artifactId).map(projectArtifactReview)
         : refuseArtifact('not_found', 'artifact'),
   },
   listOpen: {
@@ -503,26 +334,27 @@ export const artifactReviewStorageOperations = defineOwnerStorageOperations('His
     validateInput: (payload: unknown) =>
       parseArtifactInput(z.strictObject(artifactRequestShape), payload),
     validateOutput: (value: unknown) => value as OpenArtifactReview[],
-    handler: (ctx: StorageReadContext, input: ArtifactRequest): OpenArtifactReview[] =>
-      ctx.tx
-        .all<ReviewRow>(`${SELECT_REVIEW} WHERE decision IS NULL ORDER BY created_at, review_id`)
-        .flatMap((row) => {
-          const { reviewId, artifactId, artifactVersion, ...review } = readRow(row);
-          const { sourceThreadId: threadId, sourceTurnId: turnId, createdAt } = review;
-          // Only the current version of an output can still be decided.
-          if (
-            !threadId ||
-            !turnId ||
-            currentArtifactVersion(ctx.tx, artifactId) !== artifactVersion ||
-            isReviewBackingArtifact(ctx.tx, artifactId) ||
-            !mayReadArtifact(ctx.tx, input, artifactId)
-          )
-            return [];
-          const { artifact } = requireArtifactVersion(ctx.tx, input, artifactId, artifactVersion);
-          const { title, summary } = artifact;
-          const version = { reviewId, artifactId, artifactVersion, threadId, turnId };
-          return [{ ...version, title, summary, createdAt }];
-        }),
+    handler: (ctx: StorageReadContext, input: ArtifactRequest): OpenArtifactReview[] => {
+      const open: OpenArtifactReview[] = [];
+      for (const row of iterateOpenArtifactReviewRecords(ctx.tx)) {
+        const { reviewId, artifactId, artifactVersion, ...review } = row;
+        const { sourceThreadId: threadId, sourceTurnId: turnId, createdAt } = review;
+        // Only the current version of an output can still be decided.
+        if (
+          !threadId ||
+          !turnId ||
+          currentArtifactVersion(ctx.tx, artifactId) !== artifactVersion ||
+          isReviewBackingArtifact(ctx.tx, artifactId) ||
+          !mayReadArtifact(ctx.tx, input, artifactId)
+        )
+          continue;
+        const { artifact } = requireArtifactVersion(ctx.tx, input, artifactId, artifactVersion);
+        const { title, summary } = artifact;
+        const version = { reviewId, artifactId, artifactVersion, threadId, turnId };
+        open.push({ ...version, title, summary, createdAt });
+      }
+      return open;
+    },
   },
   select: {
     ...shared,
@@ -674,22 +506,18 @@ export const artifactReviewStorageOperations = defineOwnerStorageOperations('His
       if (asksForMoreWork(input.decision) !== (input.followUp !== null))
         refuseArtifact('invalid_request', 'review-follow-up');
       const turnId = input.followUp ? startFollowUp(ctx, input, artifact, review) : null;
-      ctx.tx.run(
-        `UPDATE artifact_reviews SET
-           decision = ?, decision_actor_id = ?, decision_request_id = ?, feedback = ?,
-           range_feedback = ?, decided_at = ?, applied_material_revision_id = ?, follow_up_turn_id = ?
-         WHERE artifact_id = ? AND artifact_version = ? AND decision IS NULL`,
-        input.decision,
-        deciderOf(input.actor).id,
-        input.requestId,
-        input.feedback,
-        input.rangeFeedback && JSON.stringify(input.rangeFeedback),
-        ctx.now,
-        revisionId,
-        turnId,
-        input.artifactId,
-        input.artifactVersion
-      );
+      recordArtifactReviewDecision(ctx.tx, {
+        artifactId: input.artifactId,
+        artifactVersion: input.artifactVersion,
+        decision: input.decision,
+        decisionActorId: deciderOf(input.actor).id,
+        decisionRequestId: input.requestId,
+        feedback: input.feedback,
+        rangeFeedback: input.rangeFeedback,
+        decidedAt: ctx.now,
+        appliedMaterialRevisionId: revisionId,
+        followUpTurnId: turnId,
+      });
     },
   },
 });

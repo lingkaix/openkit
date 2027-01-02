@@ -30,20 +30,18 @@ import {
   readMaterialJudgement,
   readWorkspaceMaterialSensitivity,
 } from '../files/materials.js';
-import {
-  addReviewJudgement,
-  createArtifactReview,
-  listArtifactReviewRecords,
-  readArtifactReview,
-} from '../history/artifact-review-storage-operations.js';
+import { readArtifactVersion } from '../history/artifact-version-records.js';
 import {
   type ArtifactRequest,
+  addReviewJudgement,
   artifactRequestShape,
   artifactStore,
+  createArtifactReview,
   isReviewBackingArtifact,
+  listArtifactReviewRecords,
   mayReadArtifact,
-} from '../history/artifact-storage-operations.js';
-import { readArtifactVersion } from '../history/artifact-version-records.js';
+  readArtifactReview,
+} from '../history/artifacts.js';
 import { readTurnRow } from '../history/history-records.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {

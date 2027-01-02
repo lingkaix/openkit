@@ -6,7 +6,7 @@ import {
 } from '../storage/core-write-operation-table.js';
 import { mayReadThreadRecord } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { mayReadArtifact } from './artifact-storage-operations.js';
+import { mayReadArtifact } from './artifacts.js';
 import { decodeStoredItem, readStoredItem } from './history-events.js';
 import {
   authorizeHistoryCaller,

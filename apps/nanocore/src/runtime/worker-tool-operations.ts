@@ -18,13 +18,13 @@ import {
   readMcpToolDefinitionAdmissionInTx,
 } from '../capability/gateway-storage.js';
 import { artifactReferenceItemId } from '../history/artifact-reference-id.js';
-import { createArtifactReview } from '../history/artifact-review-storage-operations.js';
 import {
   artifactReference,
   artifactRequestShape,
   createArtifact,
+  createArtifactReview,
   parseArtifactInput,
-} from '../history/artifact-storage-operations.js';
+} from '../history/artifacts.js';
 import { createGateInTx, gateCreationEffects, isResponsibleUserCurrent } from '../history/gate.js';
 import { SELECT_GATE_COLUMNS } from '../history/gate-records.js';
 import { putItems } from '../history/history-items.js';

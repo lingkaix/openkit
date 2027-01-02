@@ -1,9 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import {
-  OPERATION_DEFINITIONS,
-  type TurnDeliveredFiles,
-  type TurnSandboxDrain,
-} from '@openkit/app-api-schemas';
+import { OPERATION_DEFINITIONS, type TurnSandboxDrain } from '@openkit/app-api-schemas';
 import { isSealedTurnTerminal, responsibleUserIdForActor } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
@@ -24,7 +20,7 @@ import {
 } from '../config/runtime-config.js';
 import { projectedWorkspaceSettings } from '../config/workspace-config-lookup.js';
 import { reportWorkerImageNotice } from '../diagnostics/setup.js';
-import { filesSyncStorageOperations } from '../files/files-storage-operations.js';
+import { readTurnDeliveries } from '../files/run-file-records.js';
 import type { CapturedCall } from '../history/approved-commands.js';
 import { closedThreadsOf, policyAuthorFacts } from '../history/thread-access.js';
 import type { ExpectedAgentConfigPredicate } from '../history/turn-command-operations.js';
@@ -105,11 +101,10 @@ import { createWorkerTurnRunner, type WorkerTurnRunner } from '../runtime/worker
 import { storageGaveNoAnswer } from '../storage/control-store-errors.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { cancelMonotonicTimer, scheduleMonotonicTimer } from '../storage/core-write-time.js';
 import type { CoreDb } from '../storage/db.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
-import { activeWorkspaceTargets, workspaceTarget } from '../storage/workspace-target.js';
+import { activeWorkspaceTargets } from '../storage/workspace-target.js';
 import { collectResolvedProviderIds } from '../turns/turn-admission.js';
 import { admitStartedTurn, recordInputConsumed } from '../turns/turn-commands.js';
 import type { StopWorkersOf } from '../vault/vault-operation-implementations.js';
@@ -1354,7 +1349,7 @@ export function createExecutionModule(
       signal
     );
 
-  const readTurnDeliveries = async (
+  const readTurnDeliveredFiles = async (
     { workspaceId, threadId, turnId }: { workspaceId: string; threadId: string; turnId: string },
     context: AdmittedOperationContext
   ) => {
@@ -1363,18 +1358,11 @@ export function createExecutionModule(
         mutating: false,
         policyOperation: 'artifact.read',
       }) !== null;
-    const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
-    const delivered = await getCoreStorageClient(dataRoot).read(
-      target,
-      filesSyncStorageOperations.ops.syncList,
-      {
-        workspaceId,
-        caller: context.caller,
-        query: { kind: 'turn-deliveries', threadId, turnId, mayReadArtifacts },
-      },
+    return readTurnDeliveries(
+      dataRoot,
+      { workspaceId, caller: context.caller, threadId, turnId, mayReadArtifacts },
       { signal: context.signal }
     );
-    return delivered as TurnDeliveredFiles;
   };
 
   const readTurnFacts: ReadTurnExecutionFacts = async (input, context, found) => {
@@ -1397,7 +1385,7 @@ export function createExecutionModule(
         ),
         mayReadWorkspace ? readToolServersNotSupplied(dataRoot, input, context.signal) : null,
         found?.agentId && !found.internalExecution
-          ? readTurnDeliveries(input, context).catch((error: unknown) => {
+          ? readTurnDeliveredFiles(input, context).catch((error: unknown) => {
               // A damaged collection must not take the Turn itself away from its reader.
               if (storageGaveNoAnswer(error)) throw error;
               const { workspaceId, turnId } = input;

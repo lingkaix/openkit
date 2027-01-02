@@ -1,7 +1,7 @@
 import type { ProgramChannel as Channel, Connection, InboxItem, Manage } from '@openkit/channels';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { grantChannelToken } from '../auth/channel-token-storage.js';
+import { grantChannelToken } from '../auth/channel-tokens.js';
 import { createInboxReader } from '../channels/channel-inbox.js';
 import { channelBinding } from '../channels/channel-principal.js';
 import type { CoreServices } from '../composition/core-module.js';

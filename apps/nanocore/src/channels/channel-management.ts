@@ -19,7 +19,7 @@ import {
   grantChannelToken,
   readChannelTokens,
   settleChannelTokens,
-} from '../auth/channel-token-storage.js';
+} from '../auth/channel-tokens.js';
 import type { ExtensionKeys } from '../auth/credential-operations.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';

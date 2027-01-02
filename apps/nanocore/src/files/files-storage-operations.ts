@@ -268,7 +268,8 @@ const BaselinePublishSchema = z.discriminatedUnion('action', [
   }),
 ]);
 
-export type FilesBaselinePublishInput = z.infer<typeof BaselinePublishSchema>;
+/** Request to initialize, accept, or recover a Worker directory baseline in Workspace storage. */
+export type FilesBaselinePublishInput = z.input<typeof BaselinePublishSchema>;
 
 const BackendHandoffInputSchema = z
   .strictObject({

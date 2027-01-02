@@ -3,30 +3,28 @@ import type { z } from 'zod';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 import { artifactReferenceItemId } from './artifact-reference-id.js';
 import {
-  type ArtifactReviewRecord,
-  addReviewJudgement,
-  createArtifactReview,
-  listArtifactReviewRecords,
-  readArtifactReview,
-} from './artifact-review-storage-operations.js';
-import {
-  type ArtifactRequest,
-  artifactReference,
-  artifactRequestShape,
-  configurationOutcomeArtifactId,
-  createArtifact,
-  type FirstArtifactVersion,
-  isReviewBackingArtifact,
-  mayReadArtifact,
-  parseArtifactInput,
-} from './artifact-storage-operations.js';
-import {
   type ArtifactStore,
   artifactOriginThread,
   contentDigestOf,
   currentArtifactVersion,
   readArtifactVersion,
 } from './artifact-version-records.js';
+import {
+  type ArtifactRequest,
+  type ArtifactReviewRecord,
+  addReviewJudgement,
+  artifactReference,
+  artifactRequestShape,
+  configurationOutcomeArtifactId,
+  createArtifact,
+  createArtifactReview,
+  type FirstArtifactVersion,
+  isReviewBackingArtifact,
+  listArtifactReviewRecords,
+  mayReadArtifact,
+  parseArtifactInput,
+  readArtifactReview,
+} from './artifacts.js';
 
 /*
  * Public in-transaction Artifact and Review entry owned by History (`A-PRT-80`–`A-PRT-83`,

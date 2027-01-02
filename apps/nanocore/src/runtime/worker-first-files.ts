@@ -1,7 +1,4 @@
-import {
-  type FilesBaselinePublishInput,
-  filesSyncStorageOperations,
-} from '../files/files-storage-operations.js';
+import { type FilesBaselinePublishInput, publishRunBaseline } from '../files/run-file-records.js';
 import {
   credentialHitFile,
   EMPTY_DIRECTORY,
@@ -12,8 +9,6 @@ import {
 } from '../files/workspace-collect-wire.js';
 import type { WorkspaceCollectionIdentity } from '../files/workspace-snapshot-chain.js';
 import { OperationError } from '../operation-error.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
 import type { workspaceTarget } from '../storage/workspace-target.js';
 import type { AttachedWorkerGitSourceState } from './execution-turn-storage-ops.js';
 
@@ -60,12 +55,7 @@ export async function acceptFirstFiles(
         'The earlier directory already has work whose repository source Core cannot verify, and Core has no record of the commit with which it began.'
       );
     const publish = (baseline: FilesBaselinePublishInput) =>
-      getCoreStorageClient(dataRoot).write(
-        target,
-        filesSyncStorageOperations.ops.baselinePublish,
-        { workspaceId: identity.workspaceId, caller: CORE_CALLER, baseline },
-        { signal }
-      );
+      publishRunBaseline(dataRoot, target, baseline, signal);
     await publish({ action: 'initialize', identity });
     await publish({
       action: 'accept',
@@ -81,12 +71,7 @@ export async function acceptFirstFiles(
   if (commit !== null && checkedOut !== commit)
     throw unknownStart('The Worker checked out another commit of the repository.');
   const publish = (baseline: FilesBaselinePublishInput) =>
-    getCoreStorageClient(dataRoot).write(
-      target,
-      filesSyncStorageOperations.ops.baselinePublish,
-      { workspaceId: identity.workspaceId, caller: CORE_CALLER, baseline },
-      { signal }
-    );
+    publishRunBaseline(dataRoot, target, baseline, signal);
   await publish({ action: 'initialize', identity });
   const report = await collect();
   const { outcome, head, cause } = report;

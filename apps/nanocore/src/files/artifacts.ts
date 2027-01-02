@@ -8,14 +8,14 @@ import {
   removePrivateTree,
   syncTreeDirectory,
 } from '@openkit/storage';
-import {
-  artifactStorageOperations,
-  type CommitArtifactVersionInput,
-  type ConfigurationOutcomeInput,
-  type ImportArtifactInput,
-  type IntroduceArtifactInput,
-  type OutputArtifactInput,
-} from '../history/artifact-storage-operations.js';
+import { artifactStorageOperations } from '../history/artifact-storage-operations.js';
+import type {
+  CommitArtifactVersionInput,
+  ConfigurationOutcomeInput,
+  ImportArtifactInput,
+  IntroduceArtifactInput,
+  OutputArtifactInput,
+} from '../history/artifacts.js';
 import type { WorkspaceHistoryScope } from '../history/work-history.js';
 import { OperationError } from '../operation-error.js';
 import { contentMount } from '../storage/content-body.js';

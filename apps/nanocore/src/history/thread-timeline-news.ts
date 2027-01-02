@@ -1,7 +1,7 @@
 import type { ThreadTimelineResponse } from '@openkit/app-api-schemas';
 import type { Item, ItemType } from '@openkit/protocol';
-import { isReviewBackingArtifact } from './artifact-storage-operations.js';
 import { artifactOriginThread, currentArtifactVersion } from './artifact-version-records.js';
+import { isReviewBackingArtifact } from './artifacts.js';
 import { listTurnRows } from './history-records.js';
 import { retainedItemState } from './retained-work-items-v1.js';
 import { isThreadItemSourceType } from './thread-item-body.js';

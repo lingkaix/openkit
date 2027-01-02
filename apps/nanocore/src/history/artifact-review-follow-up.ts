@@ -5,11 +5,9 @@ import { readArtifact } from '../files/artifacts.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import type { TurnAdmission } from '../turns/turn-admission.js';
-import type {
-  ArtifactReviewRecord,
-  DecideArtifactReviewInput,
-} from './artifact-review-storage-operations.js';
+import type { DecideArtifactReviewInput } from './artifact-review-storage-operations.js';
 import { decideArtifactReview, listArtifactReviews } from './artifact-reviews.js';
+import type { ArtifactReviewRecord } from './artifacts.js';
 import { getTurnMetadata, type WorkspaceHistoryScope } from './work-history.js';
 
 type Request = Pick<

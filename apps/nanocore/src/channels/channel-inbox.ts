@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import type { ProgramChannel as Channel, Connection, InboxItem, Manage } from '@openkit/channels';
-import { readChannelTokens } from '../auth/channel-token-storage.js';
+import { readChannelTokens } from '../auth/channel-tokens.js';
 import { resolveWorkspaceMembershipSnapshot } from '../auth/workspace-membership-context.js';
 import {
   authorityActorFromActor,

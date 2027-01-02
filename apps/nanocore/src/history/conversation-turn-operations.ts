@@ -11,11 +11,8 @@ import {
 } from '../storage/core-write-operation-table.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import { artifactReferenceItemId } from './artifact-reference-id.js';
-import {
-  artifactReference,
-  requireArtifactVersion,
-  requireSharable,
-} from './artifact-storage-operations.js';
+import { requireArtifactVersion, requireSharable } from './artifact-storage-operations.js';
+import { artifactReference } from './artifacts.js';
 import { QUICK_CHAT_AGENT_ID } from './core-agent-ids.js';
 import {
   conversationMessageId,
