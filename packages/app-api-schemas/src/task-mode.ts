@@ -48,19 +48,6 @@ export const TaskModeContextRefSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('item'), id: ItemIdSchema }),
 ]);
 
-/** Workflow Coordinator decision used to launch one bounded worker attempt. */
-export const TaskDelegationDecisionSchema = z.object({
-  mode: z.enum(['task', 'goal']),
-  sourceAgentId: z.literal('worker-coordinator'),
-  worker: TaskModeWorkerTargetSchema,
-  confidence: z.number().min(0).max(1),
-  rationale: z.string().min(1),
-  requiredApprovals: z.array(z.string().min(1)),
-  expectedStopCondition: z.string().min(1),
-  escalationRecommended: z.boolean(),
-  contextRefs: z.array(TaskModeContextRefSchema).min(1).max(50),
-});
-
 /** Task Mode projection when a bounded request is promoted to Goal Mode. */
 export const TaskModeGoalEscalationSchema = z.object({
   targetMode: z.literal('goal'),
@@ -94,8 +81,6 @@ export const StartTaskModeResponseSchema = z.object({
 export type StartTaskModeRequest = z.infer<typeof StartTaskModeRequestSchema>;
 /** Response returned after Task Mode accepts one bounded worker attempt. */
 export type StartTaskModeResponse = z.infer<typeof StartTaskModeResponseSchema>;
-/** Workflow Coordinator decision used to launch one Task Mode worker attempt. */
-export type TaskDelegationDecision = z.infer<typeof TaskDelegationDecisionSchema>;
 /** Source context reference selected by Workflow Coordinator for a Task Mode worker. */
 export type TaskModeContextRef = z.infer<typeof TaskModeContextRefSchema>;
 /** Task Mode projection when a bounded request is promoted to Goal Mode. */

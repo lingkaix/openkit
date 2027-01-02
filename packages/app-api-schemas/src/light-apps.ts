@@ -33,14 +33,6 @@ export const ListLightAppSnapshotsResponseSchema = z
   })
   .strict();
 
-/** Exact app revision and explicit recovery copy required for data-discarding restore. */
-export const RollbackLightAppSnapshotRequestSchema = z
-  .object({
-    expectedAppRevision: z.number().int().positive(),
-    snapshotId: z.string().uuid(),
-  })
-  .strict();
-
 /** Paged Light App catalog. */
 export const ListLightAppsResponseSchema = z
   .object({
@@ -138,8 +130,6 @@ export type CreateLightAppRecordRequest = z.infer<typeof CreateLightAppRecordReq
 export type UpdateLightAppRecordResponse = z.infer<typeof UpdateLightAppRecordResponseSchema>;
 /** Snapshot inventory result. */
 export type ListLightAppSnapshotsResponse = z.infer<typeof ListLightAppSnapshotsResponseSchema>;
-/** Explicit snapshot restore request. */
-export type RollbackLightAppSnapshotRequest = z.infer<typeof RollbackLightAppSnapshotRequestSchema>;
 /** Snapshot restore result. */
 export type RollbackLightAppSnapshotResponse = z.infer<
   typeof RollbackLightAppSnapshotResponseSchema

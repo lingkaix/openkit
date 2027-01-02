@@ -7,14 +7,12 @@ import {
 } from '@openkit/protocol';
 import type { ApiOperationId } from '@openkit/protocol/operations';
 import {
-  KnowledgeManagerDraftedProposalSchema,
   KnowledgePageObjectIdSchema,
   KnowledgeProposalReviewSchema,
   KnowledgeRetrievalResponseSchema,
   KnowledgeSourceSchema,
   RegisterKnowledgeSourceRequestSchema,
   RetrieveKnowledgeRequestSchema,
-  validKnowledgeProposalShape,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import {
@@ -50,14 +48,8 @@ import { defineApiOperations, type OperationStability } from './operation-contra
 
 /** User ownership is resolved by current authentication, never selected by a Memory request. */
 export const MemoryOwnerSchema = KnowledgeUserOwnerScopeSchema;
-/** Same fixed-base Proposal and append-only Review families at the authenticated User owner. */
-const { workspaceId: _proposalWorkspace, ...proposalShape } =
-  KnowledgeManagerDraftedProposalSchema.shape;
+/** Same append-only Review family at the authenticated User owner. */
 const { workspaceId: _reviewWorkspace, ...reviewShape } = KnowledgeProposalReviewSchema.shape;
-export const MemoryNotebookProposalSchema = z
-  .object({ ...proposalShape, ownerScope: MemoryOwnerSchema })
-  .strict()
-  .refine(validKnowledgeProposalShape, 'Expected exactly one complete candidate shape.');
 export const MemoryNotebookReviewSchema = z
   .object({ ...reviewShape, ownerScope: MemoryOwnerSchema })
   .strict()
