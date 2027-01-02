@@ -90,7 +90,16 @@ test('the tool registry binds a full checksum and the verifier admits only match
   assert.doesNotThrow(() => verifyToolDownload(payload, digest(payload)));
   assert.throws(() => verifyToolDownload(altered, digest(payload)), /checksum mismatch/u);
   assert.throws(() => verifyToolDownload(payload, digest(altered)), /checksum mismatch/u);
-  assert.throws(() => verifyToolDownload(payload, 'unknown-checksum'), /checksum mismatch/u);
+  for (const invalid of [
+    undefined,
+    '',
+    'unknown-checksum',
+    digest(payload).toUpperCase(),
+    `sha256:${digest(payload)}`,
+    '0'.repeat(63),
+    'z'.repeat(64),
+  ])
+    assert.throws(() => verifyToolDownload(payload, invalid), /checksum mismatch/u);
 });
 
 test('an altered download is refused before any tool binary is installed', async () => {

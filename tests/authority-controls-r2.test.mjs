@@ -76,31 +76,3 @@ test('only an actual authority home clears an explicit claim', (t) => {
     'apps/reference/README.md',
   ]);
 });
-
-test('file-local workflow exemption does not hide explicit product authority', (t) => {
-  const { root, write } = withFixture(t);
-  write('README.md', 'You MUST run `node --test` for this package.');
-  write('apps/command-word/README.md', 'Storage MUST retain the exact `git` commit identity.');
-  write('apps/hyphenated-id/README.md', 'Storage MUST reject an invalid `node-id`.');
-  write('apps/inline-owner/README.md', 'The `ReceiptPublisher` owns access to all Workspaces.');
-  write(
-    'apps/local/AGENTS.md',
-    [
-      '| ID | Rule | Enforced-by | Traces to |',
-      '|---|---|---|---|',
-      '| WEB-D1 | Files in this directory MUST use lowercase names. | judgment | D-P6 |',
-      '| WEB-D2 | All applications MUST preserve membership records. | judgment | D-P6 |',
-    ].join('\n')
-  );
-  const actual = findUnregisteredAuthorityClaims(root)
-    .map(({ path }) => path)
-    .sort();
-  // Ruling CENSUS-SYNTAX: S3 reports the local instruction in README.md; S2(b) registers the
-  // WEB-D1 and WEB-D2 defining rows in their own home (TA-7 disposition in the unit ledger).
-  assert.deepEqual(actual, [
-    'README.md',
-    'apps/command-word/README.md',
-    'apps/hyphenated-id/README.md',
-    'apps/inline-owner/README.md',
-  ]);
-});

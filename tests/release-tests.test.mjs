@@ -13,6 +13,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { parse } from 'yaml';
 import {
   compareInventory,
   coveredSuite,
@@ -728,12 +729,13 @@ test('without collected coverage every partition and its merge still decide on t
 });
 
 test('the shards and their merge collect coverage by one switch', () => {
-  const workflow = readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8');
-  const values = ['l0-l2-shards', 'l0-l2-coverage'].map((job) => {
-    const body = workflow.split(`\n  ${job}:\n`)[1].split(/\n {2}[a-z0-9-]+:\n/u)[0];
-    return body.match(/^ {6}OPENKIT_CI_COVERAGE: "(on|off)"$/m)?.[1];
-  });
-  assert(values[0]);
+  const workflow = parse(
+    readFileSync(new URL('../.github/workflows/ci.yml', import.meta.url), 'utf8')
+  );
+  const values = ['l0-l2-shards', 'l0-l2-coverage'].map(
+    (job) => workflow?.jobs?.[job]?.env?.OPENKIT_CI_COVERAGE
+  );
+  assert.ok(values[0] === 'on' || values[0] === 'off', `unexpected switch: ${String(values[0])}`);
   assert.equal(values[1], values[0]);
 });
 

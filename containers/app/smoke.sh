@@ -234,11 +234,34 @@ for (const path of ['/', '/workspaces/proxy-smoke']) {
     });
   }
 }
-for (const path of ['/api/proxy-smoke-unknown', '/internal/proxy-smoke-unknown']) {
-  const response = await request(path, 'POST');
-  assert.equal(response.status, 404, path);
-  assert.doesNotMatch(response.headers.get('content-type') || '', /text\/html/);
+const unknownApi = await request('/api/proxy-smoke-unknown', 'POST');
+assert.equal(unknownApi.status, 404, '/api/proxy-smoke-unknown');
+assert.doesNotMatch(unknownApi.headers.get('content-type') || '', /text\/html/);
+assert.match(unknownApi.headers.get('via') || '', /\bCaddy\b/, '/api/proxy-smoke-unknown must be proxied to Core');
+const coreNotFoundBody = await unknownApi.text();
+assert.ok(coreNotFoundBody.length > 0, 'Core unknown API 404 must carry a response body distinct from Caddy');
+const unknownInternal = await request('/internal/proxy-smoke-unknown', 'POST');
+assert.equal(unknownInternal.status, 404, '/internal/proxy-smoke-unknown');
+assert.doesNotMatch(unknownInternal.headers.get('content-type') || '', /text\/html/);
+// NanoHost transport routes below /api/nanohost/transport/ are rejected directly by Caddy (empty 404 without Via), never proxied to Core.
+for (const method of ['GET', 'POST']) {
+  const response = await request('/api/nanohost/transport/session/admit', method);
+  assert.equal(response.status, 404, `${method} /api/nanohost/transport/session/admit`);
+  assert.equal(response.headers.get('server'), 'Caddy', `${method} /api/nanohost/transport/session/admit must be answered directly by Caddy`);
+  assert.equal(response.headers.get('via'), null, `${method} /api/nanohost/transport/session/admit must not be proxied to Core`);
+  const body = await response.text();
+  assert.equal(body, '', `${method} /api/nanohost/transport/session/admit must come from Caddy, not Core`);
+  assert.notEqual(body, coreNotFoundBody, `${method} /api/nanohost/transport/session/admit must differ from Core 404`);
 }
-console.log('App proxy smoke OK: API errors, method rejection, and Web GET/HEAD fallback.');
+// Exact /mcp reaches the App listener rather than the Web SPA fallback.
+for (const method of ['GET', 'POST']) {
+  const response = await request('/mcp', method);
+  assert.equal(response.status, 401, `${method} /mcp`);
+  assert.match(response.headers.get('via') || '', /\bCaddy\b/, `${method} /mcp must be proxied to the App`);
+  assert.match(response.headers.get('www-authenticate') || '', /^Bearer\b/, `${method} /mcp`);
+  assert.match(response.headers.get('content-type') || '', /^application\/json\b/, `${method} /mcp`);
+  assert.notEqual(await response.text(), html, `${method} /mcp`);
+}
+console.log('App proxy smoke OK: API errors, method rejection, NanoHost transport denial, /mcp proxy, and Web GET/HEAD fallback.');
 NODE
 echo "OpenKit app image smoke OK"

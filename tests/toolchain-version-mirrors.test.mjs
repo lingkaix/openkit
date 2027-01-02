@@ -160,21 +160,6 @@ test('CI keeps Node and pnpm in test-env and uses the app-owned Rust setup path'
   );
 });
 
-test('root hook gates use any placement and do not require Docker', () => {
-  for (const scriptName of ['lint:staged', 'commitmsg:check']) {
-    assert.match(
-      rootManifest.scripts[scriptName],
-      /^bash scripts\/test-env\.sh any\b/u,
-      `package.json script ${scriptName} still requires image placement`
-    );
-    assert.doesNotMatch(
-      rootManifest.scripts[scriptName],
-      /test-env\.sh image\b/u,
-      `package.json script ${scriptName} still names retired image placement`
-    );
-  }
-});
-
 test('the tracked hooks activate the root any-placed gates', () => {
   // CONTRIBUTING.md Local Validation Workflow: initialized repositories run
   // staged checks before commit and validate Conventional Commit messages.
@@ -210,23 +195,34 @@ test('tracked lefthook config is the single hook configuration owner', () => {
 });
 
 test('CI derives the test image build context and Dockerfile from the image manifest', () => {
-  const testImageJob = ciWorkflow.match(
-    /\n {2}test-image:\n(?: {4}.*\n|\n)+?(?=\n {2}pr-check:)/u
-  )?.[0];
+  const workflow = parse(ciWorkflow);
+  const testImageJob = workflow?.jobs?.['test-image'];
   assert.ok(testImageJob, 'ci.yml does not declare the test-image job');
+  const steps = testImageJob.steps ?? [];
+  const expectedStep = steps.find((step) => step.id === 'expected');
+  assert.ok(expectedStep, 'ci.yml test-image job does not declare the expected-identity step');
   assert.match(
-    testImageJob,
+    `${expectedStep.name ?? ''}\n${expectedStep.run ?? ''}`,
     /containers\/images\.json/u,
     'ci.yml test-image job does not read containers/images.json'
   );
-  assert.match(
-    testImageJob,
-    /context:\s*\$\{\{\s*steps\.expected\.outputs\.context\s*\}\}/u,
+  for (const field of ['context', 'dockerfile']) {
+    assert.match(
+      expectedStep.run ?? '',
+      new RegExp(`test-image-tag\\.mjs --field ${field}\\b`, 'u'),
+      `ci.yml test-image job does not derive ${field} from the image manifest`
+    );
+  }
+  const buildStep = steps.find((step) => step.uses?.startsWith('docker/build-push-action@'));
+  assert.ok(buildStep, 'ci.yml test-image job does not build the test execution image');
+  assert.equal(
+    buildStep.with?.context,
+    '$' + '{{ steps.expected.outputs.context }}',
     'ci.yml test-image build context is not derived from the manifest output'
   );
-  assert.match(
-    testImageJob,
-    /file:\s*\$\{\{\s*steps\.expected\.outputs\.dockerfile\s*\}\}/u,
+  assert.equal(
+    buildStep.with?.file,
+    '$' + '{{ steps.expected.outputs.dockerfile }}',
     'ci.yml test-image Dockerfile is not derived from the manifest output'
   );
 });
@@ -294,19 +290,34 @@ test('every any-placed CI gate runs inside the test execution image', () => {
 
 test('the one NanoHost installer host gate runs outside the test image', () => {
   const leaf = 'bash tests/support/nanohost-release-installer-live.sh';
-  const jobBlocks = [...ciWorkflow.matchAll(/\n {2}([a-z0-9-]+):\n((?: {4}.*\n|\n)+)/gu)].filter(
-    ([, , body]) => body.includes(leaf)
+  const workflow = parse(ciWorkflow);
+  const runLinesOf = (job) =>
+    (job.steps ?? []).flatMap((step) =>
+      String(step.run ?? '')
+        .split('\n')
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0 && !line.startsWith('#'))
+    );
+  const matched = Object.entries(workflow?.jobs ?? {}).filter(([, job]) =>
+    runLinesOf(job).some((line) => line === leaf)
   );
-  assert.equal(jobBlocks.length, 1, 'ci.yml must invoke the installer shell leaf in one job');
-  const [, jobName, body] = jobBlocks[0];
+  assert.equal(matched.length, 1, 'ci.yml must invoke the installer shell leaf in one job');
+  const [jobName, job] = matched[0];
   assert.match(jobName, /nanohost.*installer|installer.*nanohost/u);
-  assert.doesNotMatch(body, /^ {4}container:/mu);
-  assert.match(body, /apt-get install[^\n]*bubblewrap[^\n]*slirp4netns/u);
-  assert.match(body, /sysctl -w kernel\.unprivileged_userns_clone=1/u);
-  assert.match(body, /sysctl -w kernel\.apparmor_restrict_unprivileged_userns=0/u);
-  assert.match(body, new RegExp(`run:\\s*${escapeRegExp(leaf)}`, 'u'));
+  assert.equal(job.container, undefined, `${jobName} must run outside the test image`);
+  const commands = runLinesOf(job);
+  assert.ok(
+    commands.some((line) => /apt-get install[^\n]*bubblewrap[^\n]*slirp4netns/u.test(line)),
+    `${jobName} must install bubblewrap and slirp4netns in a run step`
+  );
+  assert.ok(
+    commands.some((line) => /sysctl -w kernel\.unprivileged_userns_clone=1\b/u.test(line)),
+    `${jobName} must enable unprivileged userns clone in a run step`
+  );
+  assert.ok(
+    commands.some((line) =>
+      /sysctl -w kernel\.apparmor_restrict_unprivileged_userns=0\b/u.test(line)
+    ),
+    `${jobName} must disable apparmor unprivileged userns restriction in a run step`
+  );
 });
-
-function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-}

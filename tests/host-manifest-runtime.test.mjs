@@ -105,7 +105,7 @@ if [[ "$*" == *"/api/app/operations/nanohost.runtime-target"* ]]; then
       case "$argument" in --max-time=*) max_time=${'${'}argument#*=} ;; esac
       previous=$argument
     done
-    if [[ "$max_time" =~ ^[1-5]$ ]]; then /bin/sleep "$max_time"; else /bin/sleep 10; fi
+    if [[ "$max_time" =~ ^[1-5]$ ]]; then exit 28; else /bin/sleep 10; fi
     exit 28
   elif [[ "$OPENKIT_HOST_STUB_READINESS" == current ]]; then
     printf '{"identityId":"%s","deploymentId":"%s","connectionGeneration":1,"predecessorFenced":true,"ready":true,"freshEmpty":true,"observedAt":"2026-08-15T00:00:00Z"}\n' "$OPENKIT_HOST_NANOHOST_IDENTITY_ID" "$OPENKIT_HOST_NANOHOST_DEPLOYMENT_ID"

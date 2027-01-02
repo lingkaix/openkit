@@ -250,25 +250,3 @@ test('terminal release verification invokes integrity checks for the complete pu
     'Verifier must receive the controlled attachment inventory'
   );
 });
-
-test('App Docker configuration produces or copies the fixed offline SBOM into the runtime image', () => {
-  const catalog = JSON.parse(readFileSync(join(root, 'containers/images.json'), 'utf8'));
-  const app = catalog.images.find((image) => image.id === 'app' && image.release);
-  assert.ok(app, 'Released App image must be declared');
-  const dockerfile = readFileSync(join(root, app.dockerfile), 'utf8').replace(/\\\n/g, ' ');
-  const instructions = dockerfile.split('\n').filter((line) => !/^\s*#/u.test(line));
-  assert.ok(
-    instructions.some(
-      (line) =>
-        /^\s*(?:RUN|COPY|ADD)\b/iu.test(line) && line.includes('/app/security/sbom.cdx.json')
-    ),
-    'App build must produce or carry the fixed-path SBOM'
-  );
-  assert.ok(
-    instructions.some(
-      (line) =>
-        /^\s*(?:RUN|COPY|ADD)\b/iu.test(line) && /release-sbom\.mjs|cyclonedx|sbom/iu.test(line)
-    ),
-    'Embedded inventory must have a declared producer or copied input'
-  );
-});

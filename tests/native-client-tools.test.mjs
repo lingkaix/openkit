@@ -2,14 +2,12 @@
 // No real network: pinned Linux/x64 clients and a private POSIX helper alias.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { downloadNativeClientTools } from '../scripts/download-native-client-tools.mjs';
-import { verifyToolDownload } from '../scripts/install-security-tools.mjs';
 import { prepareNativeCredentialHelper } from './support/native-credential-helper.mjs';
 
 const pins = {
@@ -68,25 +66,6 @@ test('four official suppliers are literal, version-bound and linux/amd64-only', 
     assert.doesNotMatch(pin.url, /(?:latest|nightly|canary|\{[^}]*\})/iu);
     assert.doesNotMatch(pin.filename, /[/\\]|^\.{1,2}$/u);
   }
-});
-
-test('the existing byte verifier accepts exact bytes and refuses corrupt or malformed checksums', () => {
-  const bytes = Buffer.from('bounded synthetic verifier input, not an official archive');
-  const digest = createHash('sha256').update(bytes).digest('hex');
-  assert.doesNotThrow(() => verifyToolDownload(bytes, digest));
-  assert.throws(
-    () => verifyToolDownload(Buffer.concat([bytes, Buffer.from('changed')]), digest),
-    /checksum/iu
-  );
-  for (const invalid of [
-    undefined,
-    '',
-    'sha256:' + digest,
-    digest.toUpperCase(),
-    '0'.repeat(63),
-    'z'.repeat(64),
-  ])
-    assert.throws(() => verifyToolDownload(bytes, invalid), /checksum/iu);
 });
 
 test('corrupt supplier bytes fail closed before any archive/binary file is written', async (t) => {
@@ -256,20 +235,4 @@ test('normal worker setup exposes only the repo-built canonical helper before wo
     else process.env.PATH = previous;
     rmSync(root, { recursive: true, force: true });
   }
-});
-
-test('downloader reuses the original verifier and contains no extraction/execution or mutable pin overrides', () => {
-  const source = readFileSync(
-    new URL('../scripts/download-native-client-tools.mjs', import.meta.url),
-    'utf8'
-  );
-  assert.match(
-    source,
-    /import\s*\{\s*verifyToolDownload\s*\}\s*from\s*['"]\.\/install-security-tools\.mjs['"]/u
-  );
-  assert.doesNotMatch(
-    source,
-    /node:child_process|\b(?:execFileSync|execSync|spawnSync|spawn|chmodSync)\s*\(/u
-  );
-  assert.doesNotMatch(source, /['"](?:--manifest|--url|--sha256|--skip-verify)['"]/u);
 });

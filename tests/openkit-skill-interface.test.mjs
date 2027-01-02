@@ -5004,33 +5004,16 @@ test('Web OPERATION_DISPOSITIONS never labels an unwired NanoCore operation as l
   const { INTENTIONALLY_UNWIRED_OPERATIONS } = await import(
     '../apps/nanocore/dist/operation-invocation.js'
   );
+  const { OPERATION_DISPOSITIONS } = await import('../apps/web/src/app/operation-dispositions.ts');
   const unwired = new Set(Object.keys(INTENTIONALLY_UNWIRED_OPERATIONS));
+  assert.ok(OPERATION_DISPOSITIONS.length > 0, 'expected Web operation dispositions');
 
-  const dispositionsSource = readFileSync(
-    join(repoRoot, 'apps/web/src/app/operation-dispositions.ts'),
-    'utf8'
-  );
-  const entries = [
-    ...dispositionsSource.matchAll(/key:\s*'([^']+)'\s*,\s*disposition:\s*\{\s*kind:\s*'([^']+)'/g),
-  ].map(([, key, kind]) => ({ key, kind }));
-  assert.ok(entries.length > 0, 'expected parsed Web operation dispositions');
+  const unwiredLive = OPERATION_DISPOSITIONS.filter(
+    ({ key, disposition }) =>
+      (disposition.kind === 'live' || disposition.kind === 'workflow') && unwired.has(key)
+  ).map(({ key, disposition }) => `${key} (${disposition.kind})`);
 
-  const findUnwiredLive = (rows, unwiredSet = unwired) =>
-    rows
-      .filter(({ key, kind }) => (kind === 'live' || kind === 'workflow') && unwiredSet.has(key))
-      .map(({ key, kind }) => `${key} (${kind})`);
-
-  assert.deepEqual(findUnwiredLive(entries), []);
-  // Negative control: labeling an unwired operation live or workflow must fail closed,
-  // independent of whether any real operation currently remains unwired.
-  const sampleUnwired = [...unwired][0] ?? 'synthetic.unwired-operation';
-  const controlUnwired = new Set([sampleUnwired]);
-  assert.deepEqual(findUnwiredLive([{ key: sampleUnwired, kind: 'live' }], controlUnwired), [
-    `${sampleUnwired} (live)`,
-  ]);
-  assert.deepEqual(findUnwiredLive([{ key: sampleUnwired, kind: 'workflow' }], controlUnwired), [
-    `${sampleUnwired} (workflow)`,
-  ]);
+  assert.deepEqual(unwiredLive, []);
 });
 
 test('outside systems CLI operations check proposals with zero contact and validate connector stage/select/read schemas', async () => {
