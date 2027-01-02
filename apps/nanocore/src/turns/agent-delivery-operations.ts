@@ -136,24 +136,6 @@ function listQueuedAgentDeliveriesInTx(
     });
 }
 
-/** Checks whether any receipt already recorded delivery for a logical `(sourceKind, sourceRef, recipientThreadId?)` pair. */
-export function hasDeliveredForSourceInTx(
-  tx: StorageReadTx,
-  sourceKind: string,
-  sourceRef: string
-): boolean {
-  return (
-    tx.get(
-      `SELECT 1 FROM agent_deliveries
-       WHERE state = 'delivered'
-         AND json_extract(payload_json, '$.source.kind') = ?
-         AND json_extract(payload_json, '$.source.sourceRef') = ?`,
-      sourceKind,
-      sourceRef
-    ) !== undefined
-  );
-}
-
 /**
  * Records one idempotent agent delivery receipt in `agent_deliveries`.
  * Replays return the existing receipt when the canonical request digest matches; changed input

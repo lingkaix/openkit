@@ -1,9 +1,6 @@
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
 import { compareCodeUnits, readRetainedV1 } from '@openkit/protocol';
-import type Database from 'better-sqlite3';
-
-type WorkerStorageBindingDb = { readonly sqlite: Database.Database };
 
 /** Fixed image-derived layout admitted for one retained Worker storage association. */
 export interface WorkerStorageLayout {
@@ -173,74 +170,6 @@ export interface WorkerStorageContributorRow {
   readonly thread_id: string;
   readonly workspace_id: string;
   readonly work_slot_ref: string;
-}
-
-/** Reads the sole association currently attached to one exact Sandbox binding. */
-export function getWorkerStorageBindingForSandbox(
-  owner: WorkerStorageBindingDb,
-  input: { readonly sandboxBindingRef: string }
-): WorkerStorageBinding | null {
-  const sandboxBindingRef = requireWorkerStorageIdentity(
-    input.sandboxBindingRef,
-    'Sandbox binding'
-  );
-  const row = owner.sqlite
-    .prepare(
-      'SELECT *, schema_version AS schemaVersion FROM worker_storage_bindings WHERE current_sandbox_binding_ref = ?'
-    )
-    .get(sandboxBindingRef) as WorkerStorageBindingRow | undefined;
-  return row ? bindingFromDbRow(owner, row) : null;
-}
-
-/** Reads the exact detached Volume scope W8 may retain for post-commit cleanup. */
-export function readWorkspaceStorageCleanupCensus(
-  owner: WorkerStorageBindingDb,
-  workspaceId: string
-): string[] | undefined {
-  requireWorkerStorageIdentity(workspaceId, 'Workspace');
-  const rows = owner.sqlite
-    .prepare(
-      `SELECT *, schema_version AS schemaVersion FROM worker_storage_bindings
-       WHERE workspace_id = ?`
-    )
-    .all(workspaceId) as WorkerStorageBindingRow[];
-  const retained: string[] = [];
-  for (const row of rows) {
-    const binding = bindingFromDbRow(owner, row);
-    if (
-      binding.state === 'attached' ||
-      row.writer_hold !== 0 ||
-      binding.reservationLaunchId !== null ||
-      binding.currentThreadId !== null ||
-      binding.currentWorkSlotRef !== null ||
-      binding.currentSandboxBindingRef !== null
-    )
-      return undefined;
-    if (binding.state === 'purged') {
-      if (!binding.purgedAt || !Number.isFinite(Date.parse(binding.purgedAt))) return undefined;
-      continue;
-    }
-    if (
-      binding.state === 'purge-pending' &&
-      (!binding.deleteRequestId ||
-        !binding.deleteDeadlineAt ||
-        !Number.isFinite(Date.parse(binding.deleteDeadlineAt)))
-    )
-      return undefined;
-    if (binding.state === 'unknown' && !binding.deleteLossReason) return undefined;
-    retained.push(binding.storageRef);
-  }
-  // Orphaned or cross-Workspace lineage cannot make an incomplete census look empty.
-  const orphan = owner.sqlite
-    .prepare(
-      `SELECT 1 FROM worker_storage_contributors AS contributor
-       LEFT JOIN worker_storage_bindings AS binding ON binding.storage_ref = contributor.storage_ref
-       WHERE contributor.workspace_id = ?
-         AND (binding.storage_ref IS NULL OR binding.workspace_id <> ?)
-       LIMIT 1`
-    )
-    .get(workspaceId, workspaceId);
-  return orphan ? undefined : retained.sort();
 }
 
 /** Applies exact active initialization proof while preserving all inactive retained targets. */
@@ -471,19 +400,6 @@ export function projectWorkerStorageBindingRow(
     workspaceId: row.workspace_id,
     ...(row.state === 'attached' && row.writer_hold === 1 ? { writerHold: true } : {}),
   };
-}
-
-function bindingFromDbRow(
-  owner: WorkerStorageBindingDb,
-  row: WorkerStorageBindingRow
-): WorkerStorageBinding {
-  const rows = owner.sqlite
-    .prepare(
-      `SELECT * FROM worker_storage_contributors
-       WHERE storage_ref = ? ORDER BY attachment_generation`
-    )
-    .all(row.storage_ref) as WorkerStorageContributorRow[];
-  return projectWorkerStorageBindingRow(row, rows);
 }
 
 function contributorFromRow(row: WorkerStorageContributorRow): WorkerStorageContributor {

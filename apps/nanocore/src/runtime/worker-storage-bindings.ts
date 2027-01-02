@@ -135,7 +135,6 @@ export interface AdmittedWorkerStorageAttachment {
 
 export {
   type AuthorizeWorkerStorageContributor,
-  getWorkerStorageBindingForSandbox,
   resolveWorkerStorageWorkSlotRef,
   type WorkerStorageBinding,
   WorkerStorageBindingError,
