@@ -1365,7 +1365,24 @@ export function createExecutionModule(
     );
   };
 
+  /**
+   * Waits for a fact that `turn.read` adds to a Turn. One that cannot be read is absent and never takes
+   * the Turn itself away from its reader. A cancelled request, and storage without an answer, still end it.
+   */
+  const addedFact = <T>(
+    fact: string,
+    { workspaceId, turnId }: { readonly workspaceId: string; readonly turnId: string },
+    signal: AbortSignal | undefined,
+    read: Promise<T>
+  ): Promise<T | null> =>
+    read.catch((error: unknown) => {
+      if (signal?.aborted || storageGaveNoAnswer(error)) throw error;
+      logRedactedErrorCause(`turn_${fact}_read_failed`, error, { workspaceId, turnId });
+      return null;
+    });
+
   const readTurnFacts: ReadTurnExecutionFacts = async (input, context, found) => {
+    const { signal } = context;
     // Membership is enough to read the Turn. What the Workspace has needs its own right at this moment.
     const mayReadWorkspace =
       found?.agentId &&
@@ -1383,30 +1400,26 @@ export function createExecutionModule(
           },
           input
         ),
-        mayReadWorkspace ? readToolServersNotSupplied(dataRoot, input, context.signal) : null,
-        found?.agentId && !found.internalExecution
-          ? readTurnDeliveredFiles(input, context).catch((error: unknown) => {
-              // A damaged collection must not take the Turn itself away from its reader.
-              if (storageGaveNoAnswer(error)) throw error;
-              const { workspaceId, turnId } = input;
-              logRedactedErrorCause('turn_deliveries_read_failed', error, { workspaceId, turnId });
-              return null;
-            })
+        mayReadWorkspace
+          ? addedFact(
+              'tool_servers',
+              input,
+              signal,
+              readToolServersNotSupplied(dataRoot, input, signal)
+            )
           : null,
-        workerEnvironmentPreparation
-          .observe(
-            {
-              actor: publicOperationActor(context),
-              caller: context.caller,
-              signal: context.signal,
-            },
+        found?.agentId && !found.internalExecution
+          ? addedFact('deliveries', input, signal, readTurnDeliveredFiles(input, context))
+          : null,
+        addedFact(
+          'preparation',
+          input,
+          signal,
+          workerEnvironmentPreparation.observe(
+            { actor: publicOperationActor(context), caller: context.caller, signal },
             input
           )
-          .catch((error: unknown) => {
-            // Without an answer of storage nobody can tell whether this Turn is a preparation.
-            if (storageGaveNoAnswer(error)) throw error;
-            return undefined;
-          }),
+        ),
       ]);
     const startWait = turnRunner.turnExecution.startWait(input.turnId);
     const endedAt = turnRunner.turnExecution.endedAt(input.turnId);

@@ -33,10 +33,7 @@ import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { boundErrorText } from '../tool-input.js';
-import {
-  AgentEnvironmentSnapshotReadError,
-  findAgentEnvironmentPackageSnapshotOffMain,
-} from './aep-snapshot-store.js';
+import { findAgentEnvironmentPackageSnapshotOffMain } from './aep-snapshot-store.js';
 import { readEffectiveLaunchOffMain } from './execution-turn-storage-ops.js';
 import { connectWorker } from './openkit-work-tools.js';
 import { openToolCredentials, type ToolServerOperation } from './team-tool-credentials.js';
@@ -118,7 +115,7 @@ export function toolServersNotSupplied({
 
 /**
  * Reads from the package of a Turn which servers its Agent did not have. Null when no Worker started,
- * and when its package does not say it or cannot be read.
+ * and when its package does not say it. Throws when the package cannot be read.
  */
 export async function readToolServersNotSupplied(
   dataRoot: string,
@@ -136,10 +133,7 @@ export async function readToolServersNotSupplied(
     { workspaceId, databasePath },
     { launchId: launch.launchId, snapshotId: launch.inputRef },
     signal
-  ).catch((error: unknown) => {
-    if (error instanceof AgentEnvironmentSnapshotReadError) return null;
-    throw error;
-  });
+  );
   return kept?.turnId === turn.turnId && kept.threadId === turn.threadId
     ? toolServersNotSupplied(kept.snapshot)
     : null;
