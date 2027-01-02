@@ -34,7 +34,7 @@ import { checkBootVaultBackend } from './bootstrap/vault.js';
 import { type CoreComposition, composeCore } from './composition/compose.js';
 import type { LiveFacts } from './composition/core-module.js';
 import { assertEarlierReleaseRootRefused } from './config/boot-config.js';
-import { resolveDataRoot } from './config/data-root.js';
+import { resolveDataRoot, resolveTelemetryDirectory } from './config/data-root.js';
 import type { CoreMode } from './config/mode.js';
 import { loadStartupBootAndConfig, type RuntimeConfigManager } from './config/runtime-config.js';
 import {
@@ -51,12 +51,7 @@ import { configureCoreStorageMode, shutdownCoreStorageClient } from './storage/c
 import { admitDataRootForBoot, assertDataRootRestoreRecoveryClear } from './storage/db.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from './storage/file-reserve.js';
 import { shutdownFileWorker } from './storage/file-worker-client.js';
-import {
-  ensureLayout,
-  ensureUserLayout,
-  readDataRootLayoutMarker,
-  resolveDataRootPath,
-} from './storage/fs-layout.js';
+import { ensureLayout, ensureUserLayout, readDataRootLayoutMarker } from './storage/fs-layout.js';
 import { shutdownTelemetry, startTelemetry } from './telemetry.js';
 import { createVaultUnlockState } from './vault/vault-unlock-state.js';
 import { getChannelRefusalShutdownFence } from './workspace/channel-refusal.js';
@@ -359,7 +354,7 @@ async function serve(core: CoreComposition, server: CoreListeners): Promise<void
   const app = createApp({ composition: core, localUserId, betterAuth });
   startTelemetry({
     bootId,
-    logDirectory: resolveDataRootPath(dataRoot, 'server', 'logs'),
+    telemetryDirectory: () => resolveTelemetryDirectory(dataRoot),
     readReserveBytes: fileReserveBytes,
     serviceVersion:
       bootReleaseIdentity?.build.releaseTag ?? bootReleaseIdentity?.build.sourceCommit ?? undefined,

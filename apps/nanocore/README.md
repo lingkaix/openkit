@@ -175,7 +175,7 @@ During whole-deployment restore, `openkit-restore` verifies the captured files a
 
 After restore or unarchive, a person can continue a conversation in the same Thread. The next authorized Turn [claims its chat Agent](src/storage/README.md) when it starts. Returning the Workspace to service starts no Worker by itself.
 
-Telemetry is written to files below the server logs of the Data Root, bounded in size and age. `OTEL_EXPORTER_OTLP_ENDPOINT` adds an export, and `OTEL_SDK_DISABLED=true` turns both off. It never decides work, and a failure of it stops none.
+Telemetry is written as compressed multi-member `.jsonl.gz` files (readable with `zcat`) in the canonical `<Data Root>.telemetry/` sibling directory outside backed-up data, bounded per UTC day (`OPENKIT_TELEMETRY_LOCAL_MAX_BYTES_PER_DAY`, current default `33554432` bytes or the total cap when smaller) and in total (`OPENKIT_TELEMETRY_LOCAL_MAX_BYTES`, current default `268435456` bytes). Lowering only the daily limit evicts no prior-day files; lowering the total limit evicts strictly earlier UTC days as needed while keeping intact files already written today until UTC midnight and blocking further admissions today once today's bytes reach the lowered limit. `OTEL_EXPORTER_OTLP_ENDPOINT` adds an external export, and `OTEL_SDK_DISABLED=true` turns both off without creating `.telemetry`. Telemetry never decides work, and a failure of it stops none.
 
 The [Vault](src/vault/README.md) checks current session validity before releasing a credential. A session can end while the person still has authority to renew it. Vault checks each required field deadline and the session limit. Person and Worker Action approvals compare the grant, field and observed version of each credential.
 

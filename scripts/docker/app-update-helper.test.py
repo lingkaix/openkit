@@ -3657,6 +3657,9 @@ class ApplyJobTests(unittest.TestCase):
             self.assertTrue(
                 any(item.startswith(effects.data_root + ".backups:/data/openkit.backups") for item in run)
             )
+            self.assertTrue(
+                any(item.startswith(effects.data_root + ".telemetry:/data/openkit.telemetry") for item in run)
+            )
             self.assertTrue(any("/run/secrets/openkit-vault.key" in item for item in run))
             self.assertTrue(any("/run/nanohost-credentials" in item for item in run))
             self.assertIn(
@@ -5105,6 +5108,7 @@ class GettingStartedBindingTests(unittest.TestCase):
                 [
                     "type=bind,src=%s,dst=/data/openkit" % effects.data_root,
                     "type=bind,src=%s.backups,dst=/data/openkit.backups" % effects.data_root,
+                    "type=bind,src=%s.telemetry,dst=/data/openkit.telemetry" % effects.data_root,
                     "type=bind,src=%s,dst=/run/openkit-secrets,readonly" % (root / "app-secrets"),
                     "type=bind,src=%s,dst=/run/openkit-enrollment" % effects.nanohost_dir,
                     "type=bind,src=%s,dst=%s,readonly" % (effects.ssh_identity, APP_UPDATE_IDENTITY_DEST),
@@ -5915,6 +5919,280 @@ class RegistryDigestFormatTests(unittest.TestCase):
             helper._registry_digest("example/openkit-app:v0.2.0-rc.9")
         self.assertEqual(raised.exception.code, "app_update_unavailable")
         self.assertEqual(len(helper.effects.calls), 1)
+
+
+class TelemetrySiblingMountTests(unittest.TestCase):
+    def test_upgrades_two_mount_container_to_three_mounts_and_preserves_existing_three_mount_container(self) -> None:
+        module = load_helper()
+        with tempfile.TemporaryDirectory(prefix="openkit-app-update-telemetry-") as tmp:
+            root = Path(tmp)
+            effects = RecordingEffects()
+            _config_path, effects, _prepared, body = _start_apply(module, root, effects=effects)
+            self.assertEqual(body["stage"], "succeeded", body)
+            telemetry_dir = Path(effects.data_root + ".telemetry")
+            self.assertTrue(telemetry_dir.is_dir())
+            self.assertFalse(telemetry_dir.is_symlink())
+            self.assertEqual(telemetry_dir.stat().st_mode & 0o777, 0o700)
+            run = [call for call in effects.calls if call[:2] == ["docker", "run"] and "--detach" in call][0]
+            self.assertIn("%s.telemetry:/data/openkit.telemetry" % effects.data_root, run)
+
+        with tempfile.TemporaryDirectory(prefix="openkit-app-update-telemetry-existing-") as tmp:
+            root = Path(tmp)
+            effects = RecordingEffects()
+            config_path = write_config(root)
+            effects.bind(root)
+            telemetry_dir = Path(effects.data_root + ".telemetry")
+            telemetry_dir.mkdir(mode=0o700)
+            retained = telemetry_dir / "2027-01-02T00-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz"
+            retained.write_bytes(b"retained-gzip-bytes")
+            effects.extra_mounts = [
+                {
+                    "Destination": "/data/openkit.telemetry",
+                    "RW": True,
+                    "Source": str(telemetry_dir),
+                    "Type": "bind",
+                }
+            ]
+            code, prepared = invoke(
+                module,
+                {"expectedCurrentImageId": DIGEST, "op": "prepare", "source": RELEASE_SOURCE},
+                config_path,
+                effects=effects,
+            )
+            self.assertEqual(code, 0, prepared)
+            invoke(
+                module,
+                {"maintenanceConsent": True, "op": "start", "requestId": prepared["requestId"]},
+                config_path,
+                effects=effects,
+            )
+            _, body = invoke(
+                module,
+                {},
+                config_path,
+                effects=effects,
+                extra_argv=["--apply", prepared["requestId"]],
+                stdin_bytes=b"",
+            )
+            self.assertEqual(body["stage"], "succeeded", body)
+            self.assertEqual(retained.read_bytes(), b"retained-gzip-bytes")
+
+    def test_refuses_host_telemetry_symlink_or_regular_file_before_stop(self) -> None:
+        module = load_helper()
+        for kind in ("symlink", "file"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory(prefix="openkit-app-update-telemetry-bad-") as tmp:
+                root = Path(tmp)
+                effects = RecordingEffects()
+                config_path, effects, _code, prepared = _prepare(module, root, effects=effects)
+                telemetry_path = Path(effects.data_root + ".telemetry")
+                outside = root / "outside-target"
+                outside.mkdir(mode=0o700)
+                sentinel = outside / "sentinel.txt"
+                sentinel.write_bytes(b"outside-bytes")
+                if kind == "symlink":
+                    telemetry_path.symlink_to(outside)
+                else:
+                    telemetry_path.write_bytes(b"not-a-directory")
+                invoke(
+                    module,
+                    {"maintenanceConsent": True, "op": "start", "requestId": prepared["requestId"]},
+                    config_path,
+                    effects=effects,
+                )
+                _, body = invoke(
+                    module,
+                    {},
+                    config_path,
+                    effects=effects,
+                    extra_argv=["--apply", prepared["requestId"]],
+                    stdin_bytes=b"",
+                )
+                self.assertEqual(body["stage"], "failed", body)
+                self.assertRegex(body["error"] or "", r"telemetry")
+                self.assertFalse(any(call[:2] == ["docker", "stop"] for call in effects.calls))
+                self.assertEqual(sentinel.read_bytes(), b"outside-bytes")
+
+    def test_disabled_telemetry_neither_creates_nor_mounts_sibling_and_preserves_existing_contents(self) -> None:
+        module = load_helper()
+        for precreate, mounted_before in ((False, False), (True, False), (True, True)):
+            with self.subTest(precreate=precreate, mounted_before=mounted_before), tempfile.TemporaryDirectory(prefix="openkit-app-update-disabled-") as tmp:
+                root = Path(tmp)
+                effects = RecordingEffects()
+                effects.container_env_extra = ["OTEL_SDK_DISABLED=true"]
+                config_path = write_config(root)
+                effects.bind(root)
+                telemetry_dir = Path(effects.data_root + ".telemetry")
+                retained = telemetry_dir / "2027-01-01T00-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz"
+                if precreate:
+                    telemetry_dir.mkdir(mode=0o700)
+                    retained.write_bytes(b"prior-telemetry-bytes")
+                if mounted_before:
+                    effects.extra_mounts = [
+                        {
+                            "Destination": "/data/openkit.telemetry",
+                            "RW": True,
+                            "Source": str(telemetry_dir),
+                            "Type": "bind",
+                        }
+                    ]
+                code, prepared = invoke(
+                    module,
+                    {"expectedCurrentImageId": DIGEST, "op": "prepare", "source": RELEASE_SOURCE},
+                    config_path,
+                    effects=effects,
+                )
+                self.assertEqual(code, 0, prepared)
+                invoke(
+                    module,
+                    {"maintenanceConsent": True, "op": "start", "requestId": prepared["requestId"]},
+                    config_path,
+                    effects=effects,
+                )
+                _, body = invoke(
+                    module,
+                    {},
+                    config_path,
+                    effects=effects,
+                    extra_argv=["--apply", prepared["requestId"]],
+                    stdin_bytes=b"",
+                )
+                self.assertEqual(body["stage"], "succeeded", body)
+                run = [call for call in effects.calls if call[:2] == ["docker", "run"] and "--detach" in call][0]
+                self.assertFalse(any("openkit.telemetry" in item for item in run))
+                if precreate:
+                    self.assertTrue(telemetry_dir.is_dir())
+                    self.assertEqual(retained.read_bytes(), b"prior-telemetry-bytes")
+                else:
+                    self.assertFalse(os.path.lexists(telemetry_dir))
+
+
+class RunAppTelemetrySiblingTests(unittest.TestCase):
+    """Contract checks for scripts/docker/run-app.sh sibling validation, path canonicalization, and env forwarding."""
+
+    def _run_script(
+        self,
+        tmp: Path,
+        data_root_env: str,
+        extra_env: dict[str, str] | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+        bin_dir = tmp / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        log_path = tmp / "docker-calls.jsonl"
+        docker_stub = bin_dir / "docker"
+        docker_stub.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            f"log = {str(log_path)!r}\n"
+            "with open(log, 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "if sys.argv[1:3] == ['image', 'inspect']:\n"
+            "    sys.exit(0)\n"
+            "if sys.argv[1:2] == ['run'] and '-d' in sys.argv:\n"
+            "    print('stub-container-id')\n"
+            "    sys.exit(0)\n"
+            "sys.exit(0)\n",
+            encoding="utf-8",
+        )
+        docker_stub.chmod(0o755)
+        curl_stub = bin_dir / "curl"
+        curl_stub.write_text("#!/bin/sh\necho '{\"ok\":true}'\n", encoding="utf-8")
+        curl_stub.chmod(0o755)
+
+        env = os.environ.copy()
+        env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+        env["OPENKIT_APP_DATA_ROOT"] = data_root_env
+        env["OPENKIT_APP_CONTAINER"] = "openkit-test-run-app"
+        env["OPENKIT_APP_IMAGE"] = "openkit-app:stub"
+        env["OPENKIT_APP_PORT"] = "18080"
+        env["BETTER_AUTH_SECRET"] = "test-better-auth-secret-placeholder-1234567890"
+        env.pop("OTEL_SDK_DISABLED", None)
+        env.pop("OPENKIT_TELEMETRY_LOCAL_MAX_BYTES", None)
+        env.pop("OPENKIT_TELEMETRY_LOCAL_MAX_BYTES_PER_DAY", None)
+        if extra_env:
+            env.update(extra_env)
+
+        proc = subprocess.run(
+            ["bash", str(REPO_ROOT / "scripts" / "docker" / "run-app.sh")],
+            cwd=str(REPO_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        calls = (
+            [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            if log_path.exists()
+            else []
+        )
+        return proc, calls
+
+    def test_refuses_bad_telemetry_sibling_before_removing_running_container(self) -> None:
+        for kind in ("file", "symlink"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory(prefix="openkit-run-app-bad-") as tmp_str:
+                tmp = Path(tmp_str)
+                data_root = tmp / "data"
+                data_root.mkdir(mode=0o700)
+                sibling = Path(f"{data_root}.telemetry")
+                outside = tmp / "outside"
+                outside.mkdir(mode=0o700)
+                if kind == "file":
+                    sibling.write_bytes(b"not-a-dir")
+                else:
+                    sibling.symlink_to(outside)
+
+                proc, calls = self._run_script(tmp, str(data_root))
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertIn("Refusing to mount", proc.stderr)
+                self.assertFalse(any(call[:2] == ["rm", "-f"] for call in calls), calls)
+                self.assertFalse(any(call[:1] == ["run"] and "-d" in call for call in calls), calls)
+
+    def test_trailing_slash_mounts_sibling_outside_data_root_and_forwards_budget_env(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="openkit-run-app-slash-") as tmp_str:
+            tmp = Path(tmp_str)
+            data_root = tmp / "data"
+            data_root.mkdir(mode=0o700)
+            proc, calls = self._run_script(
+                tmp,
+                f"{data_root}/",
+                extra_env={
+                    "OPENKIT_TELEMETRY_LOCAL_MAX_BYTES": "67108864",
+                    "OPENKIT_TELEMETRY_LOCAL_MAX_BYTES_PER_DAY": "8388608",
+                },
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            run_calls = [call for call in calls if call[:1] == ["run"] and "-d" in call]
+            self.assertEqual(len(run_calls), 1, calls)
+            run_argv = run_calls[0]
+            canonical = os.path.realpath(data_root)
+            self.assertIn(f"{canonical}.telemetry:/data/openkit.telemetry", run_argv)
+            self.assertFalse((data_root / ".telemetry").exists())
+            self.assertIn("OPENKIT_TELEMETRY_LOCAL_MAX_BYTES", run_argv)
+            self.assertIn("OPENKIT_TELEMETRY_LOCAL_MAX_BYTES_PER_DAY", run_argv)
+
+    def test_disabled_with_whitespace_creates_no_sibling_and_preserves_existing_contents(self) -> None:
+        for precreate in (False, True):
+            with self.subTest(precreate=precreate), tempfile.TemporaryDirectory(prefix="openkit-run-app-off-") as tmp_str:
+                tmp = Path(tmp_str)
+                data_root = tmp / "data"
+                data_root.mkdir(mode=0o700)
+                sibling = Path(f"{os.path.realpath(data_root)}.telemetry")
+                retained = sibling / "existing.jsonl.gz"
+                if precreate:
+                    sibling.mkdir(mode=0o700)
+                    retained.write_bytes(b"kept-bytes")
+
+                proc, calls = self._run_script(
+                    tmp,
+                    str(data_root),
+                    extra_env={"OTEL_SDK_DISABLED": " true "},
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                run_argv = [call for call in calls if call[:1] == ["run"] and "-d" in call][0]
+                self.assertFalse(any("openkit.telemetry" in arg for arg in run_argv), run_argv)
+                if precreate:
+                    self.assertEqual(retained.read_bytes(), b"kept-bytes")
+                else:
+                    self.assertFalse(os.path.lexists(sibling))
 
 
 if __name__ == "__main__":

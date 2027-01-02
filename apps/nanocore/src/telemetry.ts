@@ -32,7 +32,13 @@ import {
 import type { MiddlewareHandler } from 'hono';
 import { matchedRoutes } from 'hono/route';
 import { type MainLoopObserver, startMainLoopObserver } from './main-loop-observer.js';
-import { createLocalTraceExporter } from './telemetry-local-exporter.js';
+import {
+  createLocalTraceExporter,
+  type LocalTelemetryBudgetSnapshot,
+  type LocalTelemetryExporter,
+} from './telemetry-local-exporter.js';
+
+export type { LocalTelemetryBudgetSnapshot } from './telemetry-local-exporter.js';
 
 /** Nested process.telemetry flags describing local configuration only. */
 export interface TelemetryConfiguration {
@@ -78,9 +84,18 @@ const START_FAILURE_DIAGNOSTIC = 'Telemetry export could not start; product boot
 let activeMainLoopObserver: MainLoopObserver | undefined;
 let activeProvider: TracerProvider | null = null;
 let activeMeterProvider: MeterProvider | null = null;
+let activeLocalExporter: LocalTelemetryExporter | null = null;
 let stageDuration: Histogram | null = null;
 let activeContextManager: AsyncLocalStorageContextManager | null = null;
 const traceContextPropagator = new W3CTraceContextPropagator();
+
+/**
+ * Reads live on-disk byte usage and limits for the active built-in local telemetry sink.
+ * Returns `null` when local telemetry capture is disabled or unmounted.
+ */
+export function readLocalTelemetryBudget(now?: Date): LocalTelemetryBudgetSnapshot | null {
+  return activeLocalExporter?.readBudget(now) ?? null;
+}
 
 /**
  * Resolves nested process.telemetry truth conditions from standard OTEL env vars.
@@ -92,7 +107,7 @@ export function resolveTelemetryConfiguration(
   env: NodeJS.ProcessEnv = process.env
 ): TelemetryConfiguration {
   const exportConfigured = isValidOtlpEndpoint(env.OTEL_EXPORTER_OTLP_ENDPOINT);
-  const sdkDisabled = env.OTEL_SDK_DISABLED?.toLowerCase() === 'true';
+  const sdkDisabled = env.OTEL_SDK_DISABLED?.trim().toLowerCase() === 'true';
   return {
     exportConfigured,
     enabled: !sdkDisabled,
@@ -118,7 +133,7 @@ export function tracesExportUrl(endpoint: string): string {
  */
 export function startTelemetry(options: {
   bootId: string;
-  logDirectory?: string;
+  telemetryDirectory?: string | (() => string | undefined) | undefined;
   readReserveBytes?: () => number;
   serviceVersion?: string | undefined;
   deploymentEnvironment?: 'local' | 'server' | 'test' | undefined;
@@ -144,13 +159,25 @@ export function startTelemetry(options: {
 
   const processors: (SimpleSpanProcessor | BatchSpanProcessor)[] = [];
   const metricExporters: PushMetricExporter[] = [];
-  if (options.logDirectory && options.readReserveBytes) {
+  let resolvedTelemetryDirectory: string | undefined;
+  if (options.telemetryDirectory && options.readReserveBytes) {
+    try {
+      resolvedTelemetryDirectory =
+        typeof options.telemetryDirectory === 'function'
+          ? options.telemetryDirectory()
+          : options.telemetryDirectory;
+    } catch {
+      console.warn('Local telemetry directory could not be resolved; product boot continues.');
+    }
+  }
+  if (resolvedTelemetryDirectory && options.readReserveBytes) {
     const local = createLocalTraceExporter({
-      logDirectory: options.logDirectory,
+      telemetryDirectory: resolvedTelemetryDirectory,
       readReserveBytes: options.readReserveBytes,
       env,
     });
     if (local) {
+      activeLocalExporter = local;
       metricExporters.push(local.metrics);
       processors.push(
         options.exporter
@@ -258,6 +285,7 @@ export async function shutdownTelemetry(): Promise<void> {
   const contextManager = activeContextManager;
   activeProvider = null;
   activeMeterProvider = null;
+  activeLocalExporter = null;
   stageDuration = null;
   activeContextManager = null;
   contextManager?.disable();

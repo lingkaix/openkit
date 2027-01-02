@@ -1,7 +1,11 @@
 // openkit-test-platform: posix
 import { createHash, randomUUID } from 'node:crypto';
-import { readFile, rm } from 'node:fs/promises';
+import { realpathSync } from 'node:fs';
+import { lstat, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import type { AuditEvent, CapabilityCall, UsageRecord } from '@openkit/protocol';
 import { afterAll, describe, expect, it } from 'vitest';
 import { lightAppDbPath } from '../generative-kernel/app-db.js';
@@ -621,5 +625,222 @@ describe('M8 governed operations, optional Telemetry separation, evaluation/expo
     expect(stdoutHttpLines).toHaveLength(2);
     expect(stdoutHttpLines[0]).toContain('status=403');
     expect(stdoutHttpLines[1]).toContain('status=200');
+  });
+
+  // A-EVD-4, A-EVD-19
+  it('stores compressed local telemetry in the canonical .telemetry sibling outside backups, survives SIGKILL on the same UTC day, and creates no directory when disabled', async () => {
+    const team = await seedTeam();
+    const canonicalRoot = realpathSync(team.dataRoot);
+    const telemetryDir = `${canonicalRoot}.telemetry`;
+    await rm(telemetryDir, { recursive: true, force: true });
+
+    // 1. OTEL_SDK_DISABLED=true writes no records, creates no .telemetry directory, and reports local: null.
+    const disabledCore = await startCore({
+      dataRoot: team.dataRoot,
+      mode: 'server',
+      env: { OTEL_SDK_DISABLED: 'true' },
+    });
+    try {
+      ok(
+        await disabledCore.call(
+          'thread.create',
+          { workspaceId: team.workspaceId, name: 'Disabled telemetry mutation' },
+          team.owner.session
+        )
+      );
+      const disabledDiag = ok(
+        await disabledCore.call('diagnostics.app', {}, team.administrator.session)
+      );
+      expect(disabledDiag.process.telemetry.local).toBeNull();
+    } finally {
+      await disabledCore.stop();
+    }
+    await expect(lstat(telemetryDir)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // 2. Core refuses a symlinked Data Root without creating a symlink sibling, and normalizes relative/parent segments to one canonical .telemetry sibling outside backups while surviving SIGKILL + same-day restart.
+    const symlinkHolder = await mkdtemp(join(tmpdir(), 'telemetry-symlink-root-'));
+    const outsideSentinel = join(
+      dirname(dirname(canonicalRoot)),
+      `telemetry-sentinel-${randomUUID()}`
+    );
+    await writeFile(outsideSentinel, 'unrelated-sentinel');
+    try {
+      const symlinkRoot = join(symlinkHolder, 'linked-data-root');
+      await symlink(team.dataRoot, symlinkRoot, 'dir');
+      await expect(startCore({ dataRoot: symlinkRoot, mode: 'server' })).rejects.toThrow(
+        /symbolic link/
+      );
+      await expect(lstat(`${symlinkRoot}.telemetry`)).rejects.toMatchObject({ code: 'ENOENT' });
+
+      const unnormalizedRoot = join(team.dataRoot, '..', basename(canonicalRoot));
+      const liveCore = await startCore({
+        dataRoot: unnormalizedRoot,
+        mode: 'server',
+        env: {
+          OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: '1048576',
+          OPENKIT_TELEMETRY_LOCAL_MAX_BYTES_PER_DAY: '524288',
+        },
+      });
+      for (let index = 0; index < 4; index += 1) {
+        ok(
+          await liveCore.call(
+            'thread.create',
+            { workspaceId: team.workspaceId, name: `Telemetry Turn ${index}` },
+            team.owner.session
+          )
+        );
+      }
+
+      const flushDeadline = Date.now() + 8_000;
+      let preKillFiles: string[] = [];
+      while (Date.now() < flushDeadline) {
+        preKillFiles = (await readdir(telemetryDir).catch(() => [] as string[])).filter((name) =>
+          name.endsWith('.jsonl.gz')
+        );
+        if (preKillFiles.length > 0) break;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      expect(preKillFiles.length).toBeGreaterThan(0);
+      expect(await readdir(symlinkHolder)).toEqual(['linked-data-root']);
+      await expect(lstat(join(canonicalRoot, 'server', 'logs', 'telemetry'))).rejects.toMatchObject(
+        {
+          code: 'ENOENT',
+        }
+      );
+
+      const backup = ok(await liveCore.call('backup.create', {}, team.administrator.session));
+      const backupRoot = `${canonicalRoot}.backups`;
+      const backupEntries: string[] = [];
+      const walkBackup = async (dir: string): Promise<void> => {
+        for (const entry of await readdir(dir, { withFileTypes: true })) {
+          const full = join(dir, entry.name);
+          backupEntries.push(full);
+          if (entry.isDirectory()) await walkBackup(full);
+        }
+      };
+      await walkBackup(backupRoot);
+      expect(backupEntries.length).toBeGreaterThan(0);
+      expect(backupEntries.some((entry) => entry.includes('.telemetry'))).toBe(false);
+      expect(backupEntries.some((entry) => entry.endsWith('.jsonl.gz'))).toBe(false);
+      expect(JSON.stringify(backup)).not.toContain('.telemetry');
+
+      const diagBeforeKill = ok(
+        await liveCore.call('diagnostics.app', {}, team.administrator.session)
+      );
+      const diskBytesBeforeKill = (
+        await Promise.all(
+          preKillFiles.map(async (name) => (await lstat(join(telemetryDir, name))).size)
+        )
+      ).reduce((sum, size) => sum + size, 0);
+      expect(diagBeforeKill.process.telemetry.local).toEqual({
+        usedBytes: diskBytesBeforeKill,
+        limitBytes: 1_048_576,
+        todayBytes: diskBytesBeforeKill,
+        dailyLimitBytes: 524_288,
+        droppedRequests: 0,
+      });
+      expect(JSON.stringify(diagBeforeKill)).not.toContain(canonicalRoot);
+
+      const preKillContent = await readFile(join(telemetryDir, preKillFiles[0]!));
+      expect(() => gunzipSync(preKillContent)).not.toThrow();
+
+      const pendingBurst = Promise.allSettled(
+        Array.from({ length: 6 }, (_, index) =>
+          liveCore.call(
+            'thread.create',
+            { workspaceId: team.workspaceId, name: `Kill burst ${index}` },
+            team.owner.session
+          )
+        )
+      );
+      await liveCore.kill();
+      await pendingBurst;
+
+      const afterKillSnapshot = new Map<string, Buffer>();
+      let preKillTotalBytes = 0;
+      for (const name of (await readdir(telemetryDir)).filter((entry) =>
+        entry.endsWith('.jsonl.gz')
+      )) {
+        const raw = await readFile(join(telemetryDir, name));
+        afterKillSnapshot.set(name, raw);
+        preKillTotalBytes += raw.byteLength;
+      }
+      expect(preKillTotalBytes).toBeGreaterThan(0);
+
+      // Restart under a binding cap just above pre-kill bytes so pre-kill usage blocks further writes today.
+      const bindingCap = preKillTotalBytes + 20;
+      const tightlyBounded = await startCore({
+        dataRoot: team.dataRoot,
+        mode: 'server',
+        env: {
+          OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: String(bindingCap),
+          OPENKIT_TELEMETRY_LOCAL_MAX_BYTES_PER_DAY: String(bindingCap),
+        },
+      });
+      try {
+        ok(
+          await tightlyBounded.call(
+            'thread.create',
+            { workspaceId: team.workspaceId, name: 'Post-SIGKILL capped mutation' },
+            team.owner.session
+          )
+        );
+        const dropDeadline = Date.now() + 8_000;
+        let boundedDiag = ok(
+          await tightlyBounded.call('diagnostics.app', {}, team.administrator.session)
+        );
+        while (
+          Date.now() < dropDeadline &&
+          (boundedDiag.process.telemetry.local?.droppedRequests ?? 0) === 0
+        ) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          boundedDiag = ok(
+            await tightlyBounded.call('diagnostics.app', {}, team.administrator.session)
+          );
+        }
+        expect(boundedDiag.process.telemetry.local).toMatchObject({
+          usedBytes: preKillTotalBytes,
+          limitBytes: bindingCap,
+          todayBytes: preKillTotalBytes,
+          dailyLimitBytes: bindingCap,
+        });
+        expect(boundedDiag.process.telemetry.local.droppedRequests).toBeGreaterThan(0);
+      } finally {
+        await tightlyBounded.stop();
+      }
+
+      // Now restart with headroom: a new segment is created while pre-kill bytes stay untouched.
+      const restarted = await startCore({
+        dataRoot: team.dataRoot,
+        mode: 'server',
+        env: {
+          OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: '1048576',
+          OPENKIT_TELEMETRY_LOCAL_MAX_BYTES_PER_DAY: '524288',
+        },
+      });
+      try {
+        ok(
+          await restarted.call(
+            'thread.create',
+            { workspaceId: team.workspaceId, name: 'Post-SIGKILL mutation' },
+            team.owner.session
+          )
+        );
+      } finally {
+        await restarted.stop();
+      }
+
+      const postRestartFiles = (await readdir(telemetryDir)).filter((name) =>
+        name.endsWith('.jsonl.gz')
+      );
+      expect(postRestartFiles.length).toBeGreaterThan(afterKillSnapshot.size);
+      for (const [name, priorBytes] of afterKillSnapshot) {
+        expect(await readFile(join(telemetryDir, name))).toEqual(priorBytes);
+      }
+      expect(await readFile(outsideSentinel, 'utf8')).toBe('unrelated-sentinel');
+    } finally {
+      await rm(symlinkHolder, { recursive: true, force: true });
+      await rm(outsideSentinel, { force: true });
+    }
   });
 });

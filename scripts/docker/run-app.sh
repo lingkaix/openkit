@@ -324,21 +324,40 @@ if [[ "${SEED_ONLY}" == "1" ]]; then
   exit 0
 fi
 
-docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
-mkdir -p "${DATA_ROOT}.backups"
-chmod 700 "${DATA_ROOT}.backups"
+canonical_data_root="$(cd -- "${DATA_ROOT}" && pwd -P)"
+mkdir -p "${canonical_data_root}.backups"
+chmod 700 "${canonical_data_root}.backups"
+docker_volume_args=(
+  --volume "${canonical_data_root}:/data/openkit"
+  --volume "${canonical_data_root}.backups:/data/openkit.backups"
+)
+if [[ ! "${OTEL_SDK_DISABLED:-}" =~ ^[[:space:]]*[Tt][Rr][Uu][Ee][[:space:]]*$ ]]; then
+  if [[ -L "${canonical_data_root}.telemetry" ]] || [[ -e "${canonical_data_root}.telemetry" && ! -d "${canonical_data_root}.telemetry" ]]; then
+    echo "Refusing to mount ${canonical_data_root}.telemetry: path must be a non-linked directory." >&2
+    exit 1
+  fi
+  mkdir -p "${canonical_data_root}.telemetry"
+  chmod 700 "${canonical_data_root}.telemetry"
+  docker_volume_args+=(--volume "${canonical_data_root}.telemetry:/data/openkit.telemetry")
+fi
 docker_env_args=(
   --env OPENKIT_CORE_MODE=server
   --env BETTER_AUTH_SECRET
   --env OPENKIT_DATA_ROOT=/data/openkit
 )
+for telemetry_var in OTEL_SDK_DISABLED OPENKIT_TELEMETRY_LOCAL_MAX_BYTES OPENKIT_TELEMETRY_LOCAL_MAX_BYTES_PER_DAY; do
+  if [[ -n "${!telemetry_var+x}" ]]; then
+    docker_env_args+=(--env "${telemetry_var}")
+  fi
+done
+
+docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 
 docker run \
   -d \
   --name "${CONTAINER_NAME}" \
   --publish "127.0.0.1:${PORT}:8080" \
-  --volume "${DATA_ROOT}:/data/openkit" \
-  --volume "${DATA_ROOT}.backups:/data/openkit.backups" \
+  "${docker_volume_args[@]}" \
   "${docker_env_args[@]}" \
   "${IMAGE}" >/dev/null
 

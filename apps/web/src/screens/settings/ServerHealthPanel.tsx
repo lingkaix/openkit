@@ -61,6 +61,17 @@ function projectHealth(value: Awaited<ReturnType<CoreClient['operations']['diagn
       telemetry: {
         enabled: value.process.telemetry.enabled,
         exportConfigured: value.process.telemetry.exportConfigured,
+        local: value.process.telemetry.local
+          ? {
+              usedBytes: value.process.telemetry.local.usedBytes,
+              limitBytes: value.process.telemetry.local.limitBytes,
+              todayBytes: value.process.telemetry.local.todayBytes,
+              dailyLimitBytes: value.process.telemetry.local.dailyLimitBytes,
+              droppedRequests: value.process.telemetry.local.droppedRequests,
+            }
+          : value.process.telemetry.local === null
+            ? null
+            : undefined,
       },
     },
     runtimeConfig: {
@@ -291,6 +302,27 @@ export function ServerHealthPanel() {
                   ? 'Exporter configured; SDK inactive'
                   : 'Telemetry exporter unconfigured'}
             </p>
+            {current.process.telemetry.local ? (
+              <>
+                <p>
+                  {`Local telemetry today: ${
+                    current.process.telemetry.local.todayBytes === null
+                      ? 'unknown'
+                      : current.process.telemetry.local.todayBytes.toLocaleString()
+                  } / ${current.process.telemetry.local.dailyLimitBytes.toLocaleString()} bytes; total: ${
+                    current.process.telemetry.local.usedBytes === null
+                      ? 'unknown'
+                      : current.process.telemetry.local.usedBytes.toLocaleString()
+                  } / ${current.process.telemetry.local.limitBytes.toLocaleString()} bytes; dropped: ${current.process.telemetry.local.droppedRequests.toLocaleString()}`}
+                </p>
+                <p className="text-sm text-fg-muted">
+                  Lowering a limit keeps intact files already written today until the next UTC day
+                  and blocks further admissions today once today&apos;s usage reaches the new limit.
+                </p>
+              </>
+            ) : current.process.telemetry.local === null ? (
+              <p>Local telemetry storage: off</p>
+            ) : null}
             <p className="text-sm text-fg-muted">
               Telemetry configuration does not prove delivery. Memory describes the NanoCore
               process, not host capacity or Worker health.

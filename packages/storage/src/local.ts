@@ -46,7 +46,6 @@ import fs, {
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
 import { type Readable, Transform, Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { compareCodeUnits } from '@openkit/protocol';
 import type { StorageFailure } from './contract.js';
 
 /** Internal failure propagation without native paths or error messages in responses. */
@@ -1280,114 +1279,243 @@ export async function measureDerivedTreeBytes(
   return total;
 }
 
-/** One disposable diagnostic segment observed by the caller-owned retention policy. */
-interface TelemetrySegment {
+/** Owned compressed diagnostic segment observed in `<realpath(dataRoot)>.telemetry/`. */
+export interface TelemetrySegment {
+  readonly name: string;
   readonly path: string;
+  readonly day: string;
   readonly bytes: number;
-  readonly modified: number;
+  readonly dev: number;
+  readonly ino: number;
 }
 
-const TELEMETRY_SEGMENT_NAME = /^(traces|metrics)-\d+-[a-f0-9-]+\.jsonl$/;
+/** In-memory identity of the active segment created exclusively by this process. */
+export interface ActiveTelemetrySegment {
+  readonly name: string;
+  readonly day: string;
+  readonly dev: number;
+  readonly ino: number;
+  readonly bytes: number;
+}
 
-/** Creates each diagnostic ancestor without following links; it adds no durable acknowledgement. */
+const TELEMETRY_SEGMENT_NAME =
+  /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})\.(\d{3})Z-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl\.gz$/;
+
+function parseTelemetrySegmentDay(name: string): string | undefined {
+  const match = TELEMETRY_SEGMENT_NAME.exec(name);
+  if (!match) return undefined;
+  const [, day, hh, mm, ss, mmm] = match;
+  const iso = `${day}T${hh}:${mm}:${ss}.${mmm}Z`;
+  const parsed = Date.parse(iso);
+  if (!Number.isFinite(parsed) || new Date(parsed).toISOString() !== iso) return undefined;
+  return day;
+}
+
 async function prepareTelemetryDirectory(directory: string): Promise<void> {
-  let path = parse(directory).root;
-  for (const part of directory.slice(path.length).split(sep).filter(Boolean)) {
-    path = join(path, part);
-    try {
-      await fs.mkdir(path, { mode: 0o700 });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    }
-    const state = await fs.lstat(path);
-    if (!state.isDirectory() || state.isSymbolicLink())
-      throw new Error('Invalid telemetry directory.');
+  const parent = await fs.lstat(dirname(directory));
+  if (!parent.isDirectory() || parent.isSymbolicLink())
+    throw new Error('Invalid telemetry directory.');
+  try {
+    await fs.mkdir(directory, { mode: 0o700 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
   }
+  const state = await fs.lstat(directory);
+  if (!state.isDirectory() || state.isSymbolicLink())
+    throw new Error('Invalid telemetry directory.');
 }
 
-/** @internal Observes checked diagnostic segments in the original modification-time/path order. */
+function readOwnedTelemetrySegment(
+  directory: string,
+  name: string,
+  state: Stats
+): TelemetrySegment | undefined {
+  const day = parseTelemetrySegmentDay(name);
+  if (!day || state.isSymbolicLink() || !state.isFile() || state.nlink !== 1) return undefined;
+  if (!Number.isSafeInteger(state.size) || state.size < 0)
+    throw new Error('Invalid telemetry file.');
+  return {
+    name,
+    path: join(directory, name),
+    day,
+    bytes: state.size,
+    dev: state.dev,
+    ino: state.ino,
+  };
+}
+
+/** @internal Lists owned regular `.jsonl.gz` segments in chronological creation order while ignoring foreign entries. */
 export async function listTelemetrySegments(directory: string): Promise<TelemetrySegment[]> {
   await prepareTelemetryDirectory(directory);
   const entries = await fs.readdir(directory, { withFileTypes: true });
   const files: TelemetrySegment[] = [];
   for (const entry of entries) {
-    if (!entry.isFile() || !TELEMETRY_SEGMENT_NAME.test(entry.name))
-      throw new Error('Invalid telemetry segment.');
-    const path = join(directory, entry.name);
-    const state = await fs.lstat(path);
-    if (
-      !state.isFile() ||
-      !Number.isSafeInteger(state.size) ||
-      state.size < 0 ||
-      !Number.isFinite(state.mtimeMs)
-    )
-      throw new Error('Invalid telemetry file.');
-    files.push({ path, bytes: state.size, modified: state.mtimeMs });
+    if (!parseTelemetrySegmentDay(entry.name)) continue;
+    const owned = readOwnedTelemetrySegment(
+      directory,
+      entry.name,
+      await fs.lstat(join(directory, entry.name))
+    );
+    if (owned) files.push(owned);
   }
-  return files.sort((a, b) => a.modified - b.modified || compareCodeUnits(a.path, b.path));
+  return files.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
 
-/** @internal Reads the caller's current reserve and current filesystem facts for one diagnostic append. */
-export async function hasTelemetryHeadroom(
+/** @internal Reads owned `.jsonl.gz` byte totals from disk at diagnostics time without creating or modifying files. */
+export function measureTelemetrySegmentsSync(
+  directory: string,
+  todayUtc: string
+): { readonly usedBytes: number; readonly todayBytes: number } | 'unknown' {
+  try {
+    const parent = lstatSync(dirname(directory));
+    if (!parent.isDirectory() || parent.isSymbolicLink()) return 'unknown';
+    const dirState = lstatSync(directory);
+    if (!dirState.isDirectory() || dirState.isSymbolicLink()) return 'unknown';
+    let usedBytes = 0;
+    let todayBytes = 0;
+    for (const name of readdirSync(directory)) {
+      if (!parseTelemetrySegmentDay(name)) continue;
+      const owned = readOwnedTelemetrySegment(directory, name, lstatSync(join(directory, name)));
+      if (!owned) continue;
+      if (owned.bytes > Number.MAX_SAFE_INTEGER - usedBytes) return 'unknown';
+      usedBytes += owned.bytes;
+      if (owned.day === todayUtc) todayBytes += owned.bytes;
+    }
+    return { usedBytes, todayBytes };
+  } catch {
+    return 'unknown';
+  }
+}
+
+/** @internal Returns whether measured free space covers `bytes` plus reserve; throws when reserve or `statfs` is unavailable. */
+export async function checkTelemetryHeadroom(
   options: { readonly readReserveBytes: () => number },
   directory: string,
   bytes: number
 ): Promise<boolean> {
-  try {
-    const reserve = options.readReserveBytes();
-    if (!Number.isSafeInteger(reserve) || reserve < 0) return false;
-    const state = await fs.statfs(directory, { bigint: true });
-    // A zero inode total means no inode limit is reported (Btrfs); only bytes then apply.
-    return (
-      state.bsize > 0n &&
-      state.bavail >= 0n &&
-      (state.files === 0n || state.ffree > 0n) &&
-      state.bavail * state.bsize - BigInt(bytes) >= BigInt(reserve)
-    );
-  } catch {
-    return false;
-  }
-}
-
-/** @internal Revalidates the current pathname against its actual open descriptor before reuse. */
-export async function telemetrySegmentNeedsClose(active: {
-  readonly path: string;
-  readonly handle: FileHandle;
-}): Promise<boolean> {
-  const current = await fs.lstat(active.path).catch(() => undefined);
-  const opened = await active.handle.stat();
-  return !current?.isFile() || current.ino !== opened.ino || current.dev !== opened.dev;
-}
-
-/** @internal Creates only a new owner-only diagnostic file without following a final link. */
-export async function createTelemetrySegment(path: string): Promise<FileHandle> {
-  return fs.open(
-    path,
-    constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW,
-    0o600
+  const reserve = options.readReserveBytes();
+  if (!Number.isSafeInteger(reserve) || reserve < 0)
+    throw new Error('Invalid telemetry reserve bytes.');
+  const state = await fs.statfs(directory, { bigint: true });
+  if (state.bsize <= 0n || state.bavail < 0n) throw new Error('Invalid filesystem statistics.');
+  return (
+    (state.files === 0n || state.ffree > 0n) &&
+    state.bavail * state.bsize - BigInt(bytes) >= BigInt(reserve)
   );
 }
 
-/** @internal Performs one diagnostic write and accounts only a complete append on the original active object. */
-export async function appendTelemetrySegment(
-  active: { readonly handle: FileHandle; bytes: number },
+async function appendAndCloseTelemetryHandle(handle: FileHandle, bytes: Uint8Array): Promise<void> {
+  let writeError: unknown;
+  try {
+    const result = await handle.write(bytes);
+    if (result.bytesWritten !== bytes.byteLength) {
+      throw new Error('Incomplete telemetry append.');
+    }
+  } catch (error) {
+    writeError = error;
+    throw error;
+  } finally {
+    if (writeError !== undefined) {
+      await handle.close().catch(() => {});
+    } else {
+      await handle.close();
+    }
+  }
+}
+
+/**
+ * @internal Appends one complete gzip member with open-write-close.
+ * Reuses `active` only when its opened descriptor still matches `(dev, ino, bytes, nlink === 1)`;
+ * otherwise leaves any replaced path untouched and creates a new owner-only file exclusively.
+ */
+export async function writeTelemetrySegment(
+  directory: string,
+  active: ActiveTelemetrySegment | undefined,
+  createName: () => { readonly name: string; readonly day: string },
   bytes: Uint8Array
-): Promise<void> {
-  const result = await active.handle.write(bytes);
-  if (result.bytesWritten !== bytes.byteLength) throw new Error('Incomplete telemetry append.');
-  active.bytes += result.bytesWritten;
+): Promise<ActiveTelemetrySegment> {
+  if (active !== undefined) {
+    let existingHandle: FileHandle | undefined;
+    try {
+      existingHandle = await fs.open(
+        join(directory, active.name),
+        constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW
+      );
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ELOOP' && code !== 'EISDIR' && code !== 'ENOTDIR') {
+        throw error;
+      }
+    }
+    if (existingHandle !== undefined) {
+      let opened: Stats;
+      try {
+        opened = await existingHandle.stat();
+      } catch (error) {
+        await existingHandle.close().catch(() => {});
+        throw error;
+      }
+      if (
+        opened.isFile() &&
+        opened.nlink === 1 &&
+        opened.dev === active.dev &&
+        opened.ino === active.ino &&
+        opened.size === active.bytes
+      ) {
+        await appendAndCloseTelemetryHandle(existingHandle, bytes);
+        return { ...active, bytes: active.bytes + bytes.byteLength };
+      }
+      await existingHandle.close().catch(() => {});
+    }
+  }
+
+  const fresh = createName();
+  const handle = await fs.open(
+    join(directory, fresh.name),
+    constants.O_CREAT |
+      constants.O_EXCL |
+      constants.O_WRONLY |
+      constants.O_APPEND |
+      constants.O_NOFOLLOW,
+    0o600
+  );
+  let stat: Stats;
+  try {
+    stat = await handle.stat();
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error('Invalid telemetry segment.');
+  } catch (error) {
+    await handle.close().catch(() => {});
+    throw error;
+  }
+  await appendAndCloseTelemetryHandle(handle, bytes);
+  return {
+    name: fresh.name,
+    day: fresh.day,
+    dev: stat.dev,
+    ino: stat.ino,
+    bytes: bytes.byteLength,
+  };
 }
 
-/** @internal Closes the caller's detached segment without repairing an uncertain tail. */
-export async function closeTelemetrySegment(
-  active: { readonly handle: FileHandle } | undefined
+/** @internal Re-verifies directory and listed segment identity right before unlinking; throws without removing on mismatch. */
+export async function removeTelemetrySegment(
+  directory: string,
+  segment: TelemetrySegment
 ): Promise<void> {
-  await active?.handle.close().catch(() => {});
-}
-
-/** @internal Removes only the caller-selected disposable segment, preserving unlink errors. */
-export async function removeTelemetrySegment(path: string): Promise<void> {
-  await fs.unlink(path);
+  const dirState = await fs.lstat(directory);
+  if (!dirState.isDirectory() || dirState.isSymbolicLink()) {
+    throw new Error('Invalid telemetry directory.');
+  }
+  const current = readOwnedTelemetrySegment(directory, segment.name, await fs.lstat(segment.path));
+  if (
+    !current ||
+    current.dev !== segment.dev ||
+    current.ino !== segment.ino ||
+    current.bytes !== segment.bytes
+  ) {
+    throw new Error('Telemetry segment changed before removal.');
+  }
+  await fs.unlink(segment.path);
 }
 
 const chunkBytes = 64 * 1024;

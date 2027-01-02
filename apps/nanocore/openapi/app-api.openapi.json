@@ -280492,6 +280492,65 @@
                   },
                   "exportConfigured": {
                     "type": "boolean"
+                  },
+                  "local": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "usedBytes": {
+                            "anyOf": [
+                              {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "limitBytes": {
+                            "type": "integer",
+                            "exclusiveMinimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "todayBytes": {
+                            "anyOf": [
+                              {
+                                "type": "integer",
+                                "minimum": 0,
+                                "maximum": 9007199254740991
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "dailyLimitBytes": {
+                            "type": "integer",
+                            "exclusiveMinimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "droppedRequests": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          }
+                        },
+                        "required": [
+                          "usedBytes",
+                          "limitBytes",
+                          "todayBytes",
+                          "dailyLimitBytes",
+                          "droppedRequests"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
                   }
                 },
                 "required": [
@@ -297850,5 +297909,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:426fe1e825b8788581b1353ec8830716d741d8b491acd28ae995bc4f95912113"
+  "x-openkit-source-digest": "sha256:2b0a3a8f07a9e6929fdbe26236a37d5c3f556c7bc8f0812cc0b023cb3d39bd5f"
 }

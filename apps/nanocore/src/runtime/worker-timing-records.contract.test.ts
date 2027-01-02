@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
-import { readdirSync, readFileSync } from 'node:fs';
+import { readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { disposeCores } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -41,14 +42,24 @@ afterAll(async () => {
   await provider?.close();
 });
 
-/** The timing records that Core wrote below its own logs, in the order in which they began. */
+/** The timing records that Core wrote to its sibling .telemetry directory, in the order in which they began. */
 function spansBelow(dataRoot: string): Span[] {
-  const logs = join(dataRoot, 'server', 'logs', 'telemetry');
-  return readdirSync(logs, { recursive: true, encoding: 'utf8' })
-    .filter((name) => name.endsWith('.jsonl') && name.includes('traces'))
-    .flatMap((name) => readFileSync(join(logs, name), 'utf8').trim().split('\n'))
+  const telemetryDir = `${realpathSync(dataRoot)}.telemetry`;
+  return readdirSync(telemetryDir, { encoding: 'utf8' })
+    .filter((name) => name.endsWith('.jsonl.gz'))
+    .sort()
+    .flatMap((name) =>
+      gunzipSync(readFileSync(join(telemetryDir, name)))
+        .toString('utf8')
+        .trim()
+        .split('\n')
+    )
     .filter(Boolean)
-    .flatMap((line) => JSON.parse(line).resourceSpans)
+    .map(
+      (line) =>
+        JSON.parse(line) as { resourceSpans?: Array<{ scopeSpans: Array<{ spans: Span[] }> }> }
+    )
+    .flatMap((record) => record.resourceSpans ?? [])
     .flatMap(({ scopeSpans }) => scopeSpans)
     .flatMap(({ spans }) => spans)
     .sort((a, b) => Number(BigInt(a.startTimeUnixNano) - BigInt(b.startTimeUnixNano)));

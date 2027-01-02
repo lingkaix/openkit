@@ -134,6 +134,7 @@ APP_UPDATE_SSH_DESTS = (
     "/run/openkit/app-update/known_hosts",
 )
 GETTING_STARTED_BACKUP_DIR = "/data/openkit.backups"
+TELEMETRY_MOUNT_DEST = "/data/openkit.telemetry"
 # Runs inside the App container to tell a slow module start from a dead or hung Core before Caddy starts.
 CORE_STARTING_PROBE = (
     "const p=process.env.OPENKIT_HTTP_PORT||process.env.PORT||4317;"
@@ -1771,9 +1772,13 @@ class AppUpdateHelper:
         }
         if legacy_bridge:
             del expected[GETTING_STARTED_BACKUP_DIR]
+        if not legacy_bridge and TELEMETRY_MOUNT_DEST in mounts:
+            expected[TELEMETRY_MOUNT_DEST] = ("%s.telemetry" % self.config["dataRoot"], True)
         required = set(expected)
         if not legacy_bridge:
             required.update(APP_UPDATE_SSH_DESTS)
+        if not self._telemetry_disabled(inspect, image):
+            self._validate_telemetry_sibling_path()
         directory = self.config.get("repositoryDirectory")
         if directory:
             if bridge:
@@ -1819,14 +1824,67 @@ class AppUpdateHelper:
             raise HelperError("app_update_invalid_request", "App must have exactly one RW Data Root mount.")
         return publications
 
-    def _bridge_mounts(self) -> Dict[str, Tuple[str, bool]]:
+    def _bridge_mounts(self, *, mount_telemetry: bool = False) -> Dict[str, Tuple[str, bool]]:
         """Return the persistent Getting Started binds before SSH setup."""
-        return {
+        mounts: Dict[str, Tuple[str, bool]] = {
             "/data/openkit": (self.config["dataRoot"], True),
             GETTING_STARTED_BACKUP_DIR: ("%s.backups" % self.config["dataRoot"], True),
             "/run/openkit-secrets": (self.config["appSecretsDirectory"], False),
             "/run/openkit-enrollment": (self.config["nanohostCredentialsDir"], True),
         }
+        if mount_telemetry:
+            mounts[TELEMETRY_MOUNT_DEST] = ("%s.telemetry" % self.config["dataRoot"], True)
+        return mounts
+
+    def _telemetry_disabled(
+        self,
+        inspect: Mapping[str, Any],
+        image: Optional[Mapping[str, Any]] = None,
+        replayed_env: Optional[Sequence[str]] = None,
+    ) -> bool:
+        """Return whether effective container configuration disables OpenTelemetry capture."""
+        if image is None:
+            image = self._image_identity(str(inspect.get("Image") or ""))
+        env_sources = list(image.get("env") or [])
+        if replayed_env is not None:
+            env_sources.extend(replayed_env)
+        else:
+            env_sources.extend((inspect.get("Config") or {}).get("Env") or [])
+        disabled = False
+        for raw in env_sources:
+            key, separator, value = str(raw).partition("=")
+            if separator and key == "OTEL_SDK_DISABLED":
+                disabled = value.strip().lower() == "true"
+        return disabled
+
+    def _validate_telemetry_sibling_path(self) -> str:
+        """Verify any existing host .telemetry sibling is a real directory, never a link or regular file."""
+        telemetry_dir = "%s.telemetry" % self.config["dataRoot"]
+        try:
+            meta = os.lstat(telemetry_dir)
+        except FileNotFoundError:
+            return telemetry_dir
+        except OSError as error:
+            raise HelperError(
+                "app_update_invalid_request",
+                "Configured App telemetry directory cannot be inspected.",
+            ) from error
+        if stat.S_ISLNK(meta.st_mode) or not stat.S_ISDIR(meta.st_mode):
+            raise HelperError(
+                "app_update_invalid_request",
+                "Configured App telemetry path must be a non-linked directory.",
+            )
+        return telemetry_dir
+
+    def _ensure_telemetry_sibling(self) -> str:
+        """Create the private host .telemetry sibling when enabled and verify it is not a link."""
+        telemetry_dir = self._validate_telemetry_sibling_path()
+        if not os.path.lexists(telemetry_dir):
+            try:
+                os.mkdir(telemetry_dir, 0o700)
+            except FileExistsError:
+                pass
+        return self._validate_telemetry_sibling_path()
 
     def _bridge_publications(self, inspect: Mapping[str, Any]) -> List[str]:
         """Admit only the two explicit TCP loopback publications on Docker's default bridge."""
@@ -1958,11 +2016,14 @@ class AppUpdateHelper:
     ) -> Iterator[List[str]]:
         """Build one replacement command while its private env file exists."""
         entries = list(self._replacement_env_entries(inspect) if replayed_env is None else replayed_env)
+        mount_telemetry = not self._telemetry_disabled(inspect, replayed_env=entries)
+        if mount_telemetry:
+            self._ensure_telemetry_sibling()
         valued_entries = [entry for entry in entries if "=" in entry]
         if not valued_entries:
             argv = self._replacement_command(
                 inspect, image_ref, source_commit, bridge_publications,
-                create_only=create_only, replayed_env=entries,
+                create_only=create_only, replayed_env=entries, mount_telemetry=mount_telemetry,
             )
             yield argv
             return
@@ -1970,13 +2031,14 @@ class AppUpdateHelper:
             argv = self._replacement_command(
                 inspect, image_ref, source_commit, bridge_publications,
                 create_only=create_only, replayed_env=entries, env_file=env_file,
+                mount_telemetry=mount_telemetry,
             )
             yield argv
 
     def _replacement_command(
         self, inspect: Mapping[str, Any], image_ref: str, source_commit: Optional[str],
         bridge_publications: Sequence[str] = (), *, replayed_env: Sequence[str], create_only: bool = False,
-        env_file: Optional[str] = None,
+        env_file: Optional[str] = None, mount_telemetry: bool = True,
     ) -> List[str]:
         """Preserve validated bindings when starting the exact replacement image."""
         host = inspect.get("HostConfig") or {}
@@ -1996,7 +2058,7 @@ class AppUpdateHelper:
         if bridge_publications:
             for publication in bridge_publications:
                 argv.extend(["--publish", publication])
-            for destination, (source, writable) in self._bridge_mounts().items():
+            for destination, (source, writable) in self._bridge_mounts(mount_telemetry=mount_telemetry).items():
                 bind = "type=bind,src=%s,dst=%s" % (source, destination)
                 argv.extend(["--mount", bind if writable else bind + ",readonly"])
         else:
@@ -2006,6 +2068,17 @@ class AppUpdateHelper:
                     "%s:/data/openkit" % self.config["dataRoot"],
                     "--volume",
                     "%s.backups:/data/openkit.backups" % self.config["dataRoot"],
+                ]
+            )
+            if mount_telemetry:
+                argv.extend(
+                    [
+                        "--volume",
+                        "%s.telemetry:/data/openkit.telemetry" % self.config["dataRoot"],
+                    ]
+                )
+            argv.extend(
+                [
                     "--volume",
                     "%s:/run/nanohost-credentials" % self.config["nanohostCredentialsDir"],
                     "--mount",

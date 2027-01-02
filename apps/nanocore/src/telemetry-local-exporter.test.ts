@@ -1,23 +1,40 @@
 // openkit-test-platform: posix
-import fs from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import fs, { type FileHandle } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { basename, dirname, join, relative } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { gunzipSync } from 'node:zlib';
 import { trace } from '@opentelemetry/api';
 import { InMemorySpanExporter, type ReadableSpan } from '@opentelemetry/sdk-trace';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import {
+import * as telemetryModule from './telemetry.js';
+
+const {
   captureTelemetryContext,
   createHttpTelemetryMiddleware,
   injectTelemetryContext,
   shutdownTelemetry,
   startTelemetry,
   startTurnQueueWaitTelemetry,
-} from './telemetry.js';
+  withLifecycleStageTelemetry,
+} = telemetryModule;
 
-// Use the public serializer belonging to the installed stock HTTP exporter, not a private
-// node_modules path or an OpenKit decoder. Its 0.221.0 version is fixed by the lockfile.
+type LocalTelemetryBudgetSnapshot = {
+  readonly usedBytes: number | null;
+  readonly limitBytes: number;
+  readonly todayBytes: number | null;
+  readonly dailyLimitBytes: number;
+  readonly droppedRequests: number;
+};
+
+const readLocalTelemetryBudget = (
+  telemetryModule as unknown as {
+    readLocalTelemetryBudget: (now?: Date) => LocalTelemetryBudgetSnapshot | null;
+  }
+).readLocalTelemetryBudget;
+
 const require = createRequire(import.meta.url);
 const exporterRequire = createRequire(require.resolve('@opentelemetry/exporter-trace-otlp-http'));
 const { JsonTraceSerializer } = exporterRequire('@opentelemetry/otlp-transformer') as {
@@ -27,9 +44,12 @@ const BOOT_ID = 'boot-local-telemetry';
 const TURN_ID = 'turn-local-telemetry';
 const ENDPOINT = 'http://127.0.0.1:4318';
 const REQUEST_LIMIT = 1_048_576;
+const OWNED_SEGMENT_PATTERN =
+  /^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}\.\d{3}Z-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl\.gz$/;
 const readFilesystemStats = fs.statfs;
 let root: string;
-let logDirectory: string;
+let parentDir: string;
+let telemetryDirectory: string;
 
 /** Only the stock OTLP/JSON fields inspected by these assertions; JSON.parse reads the bytes. */
 interface TraceRequest {
@@ -48,10 +68,19 @@ interface TraceRequest {
   }>;
 }
 
+interface MetricRequest {
+  resourceMetrics: Array<{
+    scopeMetrics: Array<{
+      metrics: Array<{ name: string; histogram?: { dataPoints: unknown[] } }>;
+    }>;
+  }>;
+}
+
 beforeEach(async () => {
   root = await fs.mkdtemp(join(tmpdir(), 'telemetry-local-'));
-  logDirectory = join(root, 'logs');
-  await fs.mkdir(logDirectory);
+  parentDir = join(root, 'parent');
+  await fs.mkdir(parentDir, { mode: 0o700 });
+  telemetryDirectory = join(parentDir, 'data.telemetry');
   vi.spyOn(fs, 'statfs').mockImplementation(finiteFilesystemStats);
   vi.spyOn(console, 'info').mockImplementation(() => {});
   vi.spyOn(console, 'warn').mockImplementation(() => {});
@@ -64,13 +93,14 @@ afterEach(async () => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     vi.useRealTimers();
-    await fs.chmod(logDirectory, 0o700).catch(() => {});
+    await fs.chmod(parentDir, 0o700).catch(() => {});
+    await fs.chmod(telemetryDirectory, 0o700).catch(() => {});
     await fs.rm(root, { recursive: true, force: true });
   }
 });
 
 describe('local telemetry through the production SDK lifecycle', () => {
-  it('captures HTTP and dispatch with no endpoint, stock framing, safe identity and no content', async () => {
+  it('captures HTTP and dispatch as compressed .jsonl.gz members with stock framing, safe identity and no content', async () => {
     vi.stubEnv('OTEL_RESOURCE_ATTRIBUTES', 'host.name=resource-host-canary');
     start();
     const librarySpan = trace.getTracer('foreign-library').startSpan('foreign-content-canary');
@@ -92,8 +122,11 @@ describe('local telemetry through the production SDK lifecycle', () => {
     const files = await segmentFiles();
     expect(
       files.length,
-      'default capture must write a local request without an endpoint'
+      'default capture must write a local gzipped request without an endpoint'
     ).toBeGreaterThan(0);
+    for (const file of files) {
+      expect(basename(file)).toMatch(OWNED_SEGMENT_PATTERN);
+    }
     const requests = await readRequests(files);
     const spans = requestSpans(requests);
     expect(spans.map((span) => span.name).sort()).toEqual([
@@ -131,7 +164,12 @@ describe('local telemetry through the production SDK lifecycle', () => {
         );
       }
     }
-    const bytes = (await Promise.all(files.map((file) => fs.readFile(file, 'utf8')))).join('');
+    const rawText = (await Promise.all(files.map((file) => fs.readFile(file, 'latin1')))).join('');
+    const decompressedText = (
+      await Promise.all(
+        files.map(async (file) => gunzipSync(await fs.readFile(file)).toString('utf8'))
+      )
+    ).join('');
     for (const canary of [
       'resource-host-canary',
       'foreign-content-canary',
@@ -143,8 +181,10 @@ describe('local telemetry through the production SDK lifecycle', () => {
       'prompt-content-canary',
       'response-content-canary',
       root,
-    ])
-      expect(bytes).not.toContain(canary);
+    ]) {
+      expect(rawText).not.toContain(canary);
+      expect(decompressedText).not.toContain(canary);
+    }
     for (const file of files) expect((await fs.stat(file)).mode & 0o077).toBe(0);
   });
 
@@ -169,10 +209,11 @@ describe('local telemetry through the production SDK lifecycle', () => {
     }
   });
 
-  it('disables local and external capture together without changing product outcome or cleanup', async () => {
+  it('disables local and external capture together without creating .telemetry or altering existing files', async () => {
     const exporter = new InMemorySpanExporter();
     const exported = vi.spyOn(exporter, 'export');
     start({ OTEL_SDK_DISABLED: 'true', OTEL_EXPORTER_OTLP_ENDPOINT: ENDPOINT }, exporter);
+    expect(readLocalTelemetryBudget()).toBeNull();
     const cleanup = vi.fn();
     const failure = new Error('product-failure-canary');
     const queueWait = startTurnQueueWaitTelemetry({ turnId: TURN_ID });
@@ -190,7 +231,17 @@ describe('local telemetry through the production SDK lifecycle', () => {
     expect(captureTelemetryContext()).toBeUndefined();
     await shutdownTelemetry();
     expect(exported).not.toHaveBeenCalled();
-    expect(await segmentFiles()).toEqual([]);
+    await expect(fs.lstat(telemetryDirectory)).rejects.toMatchObject({ code: 'ENOENT' });
+
+    // Pre-existing files inside .telemetry remain untouched when disabled.
+    await fs.mkdir(telemetryDirectory, { mode: 0o700 });
+    const existingPath = join(telemetryDirectory, 'existing-retained.txt');
+    await fs.writeFile(existingPath, 'existing-bytes');
+    start({ OTEL_SDK_DISABLED: 'true' }, exporter);
+    expect((await productApp().request('/items/two', { method: 'POST' })).status).toBe(201);
+    await shutdownTelemetry();
+    expect(await fs.readFile(existingPath, 'utf8')).toBe('existing-bytes');
+    expect(await fs.readdir(telemetryDirectory)).toEqual(['existing-retained.txt']);
   });
 
   it('retains local requests when the optional external exporter refuses every batch', async () => {
@@ -208,7 +259,6 @@ describe('local telemetry through the production SDK lifecycle', () => {
   });
 
   it('accepts a 1 MiB request before newline and drops a request one byte larger', async () => {
-    // Size is derived from stock serialization of the real SDK producer, never from sink constants.
     const calibration = new InMemorySpanExporter();
     const calibrated = vi.spyOn(calibration, 'export');
     start({ OTEL_EXPORTER_OTLP_ENDPOINT: ENDPOINT }, calibration);
@@ -224,37 +274,44 @@ describe('local telemetry through the production SDK lifecycle', () => {
       const exported = vi.spyOn(exporter, 'export');
       start({ OTEL_EXPORTER_OTLP_ENDPOINT: ENDPOINT }, exporter);
       startTurnQueueWaitTelemetry({ turnId: 'x'.repeat(REQUEST_LIMIT - overhead + extra) });
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      const budgetDuringRun = readLocalTelemetryBudget();
       await shutdownTelemetry();
       const spans = exported.mock.calls.flatMap(([batch]) => batch);
       expect(JsonTraceSerializer.serializeRequest(spans).byteLength).toBe(REQUEST_LIMIT + extra);
       const files = (await segmentFiles()).filter((file) => !initialFiles.has(file));
-      const lines = (await Promise.all(files.map((file) => fs.readFile(file)))).filter(
-        (bytes) => bytes.length > 0
-      );
+      const decompressed = (
+        await Promise.all(files.map(async (file) => gunzipSync(await fs.readFile(file))))
+      ).filter((bytes) => bytes.length > 0);
       if (extra === 0) {
         expect(
-          lines.map((bytes) => bytes.length),
-          'the boundary request includes exactly one extra newline byte'
+          decompressed.map((bytes) => bytes.length),
+          'the boundary request includes exactly one extra newline byte after decompression'
         ).toEqual([REQUEST_LIMIT + 1]);
+        expect((await fs.stat(files[0]!)).size).toBeLessThan(REQUEST_LIMIT + 1);
+        expect(budgetDuringRun?.droppedRequests).toBe(0);
         expect(requestSpans(await readRequests(files))[0]?.attributes).toContainEqual({
           key: 'openkit.turn.id',
           value: { stringValue: 'x'.repeat(REQUEST_LIMIT - overhead) },
         });
       } else {
-        expect(lines, 'oversize requests must not be truncated or split').toEqual([]);
+        expect(decompressed, 'oversize requests must not be truncated or split').toEqual([]);
+        expect(budgetDuringRun?.droppedRequests).toBe(1);
       }
       for (const file of files) initialFiles.add(file);
     }
   });
 
-  it('enforces the combined cap by pruning old segments, not unrelated retained bytes', async () => {
+  it('enforces the combined cap across UTC days by pruning prior-day segments, not unrelated retained bytes', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const retained = join(root, 'canonical-record.json');
     await fs.writeFile(retained, 'retained-content-canary');
-    const cap = 9_000;
+    const cap = 5_500;
     const filesByBoot: string[][] = [];
     for (let boot = 0; boot < 3; boot++) {
+      vi.setSystemTime(new Date(`2027-01-0${boot + 1}T12:00:00.000Z`));
       start({ OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: String(cap) });
-      startTurnQueueWaitTelemetry({ turnId: `turn-${boot}-${'x'.repeat(4_000)}` });
+      startTurnQueueWaitTelemetry({ turnId: `turn-${boot}-${incompressibleToken(boot, 80)}` });
       await shutdownTelemetry();
       const files = await segmentFiles();
       expect(files.length, 'each admissible batch must produce local bytes').toBeGreaterThan(0);
@@ -275,26 +332,11 @@ describe('local telemetry through the production SDK lifecycle', () => {
     expect(await fs.readFile(retained, 'utf8')).toBe('retained-content-canary');
   });
 
-  it('prunes expired files at startup even without a new product request', async () => {
-    vi.useFakeTimers({ toFake: ['Date'] });
-    const now = Date.now();
-    vi.setSystemTime(now);
-    start({ OPENKIT_TELEMETRY_LOCAL_MAX_AGE_SECONDS: '60' });
-    startTurnQueueWaitTelemetry({ turnId: TURN_ID });
-    await shutdownTelemetry();
-    const old = await segmentFiles();
-    expect(requestSpans(await readRequests(old))).toHaveLength(1);
-    vi.setSystemTime(now + 61_000);
-    start({ OPENKIT_TELEMETRY_LOCAL_MAX_AGE_SECONDS: '60' });
-    await shutdownTelemetry();
-    for (const file of old) await expect(fs.stat(file)).rejects.toMatchObject({ code: 'ENOENT' });
-  });
-
   it.each(['sink', 'ancestor'] as const)(
-    'preserves external bytes during idle cleanup after rejecting a pre-existing %s symlink',
+    'preserves external bytes after rejecting a pre-existing %s symlink',
     async (linkAt) => {
       start();
-      startTurnQueueWaitTelemetry({ turnId: 'turn-idle-confinement' });
+      startTurnQueueWaitTelemetry({ turnId: 'turn-confinement' });
       await shutdownTelemetry();
       const produced = await segmentFiles();
       expect(requestSpans(await readRequests(produced))).toHaveLength(1);
@@ -304,70 +346,45 @@ describe('local telemetry through the production SDK lifecycle', () => {
       const sink = dirname(segment);
       await fs.unlink(segment);
 
-      // Establish a live idle-pruning control, using a real producer's filename and bytes.
-      // Seed only after startup has read an empty directory, so startup cannot satisfy it.
-      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
-      const scans = vi.spyOn(fs, 'readdir');
-      const env = { OPENKIT_TELEMETRY_LOCAL_MAX_AGE_SECONDS: '1' };
-      start(env);
-      await vi.waitFor(() => {
-        expect(scans).toHaveBeenCalledWith(sink, { withFileTypes: true });
-      });
-      const scanIndex = scans.mock.calls.findIndex(([path]) => path === sink);
-      const startupScan = scans.mock.results[scanIndex]!;
-      expect(startupScan.type).toBe('return');
-      expect(await startupScan.value).toEqual([]);
-      await fs.writeFile(segment, bytes);
-      await fs.utimes(segment, new Date(0), new Date(0));
-      await vi.advanceTimersByTimeAsync(1_000);
-      await vi.waitFor(async () => {
-        await expect(fs.stat(segment)).rejects.toMatchObject({ code: 'ENOENT' });
-      });
-      await shutdownTelemetry();
-
       const outside = join(root, 'outside');
-      const externalSink =
-        linkAt === 'sink' ? outside : join(outside, relative(logDirectory, sink));
+      const externalSink = linkAt === 'sink' ? outside : join(outside, basename(sink));
       await fs.mkdir(externalSink, { recursive: true });
       const externalSegment = join(externalSink, basename(segment));
       await fs.writeFile(externalSegment, bytes);
-      await fs.utimes(externalSegment, new Date(0), new Date(0));
-      const linkedPath = linkAt === 'sink' ? sink : logDirectory;
+      const linkedPath = linkAt === 'sink' ? sink : parentDir;
       await fs.rm(linkedPath, { recursive: true });
       await fs.symlink(outside, linkedPath, 'dir');
       expect((await fs.lstat(linkedPath)).isSymbolicLink()).toBe(true);
 
       const warnings = vi.mocked(console.warn).mockClear();
-      start(env);
+      start();
+      startTurnQueueWaitTelemetry({ turnId: 'turn-refused-by-symlink' });
       await vi.waitFor(() => expect(warnings).toHaveBeenCalled());
-      expect(
-        await fs.readFile(externalSegment),
-        'startup refusal preserves external bytes'
-      ).toEqual(bytes);
-      // No export or path replacement occurs while this instance runs.
-      await vi.advanceTimersByTimeAsync(1_000);
+      expect(await fs.readFile(externalSegment)).toEqual(bytes);
       await shutdownTelemetry();
-      const retained = await fs.readFile(externalSegment).catch((error: NodeJS.ErrnoException) => {
-        if (error.code === 'ENOENT') return undefined;
-        throw error;
-      });
-      expect(
-        retained,
-        'idle cleanup must preserve exact bytes beyond the rejected symlink'
-      ).toEqual(bytes);
+      expect(await fs.readFile(externalSegment)).toEqual(bytes);
     }
   );
 
   it.each(['bytes', 'inodes', 'unknown'] as const)(
-    'drops below-cap batches when filesystem headroom is unsafe: %s',
+    'drops batches when filesystem headroom is %s without unlinking prior days on unknown EIO or touching today',
     async (failure) => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(new Date('2027-01-01T10:00:00.000Z'));
       start();
-      startTurnQueueWaitTelemetry({ turnId: 'turn-before-pressure' });
+      startTurnQueueWaitTelemetry({ turnId: 'turn-prior-day' });
       await shutdownTelemetry();
-      expect(
-        requestSpans(await readRequests(await segmentFiles())),
-        'healthy capture is the positive control'
-      ).toHaveLength(1);
+      const priorDayFiles = await segmentFiles();
+      expect(priorDayFiles).toHaveLength(1);
+
+      vi.setSystemTime(new Date('2027-01-02T10:00:00.000Z'));
+      start();
+      startTurnQueueWaitTelemetry({ turnId: 'turn-today-before-pressure' });
+      await shutdownTelemetry();
+      const beforePressureFiles = await segmentFiles();
+      expect(beforePressureFiles).toHaveLength(2);
+      const todayFile = beforePressureFiles.find((file) => !priorDayFiles.includes(file))!;
+
       const checked = vi
         .mocked(fs.statfs)
         .mockClear()
@@ -377,17 +394,23 @@ describe('local telemetry through the production SDK lifecycle', () => {
           const result = await finiteFilesystemStats(...args);
           const zero = typeof result.bavail === 'bigint' ? 0n : 0;
           if (failure === 'bytes') return Object.assign(result, { bavail: zero, bfree: zero });
-          // A positive finite total distinguishes exhaustion from absent inode accounting.
           return Object.assign(result, { ffree: zero });
         });
+
       start();
       expect((await productApp().request('/items/one', { method: 'POST' })).status).toBe(201);
       await shutdownTelemetry();
-      expect(
-        checked,
-        'admission must inspect the actual filesystem, not just the telemetry cap'
-      ).toHaveBeenCalled();
-      const requests = await readRequests(await segmentFiles());
+      expect(checked).toHaveBeenCalled();
+
+      const afterPressureFiles = await segmentFiles();
+      if (failure === 'unknown') {
+        // Ruling 3 / A3: statfs EIO drops the batch and removes NOTHING (prior day survives).
+        expect(afterPressureFiles).toEqual(beforePressureFiles);
+      } else {
+        // Measured low disk headroom evicts prior days only; today's file stays and counts.
+        expect(afterPressureFiles).toEqual([todayFile]);
+      }
+      const requests = await readRequests(afterPressureFiles);
       expect(requestSpans(requests).some((span) => span.name === 'http.server.request')).toBe(
         false
       );
@@ -419,23 +442,42 @@ describe('local telemetry through the production SDK lifecycle', () => {
     );
   });
 
-  it('reads the existing reserve and drops on low or unknown allowance', async () => {
+  it('reads the existing reserve and drops on low or unknown allowance without unlinking prior days on unknown', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2027-01-01T12:00:00.000Z'));
     const reserve = vi.fn(() => 1_000_000_000);
-    const options = { bootId: BOOT_ID, env: {}, logDirectory, readReserveBytes: reserve };
-    startTelemetry(options);
+    const options = {
+      bootId: BOOT_ID,
+      env: {},
+      telemetryDirectory,
+      readReserveBytes: reserve,
+    };
+    startTelemetry(options as never);
     startTurnQueueWaitTelemetry({ turnId: 'turn-before-reserve-change' });
     await shutdownTelemetry();
-    expect(requestSpans(await readRequests(await segmentFiles()))).toHaveLength(1);
+    const priorFiles = await segmentFiles();
+    expect(requestSpans(await readRequests(priorFiles))).toHaveLength(1);
     expect(reserve).toHaveBeenCalled();
-    for (const value of [Number.MAX_SAFE_INTEGER, Number.NaN]) {
-      reserve.mockReturnValue(value);
-      startTelemetry(options);
+
+    // Test unknown reserve (NaN, unsafe integer) first: Ruling 3 requires prior-day files to survive untouched.
+    vi.setSystemTime(new Date('2027-01-02T12:00:00.000Z'));
+    for (const unknownReserve of [Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+      reserve.mockReturnValue(unknownReserve);
+      startTelemetry(options as never);
       startTurnQueueWaitTelemetry({ turnId: 'turn-reserve-refused' });
       await shutdownTelemetry();
+      expect(await segmentFiles()).toEqual(priorFiles);
       expect(JSON.stringify(await readRequests(await segmentFiles()))).not.toContain(
         'turn-reserve-refused'
       );
     }
+
+    // Measured low headroom (9 PB safe-integer reserve > 4 GiB available) evicts prior-day files and still drops.
+    reserve.mockReturnValue(Number.MAX_SAFE_INTEGER);
+    startTelemetry(options as never);
+    startTurnQueueWaitTelemetry({ turnId: 'turn-reserve-low' });
+    await shutdownTelemetry();
+    expect(await segmentFiles()).toEqual([]);
   });
 
   it('starts a fresh segment after restart rather than appending behind a truncated fragment', async () => {
@@ -445,7 +487,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
     const old = await segmentFiles();
     expect(old).toHaveLength(1);
     const file = old[0]!;
-    await fs.appendFile(file, '{"resourceSpans":');
+    await fs.appendFile(file, Buffer.from([0x1f, 0x8b, 0x08]));
     const torn = await fs.readFile(file);
     start();
     startTurnQueueWaitTelemetry({ turnId: 'turn-after-restart' });
@@ -463,8 +505,8 @@ describe('local telemetry through the production SDK lifecycle', () => {
     await shutdownTelemetry();
     const files = await segmentFiles();
     expect(requestSpans(await readRequests(files))).toHaveLength(1);
-    await fs.rm(logDirectory, { recursive: true });
-    await fs.mkdir(logDirectory, { mode: 0o500 });
+    await fs.rm(telemetryDirectory, { recursive: true });
+    await fs.chmod(parentDir, 0o500);
     start();
     const result = Promise.resolve({ accepted: true });
     const first = startTurnQueueWaitTelemetry({ turnId: TURN_ID });
@@ -486,10 +528,8 @@ describe('local telemetry through the production SDK lifecycle', () => {
     expect(cleanup).toHaveBeenCalledOnce();
     expect((await productApp().request('/items/one', { method: 'POST' })).status).toBe(201);
     await expect(shutdownTelemetry()).resolves.toBeUndefined();
-    expect(await segmentFiles(), 'unwritable capture must not prevent product settlement').toEqual(
-      []
-    );
-    await fs.chmod(logDirectory, 0o700);
+    await fs.chmod(parentDir, 0o700);
+    await expect(fs.lstat(telemetryDirectory)).rejects.toMatchObject({ code: 'ENOENT' });
     start();
     startTurnQueueWaitTelemetry({ turnId: 'turn-after-permission-restored' });
     await shutdownTelemetry();
@@ -534,17 +574,510 @@ describe('local telemetry through the production SDK lifecycle', () => {
       )
     ).toEqual([{ intValue: 404 }, { intValue: 201 }]);
   });
+
+  it('holds total and daily byte caps after every file operation across interleaved traces and metrics over multiple UTC days', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const dailyCap = 3_200;
+    const totalCap = 5_200;
+    const observations: Array<{ readonly total: number; readonly maxDay: number }> = [];
+
+    const recordCapsNow = async () => {
+      const entries = await fs.readdir(telemetryDirectory).catch(() => [] as string[]);
+      let total = 0;
+      const byDay = new Map<string, number>();
+      for (const name of entries) {
+        if (!OWNED_SEGMENT_PATTERN.test(name)) continue;
+        const stat = await fs.lstat(join(telemetryDirectory, name));
+        if (!stat.isFile() || stat.isSymbolicLink()) continue;
+        total += stat.size;
+        const day = name.slice(0, 10);
+        byDay.set(day, (byDay.get(day) ?? 0) + stat.size);
+      }
+      observations.push({
+        total,
+        maxDay: byDay.size > 0 ? Math.max(...byDay.values()) : 0,
+      });
+    };
+
+    const realOpen = fs.open.bind(fs);
+    const realUnlink = fs.unlink.bind(fs);
+    vi.spyOn(fs, 'open').mockImplementation((async (...args) => {
+      const handle = await realOpen(...args);
+      const realWrite = handle.write.bind(handle);
+      vi.spyOn(handle, 'write').mockImplementation((async (...writeArgs: unknown[]) => {
+        const res = await (realWrite as (...a: unknown[]) => Promise<{ bytesWritten: number }>)(
+          ...writeArgs
+        );
+        await recordCapsNow();
+        return res;
+      }) as FileHandle['write']);
+      return handle;
+    }) as typeof fs.open);
+    vi.spyOn(fs, 'unlink').mockImplementation((async (...args) => {
+      await realUnlink(...args);
+      await recordCapsNow();
+    }) as typeof fs.unlink);
+
+    for (let dayOffset = 0; dayOffset < 4; dayOffset += 1) {
+      vi.setSystemTime(new Date(`2027-01-0${dayOffset + 1}T14:00:00.000Z`));
+      start(
+        {
+          OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: String(totalCap),
+          OPENKIT_TELEMETRY_LOCAL_MAX_BYTES_PER_DAY: String(dailyCap),
+        },
+        new InMemorySpanExporter()
+      );
+      const rounds = dayOffset === 3 ? 1 : 6;
+      const tokenChunks = dayOffset === 3 ? 4 : 25;
+      for (let round = 0; round < rounds; round += 1) {
+        const wait = startTurnQueueWaitTelemetry({
+          turnId: `turn-d${dayOffset}-r${round}-${incompressibleToken(dayOffset * 10 + round, tokenChunks)}`,
+        });
+        wait.finish('success');
+        await withLifecycleStageTelemetry(
+          {
+            stage: 'validation',
+            workerKind: 'internal',
+            turnId: `turn-d${dayOffset}-r${round}`,
+          },
+          async () => undefined
+        );
+      }
+      await shutdownTelemetry();
+      await recordCapsNow();
+    }
+
+    // Assert every recorded post-operation snapshot outside filesystem callbacks (so assertions cannot be swallowed as drops).
+    expect(observations.length).toBeGreaterThan(0);
+    for (const snapshot of observations) {
+      expect(snapshot.total).toBeLessThanOrEqual(totalCap);
+      expect(snapshot.maxDay).toBeLessThanOrEqual(dailyCap);
+    }
+
+    const files = await segmentFiles();
+    expect(files.length).toBeGreaterThan(0);
+    const mixed = await readMixedRecords(files);
+    expect(mixed.traces.length).toBeGreaterThan(0);
+    expect(mixed.metrics.length).toBeGreaterThan(0);
+  });
+
+  it('recovers from single injected filesystem faults and equal-size file replacement without exceeding caps or mutating foreign bytes', async () => {
+    const exporter = new InMemorySpanExporter();
+    start(
+      {
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: '32768',
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES_PER_DAY: '16384',
+      },
+      exporter
+    );
+
+    startTurnQueueWaitTelemetry({ turnId: 'turn-initial-owned' }).finish('success');
+    await vi.waitFor(async () => expect((await segmentFiles()).length).toBe(1));
+    const firstFile = (await segmentFiles())[0]!;
+    const firstSize = (await fs.lstat(firstFile)).size;
+
+    // A2: Replace active file between two writes with a different regular file of equal byte size.
+    const foreignEqual = Buffer.alloc(firstSize, 0x42);
+    await fs.unlink(firstFile);
+    await fs.writeFile(firstFile, foreignEqual);
+
+    startTurnQueueWaitTelemetry({ turnId: 'turn-after-equal-replacement' }).finish('success');
+    await vi.waitFor(async () => expect((await segmentFiles()).length).toBe(2));
+    expect(await fs.readFile(firstFile)).toEqual(foreignEqual);
+    // Remove our planted non-gzip replacement so the remaining owned files are valid gzip.
+    await fs.unlink(firstFile);
+
+    const realReaddir = fs.readdir.bind(fs);
+    const realLstat = fs.lstat.bind(fs);
+    const realOpen = fs.open.bind(fs);
+
+    for (const fault of ['readdir', 'lstat', 'open', 'short-write', 'close'] as const) {
+      const beforeDrops = readLocalTelemetryBudget()!.droppedRequests;
+      let injected = false;
+      const spy =
+        fault === 'readdir'
+          ? vi.spyOn(fs, 'readdir').mockImplementation((async (...args) => {
+              if (!injected && String(args[0]) === telemetryDirectory) {
+                injected = true;
+                throw Object.assign(new Error('readdir EIO'), { code: 'EIO' });
+              }
+              return realReaddir(...(args as Parameters<typeof realReaddir>));
+            }) as typeof fs.readdir)
+          : fault === 'lstat'
+            ? vi.spyOn(fs, 'lstat').mockImplementation((async (...args) => {
+                if (!injected && String(args[0]).startsWith(telemetryDirectory)) {
+                  injected = true;
+                  throw Object.assign(new Error('lstat EIO'), { code: 'EIO' });
+                }
+                return realLstat(...args);
+              }) as typeof fs.lstat)
+            : fault === 'open'
+              ? vi.spyOn(fs, 'open').mockImplementation((async (...args) => {
+                  if (!injected && String(args[0]).startsWith(telemetryDirectory)) {
+                    injected = true;
+                    throw Object.assign(new Error('open EACCES'), { code: 'EACCES' });
+                  }
+                  return realOpen(...args);
+                }) as typeof fs.open)
+              : fault === 'short-write'
+                ? vi.spyOn(fs, 'open').mockImplementation((async (...args) => {
+                    const handle = await realOpen(...args);
+                    if (!injected && String(args[0]).startsWith(telemetryDirectory)) {
+                      injected = true;
+                      const realWrite = handle.write.bind(handle);
+                      vi.spyOn(handle, 'write').mockImplementation(((buf: Uint8Array) =>
+                        realWrite(buf, 0, 4)) as FileHandle['write']);
+                    }
+                    return handle;
+                  }) as typeof fs.open)
+                : vi.spyOn(fs, 'open').mockImplementation((async (...args) => {
+                    const handle = await realOpen(...args);
+                    if (!injected && String(args[0]).startsWith(telemetryDirectory)) {
+                      injected = true;
+                      const realClose = handle.close.bind(handle);
+                      vi.spyOn(handle, 'close').mockImplementation(async () => {
+                        await realClose();
+                        throw Object.assign(new Error('close EIO'), { code: 'EIO' });
+                      });
+                    }
+                    return handle;
+                  }) as typeof fs.open);
+
+      startTurnQueueWaitTelemetry({ turnId: `turn-fault-${fault}` }).finish('success');
+      await vi.waitFor(() =>
+        expect(readLocalTelemetryBudget()!.droppedRequests).toBe(beforeDrops + 1)
+      );
+      spy.mockRestore();
+
+      // A4: Live budget read after a short write or close fault matches actual bytes on disk before another export.
+      const diskSum = (
+        await Promise.all((await segmentFiles()).map(async (f) => (await fs.lstat(f)).size))
+      ).reduce((a, b) => a + b, 0);
+      expect(readLocalTelemetryBudget()!.usedBytes).toBe(diskSum);
+
+      // Recovery: next batch lands in a clean new segment and is readable.
+      startTurnQueueWaitTelemetry({ turnId: `turn-recovered-${fault}` }).finish('success');
+      await vi.waitFor(async () => {
+        const readableFiles = [];
+        for (const candidate of await segmentFiles()) {
+          try {
+            gunzipSync(await fs.readFile(candidate));
+            readableFiles.push(candidate);
+          } catch {
+            // The 4-byte torn file from short-write is never appended behind.
+          }
+        }
+        const text = JSON.stringify(await readRequests(readableFiles));
+        expect(text).toContain(`turn-recovered-${fault}`);
+      });
+    }
+
+    await shutdownTelemetry();
+  });
+
+  it('preserves spent today bytes across restarts, lower-then-raise limit changes on the same UTC day, and foreign entries', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2027-01-01T18:00:00.000Z'));
+
+    // Day 1: write one prior-day file plus plant foreign file, directory, and segment-named symlink.
+    start(
+      {
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: '6000',
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES_PER_DAY: '4000',
+      },
+      new InMemorySpanExporter()
+    );
+    startTurnQueueWaitTelemetry({
+      turnId: `turn-day1-${incompressibleToken(1, 35)}`,
+    }).finish('success');
+    await shutdownTelemetry();
+    const day1Files = await segmentFiles();
+    expect(day1Files).toHaveLength(1);
+
+    const externalTarget = join(root, 'external-keep.txt');
+    await fs.writeFile(externalTarget, 'external-target-bytes');
+    const foreignFile = join(telemetryDirectory, 'foreign.txt');
+    const foreignDir = join(
+      telemetryDirectory,
+      '2026-12-31T00-00-00.000Z-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.jsonl.gz'
+    );
+    const foreignSymlink = join(
+      telemetryDirectory,
+      '2026-12-30T00-00-00.000Z-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.jsonl.gz'
+    );
+    await fs.writeFile(foreignFile, 'foreign-file-bytes');
+    await fs.mkdir(foreignDir, { mode: 0o700 });
+    await fs.symlink(externalTarget, foreignSymlink);
+
+    // Day 2: write ~2,400 gz bytes under 4,000 daily / 6,000 total.
+    vi.setSystemTime(new Date('2027-01-02T09:00:00.000Z'));
+    start(
+      {
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: '6000',
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES_PER_DAY: '4000',
+      },
+      new InMemorySpanExporter()
+    );
+    startTurnQueueWaitTelemetry({
+      turnId: `turn-day2-a-${incompressibleToken(2, 45)}`,
+    }).finish('success');
+    startTurnQueueWaitTelemetry({
+      turnId: `turn-day2-b-${incompressibleToken(3, 45)}`,
+    }).finish('success');
+    await shutdownTelemetry();
+
+    const day2OwnedFiles = (await ownedSegmentFiles()).filter((f) =>
+      basename(f).startsWith('2027-01-02')
+    );
+    expect(day2OwnedFiles).toHaveLength(1);
+    const spentDay2Bytes = (await fs.lstat(day2OwnedFiles[0]!)).size;
+    expect(spentDay2Bytes).toBeGreaterThan(1_200);
+    expect(spentDay2Bytes).toBeLessThanOrEqual(4_000);
+    const intactDay2Content = await fs.readFile(day2OwnedFiles[0]!);
+
+    // Ruling 1 / A1: Lower both limits below spentDay2Bytes on the same UTC day and restart.
+    const loweredCap = Math.floor(spentDay2Bytes / 2);
+    start(
+      {
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: String(loweredCap),
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES_PER_DAY: String(loweredCap),
+      },
+      new InMemorySpanExporter()
+    );
+    // startTurnQueueWaitTelemetry ends worker.turn.dispatch (1 request), and .finish ends worker.queue.wait (2nd request).
+    startTurnQueueWaitTelemetry({ turnId: 'turn-blocked-under-lowered' }).finish('success');
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(readLocalTelemetryBudget(new Date('2027-01-02T10:00:00.000Z'))).toEqual({
+      usedBytes: spentDay2Bytes,
+      limitBytes: loweredCap,
+      todayBytes: spentDay2Bytes,
+      dailyLimitBytes: loweredCap,
+      droppedRequests: 2,
+    });
+    await shutdownTelemetry();
+
+    // Prior-day file was removed; today's file was neither removed nor truncated (still valid gzip!).
+    await expect(fs.lstat(day1Files[0]!)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await fs.readFile(day2OwnedFiles[0]!)).toEqual(intactDay2Content);
+    expect(() => gunzipSync(intactDay2Content)).not.toThrow();
+
+    // Restore original limit + 200 bytes on the SAME UTC day and restart: spentDay2Bytes still counts!
+    const tightRestoredDaily = spentDay2Bytes + 200;
+    start(
+      {
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: '6000',
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES_PER_DAY: String(tightRestoredDaily),
+      },
+      new InMemorySpanExporter()
+    );
+    startTurnQueueWaitTelemetry({
+      turnId: `turn-exceeds-remaining-budget-${incompressibleToken(4, 30)}`,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(readLocalTelemetryBudget(new Date('2027-01-02T11:00:00.000Z'))!.droppedRequests).toBe(1);
+    expect(readLocalTelemetryBudget(new Date('2027-01-02T11:00:00.000Z'))!.todayBytes).toBe(
+      spentDay2Bytes
+    );
+    await shutdownTelemetry();
+
+    // Next UTC day under the lowered cap: yesterday's larger file is now a prior day and rolls off, and new writes resume.
+    vi.setSystemTime(new Date('2027-01-03T01:00:00.000Z'));
+    start(
+      {
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: '2500',
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES_PER_DAY: '2500',
+      },
+      new InMemorySpanExporter()
+    );
+    startTurnQueueWaitTelemetry({ turnId: 'turn-day3-resumed' }).finish('success');
+    await shutdownTelemetry();
+
+    await expect(fs.lstat(day2OwnedFiles[0]!)).rejects.toMatchObject({ code: 'ENOENT' });
+    const day3Files = await ownedSegmentFiles();
+    expect(day3Files).toHaveLength(1);
+    expect(JSON.stringify(await readRequests(day3Files))).toContain('turn-day3-resumed');
+
+    // Foreign entries and symlink target survived every prune pass untouched.
+    expect(await fs.readFile(foreignFile, 'utf8')).toBe('foreign-file-bytes');
+    expect((await fs.lstat(foreignDir)).isDirectory()).toBe(true);
+    expect((await fs.lstat(foreignSymlink)).isSymbolicLink()).toBe(true);
+    expect(await fs.readFile(externalTarget, 'utf8')).toBe('external-target-bytes');
+  });
+
+  it('refuses to evict a symlink swapped between listing and removal, a failed unlink, a future UTC day, or prior days when only the daily cap is lowered', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+
+    // 1. Seed Day 1 segment, then step to Day 2 with tight total cap requiring Day 1 eviction.
+    vi.setSystemTime(new Date('2027-01-01T12:00:00.000Z'));
+    start(
+      {
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: '4000',
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES_PER_DAY: '4000',
+      },
+      new InMemorySpanExporter()
+    );
+    startTurnQueueWaitTelemetry({
+      turnId: `turn-day1-seed-${incompressibleToken(11, 20)}`,
+    }).finish('success');
+    await shutdownTelemetry();
+    const [day1File] = await ownedSegmentFiles();
+    expect(day1File).toBeDefined();
+    const day1Bytes = (await fs.lstat(day1File!)).size;
+
+    // 1a. Lowering ONLY daily cap while total cap still has room removes NO prior-day files at startup or on refused write.
+    vi.setSystemTime(new Date('2027-01-02T09:00:00.000Z'));
+    start(
+      {
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: String(day1Bytes * 4),
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES_PER_DAY: '100',
+      },
+      new InMemorySpanExporter()
+    );
+    startTurnQueueWaitTelemetry({ turnId: 'turn-over-lowered-daily-only' }).finish('success');
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect((await fs.lstat(day1File!)).size).toBe(day1Bytes);
+    expect(readLocalTelemetryBudget(new Date('2027-01-02T09:01:00.000Z'))).toEqual({
+      usedBytes: day1Bytes,
+      limitBytes: day1Bytes * 4,
+      todayBytes: 0,
+      dailyLimitBytes: 100,
+      droppedRequests: 2,
+    });
+    await shutdownTelemetry();
+    expect((await fs.lstat(day1File!)).size).toBe(day1Bytes);
+
+    // 1b. Inject one failed unlink under total pressure: batch drops (never written over cap), Day 1 survives, then retry succeeds.
+    const tightCap = day1Bytes + 100;
+    const realUnlink = fs.unlink.bind(fs);
+    let failUnlinkOnce = true;
+    const unlinkSpy = vi.spyOn(fs, 'unlink').mockImplementation((async (...args) => {
+      if (failUnlinkOnce && String(args[0]) === day1File) {
+        failUnlinkOnce = false;
+        throw Object.assign(new Error('unlink EIO'), { code: 'EIO' });
+      }
+      return realUnlink(...args);
+    }) as typeof fs.unlink);
+
+    start(
+      {
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: String(tightCap),
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES_PER_DAY: String(tightCap),
+      },
+      new InMemorySpanExporter()
+    );
+    startTurnQueueWaitTelemetry({ turnId: 'turn-blocked-by-unlink-fault' });
+    await vi.waitFor(() => expect(readLocalTelemetryBudget()!.droppedRequests).toBe(1));
+    expect((await fs.lstat(day1File!)).size).toBe(day1Bytes);
+    expect(await ownedSegmentFiles()).toEqual([day1File]);
+    unlinkSpy.mockRestore();
+
+    // Retry after unlink fault clears: Day 1 is evicted and the new Day 2 batch lands.
+    startTurnQueueWaitTelemetry({ turnId: 'turn-after-unlink-recovers' });
+    await vi.waitFor(async () => {
+      const files = await ownedSegmentFiles();
+      expect(files).toHaveLength(1);
+      expect(basename(files[0]!)).toMatch(/^2027-01-02/);
+    });
+    await shutdownTelemetry();
+
+    // 2. A1: Swap an earlier segment for a symlink at the statfs headroom read between listing and removal.
+    const [day2File] = await ownedSegmentFiles();
+    expect(day2File).toBeDefined();
+    const day2Bytes = (await fs.lstat(day2File!)).size;
+    const swapCap = day2Bytes + 50;
+    const externalTarget = join(root, 'swap-target.txt');
+    await fs.writeFile(externalTarget, 'never-delete-target');
+
+    vi.setSystemTime(new Date('2027-01-03T10:00:00.000Z'));
+    start(
+      {
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: String(swapCap),
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES_PER_DAY: String(swapCap),
+      },
+      new InMemorySpanExporter()
+    );
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    let swapped = false;
+    const statfsSpy = vi.spyOn(fs, 'statfs').mockImplementation(async (...args) => {
+      const stats = await finiteFilesystemStats(...args);
+      if (!swapped && String(args[0]) === telemetryDirectory) {
+        swapped = true;
+        await fs.unlink(day2File!);
+        await fs.symlink(externalTarget, day2File!);
+      }
+      return stats;
+    });
+    startTurnQueueWaitTelemetry({ turnId: 'turn-triggers-symlink-swap' });
+    await vi.waitFor(() => expect(readLocalTelemetryBudget()!.droppedRequests).toBe(1));
+    await shutdownTelemetry();
+    statfsSpy.mockRestore();
+
+    // Both the swapped symlink and its target survive untouched, and no Day 3 file was written over cap.
+    expect((await fs.lstat(day2File!)).isSymbolicLink()).toBe(true);
+    expect(await fs.readFile(externalTarget, 'utf8')).toBe('never-delete-target');
+    expect(await ownedSegmentFiles()).toEqual([]);
+    await fs.unlink(day2File!);
+
+    // 3. A2: Clock step backward never evicts a future UTC day; returning to that day still honors its spent bytes.
+    vi.setSystemTime(new Date('2027-01-05T12:00:00.000Z'));
+    start(
+      {
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: '4000',
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES_PER_DAY: '4000',
+      },
+      new InMemorySpanExporter()
+    );
+    startTurnQueueWaitTelemetry({
+      turnId: `turn-day5-${incompressibleToken(12, 10)}`,
+    });
+    await vi.waitFor(async () => expect((await ownedSegmentFiles()).length).toBe(1));
+    await shutdownTelemetry();
+    const [day5File] = await ownedSegmentFiles();
+    const day5Bytes = (await fs.lstat(day5File!)).size;
+    const exactDay5Cap = day5Bytes + 20;
+
+    // Step clock back to Jan 4 under exactDay5Cap: Jan 5 is a future day, counts in total, and must not be evicted.
+    vi.setSystemTime(new Date('2027-01-04T12:00:00.000Z'));
+    start(
+      {
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: String(exactDay5Cap),
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES_PER_DAY: String(exactDay5Cap),
+      },
+      new InMemorySpanExporter()
+    );
+    startTurnQueueWaitTelemetry({ turnId: 'turn-day4-clock-rollback' });
+    await vi.waitFor(() => expect(readLocalTelemetryBudget()!.droppedRequests).toBe(1));
+    await shutdownTelemetry();
+    expect(await ownedSegmentFiles()).toEqual([day5File]);
+
+    // Step clock forward back to Jan 5: already spent day5Bytes, so another batch still drops.
+    vi.setSystemTime(new Date('2027-01-05T13:00:00.000Z'));
+    start(
+      {
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: String(exactDay5Cap),
+        OPENKIT_TELEMETRY_LOCAL_MAX_BYTES_PER_DAY: String(exactDay5Cap),
+      },
+      new InMemorySpanExporter()
+    );
+    startTurnQueueWaitTelemetry({ turnId: 'turn-day5-second-blocked' });
+    await vi.waitFor(() => expect(readLocalTelemetryBudget()!.droppedRequests).toBe(1));
+    await shutdownTelemetry();
+    expect(await ownedSegmentFiles()).toEqual([day5File]);
+  });
 });
 
-/**
- * Supplies explicit finite capacity, not a claim about the fixture's backing filesystem.
- * Btrfs reports files=ffree=0 (no inode limit); that case has its own byte-only regression.
- * Only statfs capacity is doubled. Paths, permissions, appends, pruning and reads stay real.
- */
+function incompressibleToken(seed: number, chunks: number): string {
+  const parts: string[] = [];
+  for (let index = 0; index < chunks; index += 1) {
+    parts.push(createHash('sha256').update(`${seed}:${index}`).digest('base64url'));
+  }
+  return parts.join('');
+}
+
 async function finiteFilesystemStats(...args: Parameters<typeof fs.statfs>) {
   const stats = await readFilesystemStats(...args);
   const capacity = {
-    type: 0xef53, // Linux ext-family finite inode accounting, not a Btrfs policy exception.
+    type: 0xef53,
     bsize: 4096,
     blocks: 1_048_576,
     bfree: 1_048_576,
@@ -560,19 +1093,16 @@ async function finiteFilesystemStats(...args: Parameters<typeof fs.statfs>) {
   );
 }
 
-/** Adds only the agreed composition inputs; the variable also typechecks against unchanged main. */
 function start(env: NodeJS.ProcessEnv = {}, exporter?: InMemorySpanExporter): void {
-  const options = {
+  startTelemetry({
     bootId: BOOT_ID,
     env,
     ...(exporter ? { exporter } : {}),
-    logDirectory,
+    telemetryDirectory,
     readReserveBytes: () => 1_000_000_000,
-  };
-  startTelemetry(options);
+  } as never);
 }
 
-/** Composes real HTTP and dispatch producers, with a product-owned response and optional callback. */
 function productApp(dispatch: () => void = () => {}): Hono {
   const app = new Hono();
   app.use(createHttpTelemetryMiddleware());
@@ -588,27 +1118,31 @@ function productApp(dispatch: () => void = () => {}): Hono {
   return app;
 }
 
-/** Enumerates only this fixture's log subtree, without imposing a production filename convention. */
-async function segmentFiles(directory = logDirectory): Promise<string[]> {
-  const entries = await fs.readdir(directory, { withFileTypes: true });
+async function segmentFiles(directory = telemetryDirectory): Promise<string[]> {
+  const entries = await fs
+    .readdir(directory, { withFileTypes: true })
+    .catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return [];
+      throw error;
+    });
   const files: string[] = [];
   for (const entry of entries) {
     const path = join(directory, entry.name);
-    if (entry.isDirectory()) files.push(...(await segmentFiles(path)));
-    else {
-      expect(entry.isFile(), 'the sink must not introduce symlinks or special files').toBe(true);
-      files.push(path);
-    }
+    if (entry.isFile()) files.push(path);
   }
   return files.sort();
 }
 
-/** Parses complete UTF-8 export requests with standard JSON, checking framing before shape. */
+async function ownedSegmentFiles(): Promise<string[]> {
+  return (await segmentFiles()).filter((file) => OWNED_SEGMENT_PATTERN.test(basename(file)));
+}
+
 async function readRequests(files: string[]): Promise<TraceRequest[]> {
   const requests: TraceRequest[] = [];
   for (const file of files) {
-    const bytes = await fs.readFile(file);
-    if (bytes.length === 0) continue;
+    const compressed = await fs.readFile(file);
+    if (compressed.length === 0) continue;
+    const bytes = gunzipSync(compressed);
     expect(bytes.at(-1), 'each complete request ends with one newline').toBe(10);
     const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     for (const line of text.slice(0, -1).split('\n')) {
@@ -622,7 +1156,28 @@ async function readRequests(files: string[]): Promise<TraceRequest[]> {
   return requests;
 }
 
-/** Selects standard span fields for assertions; this is not an OTLP decoder. */
+async function readMixedRecords(
+  files: string[]
+): Promise<{ traces: TraceRequest[]; metrics: MetricRequest[] }> {
+  const traces: TraceRequest[] = [];
+  const metrics: MetricRequest[] = [];
+  for (const file of files) {
+    const compressed = await fs.readFile(file);
+    if (compressed.length === 0) continue;
+    const bytes = gunzipSync(compressed);
+    expect(bytes.at(-1)).toBe(10);
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    for (const line of text.slice(0, -1).split('\n')) {
+      expect(Buffer.byteLength(line)).toBeLessThanOrEqual(REQUEST_LIMIT);
+      const parsed = JSON.parse(line) as Record<string, unknown>;
+      if ('resourceSpans' in parsed) traces.push(parsed as unknown as TraceRequest);
+      else if ('resourceMetrics' in parsed) metrics.push(parsed as unknown as MetricRequest);
+      else throw new Error(`Unexpected record keys: ${Object.keys(parsed).join(',')}`);
+    }
+  }
+  return { traces, metrics };
+}
+
 function requestSpans(requests: TraceRequest[]) {
   return requests.flatMap((request) =>
     request.resourceSpans.flatMap((resource) => resource.scopeSpans.flatMap((scope) => scope.spans))

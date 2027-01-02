@@ -56,12 +56,13 @@ pnpm run app:run --rebuild
 
 A fresh local App starts with official Provider profiles and no connected API keys. Putting a key in `~/nano-data/secrets/openkit.env` or exporting it in the host shell does not connect the default OpenRouter profile, because that profile names a Vault reference. As the administrator, connect the Provider in **Settings → Models and providers** and store the API key through Vault, following [Connect Your First Working Model](../../skills/openkit-ops/references/getting-started.en.md#connect-your-first-working-model).
 
-For a direct Docker run, create two private directories on the host, `$HOME/openkit-data` and `$HOME/openkit-data.backups`. Write `$HOME/openkit-data/config/boot.jsonc` with `"schemaVersion": 1` and `"mode": "server"` first. Do not write `config/server.jsonc` on that fresh root. The second mount keeps deployment backups on the host when Docker removes the container.
+For a direct Docker run, create three private directories on the host, `$HOME/openkit-data`, `$HOME/openkit-data.backups`, and `$HOME/openkit-data.telemetry` (omit the `.telemetry` directory and mount when `OTEL_SDK_DISABLED=true`). Write `$HOME/openkit-data/config/boot.jsonc` with `"schemaVersion": 1` and `"mode": "server"` first. Do not write `config/server.jsonc` on that fresh root. The second mount keeps deployment backups on the host when Docker removes the container, and the third mount keeps compressed `.jsonl.gz` operational telemetry on the host across container replacement without including it in Data Root backups; without the third mount on a mounted `/data/openkit`, NanoCore leaves local telemetry storage off rather than writing into the container layer.
 
 ```bash
 docker run --rm -it --env BETTER_AUTH_SECRET -p 127.0.0.1:8080:8080 \
   --mount "type=bind,src=$HOME/openkit-data,dst=/data/openkit" \
   --mount "type=bind,src=$HOME/openkit-data.backups,dst=/data/openkit.backups" \
+  --mount "type=bind,src=$HOME/openkit-data.telemetry,dst=/data/openkit.telemetry" \
   openkit/app:dev
 ```
 

@@ -3,41 +3,32 @@ import fs, { type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  appendTelemetrySegment,
-  closeTelemetrySegment,
-  createTelemetrySegment,
-  hasTelemetryHeadroom,
+import * as localStorage from './local.js';
+
+const {
+  checkTelemetryHeadroom,
   listTelemetrySegments,
+  measureTelemetrySegmentsSync,
   removeTelemetrySegment,
-  telemetrySegmentNeedsClose,
-} from './local.js';
+  writeTelemetrySegment,
+} = localStorage;
 
 const readFilesystemStats = fs.statfs;
 const roots: string[] = [];
-const handles: FileHandle[] = [];
 
 afterEach(async () => {
   vi.restoreAllMocks();
-  for (const handle of handles.splice(0)) await handle.close().catch(() => {});
   for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true });
 });
 
-/** Each physical scenario owns real files under a fresh private root. */
 async function fixture() {
   const root = await fs.mkdtemp(join(tmpdir(), 'storage-telemetry-'));
   roots.push(root);
-  return { root, directory: join(root, 'logs', 'telemetry') };
+  const parent = join(root, 'parent');
+  await fs.mkdir(parent, { mode: 0o700 });
+  return { root, parent, directory: join(parent, 'data.telemetry') };
 }
 
-/** Track actual descriptors so an assertion failure cannot leak a live test handle. */
-async function openSegment(path: string): Promise<FileHandle> {
-  const handle = await createTelemetrySegment(path);
-  handles.push(handle);
-  return handle;
-}
-
-/** Only capacity is controlled; the default fs object still observes the real fixture filesystem. */
 function filesystemCapacity(
   overrides: Partial<{ bsize: bigint; bavail: bigint; files: bigint; ffree: bigint }> = {}
 ) {
@@ -53,90 +44,105 @@ function filesystemCapacity(
   });
 }
 
-describe('confined telemetry segment inventory', () => {
-  it('creates private directories and inventories exact sizes in age then path order', async () => {
-    // Operational Telemetry / Built-in Local Sink: owner-only, separate signals and oldest pruning facts.
+describe('confined telemetry segment inventory and live measurement', () => {
+  it('creates a private .telemetry directory, orders owned .jsonl.gz files chronologically, and ignores foreign entries', async () => {
     const { root, directory } = await fixture();
+    expect(measureTelemetrySegmentsSync(directory, '2027-01-02')).toBe('unknown');
     expect(await listTelemetrySegments(directory)).toEqual([]);
-    for (const path of [join(root, 'logs'), directory])
-      expect((await fs.stat(path)).mode & 0o777).toBe(0o700);
-    const entries = [
-      { name: 'traces-20-b.jsonl', bytes: Buffer.from([0, 255]), modified: 2_000 },
-      { name: 'metrics-30-f.jsonl', bytes: Buffer.from([1, 2, 3]), modified: 1_000 },
-      { name: 'traces-10-a.jsonl', bytes: Buffer.from([128]), modified: 2_000 },
-      { name: 'metrics-20-a.jsonl', bytes: Buffer.alloc(0), modified: 2_000 },
-    ];
-    for (const entry of entries) {
-      const path = join(directory, entry.name);
-      await fs.writeFile(path, entry.bytes);
-      await fs.utimes(path, new Date(entry.modified), new Date(entry.modified));
-    }
+    expect((await fs.stat(directory)).mode & 0o777).toBe(0o700);
+    expect(measureTelemetrySegmentsSync(directory, '2027-01-02')).toEqual({
+      usedBytes: 0,
+      todayBytes: 0,
+    });
+
+    const ownedA = '2027-01-01T23-59-59.900Z-11111111-1111-4111-8111-111111111111.jsonl.gz';
+    const ownedB = '2027-01-02T00-00-01.100Z-22222222-2222-4222-8222-222222222222.jsonl.gz';
+    const ownedC = '2027-01-02T00-00-01.100Z-11111111-1111-4111-8111-111111111111.jsonl.gz';
+    await fs.writeFile(join(directory, ownedB), Buffer.from([1, 2, 3, 4]));
+    await fs.writeFile(join(directory, ownedA), Buffer.from([9, 8]));
+    await fs.writeFile(join(directory, ownedC), Buffer.from([7]));
+
+    // Foreign entries: plain file, invalid calendar date, nested directory with segment name, symlink with segment name, hardlinked file.
+    const externalTarget = join(root, 'external-target.txt');
+    await fs.writeFile(externalTarget, 'external-bytes');
+    await fs.writeFile(join(directory, 'operator-note.txt'), 'keep-me');
+    await fs.writeFile(
+      join(directory, '2027-02-31T00-00-00.000Z-33333333-3333-4333-8333-333333333333.jsonl.gz'),
+      'invalid-date'
+    );
+    await fs.mkdir(
+      join(directory, '2027-01-02T01-00-00.000Z-44444444-4444-4444-8444-444444444444.jsonl.gz')
+    );
+    await fs.symlink(
+      externalTarget,
+      join(directory, '2027-01-02T02-00-00.000Z-55555555-5555-4555-8555-555555555555.jsonl.gz')
+    );
+    const hardlinkSource = join(root, 'hardlinked-source');
+    await fs.writeFile(hardlinkSource, 'shared-inode');
+    await fs.link(
+      hardlinkSource,
+      join(directory, '2027-01-02T03-00-00.000Z-66666666-6666-4666-8666-666666666666.jsonl.gz')
+    );
+
     const inventory = await listTelemetrySegments(directory);
-    expect(inventory.map((entry) => entry.path)).toEqual([
-      join(directory, 'metrics-30-f.jsonl'),
-      join(directory, 'metrics-20-a.jsonl'),
-      join(directory, 'traces-10-a.jsonl'),
-      join(directory, 'traces-20-b.jsonl'),
+    expect(inventory.map((entry) => entry.name)).toEqual([ownedA, ownedC, ownedB]);
+    expect(inventory.map((entry) => ({ day: entry.day, bytes: entry.bytes }))).toEqual([
+      { day: '2027-01-01', bytes: 2 },
+      { day: '2027-01-02', bytes: 1 },
+      { day: '2027-01-02', bytes: 4 },
     ]);
-    for (const entry of entries) {
-      const path = join(directory, entry.name);
-      expect(inventory).toContainEqual({
-        path,
-        bytes: entry.bytes.length,
-        modified: (await fs.stat(path)).mtimeMs,
-      });
-      expect(await fs.readFile(path)).toEqual(entry.bytes);
-    }
+    expect(measureTelemetrySegmentsSync(directory, '2027-01-02')).toEqual({
+      usedBytes: 7,
+      todayBytes: 5,
+    });
+    expect(measureTelemetrySegmentsSync(directory, '2027-01-03')).toEqual({
+      usedBytes: 7,
+      todayBytes: 0,
+    });
+    expect(await fs.readFile(join(directory, 'operator-note.txt'), 'utf8')).toBe('keep-me');
+    expect(await fs.readFile(externalTarget, 'utf8')).toBe('external-bytes');
   });
 
   it.each(['sink', 'ancestor'] as const)(
-    'revalidates a replaced %s directory and preserves bytes beyond its symlink',
+    'refuses a replaced %s symlink and reports unknown measurement without touching external bytes',
     async (linkAt) => {
-      const { root, directory } = await fixture();
+      const { root, parent, directory } = await fixture();
       await listTelemetrySegments(directory);
       const outside = join(root, 'outside');
-      const target = linkAt === 'sink' ? outside : join(outside, 'telemetry');
+      const target = linkAt === 'sink' ? outside : join(outside, 'data.telemetry');
       await fs.mkdir(target, { recursive: true });
-      const sentinel = join(target, 'traces-1-a.jsonl');
+      const sentinel = join(
+        target,
+        '2027-01-02T00-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz'
+      );
       const bytes = Buffer.from('external diagnostic bytes');
       await fs.writeFile(sentinel, bytes);
-      const linkedPath = linkAt === 'sink' ? directory : join(root, 'logs');
+      const linkedPath = linkAt === 'sink' ? directory : parent;
       await fs.rm(linkedPath, { recursive: true });
       await fs.symlink(outside, linkedPath, 'dir');
       await expect(listTelemetrySegments(directory)).rejects.toThrow();
-      await expect(listTelemetrySegments(directory)).rejects.toThrow();
+      expect(measureTelemetrySegmentsSync(directory, '2027-01-02')).toBe('unknown');
       expect(await fs.readFile(sentinel)).toEqual(bytes);
     }
   );
 
-  it('refuses a regular file in a required directory position without changing its bytes', async () => {
-    const { root, directory } = await fixture();
-    const bytes = Buffer.from('retained non-directory');
-    await fs.writeFile(join(root, 'logs'), bytes);
-    await expect(listTelemetrySegments(directory)).rejects.toThrow();
-    expect(await fs.readFile(join(root, 'logs'))).toEqual(bytes);
-  });
-
-  it.each(['unrecognized file', 'nested directory', 'segment symlink'] as const)(
-    'refuses an inventory containing a %s before exposing disposable paths',
-    async (kind) => {
-      const { root, directory } = await fixture();
-      await listTelemetrySegments(directory);
-      const sentinel = join(root, 'canonical');
-      await fs.writeFile(sentinel, 'canonical bytes');
-      if (kind === 'unrecognized file')
-        await fs.writeFile(join(directory, 'unowned'), 'unowned bytes');
-      else if (kind === 'nested directory') await fs.mkdir(join(directory, 'traces-1-a.jsonl'));
-      else await fs.symlink(sentinel, join(directory, 'traces-1-a.jsonl'));
+  it.each(['sink', 'parent'] as const)(
+    'refuses a regular file in the %s directory position without changing its bytes',
+    async (position) => {
+      const { parent, directory } = await fixture();
+      const target = position === 'sink' ? directory : parent;
+      await fs.rm(target, { recursive: true, force: true });
+      const bytes = Buffer.from('retained non-directory');
+      await fs.writeFile(target, bytes);
       await expect(listTelemetrySegments(directory)).rejects.toThrow();
-      expect(await fs.readFile(sentinel, 'utf8')).toBe('canonical bytes');
+      expect(measureTelemetrySegmentsSync(directory, '2027-01-02')).toBe('unknown');
+      expect(await fs.readFile(target)).toEqual(bytes);
     }
   );
 });
 
-describe('current telemetry filesystem headroom', () => {
-  it('reads the live original reserve receiver and admits byte equality without caching capacity', async () => {
-    // Core Storage / SQLite Layers and Operational Telemetry / Built-in Local Sink: preserve reserve.
+describe('telemetry filesystem headroom classification', () => {
+  it('distinguishes ok, low, and unknown headroom without conflating EIO with exhaustion', async () => {
     const { root } = await fixture();
     const checked = filesystemCapacity();
     const options = {
@@ -146,11 +152,10 @@ describe('current telemetry filesystem headroom', () => {
         return this.reserve;
       },
     };
-    // Ten 4096-byte blocks minus 1000 incoming bytes leave exactly the fixed reserve.
-    expect(await hasTelemetryHeadroom(options, root, 1_000)).toBe(true);
-    expect(await hasTelemetryHeadroom(options, root, 1_001)).toBe(false);
+    expect(await checkTelemetryHeadroom(options, root, 1_000)).toBe(true);
+    expect(await checkTelemetryHeadroom(options, root, 1_001)).toBe(false);
     options.reserve = 39_959;
-    expect(await hasTelemetryHeadroom(options, root, 1_001)).toBe(true);
+    expect(await checkTelemetryHeadroom(options, root, 1_001)).toBe(true);
     expect(checked).toHaveBeenCalledWith(root, { bigint: true });
   });
 
@@ -159,37 +164,52 @@ describe('current telemetry filesystem headroom', () => {
     ['fractional', 0.5],
     ['unsafe integer', Number.MAX_SAFE_INTEGER + 1],
     ['unknown', Number.NaN],
-  ] as const)('refuses a %s reserve although the space is enough', async (_label, reserve) => {
-    const { root } = await fixture();
-    filesystemCapacity({ bavail: 2n ** 60n });
-    expect(await hasTelemetryHeadroom({ readReserveBytes: () => reserve }, root, 1)).toBe(false);
-  });
+  ] as const)(
+    'rejects a %s reserve as unknown headroom although the space is enough',
+    async (_label, reserve) => {
+      const { root } = await fixture();
+      filesystemCapacity({ bavail: 2n ** 60n });
+      await expect(
+        checkTelemetryHeadroom({ readReserveBytes: () => reserve }, root, 1)
+      ).rejects.toThrow('Invalid telemetry reserve bytes.');
+    }
+  );
 
   it.each([
-    ['no positive block size', { bsize: 0n }, false],
-    ['negative available blocks', { bavail: -1n }, false],
     ['exhausted finite inodes', { ffree: 0n }, false],
     ['unreported inode limit', { files: 0n, ffree: 0n }, true],
     ['unreported inodes and exhausted bytes', { files: 0n, ffree: 0n, bavail: 0n }, false],
-  ] as const)('uses actual %s facts without consuming reserve', async (_label, facts, admitted) => {
+  ] as const)('evaluates %s headroom as %s', async (_label, facts, expected) => {
     const { root } = await fixture();
     filesystemCapacity(facts);
-    expect(await hasTelemetryHeadroom({ readReserveBytes: () => 1_000 }, root, 100)).toBe(admitted);
+    expect(await checkTelemetryHeadroom({ readReserveBytes: () => 1_000 }, root, 100)).toBe(
+      expected
+    );
   });
 
-  it('refuses unknown filesystem capacity through the same default fs object', async () => {
+  it.each([
+    ['no positive block size', { bsize: 0n }],
+    ['negative available blocks', { bavail: -1n }],
+  ] as const)('rejects %s filesystem statistics', async (_label, facts) => {
     const { root } = await fixture();
-    const refusal = Object.assign(new Error('Selected filesystem refusal.'), { code: 'EIO' });
-    const checked = vi.spyOn(fs, 'statfs').mockRejectedValue(refusal);
-    expect(await hasTelemetryHeadroom({ readReserveBytes: () => 0 }, root, 1)).toBe(false);
-    expect(checked).toHaveBeenCalledWith(root, { bigint: true });
+    filesystemCapacity(facts);
+    await expect(
+      checkTelemetryHeadroom({ readReserveBytes: () => 1_000 }, root, 100)
+    ).rejects.toThrow('Invalid filesystem statistics.');
   });
 
-  it('refuses an unavailable current reserve rather than granting unknown headroom', async () => {
+  it('propagates statfs EIO and throwing reserve readers as unknown headroom errors', async () => {
     const { root } = await fixture();
+    vi.spyOn(fs, 'statfs').mockRejectedValue(
+      Object.assign(new Error('Selected filesystem refusal.'), { code: 'EIO' })
+    );
+    await expect(checkTelemetryHeadroom({ readReserveBytes: () => 0 }, root, 1)).rejects.toThrow(
+      'Selected filesystem refusal.'
+    );
+
     filesystemCapacity();
-    expect(
-      await hasTelemetryHeadroom(
+    await expect(
+      checkTelemetryHeadroom(
         {
           readReserveBytes() {
             throw new Error('Current reserve unavailable.');
@@ -198,129 +218,239 @@ describe('current telemetry filesystem headroom', () => {
         root,
         1
       )
-    ).toBe(false);
+    ).rejects.toThrow('Current reserve unavailable.');
   });
 });
 
-describe('telemetry descriptor effects', () => {
-  it('exclusively creates owner-only bytes, appends exact buffers and closes before caller removal', async () => {
-    const { root } = await fixture();
-    const path = join(root, 'traces-1-a.jsonl');
-    const handle = await openSegment(path);
-    const active = { path, handle, bytes: 0 };
-    const first = Buffer.from([0, 255, 128, 10]);
-    const second = Buffer.from('a second request\n');
-    expect((await fs.stat(path)).mode & 0o777).toBe(0o600);
-    expect(await telemetrySegmentNeedsClose(active)).toBe(false);
-    await appendTelemetrySegment(active, first);
-    await appendTelemetrySegment(active, second);
-    expect(active.bytes).toBe(first.length + second.length);
-    expect(await fs.readFile(path)).toEqual(Buffer.concat([first, second]));
-    await closeTelemetrySegment(active);
-    await expect(handle.stat()).rejects.toMatchObject({ code: 'EBADF' });
-    await removeTelemetrySegment(path);
-    await expect(fs.lstat(path)).rejects.toMatchObject({ code: 'ENOENT' });
+describe('open-write-close telemetry segment ownership and replacement protection', () => {
+  it('exclusively creates 0o600 files, appends when identity matches, and closes descriptors after each write', async () => {
+    const { directory } = await fixture();
+    await listTelemetrySegments(directory);
+    const firstName = '2027-01-02T10-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz';
+    const firstBytes = Buffer.from([0x1f, 0x8b, 0x08, 0x00]);
+    const secondBytes = Buffer.from('second-member');
+
+    const created = await writeTelemetrySegment(
+      directory,
+      undefined,
+      () => ({ name: firstName, day: '2027-01-02' }),
+      firstBytes
+    );
+    expect(created.name).toBe(firstName);
+    expect(created.bytes).toBe(firstBytes.length);
+    expect((await fs.stat(join(directory, firstName))).mode & 0o777).toBe(0o600);
+
+    const appended = await writeTelemetrySegment(
+      directory,
+      created,
+      () => {
+        throw new Error('must reuse matching active segment without creating a new name');
+      },
+      secondBytes
+    );
+    expect(appended).toEqual({
+      ...created,
+      bytes: firstBytes.length + secondBytes.length,
+    });
+    expect(await fs.readFile(join(directory, firstName))).toEqual(
+      Buffer.concat([firstBytes, secondBytes])
+    );
+
+    await removeTelemetrySegment(directory, { ...appended, path: join(directory, firstName) });
+    await expect(fs.lstat(join(directory, firstName))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it.each(['existing file', 'existing symlink'] as const)(
-    'refuses an %s instead of overwriting or following its bytes',
+    'refuses an %s on exclusive creation instead of overwriting or following its bytes',
     async (kind) => {
-      const { root } = await fixture();
-      const original = join(root, 'original');
-      const path = kind === 'existing file' ? original : join(root, 'linked');
-      const bytes = Buffer.from('retained bytes');
-      await fs.writeFile(original, bytes);
-      if (kind === 'existing symlink') await fs.symlink(original, path);
-      await expect(createTelemetrySegment(path)).rejects.toThrow();
-      expect(await fs.readFile(original)).toEqual(bytes);
+      const { root, directory } = await fixture();
+      await listTelemetrySegments(directory);
+      const collidingName =
+        '2027-01-02T10-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz';
+      const original =
+        kind === 'existing file' ? join(directory, collidingName) : join(root, 'orig');
+      const retained = Buffer.from('retained-foreign-bytes');
+      await fs.writeFile(original, retained);
+      if (kind === 'existing symlink') {
+        await fs.symlink(original, join(directory, collidingName));
+      }
+
+      await expect(
+        writeTelemetrySegment(
+          directory,
+          undefined,
+          () => ({ name: collidingName, day: '2027-01-02' }),
+          Buffer.from('new-telemetry')
+        )
+      ).rejects.toThrow();
+      expect(await fs.readFile(original)).toEqual(retained);
     }
   );
 
-  it('refuses a real short append without retrying it or advancing the complete-byte counter', async () => {
-    // Operational Telemetry / Built-in Local Sink: abandon a partial append; do not repair its tail.
-    const { root } = await fixture();
-    const path = join(root, 'traces-1-a.jsonl');
-    const handle = await openSegment(path);
-    const active = { handle, bytes: 0 };
-    const bytes = Buffer.from('complete request\n');
-    const write = handle.write.bind(handle);
-    const written = vi
-      .spyOn(handle, 'write')
-      .mockImplementation(((buffer: Buffer) => write(buffer, 0, 2)) as FileHandle['write']);
-    await expect(appendTelemetrySegment(active, bytes)).rejects.toThrow();
-    expect(written).toHaveBeenCalledOnce();
-    expect(active.bytes).toBe(0);
-    expect(await fs.readFile(path)).toEqual(bytes.subarray(0, 2));
-    await closeTelemetrySegment(active);
-    await expect(handle.stat()).rejects.toMatchObject({ code: 'EBADF' });
-  });
+  it.each([
+    'equal-size regular replacement',
+    'different-size regular replacement',
+    'symlink replacement',
+    'directory replacement',
+    'hardlinked active file',
+    'missing active file',
+  ] as const)(
+    'never mutates foreign bytes and starts a new segment on %s',
+    async (replacementKind) => {
+      const { root, directory } = await fixture();
+      await listTelemetrySegments(directory);
+      const firstName = '2027-01-02T10-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz';
+      const secondName = '2027-01-02T10-00-01.000Z-22222222-2222-4222-8222-222222222222.jsonl.gz';
+      const firstPayload = Buffer.from('initial-owned-bytes');
+      const secondPayload = Buffer.from('next-owned-bytes');
 
-  it('preserves append refusal and the original counter when no write completes', async () => {
-    const { root } = await fixture();
-    const path = join(root, 'metrics-1-a.jsonl');
-    const handle = await openSegment(path);
-    const prefix = Buffer.from('previous complete request\n');
-    const active = { handle, bytes: 0 };
-    await appendTelemetrySegment(active, prefix);
-    const refusal = new Error('Selected descriptor write refusal.');
-    vi.spyOn(handle, 'write').mockRejectedValue(refusal);
-    await expect(appendTelemetrySegment(active, Buffer.from('unwritten\n'))).rejects.toBe(refusal);
-    expect(active.bytes).toBe(prefix.length);
-    expect(await fs.readFile(path)).toEqual(prefix);
-  });
+      const active = await writeTelemetrySegment(
+        directory,
+        undefined,
+        () => ({ name: firstName, day: '2027-01-02' }),
+        firstPayload
+      );
+      const firstPath = join(directory, firstName);
+      const foreignEqualBytes = Buffer.alloc(firstPayload.length, 0x5a);
+      const foreignOtherBytes = Buffer.from('foreign-different-length-bytes');
+      const externalTarget = join(root, 'external-sentinel');
+      await fs.writeFile(externalTarget, foreignEqualBytes);
+      const hardlinkAlias = join(root, 'hardlink-alias');
 
-  it.each(['missing', 'replaced file', 'directory', 'symlink'] as const)(
-    'requires close when the active path becomes %s while its original descriptor remains open',
-    async (kind) => {
-      const { root } = await fixture();
-      const path = join(root, 'traces-1-a.jsonl');
-      const handle = await openSegment(path);
-      const active = { path, handle, bytes: 0 };
-      const bytes = Buffer.from('old diagnostic bytes');
-      await appendTelemetrySegment(active, bytes);
-      const retained = join(root, 'old-segment');
-      await fs.rename(path, retained);
-      if (kind === 'replaced file') await fs.writeFile(path, 'replacement');
-      else if (kind === 'directory') await fs.mkdir(path);
-      else if (kind === 'symlink') await fs.symlink(retained, path);
-      expect(await telemetrySegmentNeedsClose(active)).toBe(true);
-      expect((await handle.stat()).size).toBe(bytes.length);
-      expect(await fs.readFile(retained)).toEqual(bytes);
+      if (replacementKind === 'hardlinked active file') {
+        await fs.link(firstPath, hardlinkAlias);
+      } else {
+        await fs.unlink(firstPath);
+        if (replacementKind === 'equal-size regular replacement') {
+          await fs.writeFile(firstPath, foreignEqualBytes);
+        } else if (replacementKind === 'different-size regular replacement') {
+          await fs.writeFile(firstPath, foreignOtherBytes);
+        } else if (replacementKind === 'symlink replacement') {
+          await fs.symlink(externalTarget, firstPath);
+        } else if (replacementKind === 'directory replacement') {
+          await fs.mkdir(firstPath);
+        }
+      }
+
+      const rotated = await writeTelemetrySegment(
+        directory,
+        active,
+        () => ({ name: secondName, day: '2027-01-02' }),
+        secondPayload
+      );
+      expect(rotated.name).toBe(secondName);
+      expect(rotated.bytes).toBe(secondPayload.length);
+      expect(await fs.readFile(join(directory, secondName))).toEqual(secondPayload);
+
+      if (replacementKind === 'equal-size regular replacement') {
+        expect(await fs.readFile(firstPath)).toEqual(foreignEqualBytes);
+      } else if (replacementKind === 'different-size regular replacement') {
+        expect(await fs.readFile(firstPath)).toEqual(foreignOtherBytes);
+      } else if (replacementKind === 'symlink replacement') {
+        expect(await fs.readFile(externalTarget)).toEqual(foreignEqualBytes);
+      } else if (replacementKind === 'directory replacement') {
+        expect((await fs.lstat(firstPath)).isDirectory()).toBe(true);
+      } else if (replacementKind === 'hardlinked active file') {
+        expect(await fs.readFile(hardlinkAlias)).toEqual(firstPayload);
+      } else {
+        await expect(fs.lstat(firstPath)).rejects.toMatchObject({ code: 'ENOENT' });
+      }
     }
   );
 
-  it('preserves a failed descriptor observation even when the pathname is absent', async () => {
-    const { root } = await fixture();
-    const path = join(root, 'traces-1-a.jsonl');
-    const handle = await openSegment(path);
-    await handle.close();
-    await fs.unlink(path);
-    await expect(telemetrySegmentNeedsClose({ path, handle })).rejects.toMatchObject({
-      code: 'EBADF',
-    });
+  it('refuses a short write without retrying and propagates close failures', async () => {
+    const { directory } = await fixture();
+    await listTelemetrySegments(directory);
+    const shortName = '2027-01-02T10-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz';
+    const closeFailName = '2027-01-02T10-00-01.000Z-22222222-2222-4222-8222-222222222222.jsonl.gz';
+    const payload = Buffer.from('complete-compressed-member');
+
+    const realOpen = fs.open.bind(fs);
+    let closedHandles = 0;
+    const openShortSpy = vi.spyOn(fs, 'open').mockImplementation((async (...args) => {
+      const handle = await realOpen(...args);
+      const realWrite = handle.write.bind(handle);
+      const realClose = handle.close.bind(handle);
+      vi.spyOn(handle, 'write').mockImplementation(((buffer: Uint8Array) =>
+        realWrite(buffer, 0, 3)) as FileHandle['write']);
+      vi.spyOn(handle, 'close').mockImplementation(async () => {
+        closedHandles += 1;
+        await realClose();
+      });
+      return handle;
+    }) as typeof fs.open);
+
+    await expect(
+      writeTelemetrySegment(
+        directory,
+        undefined,
+        () => ({ name: shortName, day: '2027-01-02' }),
+        payload
+      )
+    ).rejects.toThrow('Incomplete telemetry append.');
+    expect(closedHandles).toBe(1);
+    expect(await fs.readFile(join(directory, shortName))).toEqual(payload.subarray(0, 3));
+    openShortSpy.mockRestore();
+
+    const openCloseFailSpy = vi.spyOn(fs, 'open').mockImplementation((async (...args) => {
+      const handle = await realOpen(...args);
+      const realClose = handle.close.bind(handle);
+      vi.spyOn(handle, 'close').mockImplementation(async () => {
+        await realClose();
+        throw new Error('Selected close failure.');
+      });
+      return handle;
+    }) as typeof fs.open);
+
+    await expect(
+      writeTelemetrySegment(
+        directory,
+        undefined,
+        () => ({ name: closeFailName, day: '2027-01-02' }),
+        payload
+      )
+    ).rejects.toThrow('Selected close failure.');
+    openCloseFailSpy.mockRestore();
   });
 
-  it('contains close failure after releasing the actual descriptor and accepts no active segment', async () => {
-    const { root } = await fixture();
-    const handle = await openSegment(join(root, 'traces-1-a.jsonl'));
-    const close = handle.close.bind(handle);
-    vi.spyOn(handle, 'close').mockImplementation(async () => {
-      await close();
-      throw new Error('Selected close acknowledgement failure.');
-    });
-    await expect(closeTelemetrySegment({ handle })).resolves.toBeUndefined();
-    await expect(handle.stat()).rejects.toMatchObject({ code: 'EBADF' });
-    await expect(closeTelemetrySegment(undefined)).resolves.toBeUndefined();
-  });
+  it('re-verifies segment identity before removal and refuses symlinks, replacements, or hardlinks without unlinking', async () => {
+    const { root, directory } = await fixture();
+    await listTelemetrySegments(directory);
+    const name = '2027-01-01T10-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz';
+    const filePath = join(directory, name);
+    await fs.writeFile(filePath, Buffer.from('original-segment'));
+    const [listed] = await listTelemetrySegments(directory);
+    expect(listed).toBeDefined();
 
-  it('unlinks only the selected entry and propagates failed removal', async () => {
-    const { root } = await fixture();
-    const selected = join(root, 'metrics-1-a.jsonl');
-    const retained = join(root, 'canonical');
-    await fs.writeFile(selected, 'disposable bytes');
-    await fs.writeFile(retained, 'retained bytes');
-    await removeTelemetrySegment(selected);
-    expect(await fs.readFile(retained, 'utf8')).toBe('retained bytes');
-    await expect(removeTelemetrySegment(selected)).rejects.toMatchObject({ code: 'ENOENT' });
+    // 1. Swapping the segment for a symlink between listing and removal refuses to unlink either link or target.
+    const externalTarget = join(root, 'external-keep.txt');
+    await fs.writeFile(externalTarget, 'keep-external');
+    await fs.unlink(filePath);
+    await fs.symlink(externalTarget, filePath);
+    await expect(removeTelemetrySegment(directory, listed!)).rejects.toThrow(
+      'Telemetry segment changed before removal.'
+    );
+    expect((await fs.lstat(filePath)).isSymbolicLink()).toBe(true);
+    expect(await fs.readFile(externalTarget, 'utf8')).toBe('keep-external');
+
+    // 2. Swapping for a different regular file of equal size refuses to unlink the replacement.
+    await fs.unlink(filePath);
+    const replacement = Buffer.alloc(listed!.bytes, 0x58);
+    await fs.writeFile(filePath, replacement);
+    await expect(removeTelemetrySegment(directory, listed!)).rejects.toThrow(
+      'Telemetry segment changed before removal.'
+    );
+    expect(await fs.readFile(filePath)).toEqual(replacement);
+
+    // 3. Re-listing adopts the single-link regular file and removes it when unchanged, while a hardlink is refused.
+    const [relisted] = await listTelemetrySegments(directory);
+    const alias = join(root, 'hardlink-alias.txt');
+    await fs.link(filePath, alias);
+    await expect(removeTelemetrySegment(directory, relisted!)).rejects.toThrow(
+      'Telemetry segment changed before removal.'
+    );
+    await fs.unlink(alias);
+    await removeTelemetrySegment(directory, relisted!);
+    await expect(fs.lstat(filePath)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 });

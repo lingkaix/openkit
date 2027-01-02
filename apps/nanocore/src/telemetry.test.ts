@@ -20,6 +20,7 @@ import {
   createHttpTelemetryMiddleware,
   injectTelemetryContext,
   type QueueWaitOutcome,
+  readLocalTelemetryBudget,
   recordNanoHostEffectAcceptance,
   resolveTelemetryConfiguration,
   shutdownTelemetry,
@@ -32,10 +33,12 @@ import {
 const VALID_ENDPOINT = 'http://127.0.0.1:4318';
 const TEST_BOOT_ID = 'boot_telemetry-instance';
 const readFilesystemStats = fs.statfs;
-let logDirectory: string;
+let tempParent: string;
+let telemetryDirectory: string;
 
 beforeEach(async () => {
-  logDirectory = await mkdtemp(join(tmpdir(), 'telemetry-lifecycle-'));
+  tempParent = await mkdtemp(join(tmpdir(), 'telemetry-lifecycle-'));
+  telemetryDirectory = join(tempParent, 'data.telemetry');
   vi.spyOn(fs, 'statfs').mockImplementation(finiteFilesystemStats);
 });
 
@@ -44,7 +47,7 @@ afterEach(async () => {
     await shutdownTelemetry();
   } finally {
     vi.restoreAllMocks();
-    await rm(logDirectory, { recursive: true, force: true });
+    await rm(tempParent, { recursive: true, force: true });
   }
 });
 
@@ -73,7 +76,7 @@ async function finiteFilesystemStats(...args: Parameters<typeof fs.statfs>) {
 
 /** Keeps every lifecycle test's optional local sink inside its own disposable directory. */
 function startTelemetry(options: Parameters<typeof startProductionTelemetry>[0]) {
-  const localOptions = { ...options, logDirectory, readReserveBytes: () => 1_000_000_000 };
+  const localOptions = { ...options, telemetryDirectory, readReserveBytes: () => 1_000_000_000 };
   return startProductionTelemetry(localOptions);
 }
 
@@ -1071,6 +1074,45 @@ describe('bounded HTTP telemetry classification', () => {
     consoleFault.mockRestore();
     brokenObserverTracer.mockRestore();
     exitFaultWith.mockRestore();
+  });
+
+  it('skips local directory resolution when disabled and continues startup with external capture when resolution throws EIO', async () => {
+    const disabledResolver = vi.fn(() => {
+      throw Object.assign(new Error('resolver should not run when disabled'), { code: 'EIO' });
+    });
+    const disabledConfig = startProductionTelemetry({
+      bootId: 'boot_disabled_resolver',
+      env: { OTEL_SDK_DISABLED: ' true ' },
+      telemetryDirectory: disabledResolver,
+      readReserveBytes: () => 0,
+    });
+    expect(disabledConfig.enabled).toBe(false);
+    expect(disabledResolver).not.toHaveBeenCalled();
+    expect(readLocalTelemetryBudget()).toBeNull();
+    await shutdownTelemetry();
+
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const exporter = new InMemorySpanExporter();
+    const throwingResolver = vi.fn(() => {
+      throw Object.assign(new Error('Input/output error'), { code: 'EIO' });
+    });
+    const enabledConfig = startProductionTelemetry({
+      bootId: 'boot_throwing_resolver',
+      env: { OTEL_EXPORTER_OTLP_ENDPOINT: 'http://127.0.0.1:4318' },
+      telemetryDirectory: throwingResolver,
+      readReserveBytes: () => 0,
+      exporter,
+    });
+    expect(enabledConfig).toEqual({ enabled: true, exportConfigured: true });
+    expect(throwingResolver).toHaveBeenCalledTimes(1);
+    expect(readLocalTelemetryBudget()).toBeNull();
+
+    const app = new Hono();
+    app.use(createHttpTelemetryMiddleware());
+    app.post('/items', (c) => c.json({ ok: true }, 201));
+    expect((await app.request('/items', { method: 'POST' })).status).toBe(201);
+    expect(soleSpan(exporter).name).toBe('http.server.request');
+    warn.mockRestore();
   });
 });
 

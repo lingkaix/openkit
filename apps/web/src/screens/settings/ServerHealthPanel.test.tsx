@@ -300,4 +300,58 @@ describe('Server health', () => {
     settle(diagnostics());
     expect(await screen.findByText('v0.1.0-rc.8')).toBeInTheDocument();
   });
+
+  it('displays local telemetry budget usage, unknown disk reads, and off state without leaking paths', async () => {
+    const active = diagnostics();
+    Object.assign(active.process.telemetry, {
+      enabled: true,
+      local: {
+        usedBytes: 24_576,
+        limitBytes: 268_435_456,
+        todayBytes: 8_192,
+        dailyLimitBytes: 33_554_432,
+        droppedRequests: 3,
+      },
+    });
+    const first = renderPanel(vi.fn().mockResolvedValue(active));
+    expect(await screen.findByText('Telemetry SDK enabled')).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'Local telemetry today: 8,192 / 33,554,432 bytes; total: 24,576 / 268,435,456 bytes; dropped: 3'
+      )
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /Lowering a limit keeps intact files already written today until the next UTC day/
+      )
+    ).toBeInTheDocument();
+    first.unmount();
+
+    const unknownRead = diagnostics();
+    Object.assign(unknownRead.process.telemetry, {
+      enabled: true,
+      local: {
+        usedBytes: null,
+        limitBytes: 268_435_456,
+        todayBytes: null,
+        dailyLimitBytes: 33_554_432,
+        droppedRequests: 5,
+      },
+    });
+    const second = renderPanel(vi.fn().mockResolvedValue(unknownRead));
+    expect(
+      await screen.findByText(
+        'Local telemetry today: unknown / 33,554,432 bytes; total: unknown / 268,435,456 bytes; dropped: 5'
+      )
+    ).toBeInTheDocument();
+    second.unmount();
+
+    const disabledLocal = diagnostics();
+    Object.assign(disabledLocal.process.telemetry, {
+      enabled: false,
+      local: null,
+    });
+    renderPanel(vi.fn().mockResolvedValue(disabledLocal));
+    expect(await screen.findByText('Local telemetry storage: off')).toBeInTheDocument();
+  });
 });

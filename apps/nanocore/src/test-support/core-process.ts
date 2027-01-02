@@ -293,10 +293,12 @@ export async function runningCore(current: Core): Promise<Core> {
   return startCore(options);
 }
 
-/** Creates one private directory that `disposeCores` removes. */
+/** Creates one private directory inside an owned parent that `disposeCores` removes together with siblings. */
 export async function fixtureRoot(): Promise<string> {
-  const root = await mkdtemp(join(tmpdir(), 'openkit-core-process-'));
-  roots.add(root);
+  const parent = await mkdtemp(join(tmpdir(), 'openkit-core-process-'));
+  roots.add(parent);
+  const root = join(parent, 'data');
+  await mkdir(root, { mode: 0o700 });
   return root;
 }
 

@@ -377,11 +377,23 @@ export const ProcessMemorySampleSchema = z
   })
   .strict();
 
-/** Nested process.telemetry flags. They describe local configuration only, not successful export. */
+/** Live on-disk byte usage, configured caps, and in-memory drop count for the built-in local telemetry sink. */
+export const LocalTelemetryBudgetSnapshotSchema = z
+  .object({
+    usedBytes: z.number().int().nonnegative().nullable(),
+    limitBytes: z.number().int().positive(),
+    todayBytes: z.number().int().nonnegative().nullable(),
+    dailyLimitBytes: z.number().int().positive(),
+    droppedRequests: z.number().int().nonnegative(),
+  })
+  .strict();
+
+/** Nested process.telemetry flags and optional path-free local budget projection. */
 export const ProcessTelemetryConfigurationSchema = z
   .object({
     enabled: z.boolean(),
     exportConfigured: z.boolean(),
+    local: LocalTelemetryBudgetSnapshotSchema.nullable().optional(),
   })
   .strict();
 
@@ -581,6 +593,8 @@ export type SetupDiagnosticsResponse = z.infer<typeof SetupDiagnosticsResponseSc
 export type BootReadinessSnapshot = z.infer<typeof BootReadinessSnapshotSchema>;
 /** Sampled NanoCore process memory observation. */
 export type ProcessMemorySample = z.infer<typeof ProcessMemorySampleSchema>;
+/** Path-free local telemetry byte budget snapshot. */
+export type LocalTelemetryBudgetSnapshot = z.infer<typeof LocalTelemetryBudgetSnapshotSchema>;
 /** Nested process.telemetry configuration flags. */
 export type ProcessTelemetryConfiguration = z.infer<typeof ProcessTelemetryConfigurationSchema>;
 /** Strict process sample returned by authorized App Diagnostics. */

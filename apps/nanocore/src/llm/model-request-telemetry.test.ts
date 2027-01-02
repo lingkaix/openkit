@@ -28,9 +28,11 @@ const HEADER_CANARY = 'Bearer FAKE_HEADER_CREDENTIAL_6666';
 
 const readFilesystemStats = fs.statfs;
 let logDirectory: string;
+let telemetryDirectory: string;
 
 beforeEach(async () => {
   logDirectory = await mkdtemp(join(tmpdir(), 'model-telemetry-'));
+  telemetryDirectory = join(logDirectory, 'data.telemetry');
   vi.spyOn(fs, 'statfs').mockImplementation(async (...args) => {
     const stats = await readFilesystemStats(...args);
     const capacity = {
@@ -63,7 +65,7 @@ afterEach(async () => {
 function startTestTelemetry(exporter: InMemorySpanExporter, env: NodeJS.ProcessEnv = {}) {
   return startProductionTelemetry({
     bootId: 'boot_model-telemetry',
-    logDirectory,
+    telemetryDirectory,
     readReserveBytes: () => 1_000_000_000,
     env: { OTEL_EXPORTER_OTLP_ENDPOINT: VALID_ENDPOINT, ...env },
     exporter,
