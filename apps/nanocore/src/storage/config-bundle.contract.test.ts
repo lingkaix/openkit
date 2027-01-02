@@ -143,6 +143,20 @@ it('exports only a credential placeholder and imports both members only with an 
   expect(ok(await submitBundle(target, { ...input, dryRun: true })).missingBindings).toEqual([
     slot,
   ]);
+  const inactiveDestination = await readStandingConfig(
+    target,
+    {},
+    { ...provider, instanceId: 'anthropic' }
+  );
+  const inactiveRef = inactiveDestination.document.credentialSource.secretRef as string;
+  expect(inactiveRef).not.toBe(targetRef);
+  expect(inactiveRef).not.toBe(otherRef);
+  const inactivePreview = await submitBundle(target, {
+    ...input,
+    dryRun: true,
+    bindings: { credentials: { [slot]: inactiveRef } },
+  });
+  expect(inactivePreview.status, inactivePreview.raw).toBe(409);
   const bound = { ...input, bindings: { credentials: { [slot]: targetRef } } };
   const { preview, command } = await reviewBundle(target, {}, bound);
   expect(preview.missingBindings).toEqual([]);

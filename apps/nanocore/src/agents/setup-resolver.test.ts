@@ -546,6 +546,7 @@ describe('resolveAgentSetup', () => {
         version: '1.0.0',
       },
     });
+    const expectedManifest = structuredClone(manifest);
     const result = resolveAgentSetup(manifest, {
       gatewayConfig: gatewayConfig(),
       providerRegistry: providerRegistry(),
@@ -554,13 +555,14 @@ describe('resolveAgentSetup', () => {
 
     expect(result.diagnostics).toEqual([]);
     expect(result.setup).toEqual({
-      manifest: expect.objectContaining(manifest),
+      manifest: expect.objectContaining(expectedManifest),
       profileId: null,
       logicalModels: {
         preferredLogicalModelId: 'reasoning',
         allowed: [expect.objectContaining({ id: 'reasoning', displayName: 'Reasoning' })],
       },
     });
+    expect(manifest).toEqual(expectedManifest);
     expect(JSON.stringify(result.setup)).not.toContain('AGENT_OPENROUTER_API_KEY');
   });
 
@@ -581,6 +583,18 @@ describe('resolveAgentSetup', () => {
             },
           ],
         },
+        {
+          id: 'balanced',
+          displayName: 'Balanced',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [
+            {
+              id: 'primary',
+              providerProfileId: 'agent-openrouter',
+              providerModel: 'openai/gpt-5.1',
+            },
+          ],
+        },
       ],
     };
     const workspaceConfig = {
@@ -590,7 +604,7 @@ describe('resolveAgentSetup', () => {
         agents: [
           {
             agentId: 'agent_codex_host',
-            preferredLogicalModelId: 'fast',
+            preferredLogicalModelId: 'balanced',
             allowedLogicalModelIds: 'all',
             credentialBindings: [],
             skills: [],
@@ -613,23 +627,45 @@ describe('resolveAgentSetup', () => {
       ],
     } satisfies UserConfig;
 
-    const result = resolveAgentSetup(
-      agentConfig({ models: { preferredLogicalModelId: 'fast', allowedLogicalModelIds: 'all' } }),
+    const agent = agentConfig({
+      models: { preferredLogicalModelId: 'balanced', allowedLogicalModelIds: 'all' },
+    });
+    const withRequest = resolveAgentSetup(agent, {
+      gatewayConfig: alternateGateway,
+      providerRegistry: providerRegistry(),
+      requestedLogicalModelId: 'fast',
+      userConfig,
+      workspaceConfig,
+      workspaceId: 'workspace_test',
+    });
+    expect(withRequest.setup?.logicalModels.preferredLogicalModelId).toBe('fast');
+    expect(withRequest.setup?.logicalModels.allowed.map((model) => model.id)).toEqual([
+      'reasoning',
+      'fast',
+      'balanced',
+    ]);
+
+    const withoutRequest = resolveAgentSetup(agent, {
+      gatewayConfig: alternateGateway,
+      providerRegistry: providerRegistry(),
+      userConfig,
+      workspaceConfig,
+      workspaceId: 'workspace_test',
+    });
+    expect(withoutRequest.setup?.logicalModels.preferredLogicalModelId).toBe('reasoning');
+
+    const withoutUser = resolveAgentSetup(
+      agentConfig({
+        models: { preferredLogicalModelId: 'reasoning', allowedLogicalModelIds: 'all' },
+      }),
       {
         gatewayConfig: alternateGateway,
         providerRegistry: providerRegistry(),
-        requestedLogicalModelId: 'fast',
-        userConfig,
         workspaceConfig,
         workspaceId: 'workspace_test',
       }
     );
-
-    expect(result.setup?.logicalModels.preferredLogicalModelId).toBe('fast');
-    expect(result.setup?.logicalModels.allowed.map((model) => model.id)).toEqual([
-      'reasoning',
-      'fast',
-    ]);
+    expect(withoutUser.setup?.logicalModels.preferredLogicalModelId).toBe('balanced');
   });
 
   it('binds one reusable credential requirement to each Workspace grant', () => {
@@ -954,6 +990,7 @@ describe('explicit Codex Login setup metadata', () => {
     const f = codexLoginComposition();
     const manifest = authoredCodexLogin();
     const original = structuredClone(manifest);
+    const expectedGrantId = f.workspace.workspace.agents[0]!.credentialBindings[0]!.vaultGrantId;
     const result = resolveAgentSetup(manifest, {
       ...f.dependencies,
       supportedRequiredFeatures: ['worker.harness-login.v1'],
@@ -975,7 +1012,7 @@ describe('explicit Codex Login setup metadata', () => {
       {
         id: 'codex-subscription',
         requirementId: 'codex-subscription',
-        vaultGrantId: f.workspace.workspace.agents[0]!.credentialBindings[0]!.vaultGrantId,
+        vaultGrantId: expectedGrantId,
         visibility: 'runtime-token',
         consumer: 'codex-login',
       },
@@ -994,14 +1031,21 @@ describe('explicit Codex Login setup metadata', () => {
       providerProfileId: 'codex-native-metadata',
       providerModel: 'gpt-5.1-codex-mini',
     });
-    const result = resolveAgentSetup(authoredCodexLogin(), f.dependencies);
+    const result = resolveAgentSetup(authoredCodexLogin(), {
+      ...f.dependencies,
+      supportedRequiredFeatures: ['worker.harness-login.v1'],
+    });
     expect(result.setup).toBeNull();
-    expect(result.diagnostics.length).toBeGreaterThan(0);
+    expect(result.diagnostics).toEqual([
+      expect.objectContaining({
+        code: 'agent_setup.logical_model_not_found',
+      }),
+    ]);
     expect(f.accountCheck).not.toHaveBeenCalled();
     expect(f.keyCheck).not.toHaveBeenCalled();
   });
 
-  it('refuses the entire all expansion when one model is not representable for Codex', () => {
+  it('skips non-representable models during all expansion for Codex while keeping valid Codex models', () => {
     const f = codexLoginComposition();
     f.gateway.logicalModels.push({
       ...gatewayConfig().logicalModels[0]!,
@@ -1022,9 +1066,10 @@ describe('explicit Codex Login setup metadata', () => {
     const result = resolveAgentSetup(authoredCodexLogin('all'), {
       ...f.dependencies,
       providerRegistry: providers,
+      supportedRequiredFeatures: ['worker.harness-login.v1'],
     });
-    expect(result.setup).toBeNull();
-    expect(result.diagnostics.length).toBeGreaterThan(0);
+    expect(result.diagnostics).toEqual([]);
+    expect(result.setup?.logicalModels.allowed.map((model) => model.id)).toEqual(['reasoning']);
     expect(f.accountCheck).not.toHaveBeenCalled();
     expect(f.keyCheck).not.toHaveBeenCalled();
   });
@@ -1087,6 +1132,25 @@ describe('explicit Codex Login setup metadata', () => {
       expect.objectContaining({
         code: 'agent_setup.logical_model_not_allowed',
         message: expect.stringContaining('"beta" is not allowed'),
+      }),
+    ]);
+
+    const allowedWithoutSupply = resolveAgentSetup(
+      agentConfig({
+        models: { preferredLogicalModelId: 'alpha', allowedLogicalModelIds: ['alpha', 'beta'] },
+      }),
+      {
+        requestedLogicalModelId: 'beta',
+        gatewayConfig: { ...gateway, defaultLogicalModelId: 'alpha', logicalModels: [alpha, beta] },
+        providerRegistry: providerRegistry(),
+        providerCredentialConfigured: () => false,
+      }
+    );
+    expect(allowedWithoutSupply.setup).toBeNull();
+    expect(allowedWithoutSupply.diagnostics).toEqual([
+      expect.objectContaining({
+        code: 'agent_setup.logical_model_not_allowed',
+        message: expect.stringContaining('Model "beta" has no usable provider now.'),
       }),
     ]);
   });
@@ -1835,18 +1899,34 @@ describe('explicit Codex Login setup metadata', () => {
                 },
               ],
             },
+            {
+              id: 'nested-bounded',
+              displayName: 'Nested Bounded',
+              contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+              routes: [
+                {
+                  id: 'direct-missing',
+                  providerProfileId: 'custom-local',
+                  providerModel: 'uncatalogued/missing-a',
+                },
+                {
+                  id: 'nested-complete',
+                  logicalModelId: 'complete-pair',
+                },
+              ],
+            },
           ],
         }),
         false
       );
 
       const snapshot = manager.current();
-      const checkWorker = (modelId: string) =>
+      const checkWorker = (modelId: string, extraAllowed: readonly string[] = []) =>
         resolveAgentSetup(
           agentConfig({
             models: {
               preferredLogicalModelId: modelId,
-              allowedLogicalModelIds: [modelId],
+              allowedLogicalModelIds: [modelId, ...extraAllowed],
             },
           }),
           {
@@ -1855,14 +1935,15 @@ describe('explicit Codex Login setup metadata', () => {
           }
         );
 
-      for (const [modelId, expectedOutput] of [
-        ['two-missing', 16_000],
-        ['mixed-output', 8_000],
-        ['complete-pair', 4_000],
-        ['manual-default-first', 8_000],
-        ['manual-pick-second', 4_000],
+      for (const [modelId, expectedOutput, extraAllowed] of [
+        ['two-missing', 16_000, []],
+        ['mixed-output', 8_000, []],
+        ['complete-pair', 4_000, []],
+        ['manual-default-first', 8_000, []],
+        ['manual-pick-second', 4_000, []],
+        ['nested-bounded', 4_000, ['complete-pair']],
       ] as const) {
-        const admitted = checkWorker(modelId);
+        const admitted = checkWorker(modelId, extraAllowed);
         expect(admitted.diagnostics, `${modelId} should admit Worker`).toEqual([]);
         expect(admitted.setup?.logicalModels.allowed[0]?.modelParameters).toEqual({
           contextWindow: 64_000,

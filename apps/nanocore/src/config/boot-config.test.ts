@@ -113,6 +113,14 @@ describe('S2 Boot contract (loadBootConfig)', () => {
       })
     ).toThrow(/OPENKIT_TLS_CERT_FILE/i);
 
+    // Port conflict between App bind and NanoHost bind refused.
+    expect(() =>
+      loadBootConfig({
+        dataRoot: root,
+        env: { BETTER_AUTH_SECRET: 's'.repeat(32), PORT: '4443' },
+      })
+    ).toThrow(/must be distinct/i);
+
     // Valid server boot succeeds and captures non-secret launch view.
     const ok = loadBootConfig({
       dataRoot: root,
@@ -124,6 +132,33 @@ describe('S2 Boot contract (loadBootConfig)', () => {
       compareBootLaunchView(root, ok.launchView, { BETTER_AUTH_SECRET: 's'.repeat(32) })
         .restartRequired
     ).toBe(false);
+
+    // Deployment ID mismatch between boot.jsonc and server/layout.json refused.
+    writeFileSync(
+      bootConfigPath(root),
+      JSON.stringify({
+        schemaVersion: 1,
+        mode: 'server',
+        server: { bind: { host: '0.0.0.0', port: 4100 } },
+        nanohost: {
+          bind: { host: '127.0.0.1', port: 4443 },
+          rendezvousUrl: 'https://core.example.com',
+          identityId: 'nh-1',
+          deploymentId: 'dep_0195f000-0000-7000-8000-000000009999',
+          credentialRef: 'nh_cred_1',
+          credentialSlots: {
+            A: { secretPath: '/etc/openkit/a.sec', companionPath: '/etc/openkit/a.env' },
+            B: { secretPath: '/etc/openkit/b.sec', companionPath: '/etc/openkit/b.env' },
+          },
+        },
+      })
+    );
+    expect(() =>
+      loadBootConfig({
+        dataRoot: root,
+        env: { BETTER_AUTH_SECRET: 's'.repeat(32) },
+      })
+    ).toThrow(/does not match server\/layout\.json/i);
 
     // External operator edit to boot.jsonc surfaces restart-required drift without rebinding.
     writeFileSync(

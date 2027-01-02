@@ -58,7 +58,6 @@ const descriptiveFixtures = {
     },
     locations: [
       [],
-      ['readiness'],
       ['modelMetadata', 'native.model'],
       ['modelMetadata', 'native.model', 'limit'],
       ['modelMetadata', 'native.model', 'cost'],
@@ -134,7 +133,7 @@ const descriptiveFixtures = {
       workspace: { root: '.' },
       sandbox: { network: [], backend: { preferred: 'openshell' } },
     },
-    locations: [[], ['runtime'], ['runtime', 'image'], ['models'], ['profiles', 0], ['readiness']],
+    locations: [[], ['runtime'], ['runtime', 'image'], ['models'], ['profiles', 0]],
   },
 };
 
@@ -280,7 +279,6 @@ describe('standing configuration keys', () => {
     ({ schema, value, location }) => {
       expect(schema.safeParse(value).success).toBe(true);
       const draft = structuredClone(value);
-      if (location[0] === 'readiness') atPath(draft, []).readiness = { status: 'ready' };
       atPath(draft, location)['future.note'] = 'ignored-private-canary';
       const result = schema.safeParse(draft);
       expect(result.success).toBe(false);
@@ -314,6 +312,8 @@ describe('standing configuration keys', () => {
   });
   it.each([
     { kind: 'provider', location: ['extensions'], field: 'openkit', value: { futureRule: true } },
+    { kind: 'provider', location: [], field: 'readiness', value: { status: 'ready' } },
+    { kind: 'agent', location: [], field: 'readiness', value: { status: 'ready' } },
     { kind: 'agent', location: [], field: 'vault', value: { futureRule: true } },
     { kind: 'agent', location: [], field: 'policy', value: { futureRule: true } },
     { kind: 'agent', location: [], field: 'providers', value: { futureRule: true } },

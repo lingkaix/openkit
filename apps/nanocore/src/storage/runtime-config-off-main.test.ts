@@ -181,6 +181,7 @@ describe('Configuration read and proposal placement', () => {
     expect(reads.mock.calls.map(([, op]) => op)).toContain(storage.validateTextCore);
 
     // Also exercise Policy read and proposal through the same administration Tools.
+    const readsBeforePolicyRead = reads.mock.calls.length;
     const policyReadRes = await readTool.execute(
       {
         targetFamily: 'policy',
@@ -189,9 +190,14 @@ describe('Configuration read and proposal placement', () => {
       toolCtx
     );
     expect(policyReadRes.isError).toBeFalsy();
+    const policyReadOps = reads.mock.calls
+      .slice(readsBeforePolicyRead)
+      .map(([, op]) => (op as { readonly op?: string }).op);
+    expect(policyReadOps.some((name) => name?.includes('policy'))).toBe(true);
     const parsedPolicyRead = JSON.parse((policyReadRes.content[0] as { text: string }).text) as {
       expectedRevision: string;
     };
+    const readsBeforePolicyPropose = reads.mock.calls.length;
     const policyProposeRes = await withWorkerWorkspaceMembership(
       { dataRoot },
       {
@@ -215,6 +221,10 @@ describe('Configuration read and proposal placement', () => {
         )
     );
     expect(policyProposeRes.isError).toBeFalsy();
+    const policyProposeOps = reads.mock.calls
+      .slice(readsBeforePolicyPropose)
+      .map(([, op]) => (op as { readonly op?: string }).op);
+    expect(policyProposeOps.some((name) => name?.includes('policy'))).toBe(true);
 
     // Open the request through the composed Policy module.
     const threadId = allocateEntityId('th');
@@ -238,6 +248,7 @@ describe('Configuration read and proposal placement', () => {
       input: unknown,
       context: AdmittedOperationContext
     ) => Promise<{ id: string; change: { expectedRevision: string } }>;
+    const readsBeforeResourceRequest = reads.mock.calls.length;
     const opened = await withWorkerWorkspaceMembership(
       { dataRoot },
       {
@@ -274,5 +285,13 @@ describe('Configuration read and proposal placement', () => {
     );
     expect(opened.id).toBeTruthy();
     expect(opened.change.expectedRevision).toBeTruthy();
+    const resourcePolicyReadCalls = reads.mock.calls
+      .slice(readsBeforeResourceRequest)
+      .filter(
+        ([callTarget, op]) =>
+          (callTarget as { readonly scope?: string }).scope === 'workspace' &&
+          (op as { readonly op?: string }).op === 'config-revision.policy.workspace.head.read'
+      );
+    expect(resourcePolicyReadCalls.length).toBeGreaterThan(0);
   });
 });

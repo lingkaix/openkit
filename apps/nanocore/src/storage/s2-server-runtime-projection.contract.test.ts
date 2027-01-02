@@ -295,12 +295,30 @@ describe('S2 server.runtime/default auth and server projection (S2 §§4.6-4.8, 
       expect(live3.server).toEqual({ bind: { host: '127.0.0.1', port: 7123 } });
       expect(betterAuth.options.emailAndPassword?.disableSignUp).toBe(true);
 
-      // Direct removal projection also clears all runtime fields while preserving Boot bind.
+      // Direct removal projection clears populated runtime fields while preserving Boot bind.
+      runtimeConfig.publishCommittedConfigRevision(
+        key,
+        {
+          schemaVersion: 1,
+          auth: { signup: { enabled: true }, trustedProxyHops: 2 },
+          server: {
+            cors: { origins: [WEB_ORIGIN] },
+            publicBaseUrl: PUBLIC_BASE_URL,
+            fileReserveBytes: 250_000_000,
+          },
+          nanohost: { maxSandboxes: 4 },
+        },
+        false
+      );
+      expect(runtimeConfig.current().openKitConfig.auth?.signup?.enabled).toBe(true);
+      expect(runtimeConfig.current().openKitConfig.server?.publicBaseUrl).toBe(PUBLIC_BASE_URL);
+      expect(runtimeConfig.current().openKitConfig.nanohost?.maxSandboxes).toBe(4);
       runtimeConfig.publishCommittedConfigRevision(key, null, true);
       expect(runtimeConfig.current().openKitConfig.auth).toBeUndefined();
       expect(runtimeConfig.current().openKitConfig.server).toEqual({
         bind: { host: '127.0.0.1', port: 7123 },
       });
+      expect(runtimeConfig.current().openKitConfig.nanohost?.maxSandboxes).toBeUndefined();
       expect(runtimeConfig.current().openKitConfig.nanohost?.bind).toEqual({
         host: '127.0.0.1',
         port: 7443,

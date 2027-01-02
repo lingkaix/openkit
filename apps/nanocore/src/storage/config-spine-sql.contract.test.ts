@@ -392,7 +392,7 @@ describe('S2 unified config_revisions / config_heads SQL spine', () => {
       kind: 'workspace.settings',
       instanceId: 'default',
     };
-    initializeConfigRevisionInTx(wsTx, workspaceSettingsKindDescriptor, {
+    const wsInit = initializeConfigRevisionInTx(wsTx, workspaceSettingsKindDescriptor, {
       key: wsKey,
       origin: 'shipped-defaults',
       document: {
@@ -406,9 +406,10 @@ describe('S2 unified config_revisions / config_heads SQL spine', () => {
       publishedAt: '2026-12-28T00:00:00.000Z',
       targetGeneration: 'gen_1',
     });
-    expect(
-      readConfigHeadInTx(wsTx, workspaceSettingsKindDescriptor, wsKey)?.document?.channels
-    ).toBeUndefined();
+    const wsHead = readConfigHeadInTx(wsTx, workspaceSettingsKindDescriptor, wsKey);
+    expect(wsHead).toBeDefined();
+    expect(wsHead?.revisionId).toBe(wsInit.revisionId);
+    expect(wsHead?.document?.channels).toBeUndefined();
 
     const userTx = makeDb('user');
     const uKey: ConfigEntityKey = {

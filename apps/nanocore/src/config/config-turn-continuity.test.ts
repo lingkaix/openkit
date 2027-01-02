@@ -75,24 +75,52 @@ describe('S2 consecutive Turn continuity and metadata-only OTel correlation (ENG
       evaluateConsecutiveTurnContinuity({
         previous: BASE_SETUP,
         next: { ...BASE_SETUP, authorizedAdditiveFacts: [] },
-      }).reason
-    ).toBe('prior-material-revoked');
+      })
+    ).toEqual({
+      outcome: 'fresh-context',
+      keepSession: false,
+      tailUpdates: [],
+      reason: 'prior-material-revoked',
+    });
+
+    // Mandatory instructions changed -> immediately forces fresh context.
+    expect(
+      evaluateConsecutiveTurnContinuity({
+        previous: BASE_SETUP,
+        next: { ...BASE_SETUP, mandatoryInstructionsDigest: `sha256:${'f'.repeat(64)}` },
+      })
+    ).toEqual({
+      outcome: 'fresh-context',
+      keepSession: false,
+      tailUpdates: [],
+      reason: 'mandatory-instructions-changed',
+    });
 
     // Tool order changed.
     expect(
       evaluateConsecutiveTurnContinuity({
         previous: BASE_SETUP,
         next: { ...BASE_SETUP, toolOrder: ['run_command', 'read_file'] },
-      }).reason
-    ).toBe('tool-contract-or-order-changed');
+      })
+    ).toEqual({
+      outcome: 'fresh-context',
+      keepSession: false,
+      tailUpdates: [],
+      reason: 'tool-contract-or-order-changed',
+    });
 
     // Audience changed — never bridges unrelated audiences.
     expect(
       evaluateConsecutiveTurnContinuity({
         previous: BASE_SETUP,
         next: { ...BASE_SETUP, audienceKey: 'ws_2:private' },
-      }).reason
-    ).toBe('principal-or-audience-changed');
+      })
+    ).toEqual({
+      outcome: 'fresh-context',
+      keepSession: false,
+      tailUpdates: [],
+      reason: 'principal-or-audience-changed',
+    });
 
     // Unprovable safe separation refuses.
     expect(
@@ -100,11 +128,17 @@ describe('S2 consecutive Turn continuity and metadata-only OTel correlation (ENG
         previous: BASE_SETUP,
         next: BASE_SETUP,
         safeSeparationProvable: false,
-      }).outcome
-    ).toBe('refuse');
+      })
+    ).toEqual({
+      outcome: 'refuse',
+      keepSession: false,
+      tailUpdates: [],
+      reason: 'unsafe-separation-unprovable',
+    });
   });
 
   it('builds strictly metadata-only OTel correlation attributes', () => {
+    const policyRevision = `sha256:${'7'.repeat(64)}`;
     const attrs = buildTelemetryConfigCorrelationAttributes({
       turnConfigRefs: [
         {
@@ -113,7 +147,7 @@ describe('S2 consecutive Turn continuity and metadata-only OTel correlation (ENG
           documentDigest: `sha256:${'8'.repeat(64)}`,
         },
       ],
-      activePolicyRevisionId: `sha256:${'7'.repeat(64)}`,
+      activePolicyRevisionId: policyRevision,
       agentId: 'codex-worker',
       logicalModelId: 'core',
     });
@@ -123,5 +157,12 @@ describe('S2 consecutive Turn continuity and metadata-only OTel correlation (ENG
       'openkit.logical_model.id',
       'openkit.policy.revision',
     ]);
+    expect(attrs['openkit.agent.id']).toBe('codex-worker');
+    expect(attrs['openkit.logical_model.id']).toBe('core');
+    expect(attrs['openkit.policy.revision']).toBe(policyRevision);
+    expect(attrs['openkit.config.revision']).toMatch(/^sha256:[0-9a-f]{64}$/u);
+    expect(attrs['openkit.config.revision']).not.toContain('server');
+    expect(attrs['openkit.config.revision']).not.toContain('gateway');
+    expect(attrs['openkit.config.revision']).not.toContain('8'.repeat(16));
   });
 });

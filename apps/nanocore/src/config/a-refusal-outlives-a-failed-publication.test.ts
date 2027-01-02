@@ -44,10 +44,18 @@ it('fences new Channel updates on shutdown, drains admitted updates, and reports
   try {
     const leave = fence.enterAdmittedUpdate(workspaceId);
     fence.recordLiveOnlyRefusal(workspaceId);
-    const drainPromise = fence.fenceAndDrainForShutdown();
+    let drainSettled = false;
+    const drainPromise = fence.fenceAndDrainForShutdown().then((result) => {
+      drainSettled = true;
+      return result;
+    });
     expect(() => fence.enterAdmittedUpdate(workspaceId)).toThrow(/fencing updates for shutdown/i);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(drainSettled).toBe(false);
     leave();
     const drained = await drainPromise;
+    expect(drainSettled).toBe(true);
     expect(drained.liveOnlyRefusals).toEqual([workspaceId]);
   } finally {
     fence.resetForTest();

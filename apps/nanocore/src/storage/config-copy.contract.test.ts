@@ -3,7 +3,6 @@ import { WorkspaceSettingsConfigV2Schema } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
-import { configCopy } from '../config/config-copy.js';
 import { workspaceSettingsKindDescriptor } from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import {
@@ -66,13 +65,17 @@ describe('S2 configCopy WorkspaceRecords owner (A-STO-43 / workspace-copy parity
     ]);
 
     const copy = new WorkspaceCopy(workspaceId, '/nowhere', new Set(), sql);
-    expect(withoutOwner([...WORKSPACE_RECORDS, ...configCopy], copy)).toEqual([]);
-    expect(() => configCopy[0]!.verify(copy)).not.toThrow();
+    expect(withoutOwner(WORKSPACE_RECORDS, copy)).toEqual([]);
+    const registeredConfigOwner = WORKSPACE_RECORDS.find((entry) =>
+      entry.tables.includes('config_workspace_settings_bodies')
+    );
+    expect(registeredConfigOwner).toBeDefined();
+    expect(() => registeredConfigOwner!.verify(copy)).not.toThrow();
 
     // Tampering with a typed body row must fail digest verification closed.
     db.prepare(
       `UPDATE config_workspace_settings_bodies SET channels = 'off' WHERE revision_id = ?`
     ).run(rev.revisionId);
-    expect(() => configCopy[0]!.verify(copy)).toThrow(/digest/i);
+    expect(() => registeredConfigOwner!.verify(copy)).toThrow(/digest/i);
   });
 });

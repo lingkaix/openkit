@@ -16,7 +16,6 @@ import {
   configureModelProvider,
   lastToolResult,
   type ModelProvider,
-  proposeConversationDefaults,
   startModelProvider,
 } from '../test-support/model-provider-stub.js';
 
@@ -104,29 +103,85 @@ describe('the administration conversation', () => {
   });
 
   it('lets the model read and propose a configuration, and keeps the candidate with the Turn', async () => {
-    const proposal = await proposeConversationDefaults(core, provider, team.administrator);
-    expect(proposal.candidate).toMatchObject({
+    // biome-ignore lint/suspicious/noExplicitAny: Tool results are checked by their documented members.
+    let proposal: any;
+    provider.answer = (request) => {
+      // biome-ignore lint/suspicious/noExplicitAny: Tool results are checked by their documented members.
+      const result = lastToolResult(request) as any;
+      if (!result)
+        return {
+          toolCalls: [
+            {
+              name: 'administration_configuration_read',
+              arguments: { targetFamily: 'policy', targetId: 'server' },
+            },
+          ],
+        };
+      if (result.candidate) {
+        proposal = result;
+        return { text: 'The candidate is ready for review.' };
+      }
+      return {
+        toolCalls: [
+          {
+            name: 'administration_configuration_propose',
+            arguments: {
+              targetFamily: 'policy',
+              targetId: 'server',
+              expectedRevision: result.expectedRevision,
+              changes: {
+                proposed: {
+                  ...result.configuration,
+                  statements: [
+                    ...result.configuration.statements,
+                    ...(result.shippedDefaults?.statements ?? []),
+                  ],
+                },
+                rationale: 'Keep the candidate reference with the Turn.',
+              },
+            },
+          },
+        ],
+      };
+    };
+    const submitted = ok(await submit({ input: 'Prepare the change of the Policy.' }));
+    expect(proposal?.candidate).toMatchObject({
       artifactId: expect.stringMatching(/^ar_/),
       artifactVersion: 1,
     });
-    expect(proposal.confirmation).toMatchObject({
+    expect(proposal?.confirmation).toMatchObject({
       action: 'administration.configuration.apply',
     });
+    const turnItems = await itemsOf(submitted);
+    expect(turnItems).toContainEqual(
+      expect.objectContaining({
+        type: 'artifact-reference',
+        turnId: submitted.turn.id,
+        artifactId: proposal.candidate.artifactId,
+        artifactVersion: 1,
+      })
+    );
   });
 
   it('gives the model no Workspace that the person cannot administer', async () => {
-    provider.answer = (request) =>
-      lastToolResult(request) === undefined
-        ? {
-            toolCalls: [
-              {
-                name: 'administration_configuration_read',
-                arguments: { targetFamily: 'workspace', targetId: `ws_${randomUUID()}` },
-              },
-            ],
-          }
-        : { text: 'There is no such Workspace.' };
+    let toolResult: unknown;
+    provider.answer = (request) => {
+      const seen = lastToolResult(request);
+      if (seen === undefined) {
+        return {
+          toolCalls: [
+            {
+              name: 'administration_configuration_read',
+              arguments: { targetFamily: 'workspace', targetId: team.workspaceId },
+            },
+          ],
+        };
+      }
+      toolResult = seen;
+      return { text: 'There is no such Workspace.' };
+    };
     expect(ok(await submit({ input: 'Read it.' })).outcome).toBe('answered');
+    expect(toolResult).toMatchObject({ code: 'invalid_tool_input' });
     expect(provider.requests.at(-1)?.raw).not.toContain('"configuration\\"');
   });
 

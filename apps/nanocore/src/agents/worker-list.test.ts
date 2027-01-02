@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { disposeCores, ok, type Person } from '../test-support/core-process.js';
+import { restrictThread } from '../test-support/governed-change.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -55,11 +56,26 @@ it('worker.list shows the Workers that exist now, to the people who may see thei
 
   accepted(await worker.infer('Which bird?'));
   expect(ok(await list(owner)).items[0].lastUsedModel).toMatchObject({ kind: 'available' });
-  // A member sees the shared Thread. Usage needs a permission of its own.
-  const [seen] = ok(await list(member)).items;
-  expect(seen).toMatchObject({ threadId: task.threadId, work: running.work });
+  // Start a second Task Worker and restrict its Thread to owner: owner sees both, member sees only the shared Thread.
+  const restrictedTask = await startTask(core, workspaceId, owner);
+  const restrictedWorker = await workerTurn(host, restrictedTask);
+  await restrictThread(core, workspaceId, owner, {
+    target: restrictedTask.threadId,
+    readers: [owner],
+  });
+  expect(
+    ok(await list(owner))
+      .items.map(({ threadId }: { threadId: string }) => threadId)
+      .sort()
+  ).toEqual([task.threadId, restrictedTask.threadId].sort());
+  // A member sees the shared Thread only and never the restricted Thread.
+  const memberItems = ok(await list(member)).items;
+  expect(memberItems).toHaveLength(1);
+  expect(memberItems[0]).toMatchObject({ threadId: task.threadId, work: running.work });
   expect((await list(outsider)).status).toBe(403);
 
+  accepted(await restrictedWorker.finish());
+  await endOfTask(core, host, restrictedTask, owner);
   accepted(await worker.finish());
   await endOfTask(core, host, task, owner);
   const after = ok(await list(owner)).items as { readonly turnOccupied: boolean }[];

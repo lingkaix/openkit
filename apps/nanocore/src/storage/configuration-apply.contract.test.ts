@@ -332,12 +332,13 @@ describe('Configuration apply, runtime administration, and Policy worker-side pa
     expect(conflict.status, conflict.raw).toBe(409);
     expect(conflict.body.code).toBe('idempotency_key_conflict');
 
+    const providerRequestId = randomUUID();
     const providerApplied = ok(
       await core.call(
         'administration.configuration-apply',
         providerProposal,
         team.administrator.session,
-        randomUUID()
+        providerRequestId
       )
     );
     expect(providerApplied).toMatchObject({
@@ -346,6 +347,15 @@ describe('Configuration apply, runtime administration, and Policy worker-side pa
       revision: expect.any(String),
       reload: 'applied',
     });
+    const providerReplayed = ok(
+      await core.call(
+        'administration.configuration-apply',
+        providerProposal,
+        team.administrator.session,
+        providerRequestId
+      )
+    );
+    expect(providerReplayed).toEqual(providerApplied);
   });
 
   it('replays a completed application after ordinary 7-day receipt expiry, refuses changed candidates with idempotency_key_conflict, and requires finish Audit even on live receipts (A-PRT-103, A-PRT-105, A-PRT-106)', async () => {
@@ -509,6 +519,56 @@ describe('Configuration apply, runtime administration, and Policy worker-side pa
         )
       )
     ).toEqual(importFirst);
+
+    // Order 1b: public artifact.import with R1b first, then provider administration.configuration-apply (keepConfigurationOutcome path) with R1b.
+    const requestId1b = randomUUID();
+    const importBeforeProvider = ok(
+      await importPublicArtifact(
+        isolatedCore,
+        personalWorkspaceId,
+        team.administrator,
+        requestId1b,
+        'Admin note before provider apply',
+        'Public import bytes before provider configuration apply.'
+      )
+    );
+    const providerBeforeOrder2 = await proposeProviderRename(
+      isolatedCore,
+      provider,
+      team.administrator,
+      'Stand-in order one provider'
+    );
+    const applyProviderSecond = ok(
+      await isolatedCore.call(
+        'administration.configuration-apply',
+        providerBeforeOrder2,
+        team.administrator.session,
+        requestId1b
+      )
+    );
+    expect(applyProviderSecond.persisted).toBe(true);
+    expect(
+      ok(
+        await isolatedCore.call(
+          'administration.configuration-apply',
+          providerBeforeOrder2,
+          team.administrator.session,
+          requestId1b
+        )
+      )
+    ).toEqual(applyProviderSecond);
+    expect(
+      ok(
+        await importPublicArtifact(
+          isolatedCore,
+          personalWorkspaceId,
+          team.administrator,
+          requestId1b,
+          'Admin note before provider apply',
+          'Public import bytes before provider configuration apply.'
+        )
+      )
+    ).toEqual(importBeforeProvider);
 
     // Order 2: administration.configuration-apply with R2 first, then public artifact.import with R2.
     const requestId2 = randomUUID();

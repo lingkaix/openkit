@@ -229,7 +229,14 @@ describe('Configuration scoped revision owner (A-POL-33, A-POL-34)', () => {
     expect(d1).toBe(d2);
     expect(d1).toMatch(/^sha256:[0-9a-f]{64}$/u);
 
-    // Any change to generation (e.g. restore), head, scope, or input changes reviewContextDigest.
+    // Any change to kind, generation (e.g. restore), head, scope, or canonical input changes reviewContextDigest.
+    expect(computeReviewContextDigest({ ...base, kind: 'gateway' })).not.toBe(d1);
+    expect(
+      computeReviewContextDigest({
+        ...base,
+        canonicalInput: { proposed: { schemaVersion: 1, statements: [{ id: 's1' }] } },
+      })
+    ).not.toBe(d1);
     expect(
       computeReviewContextDigest({ ...base, generationDigest: `sha256:${'3'.repeat(64)}` })
     ).not.toBe(d1);

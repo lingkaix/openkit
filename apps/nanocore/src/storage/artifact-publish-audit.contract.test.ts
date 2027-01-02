@@ -58,16 +58,16 @@ import { getCoreStorageClient } from './core-write-entry.js';
 import type { StorageWriteTx } from './core-write-operation-table.js';
 import { openWorkspaceDb } from './db.js';
 import { resolveDataRootPath } from './fs-layout.js';
-import { CORE_CALLER, EMPTY_CLOSED_THREADS, type StorageCaller } from './storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
+import type { StorageFixture } from './test-support/storage-fixture.js';
+import {
+  closeWorkerEnvironmentFixtures,
+  setupAdminFixture,
+} from './test-support/worker-environment-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
-const fixtures: StorageFixture[] = [];
-
 afterEach(async () => {
-  for (const fixture of fixtures.splice(0)) {
-    await fixture.close();
-  }
+  await closeWorkerEnvironmentFixtures();
 });
 
 afterAll(disposeCores);
@@ -99,29 +99,8 @@ function upload<T>(
 }
 
 async function setupAdminWorkspace() {
-  const adminUserId = allocateEntityId('usr');
-  const sessionId = allocateEntityId('auth');
-  const tokenId = allocateEntityId('tok');
-  const fixture = createStorageFixture([adminUserId]);
-  fixtures.push(fixture);
-
-  const nowMs = Date.now();
-  const nowIso = new Date(nowMs).toISOString();
-  fixture.core
-    .prepare(
-      `INSERT INTO users (
-         id, display_name, email, email_verified, image,
-         created_at, updated_at, kind, last_seen_at, status, disabled_at, personal_workspace_id
-       ) VALUES (?, 'Admin', 'admin@example.invalid', 1, NULL, ?, ?, 'server', ?, 'active', NULL, ?)`
-    )
-    .run(adminUserId, nowMs, nowMs, nowIso, fixture.workspaceId);
-
-  const caller: StorageCaller = {
-    kind: 'user',
-    userId: adminUserId,
-    isDeploymentAdministrator: true,
-    closed: EMPTY_CLOSED_THREADS,
-  };
+  const { fixture, adminUserId, sessionId, tokenId, caller } = await setupAdminFixture();
+  const nowIso = new Date().toISOString();
   const actor: ActorRef = { kind: 'user', id: adminUserId };
   const adminScope = workspaceHistory(fixture.dataRoot, fixture.workspaceId, caller);
   const coreScope = workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);

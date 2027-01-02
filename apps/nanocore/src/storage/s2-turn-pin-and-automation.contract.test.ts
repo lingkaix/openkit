@@ -1,9 +1,8 @@
 // openkit-test-platform: posix
 
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { rmSync } from 'node:fs';
+import { join } from 'node:path';
 import {
   AgentConfigV2Schema,
   type ConfigEntityKey,
@@ -11,7 +10,7 @@ import {
   ProviderConfigV2Schema,
   WorkspaceSettingsConfigV2Schema,
 } from '@openkit/config-schema';
-import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
+import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
@@ -33,7 +32,6 @@ import {
   resolvePinnedTurnConfigRevisions,
 } from '../config/config-turn-continuity.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
-import { StoredWorkspaceV1Schema } from '../history/retained-work-metadata-v1.js';
 import { getTurnMetadata, workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn } from '../history/work-history-writes.js';
 import { OperationError } from '../operation-error.js';
@@ -50,11 +48,15 @@ import { ControlStoreBusyError } from './control-store-config.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import type { CoreDb } from './db.js';
-import { coreDbPath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
-import { applyNativeScopeMigrations } from './migrate.js';
+import { workspaceGenerationPath } from './fs-layout.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { StorageOperationRefusalError } from './storage-operation-refusal.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  addUserDatabase,
+  createStorageFixture,
+  type StorageFixture,
+  seedFixtureUsers,
+} from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
 // S2 §§4.7–4.8, 5.5; A-POL-75; Wave 2 Runner Findings 2 & 3.
@@ -127,18 +129,6 @@ describe('Wave 2 Runner Finding 2: off-Main pinned Turn config lookup by (key, r
 
     const coreSql = wrapDbSql(fixture.core);
     const wsSql = wrapDbSql(fixture.workspace);
-    const wsRow = StoredWorkspaceV1Schema.parse(
-      writeRetainedV1({
-        id: workspaceId,
-        kind: 'general',
-        name: 'Pinned Turn WS',
-        createdAt: '2026-12-28T11:00:00.000Z',
-        updatedAt: '2026-12-28T11:00:00.000Z',
-      })
-    );
-    fixture.workspace
-      .prepare(`UPDATE control_workspaces SET record_json = ? WHERE id = ?`)
-      .run(JSON.stringify(wsRow), workspaceId);
     const historyScope = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
     const seedTurnRow = async (turnId: string) => {
       const threadId = allocateEntityId('th');
@@ -546,27 +536,13 @@ describe('Wave 2 Runner Finding 2: off-Main pinned Turn config lookup by (key, r
   });
 
   it('projects pinned workspace.data-sources A and clears absent workspace.settings and server.runtime fields on the overlay while leaving live ambient B unchanged (e28a0265 Finding 2)', async () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 's2-pin-overlay-ds-'));
-    extraRoots.push(dataRoot);
-    const workspaceId = allocateEntityId('ws');
     const userId = allocateEntityId('usr');
+    const fixture = createStorageFixture([userId]);
+    fixtures.push(fixture);
+    seedFixtureUsers(fixture, [userId]);
+    const { dataRoot, workspaceId } = fixture;
     const threadId = allocateEntityId('th');
     const turnId = allocateEntityId('tu');
-
-    const cPath = coreDbPath(dataRoot);
-    mkdirSync(dirname(cPath), { recursive: true });
-    const core = new Database(cPath);
-    applyNativeScopeMigrations(core, 'core');
-    core
-      .prepare(`INSERT INTO users (id, display_name, email, status) VALUES (?, ?, ?, 'active')`)
-      .run(userId, 'Owner', `${userId}@example.invalid`);
-    core
-      .prepare(
-        `INSERT INTO workspace_registry
-           (workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, revision, created_at, updated_at)
-         VALUES (?, ?, 'active', 'active', 1, 1, '2026-12-28T00:00:00.000Z', '2026-12-28T00:00:00.000Z')`
-      )
-      .run(workspaceId, userId);
 
     const serverRuntimeKey = {
       scopeKind: 'server' as const,
@@ -574,7 +550,7 @@ describe('Wave 2 Runner Finding 2: off-Main pinned Turn config lookup by (key, r
       kind: 'server.runtime' as const,
       instanceId: 'default',
     };
-    const coreSql = wrapDbSql(core);
+    const coreSql = wrapDbSql(fixture.core);
     const srRevA = initializeConfigRevisionInTx(coreSql, serverRuntimeKindDescriptor, {
       key: serverRuntimeKey,
       origin: 'admitted-import',
@@ -619,23 +595,6 @@ describe('Wave 2 Runner Finding 2: off-Main pinned Turn config lookup by (key, r
       publishedAt: '2026-12-28T00:05:00.000Z',
       targetGeneration: 'dep_0195f000-0000-7000-8000-000000000002',
     }).revision;
-    core.close();
-
-    const wsPath = workspaceGenerationPath(
-      join(dataRoot, 'workspaces', workspaceId),
-      workspaceId,
-      1
-    );
-    mkdirSync(dirname(wsPath), { recursive: true });
-    const ws = new Database(wsPath);
-    applyNativeScopeMigrations(ws, 'workspace');
-    ws.prepare(
-      `INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, '{"kind":"shared"}')`
-    ).run(workspaceId);
-    ws.prepare(
-      `INSERT INTO workspace_members (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
-       VALUES (?, ?, 'active', '2026-12-28T00:00:00.000Z', 1, '2026-12-28T00:00:00.000Z', '2026-12-28T00:00:00.000Z')`
-    ).run(workspaceId, userId);
 
     const wsSettingsKey = {
       scopeKind: 'workspace' as const,
@@ -649,7 +608,7 @@ describe('Wave 2 Runner Finding 2: off-Main pinned Turn config lookup by (key, r
       kind: 'workspace.data-sources' as const,
       instanceId: 'default',
     };
-    const wsSql = wrapDbSql(ws);
+    const wsSql = wrapDbSql(fixture.workspace);
     const settingsRevA = initializeConfigRevisionInTx(wsSql, workspaceSettingsKindDescriptor, {
       key: wsSettingsKey,
       origin: 'admitted-import',
@@ -765,8 +724,6 @@ describe('Wave 2 Runner Finding 2: off-Main pinned Turn config lookup by (key, r
       publishedAt: '2026-12-28T00:05:00.000Z',
       targetGeneration: '1',
     }).revision;
-
-    ws.close();
 
     const historyScope = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
     await createThread(historyScope, {
@@ -903,50 +860,13 @@ describe('Wave 2 Runner Finding 2: off-Main pinned Turn config lookup by (key, r
 
 describe('Wave 2 Runner Finding 3: Automation reservation->publication single-proved-selection across restart', () => {
   function createAutomationTestRoot() {
-    const dataRoot = mkdtempSync(join(tmpdir(), 's2-auto-pin-'));
-    extraRoots.push(dataRoot);
-    const workspaceId = allocateEntityId('ws');
     const userId = allocateEntityId('usr');
+    const fixture = createStorageFixture([userId]);
+    fixtures.push(fixture);
+    seedFixtureUsers(fixture, [userId]);
+    addUserDatabase(fixture, userId);
+    const { dataRoot, workspaceId } = fixture;
     const threadId = allocateEntityId('th');
-
-    const cPath = coreDbPath(dataRoot);
-    mkdirSync(dirname(cPath), { recursive: true });
-    const core = new Database(cPath);
-    applyNativeScopeMigrations(core, 'core');
-    core
-      .prepare(`INSERT INTO users (id, display_name, email, status) VALUES (?, ?, ?, 'active')`)
-      .run(userId, 'Member', `${userId}@example.invalid`);
-    core
-      .prepare(
-        `INSERT INTO workspace_registry
-           (workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, revision, created_at, updated_at)
-         VALUES (?, ?, 'active', 'active', 1, 1, '2026-12-28T00:00:00.000Z', '2026-12-28T00:00:00.000Z')`
-      )
-      .run(workspaceId, userId);
-    core.close();
-
-    const wsPath = workspaceGenerationPath(
-      join(dataRoot, 'workspaces', workspaceId),
-      workspaceId,
-      1
-    );
-    mkdirSync(dirname(wsPath), { recursive: true });
-    const ws = new Database(wsPath);
-    applyNativeScopeMigrations(ws, 'workspace');
-    ws.prepare(
-      `INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, '{"kind":"shared"}')`
-    ).run(workspaceId);
-    ws.prepare(
-      `INSERT INTO workspace_members (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
-       VALUES (?, ?, 'active', '2026-12-28T00:00:00.000Z', 1, '2026-12-28T00:00:00.000Z', '2026-12-28T00:00:00.000Z')`
-    ).run(workspaceId, userId);
-    ws.close();
-
-    const uPath = userDbPath(dataRoot, userId);
-    mkdirSync(dirname(uPath), { recursive: true });
-    const udb = new Database(uPath);
-    applyNativeScopeMigrations(udb, 'user');
-    udb.close();
 
     const memberCaller: UserStorageCaller = {
       kind: 'user',
@@ -985,6 +905,7 @@ describe('Wave 2 Runner Finding 3: Automation reservation->publication single-pr
       workspaceId,
       name: 'Default-agent schedule',
       threadId,
+      profileId: 'prof-a',
       intervalSeconds: 300,
       prompt: 'Run default agent check.',
     });
@@ -997,7 +918,7 @@ describe('Wave 2 Runner Finding 3: Automation reservation->publication single-pr
     const candidates = await store.collectScanCandidates('2026-12-28T01:05:00.000Z');
     const occ1 = candidates[0]!;
     expect(occ1.snapshot.agentId).toBeUndefined();
-    expect(occ1.snapshot.profileId).toBeUndefined();
+    expect(occ1.snapshot.profileId).toBe('prof-a');
 
     const revA = `sha256:${'a'.repeat(64)}`;
     const digA = `sha256:${'1'.repeat(64)}`;
@@ -1010,7 +931,7 @@ describe('Wave 2 Runner Finding 3: Automation reservation->publication single-pr
         ? {
             kind: 'ready',
             agentId: 'agent-a',
-            profileRef: null,
+            profileRef: 'prof-a',
             modelId: null,
             reasoningEffort: 'medium',
             captureCoverage: { scope: 'workspace', value: 'on' },
@@ -1030,7 +951,7 @@ describe('Wave 2 Runner Finding 3: Automation reservation->publication single-pr
         : {
             kind: 'ready',
             agentId: 'agent-b',
-            profileRef: null,
+            profileRef: 'prof-b',
             modelId: null,
             reasoningEffort: 'high',
             captureCoverage: { scope: 'server', value: 'off' },
@@ -1087,7 +1008,7 @@ describe('Wave 2 Runner Finding 3: Automation reservation->publication single-pr
     expect(reserved.kind).toBe('one');
     if (reserved.kind !== 'one') throw new Error('expected one reservation');
     expect(reserved.entry.requestedAgentId).toBe('agent-a');
-    expect(reserved.entry.profileRef).toBeNull();
+    expect(reserved.entry.profileRef).toBe('prof-a');
     expect(reserved.entry.reasoningEffort).toBe('medium');
 
     // 2. While stopped, change the default Agent from agent-a to agent-b!
@@ -1106,13 +1027,13 @@ describe('Wave 2 Runner Finding 3: Automation reservation->publication single-pr
     expect(resumed.status).toBe('accepted');
     if (resumed.status !== 'accepted') throw new Error('expected accepted');
     expect(resumed.turn.agentId).toBe('agent-a');
-    expect(resumed.turn.agentProfileId).toBeNull();
+    expect(resumed.turn.agentProfileId).toBe('prof-a');
     const storedTurn = await getTurnMetadata(
       workspaceHistory(dataRoot, workspaceId, CORE_CALLER),
       occ1.turnId
     );
     expect(storedTurn.agentId).toBe('agent-a');
-    expect(storedTurn.agentProfileId).toBeNull();
+    expect(storedTurn.agentProfileId).toBe('prof-a');
     const wsInspectDb = new Database(
       workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1),
       { readonly: true }

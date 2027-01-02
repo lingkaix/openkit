@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
@@ -408,15 +408,15 @@ describe('Fresh Core shipped defaults initialization (wave2-l3-1228 74b0f40a / S
       intCore.sqlite.close();
     }
 
-    // 3. An earlier-release root that still carries config/server.jsonc is refused.
+    // 3. An earlier-release root that still carries config/server.jsonc is refused without modifying or deleting it.
     const legacyRoot = makeTempRoot('legacy-predecessor');
     ensureLayout(legacyRoot, { releaseWorkerImage: DEV_IMAGE });
     mkdirSync(join(legacyRoot, 'config'), { recursive: true });
-    writeFileSync(
-      legacyMixedServerConfigPath(legacyRoot),
-      JSON.stringify({ schemaVersion: 1, mode: 'local' })
-    );
+    const legacyContent = JSON.stringify({ schemaVersion: 1, mode: 'local' });
+    writeFileSync(legacyMixedServerConfigPath(legacyRoot), legacyContent);
     expect(existsSync(legacyMixedServerConfigPath(legacyRoot))).toBe(true);
     await expect(startCore({ dataRoot: legacyRoot })).rejects.toThrow(/earlier release/);
+    expect(existsSync(legacyMixedServerConfigPath(legacyRoot))).toBe(true);
+    expect(readFileSync(legacyMixedServerConfigPath(legacyRoot), 'utf8')).toBe(legacyContent);
   });
 });

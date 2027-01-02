@@ -31,8 +31,9 @@ describe('internal-role write admission', () => {
   });
   it('admits the exact objective-derived deadline floor for a new write', () => {
     const document = profileDocument(120_000);
-    expect(internalRolesKindDescriptor.parseDocument(document, key).document).toMatchObject(
-      document
-    );
+    const expected = structuredClone(document);
+    const parsed = internalRolesKindDescriptor.parseDocument(document, key).document;
+    expect(parsed).toMatchObject(expected);
+    expect(parsed.profiles[0]?.limits.deadlineMs).toBe(120_000);
   });
 });

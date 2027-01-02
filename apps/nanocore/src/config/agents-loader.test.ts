@@ -37,6 +37,7 @@ describe('agent manifest MCP entries', () => {
       kind: 'agent',
       instanceId: 'agent_unsafe_mcp',
     } as const;
+    const expectedMcp = [{ id: 'github' }];
     const document = {
       schemaVersion: 2,
       id: key.instanceId,
@@ -45,7 +46,7 @@ describe('agent manifest MCP entries', () => {
       runtime: workerRuntime(),
       mcp: [{ id: 'github' }],
     };
-    expect(agentKindDescriptor.parseDocument(document, key).document.mcp).toEqual(document.mcp);
+    expect(agentKindDescriptor.parseDocument(document, key).document.mcp).toEqual(expectedMcp);
     for (const field of [{ command: 'git' }, { credentialRef: 'env:GITHUB_TOKEN' }]) {
       expect(() =>
         agentKindDescriptor.parseDocument({ ...document, mcp: [{ id: 'github', ...field }] }, key)

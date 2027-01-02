@@ -377,9 +377,11 @@ async function setupPinnedRunnerFixture(options?: { readonly hostInitiallyOnline
       };
     });
 
-    const startSandboxSpy = vi.fn(async () => {
-      throw new Error('Test stops after verifying launched imageDigest and source.');
-    });
+    const startSandboxSpy = vi.fn(
+      async (_req?: { readonly spec?: { readonly imageDigest?: string } }) => {
+        throw new Error('Test stops after verifying launched imageDigest and source.');
+      }
+    );
 
     const runner = createWorkerTurnRunner({
       dataRoot,
@@ -672,8 +674,11 @@ describe('Wave 2 Runner Finding 2 consumer: worker-turn-runner pinned config lau
         inst2.runtimeConfig.current().agentManifests.find((a) => a.id === AGENT_ID)?.runtime.image
       ).toMatchObject({ kind: 'reference', ref: IMAGE_DIGEST_B });
 
-      await expect.poll(() => inst2.inspectedImages.length, { timeout: 5_000 }).toBe(1);
+      await expect.poll(() => inst2.startSandboxSpy.mock.calls.length, { timeout: 5_000 }).toBe(1);
       expect(inst2.inspectedImages[0]).toBe(IMAGE_DIGEST_A);
+      expect(inst2.startSandboxSpy.mock.calls[0]?.[0]?.spec).toMatchObject({
+        imageDigest: IMAGE_DIGEST_A,
+      });
 
       // Ambient live runtime stays at B (overlay never mutated runtimeConfig).
       expect(
@@ -693,8 +698,11 @@ describe('Wave 2 Runner Finding 2 consumer: worker-turn-runner pinned config lau
         label: 'Later Turn 2 under B',
         refs: refsB,
       });
-      await expect.poll(() => inst2.inspectedImages.length, { timeout: 5_000 }).toBe(2);
+      await expect.poll(() => inst2.startSandboxSpy.mock.calls.length, { timeout: 5_000 }).toBe(2);
       expect(inst2.inspectedImages[1]).toBe(IMAGE_DIGEST_B);
+      expect(inst2.startSandboxSpy.mock.calls[1]?.[0]?.spec).toMatchObject({
+        imageDigest: IMAGE_DIGEST_B,
+      });
     } finally {
       await inst2.stop();
     }
@@ -816,10 +824,11 @@ describe('Wave 2 Runner Finding 2 consumer: worker-turn-runner pinned config lau
     try {
       const realRead = configTurnContinuity.readPinnedTurnConfigOffMain;
       let attempts = 0;
+      let failAllReads = false;
       vi.spyOn(configTurnContinuity, 'readPinnedTurnConfigOffMain').mockImplementation(
         async (args) => {
           attempts += 1;
-          if (attempts <= 2) {
+          if (failAllReads || attempts <= 2) {
             throw new ControlStoreWorkerError('busy', 'not-committed');
           }
           return realRead(args);
@@ -834,14 +843,32 @@ describe('Wave 2 Runner Finding 2 consumer: worker-turn-runner pinned config lau
       await expect.poll(() => inst.inspectedImages.length, { timeout: 5_000 }).toBe(1);
       expect(attempts).toBe(3);
       expect(inst.inspectedImages).toEqual([IMAGE_DIGEST_A]);
+
+      // Persistent busy faults must stop retrying once the bounded retry budget expires.
+      failAllReads = true;
+      const attemptsBeforeExhaustion = attempts;
+      const { turnId: exhaustedTurnId } = await ctx.enqueuePinnedTurn(inst.runner, {
+        label: 'Turn exhausting bounded storage busy budget',
+        refs: ctx.baseRefsA,
+      });
+      await expect
+        .poll(async () => (await getTurnMetadata(ctx.scope, exhaustedTurnId))?.status, {
+          timeout: 25_000,
+        })
+        .toBe('failed');
+      const exhaustedMeta = await getTurnMetadata(ctx.scope, exhaustedTurnId);
+      expect(exhaustedMeta?.error?.code).toBe('operation_unavailable');
+      expect(attempts).toBeGreaterThan(attemptsBeforeExhaustion + 1);
+      expect(inst.inspectedImages).toEqual([IMAGE_DIGEST_A]);
     } finally {
       await inst.stop();
     }
-  });
+  }, 45_000);
 
   it('aborts an in-flight pinned lookup read on Turn cancellation without retrying or launching a second time', async () => {
     const ctx = await setupPinnedRunnerFixture({ hostInitiallyOnline: true });
     const inst = await ctx.startRunnerInstance();
+    let stopped = false;
     try {
       let readStartedResolve!: () => void;
       const readStarted = new Promise<void>((resolve) => {
@@ -882,12 +909,13 @@ describe('Wave 2 Runner Finding 2 consumer: worker-turn-runner pinned config lau
         .poll(async () => (await getTurnMetadata(ctx.scope, turnId))?.status, { timeout: 5_000 })
         .toBe('cancelled');
       expect(sawAbortDuringRead).toBe(true);
-      // Wait briefly to confirm no retry and no second launch occur after in-flight cancellation.
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      // Drain the runner cleanly to confirm no retry and no second launch occur after in-flight cancellation.
+      await inst.stop();
+      stopped = true;
       expect(readSpy).toHaveBeenCalledTimes(1);
       expect(inst.inspectImageSpy).not.toHaveBeenCalled();
     } finally {
-      await inst.stop();
+      if (!stopped) await inst.stop();
     }
   });
 

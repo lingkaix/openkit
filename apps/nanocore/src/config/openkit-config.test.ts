@@ -62,6 +62,30 @@ describe('Server settings', () => {
     };
     expect(BootV1Schema.parse(boot)).toEqual(boot);
     expect(ServerRuntimeConfigV1Schema.parse(settings)).toEqual(settings);
+    expect(
+      BootV1Schema.safeParse({
+        ...boot,
+        server: { ...boot.server, publicBaseUrl: 'https://openkit.example.com' },
+      }).success
+    ).toBe(false);
+    expect(
+      BootV1Schema.safeParse({
+        ...boot,
+        server: { ...boot.server, cors: { origins: ['https://console.openkit.example.com'] } },
+      }).success
+    ).toBe(false);
+    expect(
+      BootV1Schema.safeParse({
+        ...boot,
+        auth: { signup: { enabled: false } },
+      }).success
+    ).toBe(false);
+    expect(
+      ServerRuntimeConfigV1Schema.safeParse({
+        ...settings,
+        server: { ...settings.server, bind: { host: '127.0.0.1', port: 3000 } },
+      }).success
+    ).toBe(false);
   });
 
   it('refuses a misplaced Provider without exposing its raw API key', () => {

@@ -851,6 +851,32 @@ describe('fresh server defaults (Standard 9)', () => {
       'Create local provider without authored model routes'
     );
 
+    const customKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'my-custom',
+    };
+    const customPrior = await readStandingConfig(core, operator, customKey);
+    await applyStandingConfig(
+      core,
+      operator,
+      customKey,
+      {
+        schemaVersion: 2,
+        id: 'my-custom',
+        displayName: 'My Custom Endpoint',
+        kind: 'custom',
+        baseUrl: `${upstream.origin}/v1`,
+        models: ['custom-chat'],
+        defaultModel: 'custom-chat',
+        modelMetadata: { 'custom-chat': { limit: { context: 128_000 }, tool_call: true } },
+        credentialSource: { kind: 'none' },
+      },
+      customPrior,
+      'Create custom provider without authored model routes'
+    );
+
     // Shipped tiers stay empty: Core never routes prompts to a custom or local provider without an authored route.
     const diag = ok(await core.call('diagnostics.app', {}, admin.session));
     expect(diag.boot.subsystems.llmGateway.state).toBe('degraded');

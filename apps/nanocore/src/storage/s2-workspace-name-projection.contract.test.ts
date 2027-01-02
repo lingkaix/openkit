@@ -1,8 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
@@ -32,9 +30,13 @@ import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
 import { controlStoreFor } from './control-store.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
-import { applyNativeScopeMigrations } from './migrate.js';
+import {
+  createStorageFixture,
+  type StorageFixture,
+  seedFixtureUsers,
+} from './test-support/storage-fixture.js';
 
-const tempRoots: string[] = [];
+const fixtures: StorageFixture[] = [];
 
 function wrapDb(db: Database.Database): ConfigSqlHandle {
   return {
@@ -50,53 +52,32 @@ function wrapDb(db: Database.Database): ConfigSqlHandle {
 
 afterEach(async () => {
   await shutdownAllCoreStorageClients();
-  for (const dir of tempRoots.splice(0)) {
-    rmSync(dir, { recursive: true, force: true });
+  for (const fixture of fixtures.splice(0)) {
+    await fixture.close();
   }
 });
 
 describe('One Workspace name S2 runtime projection and fail-closed controls (S2 §§4.6-4.8, 5.4)', () => {
   it('hydrates authoritative Workspace name via M1 readWorkspaceIdentityInTx on startup and post-restore refresh, refuses missing name without ID fallback, and keeps pinned Turn overlay scoped', async () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-s2-ws-name-'));
-    tempRoots.push(dataRoot);
-    const workspaceId = allocateEntityId('ws');
     const userId = allocateEntityId('usr');
-
+    const fixture = createStorageFixture([userId]);
+    fixtures.push(fixture);
+    seedFixtureUsers(fixture, [userId]);
+    const { dataRoot, workspaceId } = fixture;
     const cPath = coreDbPath(dataRoot);
-    mkdirSync(dirname(cPath), { recursive: true });
-    const core = new Database(cPath);
-    applyNativeScopeMigrations(core, 'core');
-    core
-      .prepare(`INSERT INTO users (id, display_name, email, status) VALUES (?, ?, ?, 'active')`)
-      .run(userId, 'Owner', `${userId}@example.invalid`);
-    core
-      .prepare(
-        `INSERT INTO workspace_registry
-           (workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, revision, created_at, updated_at)
-         VALUES (?, ?, 'active', 'active', 1, 1, '2026-12-28T00:00:00.000Z', '2026-12-28T00:00:00.000Z')`
-      )
-      .run(workspaceId, userId);
-    core.close();
-
     const wsPath = workspaceGenerationPath(
       join(dataRoot, 'workspaces', workspaceId),
       workspaceId,
       1
     );
-    mkdirSync(dirname(wsPath), { recursive: true });
-    const ws = new Database(wsPath);
-    applyNativeScopeMigrations(ws, 'workspace');
     const storedRow = StoredWorkspaceV1Schema.parse({
       schemaVersion: 1,
       id: workspaceId,
       kind: 'general',
-      name: 'Authoritative SQLite WS',
-      createdAt: '2026-12-28T00:00:00.000Z',
-      updatedAt: '2026-12-28T00:00:00.000Z',
+      name: 'Workspace',
+      createdAt: '2026-12-22T00:00:00.000Z',
+      updatedAt: '2026-12-22T00:00:00.000Z',
     });
-    ws.prepare(
-      `INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, ?)`
-    ).run(workspaceId, JSON.stringify(writeRetainedV1(storedRow)));
 
     const wsSettingsKey = {
       scopeKind: 'workspace' as const,
@@ -110,7 +91,7 @@ describe('One Workspace name S2 runtime projection and fail-closed controls (S2 
       kind: 'workspace.data-sources' as const,
       instanceId: 'default',
     };
-    const wsSql = wrapDb(ws);
+    const wsSql = wrapDb(fixture.workspace);
     const settingsRev = initializeConfigRevisionInTx(wsSql, workspaceSettingsKindDescriptor, {
       key: wsSettingsKey,
       origin: 'admitted-import',
@@ -133,7 +114,8 @@ describe('One Workspace name S2 runtime projection and fail-closed controls (S2 
       publishedAt: '2026-12-28T00:00:00.000Z',
       targetGeneration: '1',
     });
-    ws.close();
+    fixture.workspace.close();
+    fixture.core.close();
 
     const settingsDoc = settingsRev.document;
     if (!settingsDoc) {
@@ -164,7 +146,7 @@ describe('One Workspace name S2 runtime projection and fail-closed controls (S2 
     const hydratedWs = runtimeConfig
       .current()
       .workspaceConfigs.find((entry) => entry.workspaceId === workspaceId)?.config.workspace;
-    expect(hydratedWs?.name).toBe('Authoritative SQLite WS');
+    expect(hydratedWs?.name).toBe('Workspace');
     expect(hydratedWs?.channels).toBe('off');
     expect(hydratedWs?.defaultAgentId).toBe('agent-live');
 

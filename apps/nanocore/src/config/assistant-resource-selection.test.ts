@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
+import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
   applyStandingConfig,
   type Caller,
@@ -10,18 +11,29 @@ import {
   copyRoot,
   disposeCores,
   ok,
+  type Person,
   readStandingConfig,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import {
+  configureModelProvider,
+  lastToolResult,
+  type ModelProvider,
+  startModelProvider,
+} from '../test-support/model-provider-stub.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { openOperator } from '../test-support/stored-credentials.js';
 
 let seeded: Awaited<ReturnType<typeof seedTeam>>;
+let provider: ModelProvider;
 
 beforeAll(async () => {
   seeded = await seedTeam();
+  provider = await startModelProvider();
+  await arrangeConversationPolicy(seeded.dataRoot, seeded.administrator.userId);
   const core = await startCore({ dataRoot: seeded.dataRoot, mode: 'server' });
+  await configureModelProvider(core, seeded.administrator.session, provider);
   const operator = await openOperator(core, seeded.administrator);
   for (const id of ['skill-review', 'skill-research']) {
     const requestId = randomUUID();
@@ -57,7 +69,41 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await disposeCores();
+  await provider?.close();
 });
+
+async function liveAssistantSkillIds(
+  core: Core,
+  workspaceId: string,
+  person: Person
+): Promise<string[]> {
+  let listed: { readonly skills?: readonly { readonly skillId: string }[] } | undefined;
+  provider.answer = (request) => {
+    const result = lastToolResult(request) as
+      | { readonly skills?: readonly { readonly skillId: string }[] }
+      | undefined;
+    if (result !== undefined) {
+      listed = result;
+      return { text: 'Listed.' };
+    }
+    return { toolCalls: [{ name: 'skill_read', arguments: {} }] };
+  };
+  const { id: threadId } = ok(
+    await core.call(
+      'thread.create',
+      { workspaceId, name: 'Skill Selection Check', visibility: 'private' },
+      person.session
+    )
+  );
+  ok(
+    await core.call(
+      'conversation.submit',
+      { workspaceId, threadId, targetRef: 'internal-role:assistant', input: 'List skills.' },
+      person.session
+    )
+  );
+  return (listed?.skills ?? []).map((entry) => entry.skillId);
+}
 
 function workspaceSettingsKey(workspaceId: string) {
   return {
@@ -140,6 +186,7 @@ describe('Assistant resource selection configuration seam', () => {
       repositoryInspection: inspection,
       resources: { skillIds: ['skill-review'] },
     });
+    expect(await liveAssistantSkillIds(core, workspaceId, seeded.owner)).toEqual(['skill-review']);
 
     await core.stop();
     const afterFirstHydration = await hydrateWorkspaceAssistant(dataRoot, workspaceId);
@@ -161,6 +208,9 @@ describe('Assistant resource selection configuration seam', () => {
       repositoryInspection: inspection,
       resources: { skillIds: ['skill-review'] },
     });
+    expect(await liveAssistantSkillIds(restarted, workspaceId, seeded.owner)).toEqual([
+      'skill-review',
+    ]);
 
     const secondHead = await applyAssistantSelection(restarted, admin, workspaceId, {
       repositoryInspection: inspection,
@@ -170,6 +220,10 @@ describe('Assistant resource selection configuration seam', () => {
       repositoryInspection: inspection,
       resources: { skillIds: ['skill-research', 'skill-review'] },
     });
+    expect(await liveAssistantSkillIds(restarted, workspaceId, seeded.owner)).toEqual([
+      'skill-research',
+      'skill-review',
+    ]);
     await restarted.stop();
 
     const afterSecondHydration = await hydrateWorkspaceAssistant(dataRoot, workspaceId);
@@ -238,6 +292,9 @@ describe('Assistant resource selection configuration seam', () => {
       expect(stillGood.document?.assistant).toMatchObject({
         resources: { skillIds: ['skill-review'] },
       });
+      expect(await liveAssistantSkillIds(core, workspaceId, seeded.owner)).toEqual([
+        'skill-review',
+      ]);
     }
 
     await applyAssistantSelection(core, admin, workspaceId, { resources: { skillIds: [] } });

@@ -417,17 +417,36 @@ describe('duplicate JSONC control keys rejected before object decoding', () => {
       expect(directError).toContain(expectedPath);
       expect(directError).toMatch(/line \d+, column \d+/);
 
-      // 2. Live server: config.apply refuses the duplicate text and keeps the current head.
+      // 2. Live server: config.validate and config.apply refuse the duplicate text and preserve head and live snapshot.
       const dataRoot = await createFreshDataRoot();
       const standing = await startStandingCore(dataRoot);
       try {
         const before = await standing.client.operations['config.read']({ key: MODEL_PRESETS_KEY });
+        const liveBefore = structuredClone(standing.manager.current().modelPresets);
+        expect(liveBefore).not.toBeNull();
+        const validated = await standing.client.operations['config.validate']({
+          key: MODEL_PRESETS_KEY,
+          expectedRevisionId: before.currentRevisionId,
+          text: content,
+          remove: false,
+        });
+        expect(validated.valid).toBe(false);
+        expect(validated.errors.join(' ')).toMatch(/Duplicate JSONC key/i);
         await expect(
           applyStanding(standing.client, MODEL_PRESETS_KEY, content, 'Refuse duplicate keys.')
         ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
         const after = await standing.client.operations['config.read']({ key: MODEL_PRESETS_KEY });
         expect(after.currentRevisionId).toBe(before.currentRevisionId);
         expect(after.document).toEqual(before.document);
+        expect(standing.manager.current().modelPresets).toEqual(liveBefore);
+        const reloadedManager = await openRuntimeConfig({
+          dataRoot,
+          mode: 'local',
+          hydrate: false,
+        });
+        expect(reloadedManager.current().modelPresets).toBeNull();
+        await hydrateRuntimeConfigFromS2Storage(dataRoot, reloadedManager);
+        expect(reloadedManager.current().modelPresets).toEqual(liveBefore);
       } finally {
         await standing.stop();
       }
@@ -436,12 +455,20 @@ describe('duplicate JSONC control keys rejected before object decoding', () => {
 
   it('reports exact root token range and location for a non-object root across validate, update, reload, and boot', async () => {
     const content = '// comment\n  []';
-    let parserError = '';
+    let caught: unknown;
     try {
       parseModelPresetsJsonc(content, 'DATA_ROOT/config/model-presets.jsonc');
     } catch (error) {
-      parserError = error instanceof Error ? error.message : String(error);
+      caught = error;
     }
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught).toMatchObject({
+      code: 'invalid_jsonc_object',
+      jsonPath: '$',
+      location: { line: 2, column: 3 },
+      endLocation: { line: 2, column: 5 },
+    });
+    const parserError = caught instanceof Error ? caught.message : String(caught);
     expect(parserError).toContain('DATA_ROOT/config/model-presets.jsonc');
     expect(parserError).toContain('$');
     expect(parserError).toContain('line 2, column 3');
@@ -450,12 +477,21 @@ describe('duplicate JSONC control keys rejected before object decoding', () => {
     const standing = await startStandingCore(dataRoot);
     try {
       const before = await standing.client.operations['config.read']({ key: MODEL_PRESETS_KEY });
+      const liveBefore = structuredClone(standing.manager.current().modelPresets);
+      const validated = await standing.client.operations['config.validate']({
+        key: MODEL_PRESETS_KEY,
+        expectedRevisionId: before.currentRevisionId,
+        text: content,
+        remove: false,
+      });
+      expect(validated.valid).toBe(false);
       await expect(
         applyStanding(standing.client, MODEL_PRESETS_KEY, content, 'Refuse a non-object root.')
       ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
       const after = await standing.client.operations['config.read']({ key: MODEL_PRESETS_KEY });
       expect(after.currentRevisionId).toBe(before.currentRevisionId);
       expect(after.document).toEqual(before.document);
+      expect(standing.manager.current().modelPresets).toEqual(liveBefore);
     } finally {
       await standing.stop();
     }
@@ -750,6 +786,25 @@ describe('lifecycle, recovery, backup/restore, history, and administration targe
       providerModel: 'gpt-6.2-sol',
       available: true,
     });
+    expect(core.preset?.presetEntries).toEqual([
+      expect.objectContaining({
+        provider: 'constructor',
+        model: 'example/proto-1',
+        status: 'unused',
+        reason: expect.any(String),
+      }),
+      expect.objectContaining({
+        provider: 'toString',
+        model: 'example/proto-2',
+        status: 'unused',
+        reason: expect.any(String),
+      }),
+      expect.objectContaining({
+        provider: 'openai',
+        model: 'gpt-6.2-sol',
+        status: 'active',
+      }),
+    ]);
   });
 
   it('reads historical capability call routeLineage with legacy shipped:... routeMemberId without conversion', async () => {

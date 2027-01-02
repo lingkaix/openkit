@@ -1,11 +1,18 @@
-import { evaluateAccess, type PolicyDecision, type PolicyState } from '@openkit/policy-kernel';
 import { PolicySubjectV1Schema } from '@openkit/protocol';
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  authorityActorFromActor,
+  withWorkerWorkspaceMembership,
+} from '../auth/workspace-membership-worker-read.js';
+import { readCatalogConfiguration } from '../config/configuration-candidate.js';
+import { preparePolicyConfiguration } from '../policy/configuration.js';
 import type { PolicyProposal } from '../policy/statements.js';
 import { evaluatePolicyKernel } from '../policy/workspace-access.js';
+import {
+  createLocalWorkspaceFixture,
+  type WorkspaceFixture,
+} from '../test-support/workspace-fixture.js';
 
-// Existing expectation inventory now exercises the shared compiler with declared-domain facts.
-// Native owners separately prove current human authoring, admission and unchanged Tool supply.
 const allowed = [
   'administration.configuration.read',
   'administration.schema.read',
@@ -20,100 +27,132 @@ const forbidden = [
   'worker-environment.recover',
   'unknown.operation',
 ] as const;
-const userId = 'usr_00000000-0000-7000-8000-000000000001';
-const subject: PolicyProposal['subject'] = PolicySubjectV1Schema.parse({
-  principal: { kind: 'agent', id: 'security-investigation' },
-  onBehalfOf: userId,
-  actor: { kind: 'agent', id: 'security-investigation', responsibleUserId: userId },
-  process: {
-    workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    threadId: 'th_00000000-0000-7000-8000-000000000001',
-    turnId: 'tu_00000000-0000-7000-8000-000000000001',
-  },
-  credentialKind: 'session',
-  responsibleHumanId: userId,
+const serverResource = {
+  kind: 'container',
+  container: { owner: { kind: 'server' }, kind: 'server', id: 'server' },
+} as const;
+
+type DomainGrant = NonNullable<
+  Extract<Parameters<typeof evaluatePolicyKernel>[0], { readonly domain: unknown }>['domain']
+>;
+
+let fixture: WorkspaceFixture;
+let adminUserId: string;
+let serverPolicyRevision: string;
+let producedDomain: DomainGrant;
+let subject: PolicyProposal['subject'];
+
+beforeAll(async () => {
+  fixture = await createLocalWorkspaceFixture();
+  adminUserId = fixture.memberIds[0]!;
+  const localAdminActor = { kind: 'local' as const, userId: adminUserId };
+  const active = await readCatalogConfiguration(
+    { dataRoot: fixture.dataRoot, actor: localAdminActor },
+    'policy',
+    'server'
+  );
+  if (!('expectedRevision' in active)) {
+    throw new Error('Expected initialized Server Policy revision.');
+  }
+  serverPolicyRevision = active.expectedRevision;
+  const prepared = await withWorkerWorkspaceMembership(
+    { dataRoot: fixture.dataRoot },
+    { mode: 'all', actor: authorityActorFromActor(localAdminActor) },
+    () =>
+      preparePolicyConfiguration({
+        request: {
+          targetFamily: 'policy',
+          targetId: 'server',
+          expectedRevision: serverPolicyRevision,
+          changes: {
+            proposed: { schemaVersion: 1, statements: [] },
+            rationale: 'Initialize Server Policy with fixed investigation grant.',
+          },
+        },
+        actor: localAdminActor,
+        mode: 'local',
+        coreDb: { dataRoot: fixture.dataRoot },
+      })
+  );
+  const statement = prepared.policyProposal.proposed.statements.find(
+    (entry) => entry.kind === 'agent-principal' && entry.agentId === 'security-investigation'
+  );
+  if (!statement || statement.kind !== 'agent-principal') {
+    throw new Error('Expected preparePolicyConfiguration to create security-investigation grant.');
+  }
+  expect(statement.responsibleHumanId).toBe(adminUserId);
+  expect(statement.authority).toEqual({ kind: 'human', userId: adminUserId });
+  producedDomain = { id: statement.id, scope: statement.scope };
+  subject = PolicySubjectV1Schema.parse({
+    principal: { kind: 'agent', id: 'security-investigation' },
+    onBehalfOf: adminUserId,
+    actor: {
+      kind: 'agent',
+      id: 'security-investigation',
+      responsibleUserId: adminUserId,
+    },
+    process: {
+      workspaceId: fixture.workspaceId,
+      threadId: 'th_00000000-0000-7000-8000-000000000001',
+      turnId: 'tu_00000000-0000-7000-8000-000000000001',
+    },
+    credentialKind: 'session',
+    responsibleHumanId: adminUserId,
+  });
 });
 
-/** Fixture-only input projection for the existing expectation inventory, not a production adapter. */
-function evaluateSecurityInvestigationOperation(
-  operation: string,
-  current: PolicyProposal['subject'],
-  human: PolicyDecision
-): PolicyDecision {
-  if (human.effect !== 'allow') return human;
-  const initiated =
-    current.principal.kind === 'agent' &&
-    current.principal.id === 'security-investigation' &&
-    current.actor.kind === 'agent' &&
-    current.actor.id === 'security-investigation' &&
-    current.onBehalfOf !== null &&
-    current.responsibleHumanId === current.onBehalfOf &&
-    current.actor.responsibleUserId === current.onBehalfOf;
-  const resource = {
-    kind: 'container',
-    container: { owner: { kind: 'server' }, kind: 'server', id: 'server' },
-  } as const;
-  return evaluatePolicyKernel({
-    subject: current,
-    operation,
-    resource,
-    domain: initiated
-      ? {
-          id: 'fixture-investigation-domain',
-          scope: {
-            subjects: [{ kind: 'agent', id: 'security-investigation' }],
-            actions: [...allowed],
-            resources: [resource],
-          },
-        }
-      : null,
-  });
-}
-
-/** Real broad human Kernel grant; it cannot replace the investigation ceiling. */
-function humanPolicy(): PolicyState {
-  return {
-    elements: [
-      { id: userId, kind: 'user' },
-      { id: 'administrators', kind: 'userAttribute' },
-      { id: 'administration', kind: 'object' },
-      { id: 'server', kind: 'objectAttribute' },
-      { id: 'domain', kind: 'policyClass' },
-    ],
-    assignments: [
-      { child: userId, parent: 'administrators' },
-      { child: 'administrators', parent: 'domain' },
-      { child: 'administration', parent: 'server' },
-      { child: 'server', parent: 'domain' },
-    ],
-    operations: [...allowed, ...forbidden].map((id) => ({ id, accessRights: ['administer'] })),
-    associations: [
-      {
-        id: 'broad-human-authority',
-        userAttribute: 'administrators',
-        targetAttribute: 'server',
-        accessRights: ['administer'],
-      },
-    ],
-  };
-}
-
-/** Uses the real NGAC evaluator for every upstream authority control. */
-function humanAuthority(operation: string, policy = humanPolicy()): PolicyDecision {
-  return evaluateAccess(policy, { user: userId, operation, target: 'administration' });
-}
+afterAll(async () => {
+  await fixture.close();
+});
 
 describe('E7 fixed investigation grant (NEW-only)', () => {
-  it.each(allowed)('allows %s only within current human authority', (operation) => {
-    const human = humanAuthority(operation);
-    expect(human.effect).toBe('allow');
-    expect(evaluateSecurityInvestigationOperation(operation, subject, human).effect).toBe('allow');
+  it.each(allowed)('allows %s only within current human authority', async (operation) => {
+    const decision = evaluatePolicyKernel({
+      subject,
+      operation,
+      resource: serverResource,
+      domain: producedDomain,
+    });
+    expect(decision.effect).toBe('allow');
+
+    const nonAdminActor = {
+      kind: 'session' as const,
+      userId: adminUserId,
+      sessionId: 'auth_00000000-0000-7000-8000-000000000001',
+    };
+    await expect(
+      withWorkerWorkspaceMembership(
+        { dataRoot: fixture.dataRoot },
+        { mode: 'all', actor: authorityActorFromActor(nonAdminActor) },
+        () =>
+          preparePolicyConfiguration({
+            request: {
+              targetFamily: 'policy',
+              targetId: 'server',
+              expectedRevision: serverPolicyRevision,
+              changes: {
+                proposed: { schemaVersion: 1, statements: [] },
+                rationale: 'Unauthorized human cannot author investigation grant.',
+              },
+            },
+            actor: nonAdminActor,
+            mode: 'server',
+            coreDb: { dataRoot: fixture.dataRoot },
+          })
+      )
+    ).rejects.toMatchObject({
+      name: 'DeploymentAdminRequiredError',
+      message: 'Current deployment administrator authority is required.',
+    });
   });
 
   it.each(forbidden)('does not borrow broad human authority for %s', (operation) => {
-    const human = humanAuthority(operation);
-    expect(human.effect).toBe('allow');
-    const result = evaluateSecurityInvestigationOperation(operation, subject, human);
+    const result = evaluatePolicyKernel({
+      subject,
+      operation,
+      resource: serverResource,
+      domain: producedDomain,
+    });
     expect(result.effect).toBe('deny');
     // Kernel vocabulary is missing-privilege; the product refusal maps it to not_granted.
     expect(result.reasons.map((reason) => reason.code)).toContain('missing-privilege');
@@ -121,33 +160,54 @@ describe('E7 fixed investigation grant (NEW-only)', () => {
   });
 
   it.each([
-    { principal: { kind: 'human' as const, id: userId } },
-    { principal: { kind: 'agent' as const, id: 'assistant' } },
-    { onBehalfOf: null },
-  ])('does not grant a different or uninitiated Subject: %j', (change) => {
-    const unrelated = PolicySubjectV1Schema.parse({ ...subject, ...change });
+    { kind: 'domain' as const, change: { principal: { kind: 'human' as const } } },
+    { kind: 'domain' as const, change: { principal: { kind: 'agent' as const, id: 'assistant' } } },
+    { kind: 'uninitiated' as const, change: { onBehalfOf: null } },
+  ])('does not grant a different or uninitiated Subject: %j', (entry) => {
+    const unrelated = PolicySubjectV1Schema.parse({
+      ...subject,
+      ...(entry.kind === 'domain' && entry.change.principal.kind === 'human'
+        ? { principal: { kind: 'human', id: adminUserId } }
+        : entry.change),
+    });
     for (const operation of allowed) {
-      expect(
-        evaluateSecurityInvestigationOperation(operation, unrelated, humanAuthority(operation))
-          .effect
-      ).toBe('deny');
-    }
-  });
-
-  it.each(['missing-privilege', 'invalid-policy', 'missing-operation'] as const)(
-    'does not replace the current human %s refusal',
-    (reason) => {
-      for (const operation of allowed) {
-        const policy = humanPolicy();
-        if (reason === 'missing-privilege') policy.associations = [];
-        if (reason === 'invalid-policy')
-          policy.elements = [...policy.elements, policy.elements[0]!];
-        if (reason === 'missing-operation') policy.operations = [];
-        const human = humanAuthority(operation, policy);
-        expect(human.effect).toBe('deny');
-        expect(human.reasons.map((entry) => entry.code)).toContain(reason);
-        expect(evaluateSecurityInvestigationOperation(operation, subject, human)).toEqual(human);
+      if (entry.kind === 'domain') {
+        expect(
+          evaluatePolicyKernel({
+            subject: unrelated,
+            operation,
+            resource: serverResource,
+            domain: producedDomain,
+          }).effect
+        ).toBe('deny');
+      } else {
+        expect(
+          evaluatePolicyKernel({
+            operation,
+            mutating: false,
+            facts: {
+              activeUser: true,
+              userId: adminUserId,
+              administrator: true,
+              credential: {
+                kind: 'session',
+                current: true,
+                workspaceBound: false,
+                readOnly: false,
+              },
+            },
+            target: { kind: 'server' },
+            policy: {
+              subject: { ...unrelated, credentialKind: 'worker-package' },
+              document: { schemaVersion: 1, statements: [] },
+              documentScope: 'server',
+              authorCurrent: () => true,
+              anchorCurrent: () => true,
+              now: Date.now(),
+            },
+          }).effect
+        ).toBe('deny');
       }
     }
-  );
+  });
 });

@@ -50,7 +50,6 @@ import {
 } from './core-write-entry.js';
 import {
   createStorageOperationRegistry,
-  DEFAULT_IDEMPOTENCY_TTL_MS,
   executeRegisteredStorageRead,
   executeRegisteredStorageWrite,
   executeRunnerIdempotencyReceiptDelete,
@@ -507,7 +506,12 @@ describe('Ordered configuration publication with real authority, reciprocal evid
         )
         .all(wsApplied.revisionId)
     ).toEqual([{ owner_scope: 'workspace', workspace_id: h.workspaceId, request_id: wsReqId }]);
-    // Workspace write must NOT write Workspace decision/audit into Core.
+    // Workspace write must record its own runner receipt and must NOT write Workspace decision/audit into Core.
+    expect(
+      h.fixture.workspace
+        .prepare(`SELECT command_name, request_id FROM idempotency_requests WHERE request_id = ?`)
+        .all(wsReqId)
+    ).toEqual([{ command_name: 'config.apply.workspace', request_id: wsReqId }]);
     expect(
       h.fixture.core.prepare(`SELECT 1 FROM audit_events WHERE request_id = ?`).all(wsReqId)
     ).toEqual([]);
@@ -657,6 +661,50 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       h.fixture.core
         .prepare(`SELECT 1 FROM idempotency_requests WHERE request_id = ?`)
         .all(failedReqId)
+    ).toEqual([]);
+
+    // Mid-write failure on member #2 after member #1 inserts also rolls back member #1 completely.
+    const midWriteFailReqId = randomUUID();
+    h.fixture.core.exec(
+      `CREATE TRIGGER fail_bundle_member_two BEFORE INSERT ON config_revisions
+       WHEN NEW.kind = 'agent'
+       BEGIN SELECT RAISE(ABORT, 'simulated-member-2-insert-failure'); END`
+    );
+    try {
+      await expect(
+        h.ops['config.bundle-apply'](
+          {
+            scopeKind: 'server',
+            ownerId: 'server',
+            ...reviewedBundle,
+            manifest: bundle.manifest,
+            files: bundle.files,
+            bindings: { credentials: {}, principals: {}, resources: {} },
+            dryRun: false,
+            reason: 'Should roll back member #1 after member #2 insert aborts',
+            requestId: midWriteFailReqId,
+          },
+          h.makeContext({ kind: 'server' })
+        )
+      ).rejects.toMatchObject({
+        name: 'ControlStoreWorkerError',
+        code: 'constraint',
+        commit: 'not-committed',
+      });
+    } finally {
+      h.fixture.core.exec(`DROP TRIGGER IF EXISTS fail_bundle_member_two`);
+    }
+    expect(h.fixture.core.prepare(`SELECT 1 FROM config_revisions`).all()).toEqual([]);
+    expect(h.fixture.core.prepare(`SELECT 1 FROM permission_decisions`).all()).toEqual([]);
+    expect(
+      h.fixture.core
+        .prepare(`SELECT 1 FROM audit_events WHERE request_id = ?`)
+        .all(midWriteFailReqId)
+    ).toEqual([]);
+    expect(
+      h.fixture.core
+        .prepare(`SELECT 1 FROM idempotency_requests WHERE request_id = ?`)
+        .all(midWriteFailReqId)
     ).toEqual([]);
 
     // Valid live apply commits both members with 2 distinct (decisionId, auditEventId) pairs + 1 receipt.
@@ -1084,11 +1132,12 @@ describe('Ordered configuration publication with real authority, reciprocal evid
             readonly expires_at: string;
           }
         | undefined;
+      const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
       expect(realReceiptRow).toBeDefined();
       expect(realReceiptRow?.command_name).toBe('config.apply.workspace');
       expect(realReceiptRow?.request_id).toBe(agedReq1);
       expect(Date.parse(realReceiptRow!.created_at)).toBe(t0);
-      expect(Date.parse(realReceiptRow!.expires_at)).toBe(t0 + DEFAULT_IDEMPOTENCY_TTL_MS);
+      expect(Date.parse(realReceiptRow!.expires_at)).toBe(t0 + SEVEN_DAYS_MS);
 
       vi.setSystemTime(t0 + 60_000);
       const agedReq2 = randomUUID();
@@ -1116,14 +1165,14 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       expect(agedR2.replayed).toBe(false);
 
       // Just before 7-day expiry: live receipt still replays exact R1 without replacing R2 head.
-      vi.setSystemTime(t0 + DEFAULT_IDEMPOTENCY_TTL_MS - 1_000);
+      vi.setSystemTime(t0 + SEVEN_DAYS_MS - 1_000);
       const agedBeforeExpiry = runAgedApply(agedR1Payload);
       expect(agedBeforeExpiry.replayed).toBe(true);
       expect(agedBeforeExpiry.value.revision.revisionId).toBe(agedR1.value.revision.revisionId);
 
       // At exact 7-day expiry WITH REAL OWNER RECEIPT STILL PRESENT at deciding lookup:
-      const expiryIso = new Date(t0 + DEFAULT_IDEMPOTENCY_TTL_MS).toISOString();
-      vi.setSystemTime(t0 + DEFAULT_IDEMPOTENCY_TTL_MS);
+      const expiryIso = new Date(t0 + SEVEN_DAYS_MS).toISOString();
+      vi.setSystemTime(t0 + SEVEN_DAYS_MS);
       expect(
         agedH.fixture.workspace
           .prepare(`SELECT 1 FROM idempotency_requests WHERE request_key = ?`)

@@ -47,7 +47,12 @@ import {
 import { modelOutputReserveTokens } from '../llm/model-request-admission.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import { createProviderCredentialConfigured } from '../providers/vault-credential-resolver.js';
-import { findConfigTemplateFile } from '../storage/fs-layout.js';
+import { prepareDatabases } from '../storage/boot-preparation.js';
+import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
+import { admitDataRootForBoot } from '../storage/db.js';
+import { ensureLayout, findConfigTemplateFile } from '../storage/fs-layout.js';
+import { openRuntimeConfig } from '../test-support/runtime-config.js';
+import { hydrateRuntimeConfigFromS2Storage } from './config-operation-implementations.js';
 import { loadVerifiedShippedCoreDefaults } from './fresh-core-defaults.js';
 import type { ProviderProfile } from './providers-loader.js';
 import { projectProviderConfigV2ToProfile } from './runtime-config.js';
@@ -108,14 +113,21 @@ function runAppSeedOnly(repoRoot: string, root: string): void {
   });
 }
 
-afterEach(() => {
+afterEach(async () => {
+  await shutdownAllCoreStorageClients().catch(() => undefined);
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
 describe('shipped tier templates', () => {
-  it('ships routes: "preset" tiers with zero unconnected warnings and coherent contracts per official provider', () => {
+  it('ships routes: "preset" tiers with zero unconnected warnings and coherent contracts per official provider', async () => {
     const noKeys = createProviderCredentialConfigured({ fallback: () => null });
-    const snapshot = shippedSnapshot();
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-shipped-runtime-'));
+    roots.push(dataRoot);
+    const manager = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
+    for (const entry of loadVerifiedShippedCoreDefaults()) {
+      manager.publishCommittedConfigRevision(entry.key, entry.document, false);
+    }
+    const snapshot = manager.current();
 
     expect(snapshot.diagnostics).toEqual([]);
     expect(snapshot.openKitConfig.defaults?.defaultAgentId).toBe('agent_pi');
@@ -334,7 +346,7 @@ describe('shipped tier templates', () => {
     expect(knowledge?.logicalModels.map((model) => model.id)).toEqual(['flash', 'core']);
   });
 
-  it('seeds the release Worker image digest into fresh Agent templates without rewriting existing files', () => {
+  it('seeds the release Worker image digest into fresh Agent templates without rewriting existing files', async () => {
     const identityRoot = mkdtempSync(join(tmpdir(), 'openkit-release-worker-image-'));
     roots.push(identityRoot);
     const identityPath = join(identityRoot, 'release-identity.json');
@@ -363,9 +375,55 @@ describe('shipped tier templates', () => {
       releaseTag: 'v0.2.0-rc.8',
     });
 
-    const snapshot = shippedSnapshot(bootIdentity1.workerImage);
-    expect(snapshot.agentManifests.length).toBe(4);
-    for (const manifest of snapshot.agentManifests) {
+    const freshRoot = mkdtempSync(join(tmpdir(), 'openkit-release-worker-fresh-'));
+    roots.push(freshRoot);
+    const freshInit = await admitDataRootForBoot(freshRoot);
+    expect(freshInit).toBe(true);
+    ensureLayout(freshRoot, { releaseWorkerImage: bootIdentity1.workerImage });
+    await prepareDatabases(freshRoot, {
+      freshInitialization: true,
+      releaseWorkerImage: bootIdentity1.workerImage,
+    });
+    const freshManager = await openRuntimeConfig({
+      dataRoot: freshRoot,
+      mode: 'local',
+      hydrate: false,
+    });
+    await hydrateRuntimeConfigFromS2Storage(freshRoot, freshManager);
+    expect(freshManager.current().agentManifests.length).toBe(4);
+    for (const manifest of freshManager.current().agentManifests) {
+      expect(manifest.runtime.image).toMatchObject({ kind: 'reference', ref: releaseRef });
+    }
+    await shutdownAllCoreStorageClients();
+
+    // Restarting an existing Data Root under a newer release Worker image never rewrites existing saved Agents.
+    const nextReleaseRef = `ghcr.io/lingkaix/openkit-worker-runtimes@sha256:${'f'.repeat(64)}`;
+    const nextIdentityPath = join(identityRoot, 'release-identity-next.json');
+    writeFileSync(
+      nextIdentityPath,
+      JSON.stringify({
+        releaseTag: 'v0.2.0-rc.9',
+        sourceCommit: 'c'.repeat(40),
+        workerImage: {
+          reference: nextReleaseRef,
+          platforms: releasePlatforms,
+        },
+      })
+    );
+    const bootIdentity2 = readBootReleaseIdentity(nextIdentityPath);
+    const restartFresh = await admitDataRootForBoot(freshRoot);
+    expect(restartFresh).toBe(false);
+    await prepareDatabases(freshRoot, {
+      freshInitialization: false,
+      releaseWorkerImage: bootIdentity2.workerImage,
+    });
+    const restartedManager = await openRuntimeConfig({
+      dataRoot: freshRoot,
+      mode: 'local',
+      hydrate: false,
+    });
+    await hydrateRuntimeConfigFromS2Storage(freshRoot, restartedManager);
+    for (const manifest of restartedManager.current().agentManifests) {
       expect(manifest.runtime.image).toMatchObject({ kind: 'reference', ref: releaseRef });
     }
   });

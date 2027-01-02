@@ -102,10 +102,11 @@ describe('the audit', () => {
     const rotated = await act(administrator, 'token.rotate', { tokenId, graceSeconds: 0 });
     const nextId = rotated.reply.record.tokenId;
     expectOne(rotated, nextId);
-    expectOne(
-      await act(administrator, 'credential.revoke', { kind: 'access-token', id: nextId }),
-      nextId
-    );
+    const tokenRevoked = await act(administrator, 'credential.revoke', {
+      kind: 'access-token',
+      id: nextId,
+    });
+    expectOne(tokenRevoked, nextId);
 
     const stored = await act(administrator, 'vault.secret-create', {
       workspaceId,
@@ -122,14 +123,15 @@ describe('the audit', () => {
     });
     const { grantId } = granted.reply;
     expectOne(granted);
-    expectOne(await act(administrator, 'vault.grant-revoke', { workspaceId, grantId }));
+    const grantRevoked = await act(administrator, 'vault.grant-revoke', { workspaceId, grantId });
+    expectOne(grantRevoked);
     const revoked = await act(administrator, 'vault.secret-revoke', { workspaceId, referenceId });
     expectOne(revoked);
 
     await crash();
     const { records, raw } = await recorded();
     const ids = records.map(({ id }) => id);
-    for (const { added } of [issued, rotated, stored, granted, revoked])
+    for (const { added } of [issued, rotated, tokenRevoked, stored, granted, grantRevoked, revoked])
       expect(ids).toContain(added[0]!.id);
     for (const secret of [issued.reply.token, rotated.reply.token, MATERIAL])
       expect(raw).not.toContain(secret);

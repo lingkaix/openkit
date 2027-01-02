@@ -99,7 +99,8 @@ describe('administration Worker environment Tools', () => {
     };
     const result = await tool.execute(args, context);
     await tool.execute(args, context);
-    expect(prepare).toHaveBeenCalledTimes(2);
+    await tool.execute(args, { ...context, callId: 'call_prepare_other' });
+    expect(prepare).toHaveBeenCalledTimes(3);
     expect(prepare.mock.calls[0]).toEqual(prepare.mock.calls[1]);
     expect(prepare).toHaveBeenCalledWith(
       { actor, administrationTurnId: 'tu_00000000-0000-7e13-bcb6-acb21b36a45c' },
@@ -107,8 +108,21 @@ describe('administration Worker environment Tools', () => {
         ...args,
         mode: 'recover',
         administrationThreadId: testEntityId('th', 'thread_admin'),
+        requestId: expect.stringMatching(
+          /^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-8[0-9a-f]{3}-[0-9a-f]{12}$/
+        ),
       })
     );
+    const firstRequestId = (
+      (prepare.mock.calls as unknown[][])[0]?.[1] as { readonly requestId?: string } | undefined
+    )?.requestId;
+    const otherRequestId = (
+      (prepare.mock.calls as unknown[][])[2]?.[1] as { readonly requestId?: string } | undefined
+    )?.requestId;
+    expect(otherRequestId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-8[0-9a-f]{3}-[0-9a-f]{12}$/
+    );
+    expect(otherRequestId).not.toBe(firstRequestId);
     expect(JSON.stringify(result)).toContain('recovery_required');
     expect(JSON.stringify(result)).not.toContain('private detail');
   });

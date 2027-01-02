@@ -59,8 +59,9 @@ it.each([false, true])(
       const shown = await readStandingConfig(core, session, AGENT_KEY);
       expect(shown.document.connectors).toEqual(marked ? ['orders'] : undefined);
       expect((shown.document.requiredFeatures ?? []).includes(marker)).toBe(marked);
+      return shown;
     };
-    await read();
+    const before = await read();
     const shown = ok(
       await core.call('runtime.agent-environment-read', { agentId: WORKER_AGENT }, session)
     );
@@ -77,7 +78,9 @@ it.each([false, true])(
         session
       )
     );
-    await read();
+    const after = await read();
+    expect(after.currentRevisionId).not.toBe(before.currentRevisionId);
+    expect(after.document.runtime.environment).toMatchObject({ TEAM_STAGE: 'review' });
   },
   120_000
 );
