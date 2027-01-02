@@ -126,13 +126,6 @@ export const UndeliveredRefusalSuccessorSchema = z.strictObject({
   stage: z.enum(['close', 'hold', 'origin-ended', 'teardown', 'release']),
 });
 
-export const SandboxReleaseRefusalAttachmentSchema = z.strictObject({
-  storageRef: text,
-  workSlotRef: text,
-  attachmentGeneration: z.number().int().safe().positive(),
-  revision: z.number().int().safe().positive(),
-});
-
 export const ControlCoreJournalInputSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('read-original-allocation'),

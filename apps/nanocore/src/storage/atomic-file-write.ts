@@ -1,8 +1,4 @@
-import {
-  type NativeFilePermissions,
-  writeCanonicalFileAtomic,
-  writeCanonicalFileAtomicAsync,
-} from '@openkit/storage';
+import { type NativeFilePermissions, writeCanonicalFileAtomic } from '@openkit/storage';
 
 const byteLengthOf = (content: string | Uint8Array) =>
   typeof content === 'string' ? Buffer.byteLength(content) : content.byteLength;
@@ -24,13 +20,4 @@ export function writeFileAtomic(
   publication: 'replace' | 'create' = 'replace'
 ): void {
   writeCanonicalFileAtomic(path, content, byteLengthOf(content), undefined, mode, publication);
-}
-
-/** Does the same as `writeFileAtomic` without holding the event loop. */
-export async function writeFileAtomicAsync(
-  path: string,
-  content: string | Uint8Array
-): Promise<void> {
-  const byteLength = byteLengthOf(content);
-  await writeCanonicalFileAtomicAsync(path, content, byteLength, undefined, undefined, 'replace');
 }
