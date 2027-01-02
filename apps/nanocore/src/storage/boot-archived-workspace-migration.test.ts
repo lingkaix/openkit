@@ -41,6 +41,7 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { placeVaultKey } from '../test-support/stored-credentials.js';
 import { contentDigest, importFile } from '../test-support/workspace-content.js';
 import {
   copyWorkspaceTree,
@@ -647,7 +648,8 @@ it.each(['startup', 'confirmed restore'] as const)(
 
 describe('Core startup migrates archiving and archived Workspace databases (sprint-data)', () => {
   it('migrates an archived Workspace at start, leaves its database complete in the main file, and supports read, unarchive, and write', async () => {
-    const { owner, dataRoot, workspaceId: healthyId } = await seedTeam();
+    const { owner, administrator, dataRoot, workspaceId: healthyId } = await seedTeam();
+    await placeVaultKey(dataRoot);
     let core = await startCore({ dataRoot, mode: 'server', identified: true });
 
     const createReqId = randomUUID();
@@ -669,6 +671,15 @@ describe('Core startup migrates archiving and archived Workspace databases (spri
         owner.session
       )
     ).id as string;
+
+    const { referenceId } = ok(
+      await retryCall(
+        core,
+        'vault.secret-create',
+        { workspaceId, secretKind: 'mcp-credential', material: 'fixture-secret-before-upgrade' },
+        administrator.session
+      )
+    );
 
     ok(await retryCall(core, 'workspace.archive', { workspaceId }, owner.session));
     await core.stop();
@@ -721,6 +732,21 @@ describe('Core startup migrates archiving and archived Workspace databases (spri
       )
     ).id as string;
     expect(afterUnarchiveThreadId).toBeTruthy();
+
+    // A-VLT-13. A secret from before the upgrade can still be withdrawn in an emergency.
+    expect(
+      ok(
+        await retryCall(
+          core,
+          'vault.secret-emergency-revoke',
+          { workspaceId, referenceId },
+          administrator.session
+        )
+      )
+    ).toMatchObject({
+      status: 'revoked',
+      stillMayHave: { turns: [], hiddenCount: 0, complete: true },
+    });
 
     await core.stop();
   }, 120_000);

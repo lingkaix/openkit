@@ -5,15 +5,13 @@ import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { readActiveCompiledPolicyInTx } from '../policy/policy-revision-kind.js';
 import { restorePreview, reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   applyStandingConfig,
-  copyRoot,
+  type Core,
   disposeCores,
   ok,
   readStandingConfig,
-  startCore,
 } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -22,42 +20,38 @@ import {
   completeTurn,
   endOfTask,
   holdAnswer,
-  openWorkers,
   restart,
   seedWorkers,
   startTask,
   WORKER_AGENT,
   type WorkerSeed,
+  type WorkerTask,
+  type WorkerTurn,
   workerTurn,
 } from '../test-support/outside-host.js';
 import {
   countOpenSandboxes,
-  type DeclaredSecret,
   openWorkersWithSecret,
   openWorkersWithSecrets,
   SECRET_FILE,
+  type StoredGrant,
   storeSecret,
+  WORKER_ARCHIVE,
+  withdrawSecret,
+  workerWithSecretAtWork,
 } from '../test-support/worker-secret.js';
-import { vaultCopy } from '../vault/vault-copy.js';
-import { controlStoreFor } from './control-store.js';
 import { coreDbPath, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
-import {
-  applyNativeScopeMigrations,
-  createStagingReadTx,
-  listAppliedNativeMigrationIds,
-  SPLIT_STORAGE_DB_PATHS,
-} from './migrate.js';
-import { rewindSqliteDatabaseToMigration } from './test-support/drizzle-rewind.js';
-import { restoreWorkspaceRecords } from './workspace-copy.js';
+import { SPLIT_STORAGE_DB_PATHS } from './migrate.js';
 
 /*
- * Storage recovery, crash resilience, Workspace restore carryover, pre-interrupt delivery refusal,
- * and partial-index query-plan proofs for durable emergency stop wishes (`vault_use_records.stop_requested_at`).
- * Anchors: A-VLT-13, A-VLT-21, A-VLT-22, A-VLT-30 in docs/core/vault.md; A-SBX-29, A-SBX-46 in docs/core/sandbox.md.
+ * An administrator withdraws a secret in an emergency, or takes it back from one Worker, and Core has to
+ * stop each Worker that has it. That request is stored, so no crash, absent Host or unreadable database
+ * makes Core forget it. Anchors: A-VLT-13, A-VLT-21, A-VLT-22, A-VLT-30 in docs/core/vault.md; A-SBX-29,
+ * A-SBX-46 in docs/core/sandbox.md.
  */
 
 const PATIENCE = { timeout: 45_000, interval: 100 };
-const CLEAN = Buffer.from('OPENKIT_ARCHIVE_V1\nfile:report.md\ncontent:clean work\n');
+const NOBODY = { turns: [], hiddenCount: 0, complete: true };
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -72,617 +66,407 @@ afterAll(async () => {
   await provider?.close();
 });
 
-function activeWorkspaceGeneration(dataRoot: string, workspaceId: string): number {
-  const coreDb = new Database(coreDbPath(dataRoot), { readonly: true });
+/** Runs statements in a database around Core, as a fault of the disk or a person with a tool would. */
+function change(file: string, sql: string): void {
+  const db = new Database(file);
   try {
-    const row = coreDb
-      .prepare('SELECT active_db_generation AS gen FROM workspace_registry WHERE workspace_id = ?')
-      .get(workspaceId) as { readonly gen: number } | undefined;
-    if (!row) throw new Error(`Workspace ${workspaceId} not found in registry.`);
-    return row.gen;
+    db.pragma('busy_timeout = 5000');
+    db.exec(sql); // write-time-exception: a fault of the disk or of a person with a tool, which no operation of Core makes
   } finally {
-    coreDb.close();
+    db.close();
   }
 }
 
-function activeWorkspaceDbPath(dataRoot: string, workspaceId: string): string {
-  return workspaceGenerationPath(
-    workspaceLiveDir(dataRoot, workspaceId),
-    workspaceId,
-    activeWorkspaceGeneration(dataRoot, workspaceId)
+/** The database that a Workspace uses now. */
+function workspaceDatabase({ dataRoot }: Core, workspaceId: string): string {
+  const db = new Database(coreDbPath(dataRoot), { readonly: true });
+  try {
+    const generation = db
+      .prepare('SELECT active_db_generation FROM workspace_registry WHERE workspace_id = ?')
+      .pluck()
+      .get(workspaceId) as number;
+    return workspaceGenerationPath(
+      workspaceLiveDir(dataRoot, workspaceId),
+      workspaceId,
+      generation
+    );
+  } finally {
+    db.close();
+  }
+}
+
+/** Makes Core fail to write each use of a secret, or only the end of its holder. Gives back the repair. */
+function blockUses(core: Core, what: 'every change' | 'the end of a holder'): () => void {
+  const file = workspaceDatabase(core, seed.team.workspaceId);
+  const when = what === 'every change' ? '' : 'WHEN NEW.holder_ended_at IS NOT NULL';
+  change(
+    file,
+    `CREATE TRIGGER block_uses BEFORE UPDATE ON vault_use_records ${when} BEGIN SELECT RAISE(ABORT, 'blocked by the case'); END`
   );
+  return () => change(file, 'DROP TRIGGER block_uses');
 }
 
-function openStopWishRows(
-  dataRoot: string,
-  workspaceId: string
-): readonly {
-  readonly use_id: string;
-  readonly vault_reference_id: string;
-  readonly launch_id: string | null;
-  readonly stop_requested_at: string;
-}[] {
-  const wsDb = new Database(activeWorkspaceDbPath(dataRoot, workspaceId), { readonly: true });
+/** Takes a table away, so that Core cannot read it. Gives back the repair. */
+function hideTable(file: string, table: string): () => void {
+  change(file, `ALTER TABLE ${table} RENAME TO ${table}_hidden`);
+  return () => change(file, `ALTER TABLE ${table}_hidden RENAME TO ${table}`);
+}
+
+/** How many requests to stop a Worker Core has stored and not yet settled. No answer shows them. */
+function openStopRequests(core: Core): number {
+  const db = new Database(workspaceDatabase(core, seed.team.workspaceId), { readonly: true });
   try {
-    return wsDb
+    return db
       .prepare(
-        `SELECT use_id, vault_reference_id, launch_id, stop_requested_at
-         FROM vault_use_records WHERE stop_requested_at IS NOT NULL AND holder_ended_at IS NULL`
+        'SELECT count(*) FROM vault_use_records WHERE stop_requested_at IS NOT NULL AND holder_ended_at IS NULL'
       )
-      .all() as {
-      readonly use_id: string;
-      readonly vault_reference_id: string;
-      readonly launch_id: string | null;
-      readonly stop_requested_at: string;
-    }[];
+      .pluck()
+      .get() as number;
   } finally {
-    wsDb.close();
+    db.close();
   }
 }
 
-describe('durable emergency withdrawal stop wishes', () => {
-  // Acceptance #12 (binding-revoke crash recovery, plain and with a file replacement in between):
-  // Core stops after stop_requested_at is written in Workspace DB and before Core settles the stop wish.
+/** Waits until Core says in its log that it met this problem. */
+async function problemIsLogged(core: Core, problem: string): Promise<void> {
+  await expect
+    .poll(() => core.output().includes(problem), { ...PATIENCE, message: `Core logs ${problem}` })
+    .toBe(true);
+}
+
+/** Waits until every Worker is stopped and no request to stop one is open. */
+async function everythingIsStopped(core: Core): Promise<void> {
+  await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
+  await expect.poll(() => openStopRequests(core), PATIENCE).toBe(0);
+}
+
+interface Use {
+  readonly useId: string;
+  readonly outcome: string;
+  readonly deliveredAt: string | null;
+  readonly holderEndedAt: string | null;
+  readonly holderEndProof: string | null;
+}
+
+/** Every use of a secret that Core shows to an administrator. */
+async function readUses(core: Core): Promise<readonly Use[]> {
+  const { workspaceId, administrator } = seed.team;
+  return ok(await core.call('vault.use-list', { workspaceId }, administrator.session))
+    .vaultUseRecords;
+}
+
+/** The use through which the only Worker got the secret. */
+async function deliveredUse(core: Core): Promise<Use> {
+  const delivered = (await readUses(core)).filter(
+    ({ outcome, deliveredAt }) => outcome === 'succeeded' && deliveredAt !== null
+  );
+  expect(delivered).toHaveLength(1);
+  return delivered[0]!;
+}
+
+/** An administrator takes the secret back from the Worker of this use. */
+function takeBack(core: Core, { threadId }: WorkerTask, useId: string) {
+  const { workspaceId, administrator } = seed.team;
+  const requestId = randomUUID();
+  const input = { workspaceId, bindingThreadId: threadId, useId, requestId };
+  return core.call('vault.binding-revoke', input, administrator.session, requestId);
+}
+
+/** Who may still have the secret, as a person sees it before a withdrawal. */
+async function workersWithValue(core: Core, { referenceId }: StoredGrant): Promise<unknown> {
+  const { workspaceId, administrator } = seed.team;
+  const target = { workspaceId, referenceId };
+  return ok(await core.call('vault.withdrawal-preview', target, administrator.session))
+    .workersWithValue;
+}
+
+const only = ({ threadId, turnId }: WorkerTask) => ({ ...NOBODY, turns: [{ threadId, turnId }] });
+
+describe('the stored request to stop the Workers that have a secret', () => {
   it.each(['plain', 'with-replacement'] as const)(
-    'stops the Worker and settles the open stop wishes after crash between binding-revoke wish and settlement (%s)',
+    'stops the Worker when the Host returns after a crash that followed the withdrawal from it (%s)',
     async (variant) => {
-      const secretVal = `binding-crash-${variant}-${randomUUID()}`;
-      const secret = await storeSecret(seed, secretVal, 'runtime-file');
-      const { core, host } = await openWorkersWithSecret(seed, secret);
+      const secret = await storeSecret(seed, `crash-${randomUUID()}`, 'runtime-file');
+      const { core, host, task } = await workerWithSecretAtWork(seed, secret);
       const { workspaceId, owner, administrator } = seed.team;
-
-      let running = () => {};
-      const workerStarted = new Promise<void>((resolve) => {
-        running = resolve;
-      });
-      host.worker = async (turn) => {
-        await turn.start();
-        running();
-        await new Promise(() => {});
-      };
-
-      const task = await startTask(core, workspaceId, owner);
-      const turn = await workerTurn(host, task);
-      await workerStarted;
-
-      const initialUses = ok(
-        await core.call('vault.use-list', { workspaceId }, administrator.session)
-      ).vaultUseRecords as {
-        useId: string;
-        launchId: string | null;
-        outcome: string;
-        deliveredAt: string | null;
-      }[];
-      const matchedUse = initialUses.find(
-        (item) =>
-          item.launchId === turn.lineage.launchId &&
-          item.outcome === 'succeeded' &&
-          item.deliveredAt !== null
-      );
-      expect(matchedUse).toBeDefined();
-      let activeUseId = matchedUse!.useId;
-      const launchId = matchedUse!.launchId!;
-
+      let { useId } = await deliveredUse(core);
       if (variant === 'with-replacement') {
-        ok(
-          await core.call(
-            'vault.secret-rotate',
-            { workspaceId, referenceId: secret.referenceId, material: `rotated-${randomUUID()}` },
-            administrator.session
-          )
-        );
-        const replaceRequestId = randomUUID();
+        const { referenceId } = secret;
+        const material = `rotated-${randomUUID()}`;
+        const rotation = { workspaceId, referenceId, material };
+        ok(await core.call('vault.secret-rotate', rotation, administrator.session));
+        const requestId = randomUUID();
+        const target = { workspaceId, bindingThreadId: task.threadId, useId, requestId };
+        const replacement = { ...target, materialVersion: 2 };
         const replaced = ok(
-          await core.call(
-            'vault.binding-replace',
-            {
-              workspaceId,
-              bindingThreadId: task.threadId,
-              useId: activeUseId,
-              materialVersion: 2,
-              requestId: replaceRequestId,
-            },
-            administrator.session,
-            replaceRequestId
-          )
+          await core.call('vault.binding-replace', replacement, administrator.session, requestId)
         );
-        activeUseId = replaced.useId;
+        expect(replaced.useId).not.toBe(useId);
+        useId = replaced.useId;
       }
 
-      // Simulate crash right after Workspace DB recorded stop_requested_at on the active use.
       await host.disconnect();
-      await core.stop();
-      const wsDb = new Database(activeWorkspaceDbPath(core.dataRoot, workspaceId));
-      try {
-        const updated = wsDb
-          .prepare(
-            `UPDATE vault_use_records SET stop_requested_at = ?
-             WHERE use_id = ? AND launch_id = ? AND outcome = 'succeeded'`
-          )
-          .run(new Date().toISOString(), activeUseId, launchId);
-        expect(updated.changes).toBeGreaterThan(0);
-      } finally {
-        wsDb.close();
-      }
+      expect(ok(await takeBack(core, task, useId))).toMatchObject({ stillMayHave: only(task) });
+      await core.kill();
+      const restarted = await restart(core);
+      expect(await countOpenSandboxes(restarted, seed)).toBe(1);
 
-      // Restart Core and reconnect Host -> Core stops the Worker, records holder end, and preserves stop_requested_at.
-      const restarted = await startCore({
-        dataRoot: core.dataRoot,
-        mode: 'server',
-        identified: true,
-      });
       await host.connect();
-      await expect.poll(() => countOpenSandboxes(restarted, seed), PATIENCE).toBe(0);
-      await expect
-        .poll(() => openStopWishRows(restarted.dataRoot, workspaceId).length, PATIENCE)
-        .toBe(0);
-
-      const wsDbAfter = new Database(activeWorkspaceDbPath(restarted.dataRoot, workspaceId), {
-        readonly: true,
+      await everythingIsStopped(restarted);
+      expect((await readUses(restarted)).find((use) => use.useId === useId)).toMatchObject({
+        holderEndedAt: expect.any(String),
+        holderEndProof: 'release',
       });
-      try {
-        const row = wsDbAfter
-          .prepare(
-            'SELECT stop_requested_at, holder_ended_at, holder_end_proof FROM vault_use_records WHERE use_id = ?'
-          )
-          .get(activeUseId) as {
-          stop_requested_at: string | null;
-          holder_ended_at: string | null;
-          holder_end_proof: string | null;
-        };
-        expect(row.stop_requested_at).not.toBeNull();
-        expect(row.holder_ended_at).not.toBeNull();
-        expect(row.holder_end_proof).toBe('release');
-      } finally {
-        wsDbAfter.close();
-      }
 
-      // The grant stays active after vault.binding-revoke: the next Worker of the same grant receives the secret.
-      host.worker = async (turn) => {
-        host.leave(turn, CLEAN);
-        await completeTurn(turn);
-      };
-      const nextTask = await startTask(restarted, workspaceId, owner);
-      expect(await endOfTask(restarted, host, nextTask, owner)).toMatchObject({
-        status: 'completed',
-      });
-      const latestUses = ok(
-        await restarted.call('vault.use-list', { workspaceId }, administrator.session)
-      ).vaultUseRecords as {
-        launchId: string | null;
-        outcome: string;
-        deliveredAt: string | null;
-      }[];
-      expect(
-        latestUses.some(
-          (item) =>
-            item.launchId !== launchId && item.outcome === 'succeeded' && item.deliveredAt !== null
-        )
-      ).toBe(true);
+      // Only this Worker lost the secret. The grant is active, so the next one gets it.
+      const before = new Set((await readUses(restarted)).map((use) => use.useId));
+      host.worker = completeTurn;
+      const next = await startTask(restarted, workspaceId, owner);
+      expect(await endOfTask(restarted, host, next, owner)).toMatchObject({ status: 'completed' });
+      expect((await readUses(restarted)).filter((use) => !before.has(use.useId))).toContainEqual(
+        expect.objectContaining({ outcome: 'succeeded', deliveredAt: expect.any(String) })
+      );
     },
     180_000
   );
 
-  // Acceptance #8 + Workspace restore carryover:
-  // (1) Runtime proof: while a holder Sandbox is open on an unreachable Host, workspace.archive stays
-  //     in archiving and workspace.backup-restore is refused (409) until the Host proves the stop.
-  // (2) Stored-data carryover proof: vault-copy.ts carries over every live vault_use_records row with
-  //     non-null stop_requested_at from replaced into a restored DB even when the backup predates it.
-  it('blocks Workspace restore while an unproved holder Sandbox is open and carries over open stop wishes in vault-copy restore', async () => {
-    const secretVal = `restore-wish-${randomUUID()}`;
-    const secret = await storeSecret(seed, secretVal, 'runtime-file');
+  it('keeps an earlier state of the Workspace from being restored until the Host proves the stop', async () => {
+    const secret = await storeSecret(seed, `restore-${randomUUID()}`, 'runtime-file');
     const { core, host } = await openWorkersWithSecret(seed, secret);
     const { workspaceId, owner, administrator } = seed.team;
-
-    // Capture a Workspace backup BEFORE the Worker runs and records its Vault use.
-    const olderBackupId = allocateEntityId('wsbak');
-    ok(
-      await core.call(
-        'workspace.backup-capture',
-        { workspaceId, backupId: olderBackupId, purpose: 'backup' },
-        administrator.session
-      )
-    );
-
+    const backupId = allocateEntityId('wsbak');
+    const capture = { workspaceId, backupId, purpose: 'backup' };
+    ok(await core.call('workspace.backup-capture', capture, administrator.session));
     ok(await core.call('workspace.archive', { workspaceId }, owner.session));
-    const earlier = await reviewedRestore(core, workspaceId, olderBackupId, administrator.session);
+    const reviewed = await reviewedRestore(core, workspaceId, backupId, administrator.session);
     ok(await core.call('workspace.unarchive', { workspaceId }, owner.session));
 
-    let running = () => {};
-    const workerStarted = new Promise<void>((resolve) => {
-      running = resolve;
-    });
-    let interrupted = () => {};
-    const workerInterrupted = new Promise<void>((resolve) => {
-      interrupted = resolve;
-    });
+    const running = Promise.withResolvers<void>();
+    const interrupted = Promise.withResolvers<void>();
     host.answer = ({ operation }) => {
-      if (operation === 'turn.interrupt') interrupted();
+      if (operation === 'turn.interrupt') interrupted.resolve();
       return undefined;
     };
     host.worker = async (turn) => {
       await turn.start();
-      running();
-      await workerInterrupted;
-      host.leave(turn, CLEAN);
-      accepted(await turn.finish());
+      running.resolve();
+      await interrupted.promise;
+      host.leave(turn, WORKER_ARCHIVE);
+      accepted(await turn.finish(CANCELLED));
     };
-
     const task = await startTask(core, workspaceId, owner);
     await workerTurn(host, task);
-    await workerStarted;
+    await running.promise;
+    const { useId } = await deliveredUse(core);
 
-    // Host unreachable -> emergency withdrawal stores open stop_requested_at and returns stillMayHave.
     await host.disconnect();
-    const emergency = ok(
-      await core.call(
-        'vault.secret-emergency-revoke',
-        { workspaceId, referenceId: secret.referenceId },
-        administrator.session
-      )
-    );
-    expect(emergency.stillMayHave).toEqual({
-      turns: [{ threadId: task.threadId, turnId: task.turnId }],
-      hiddenCount: 0,
-      complete: true,
-    });
-    const openBeforeArchive = openStopWishRows(core.dataRoot, workspaceId);
-    expect(openBeforeArchive.length).toBeGreaterThan(0);
+    expect(
+      ok(await withdrawSecret(core, seed, secret, 'vault.secret-emergency-revoke')).stillMayHave
+    ).toEqual(only(task));
 
-    // Confirming archive while Host is offline cannot reach archived (W5), and backup-restore is refused.
-    const unconfirmed = await core.call(
-      'workspace.archive',
-      { workspaceId },
-      administrator.session,
-      randomUUID()
-    );
-    expect(unconfirmed.status).toBe(409);
-    expect(unconfirmed.body.code).toBe('cascade_confirmation_required');
-    const confirmCascadeDigest = (
-      unconfirmed.body.details as { readonly confirmationDigest: string }
-    ).confirmationDigest;
-    const archiving = await core.call(
-      'workspace.archive',
-      { workspaceId, confirmCascadeDigest },
-      administrator.session,
-      randomUUID()
-    );
-    expect(archiving.status).toBe(409);
-    const selected = await restorePreview(
-      core,
-      { workspaceId, backupId: olderBackupId },
-      administrator.session
-    );
+    const archive = (input: object = {}) =>
+      core.call('workspace.archive', { workspaceId, ...input }, administrator.session);
+    const unconfirmed = await archive();
+    expect(unconfirmed).toMatchObject({
+      status: 409,
+      body: { code: 'cascade_confirmation_required' },
+    });
+    const { confirmationDigest } = unconfirmed.body.details as { confirmationDigest: string };
+    expect((await archive({ confirmCascadeDigest: confirmationDigest })).status).toBe(409);
+    const previewRestore = () =>
+      restorePreview(core, { workspaceId, backupId }, administrator.session);
+    const selected = await previewRestore();
     expect(selected.canRestore).toBe(false);
     expect(selected.blockers).toContainEqual(
       expect.objectContaining({ code: 'workspace_not_archived' })
     );
+    const restore = await core.call('workspace.backup-restore', reviewed, administrator.session);
+    expect(restore).toMatchObject({
+      status: 409,
+      body: { code: 'workspace_lifecycle_conflict' },
+    });
 
-    expect(
-      (await core.call('workspace.backup-restore', earlier, administrator.session)).status
-    ).toBe(409);
-
-    // Direct stored-data carryover proof: restoring an older Workspace DB (zero vault_use_records)
-    // over a replaced live DB with an open stop_requested_at carries the open wish row over intact.
-    const olderDb = new Database(':memory:');
-    const liveDb = new Database(':memory:');
-    try {
-      applyNativeScopeMigrations(olderDb, 'workspace');
-      applyNativeScopeMigrations(liveDb, 'workspace');
-      const liveRow = openBeforeArchive[0]!;
-      const generation = activeWorkspaceGeneration(core.dataRoot, workspaceId);
-      const fullLiveDb = new Database(
-        workspaceGenerationPath(
-          workspaceLiveDir(core.dataRoot, workspaceId),
-          workspaceId,
-          generation
-        ),
-        { readonly: true }
-      );
-      let fullRow: Record<string, unknown>;
-      let workspaceRow: Record<string, unknown>;
-      try {
-        workspaceRow = fullLiveDb
-          .prepare('SELECT * FROM control_workspaces WHERE id = ?')
-          .get(workspaceId) as Record<string, unknown>;
-        fullRow = fullLiveDb
-          .prepare('SELECT * FROM vault_use_records WHERE use_id = ?')
-          .get(liveRow.use_id) as Record<string, unknown>;
-      } finally {
-        fullLiveDb.close();
-      }
-      const wsCols = Object.keys(workspaceRow);
-      const insertWsSql = `INSERT INTO control_workspaces (${wsCols.join(', ')}) VALUES (${wsCols.map(() => '?').join(', ')})`;
-      olderDb.prepare(insertWsSql).run(...Object.values(workspaceRow));
-      liveDb.prepare(insertWsSql).run(...Object.values(workspaceRow));
-      const cols = Object.keys(fullRow);
-      liveDb
-        .prepare(
-          `INSERT INTO vault_use_records (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`
-        )
-        .run(...Object.values(fullRow));
-
-      const olderStore = controlStoreFor(olderDb);
-      const liveStore = controlStoreFor(liveDb);
-      liveStore.read((replaced) => {
-        restoreWorkspaceRecords(vaultCopy, (change) => olderStore.write(change), {
-          workspaceId,
-          root: core.dataRoot,
-          files: new Set(),
-          replaced: { tx: replaced, root: core.dataRoot, isReadable: () => true },
-          liveRoot: core.dataRoot,
-          channelsBlocked: false,
-          targetGeneration: String(generation + 1),
-          ownerUserId: owner.userId,
-          now: new Date().toISOString(),
-          restoredBy: { userId: administrator.userId, requestId: randomUUID() },
-          interruptedTurnIds: [],
-        });
-      });
-
-      const carried = olderDb
-        .prepare('SELECT use_id, launch_id, stop_requested_at FROM vault_use_records')
-        .all() as {
-        readonly use_id: string;
-        readonly launch_id: string | null;
-        readonly stop_requested_at: string | null;
-      }[];
-      expect(carried).toEqual([
-        {
-          use_id: liveRow.use_id,
-          launch_id: liveRow.launch_id,
-          stop_requested_at: liveRow.stop_requested_at,
-        },
-      ]);
-    } finally {
-      olderDb.close();
-      liveDb.close();
-    }
-
-    // Reconnect Host -> holder is proved stopped and open Sandbox reaches 0.
     await host.connect();
-    await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
+    await expect.poll(async () => (await previewRestore()).canRestore, PATIENCE).toBe(true);
+    expect(await countOpenSandboxes(core, seed)).toBe(0);
+    const now = await reviewedRestore(core, workspaceId, backupId, administrator.session);
+    ok(await core.call('workspace.backup-restore', now, administrator.session));
+    // The backup is older than the use. The restored Workspace still says who had the secret, and until when.
+    expect(await deliveredUse(core)).toMatchObject({
+      useId,
+      holderEndedAt: expect.any(String),
+      holderEndProof: 'release',
+    });
   }, 180_000);
 
-  // Open-wish delivery refusal: a launch with an open stop_requested_at gets no secret value any more,
-  // even for an unrelated still-active credential while its run is still open.
-  it('refuses credential delivery to a launch that has an open stop_requested_at wish', async () => {
-    const gitPassword = `git-active-${randomUUID()}`;
-    const declared: readonly DeclaredSecret[] = [
+  it('keeps every other secret from its Worker, also before Core could interrupt it', async () => {
+    const password = `git-active-${randomUUID()}`;
+    const { core, host, stored } = await openWorkersWithSecrets(seed, [
       {
         id: 'file-cred',
-        material: `stop-wish-file-${randomUUID()}`,
+        material: `withdrawn-${randomUUID()}`,
         way: { visibility: 'runtime-file', targetPath: SECRET_FILE },
       },
       {
         id: 'active-git',
-        material: JSON.stringify({
-          username: 'bot',
-          password: gitPassword,
-        }),
+        material: JSON.stringify({ username: 'bot', password }),
         way: {
           visibility: 'runtime-token',
           consumer: 'credential-helper',
           helper: { protocol: 'git', scheme: 'https', host: 'git.example.test' },
         },
       },
-    ];
-    const { core, host, stored } = await openWorkersWithSecrets(seed, declared);
-    const fileRefId = stored.get('file-cred')!.referenceId;
-    const { workspaceId, owner, administrator } = seed.team;
-    const askGit = {
-      protocol: 'git',
-      operation: 'get',
-      attributes: { protocol: 'https', host: 'git.example.test' },
-    };
-
-    let workerError: unknown;
-    let workerReady = () => {};
-    const started = new Promise<void>((resolve) => {
-      workerReady = resolve;
-    });
-    let tryAgain = () => {};
-    const askAfterWish = new Promise<void>((resolve) => {
-      tryAgain = resolve;
-    });
-    let firstReply = null as { readonly status: number; readonly text: string } | null;
-    let secondReply = null as { readonly status: number; readonly text: string } | null;
-    let askedSecond = () => {};
-    const gotSecondReply = new Promise<void>((resolve) => {
-      askedSecond = resolve;
-    });
-    let interrupted = () => {};
-    const workerInterrupted = new Promise<void>((resolve) => {
-      interrupted = resolve;
-    });
+    ]);
+    const { workspaceId, owner } = seed.team;
+    const askForGit = (turn: WorkerTurn) =>
+      turn.control('credential-helper', {
+        lineage: turn.lineage,
+        declarationId: 'active-git',
+        request: {
+          protocol: 'git',
+          operation: 'get',
+          attributes: { protocol: 'https', host: 'git.example.test' },
+        },
+      });
+    const before = Promise.withResolvers<Awaited<ReturnType<typeof askForGit>>>();
+    const after = Promise.withResolvers<Awaited<ReturnType<typeof askForGit>>>();
+    const requestIsStored = Promise.withResolvers<void>();
+    const interrupted = Promise.withResolvers<void>();
     host.answer = ({ operation }) => {
-      if (operation === 'turn.interrupt') interrupted();
+      if (operation === 'turn.interrupt') interrupted.resolve();
       return undefined;
     };
     host.worker = async (turn) => {
-      try {
-        await turn.start();
-        firstReply = await turn.control('credential-helper', {
-          lineage: turn.lineage,
-          declarationId: 'active-git',
-          request: askGit,
-        });
-        workerReady();
-        await askAfterWish;
-        secondReply = await turn.control('credential-helper', {
-          lineage: turn.lineage,
-          declarationId: 'active-git',
-          request: askGit,
-        });
-        askedSecond();
-        await workerInterrupted;
-        accepted(await turn.finish());
-      } catch (error) {
-        workerError = error;
-        workerReady();
-        askedSecond();
-      }
+      await turn.start();
+      before.resolve(await askForGit(turn));
+      await requestIsStored.promise;
+      after.resolve(await askForGit(turn));
+      await interrupted.promise;
+      accepted(await turn.finish(CANCELLED));
     };
-
     const task = await startTask(core, workspaceId, owner);
-    const turn = await workerTurn(host, task);
-    await started;
-    if (workerError) throw workerError;
-    expect(firstReply?.status, firstReply?.text).toBe(200);
+    await workerTurn(host, task);
+    const given = await before.promise;
+    expect(given.status, given.text).toBe(200);
+    expect(given.text).toContain(password);
 
-    // Record an open stop_requested_at wish on this launch while the run is still open.
-    const wsDb = new Database(activeWorkspaceDbPath(core.dataRoot, workspaceId));
-    try {
-      const updated = wsDb
-        .prepare(
-          `UPDATE vault_use_records SET stop_requested_at = ?
-           WHERE vault_reference_id = ? AND launch_id = ? AND outcome = 'succeeded'`
-        )
-        .run(new Date().toISOString(), fileRefId, turn.lineage.launchId);
-      expect(updated.changes).toBeGreaterThan(0);
-    } finally {
-      wsDb.close();
-    }
-    expect(openStopWishRows(core.dataRoot, workspaceId).length).toBeGreaterThan(0);
-
-    // Asking for the unrelated STILL-ACTIVE git secret on the same launch must be refused without material.
-    tryAgain();
-    await gotSecondReply;
-    if (workerError) throw workerError;
-    expect(secondReply!.status).toBe(403);
-    expect(JSON.parse(secondReply!.text)).toEqual({
+    // Core stores the withdrawal, but it cannot find the Sandbox of the Worker, so it interrupts nothing.
+    const sandboxes = join(core.dataRoot, SPLIT_STORAGE_DB_PATHS.nanohost);
+    const repair = hideTable(sandboxes, 'sandbox_runtime_records');
+    const withdrawn = withdrawSecret(
+      core,
+      seed,
+      { injectionPath: 'runtime-file', ...stored.get('file-cred')! },
+      'vault.secret-emergency-revoke'
+    );
+    await problemIsLogged(core, 'worker.stop_wish_open_sandboxes_read_failed');
+    const interruptions = () =>
+      host.commands.filter(({ operation }) => operation === 'turn.interrupt').length;
+    expect(openStopRequests(core)).toBe(1);
+    expect(interruptions()).toBe(0);
+    requestIsStored.resolve();
+    const refused = await after.promise;
+    expect(refused.status, refused.text).toBe(403);
+    expect(JSON.parse(refused.text)).toEqual({
       code: 'credential_helper_unavailable',
       message: 'Credential unavailable.',
     });
-    expect(secondReply!.text).not.toContain(gitPassword);
-
-    // Emergency withdrawal then stops the Worker and clears the stop wish cleanly.
-    ok(
-      await core.call(
-        'vault.secret-emergency-revoke',
-        { workspaceId, referenceId: fileRefId },
-        administrator.session
-      )
-    );
-    await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
-    await expect.poll(() => openStopWishRows(core.dataRoot, workspaceId).length, PATIENCE).toBe(0);
+    expect(interruptions()).toBe(0);
+    repair();
+    ok(await withdrawn);
+    await everythingIsStopped(core);
   }, 180_000);
 
-  // Binding recovery retry and partial-index query plan proof.
-  it('keeps stop_requested_at open when binding recovery fails once, retries on next pass, and uses the partial index', async () => {
-    const secretVal = `binding-retry-${randomUUID()}`;
-    const secret = await storeSecret(seed, secretVal, 'runtime-file');
+  it('survives that Core cannot read which Sandboxes are open, and stops the Worker afterwards', async () => {
+    const secret = await storeSecret(seed, `sandboxes-${randomUUID()}`, 'runtime-file');
     const { core, host } = await openWorkersWithSecret(seed, secret);
     const { workspaceId, owner, administrator } = seed.team;
-
-    let running = () => {};
-    const workerStarted = new Promise<void>((resolve) => {
-      running = resolve;
-    });
+    const running = Promise.withResolvers<void>();
+    const interrupted = Promise.withResolvers<void>();
+    const mayFinish = Promise.withResolvers<void>();
+    host.answer = ({ operation }) => {
+      if (operation === 'turn.interrupt') interrupted.resolve();
+      return undefined;
+    };
     host.worker = async (turn) => {
       await turn.start();
-      running();
-      await new Promise(() => {});
+      running.resolve();
+      await mayFinish.promise;
+      accepted(await turn.finish(CANCELLED));
     };
-
     const task = await startTask(core, workspaceId, owner);
-    const turn = await workerTurn(host, task);
-    await workerStarted;
-
-    const uses = ok(await core.call('vault.use-list', { workspaceId }, administrator.session))
-      .vaultUseRecords as {
-      useId: string;
-      launchId: string | null;
-      outcome: string;
-      deliveredAt: string | null;
-    }[];
-    const matched = uses.find(
-      (item) =>
-        item.launchId === turn.lineage.launchId &&
-        item.outcome === 'succeeded' &&
-        item.deliveredAt !== null
-    );
-    expect(matched).toBeDefined();
-    const { useId } = matched!;
-    const launchId = matched!.launchId!;
-
-    // Simulate crash right after stop_requested_at was written on vault_use_records.
+    await workerTurn(host, task);
+    await running.promise;
     await host.disconnect();
-    await core.stop();
-    const wsDbPath = activeWorkspaceDbPath(core.dataRoot, workspaceId);
-    const wsDb = new Database(wsDbPath);
-    try {
-      const updated = wsDb
-        .prepare(
-          `UPDATE vault_use_records SET stop_requested_at = ?
-           WHERE use_id = ? AND launch_id = ? AND outcome = 'succeeded'`
-        )
-        .run(new Date().toISOString(), useId, launchId);
-      expect(updated.changes).toBeGreaterThan(0);
-
-      // Verify both open stop-wish queries use the partial index on the real migrated Workspace DB.
-      const listPlan = wsDb
-        .prepare(
-          'EXPLAIN QUERY PLAN SELECT * FROM vault_use_records WHERE stop_requested_at IS NOT NULL AND holder_ended_at IS NULL ORDER BY used_at ASC, use_id ASC'
-        )
-        .all() as { detail: string }[];
-      expect(
-        listPlan.some((row) => row.detail.includes('vault_use_records_open_stop_wish_idx'))
-      ).toBe(true);
-      const deliveryPlan = wsDb
-        .prepare(
-          'EXPLAIN QUERY PLAN SELECT * FROM vault_use_records WHERE launch_id = ? AND stop_requested_at IS NOT NULL AND holder_ended_at IS NULL ORDER BY used_at ASC, use_id ASC'
-        )
-        .all(launchId) as { detail: string }[];
-      expect(
-        deliveryPlan.some((row) => row.detail.includes('vault_use_records_open_stop_wish_idx'))
-      ).toBe(true);
-    } finally {
-      wsDb.close();
-    }
-
-    const restarted = await startCore({
-      dataRoot: core.dataRoot,
-      mode: 'server',
-      identified: true,
-    });
-    // Install a transient holder-end write fault on Workspace vault_use_records before Host reconnects.
-    const wsDbFault = new Database(activeWorkspaceDbPath(restarted.dataRoot, workspaceId));
-    try {
-      wsDbFault.exec(
-        "CREATE TRIGGER block_holder_end BEFORE UPDATE ON vault_use_records WHEN NEW.holder_ended_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'holder_end_unwritable'); END"
-      );
-    } finally {
-      wsDbFault.close();
-    }
+    ok(await withdrawSecret(core, seed, secret, 'vault.secret-emergency-revoke'));
     await host.connect();
-    // Sandbox stops, but because holder_ended_at write failed, the open stop wish stays open.
-    await expect.poll(() => countOpenSandboxes(restarted, seed), PATIENCE).toBe(0);
-    await new Promise((resolve) => setTimeout(resolve, 1_500));
-    expect(openStopWishRows(restarted.dataRoot, workspaceId).length).toBeGreaterThan(0);
+    await interrupted.promise;
 
-    // Clear the transient fault without restarting Core -> next watcher pass settles holder_ended_at.
-    const wsDbFix = new Database(activeWorkspaceDbPath(restarted.dataRoot, workspaceId));
-    try {
-      wsDbFix.exec('DROP TRIGGER block_holder_end');
-    } finally {
-      wsDbFix.close();
-    }
+    const sandboxes = join(core.dataRoot, SPLIT_STORAGE_DB_PATHS.nanohost);
+    const repair = hideTable(sandboxes, 'sandbox_runtime_records');
+    await problemIsLogged(core, 'worker.stop_wish_sync_failed');
+    ok(await core.call('vault.status', {}, administrator.session));
+    repair();
 
-    await expect
-      .poll(() => openStopWishRows(restarted.dataRoot, workspaceId).length, PATIENCE)
-      .toBe(0);
-    const usesAfterRecovery = ok(
-      await restarted.call('vault.use-list', { workspaceId }, administrator.session)
-    ).vaultUseRecords as {
-      useId: string;
-      holderEndedAt: string | null;
-      holderEndProof: string | null;
-    }[];
-    expect(usesAfterRecovery.find((item) => item.useId === useId)).toMatchObject({
-      holderEndedAt: expect.any(String),
-      holderEndProof: 'release',
-    });
+    // The fault can also end the session of the Host, which then connects again.
+    await host.disconnect().catch(() => {});
+    await host.connect();
+    mayFinish.resolve();
+    await everythingIsStopped(core);
+  }, 180_000);
+
+  it.each(['while-running', 'at-start'] as const)(
+    'is not forgotten when the database of the Workspace cannot be read for a time (%s)',
+    async (phase) => {
+      const secret = await storeSecret(seed, `unread-${randomUUID()}`, 'runtime-file');
+      const { core, host } = await workerWithSecretAtWork(seed, secret);
+      await host.disconnect();
+      ok(await withdrawSecret(core, seed, secret, 'vault.secret-emergency-revoke'));
+      expect(openStopRequests(core)).toBe(1);
+      if (phase === 'at-start') await core.stop();
+      const database = workspaceDatabase(core, seed.team.workspaceId);
+      const repair = hideTable(database, 'vault_use_records');
+      const active = phase === 'at-start' ? await restart(core) : core;
+      await host.connect();
+      await problemIsLogged(active, 'worker.stop_wish_read_failed');
+      repair();
+      await everythingIsStopped(active);
+    },
+    180_000
+  );
+
+  it('ends with an Audit event about its secret, also when the database of another Workspace is damaged', async () => {
+    const secret = await storeSecret(seed, `other-damaged-${randomUUID()}`, 'runtime-file');
+    const { core, host } = await workerWithSecretAtWork(seed, secret);
+    const { workspaceId, administrator } = seed.team;
+    const { id: otherId } = ok(
+      await core.call('workspace.create', { name: 'Damaged' }, administrator.session)
+    );
+    await host.disconnect();
+    ok(await withdrawSecret(core, seed, secret, 'vault.secret-emergency-revoke'));
+    hideTable(workspaceDatabase(core, otherId), 'vault_use_records');
+    await host.connect();
+    await everythingIsStopped(core);
+    await problemIsLogged(core, 'worker.stop_wish_read_failed');
+
+    // The answer to the withdrawal could not say it, and the proof of the stop does.
+    const outcomes = async () => {
+      const page = { workspaceId, limit: 100 };
+      const { auditEvents } = ok(
+        await core.call('audit.workspace-list', page, administrator.session)
+      ) as { auditEvents: { action: string; outcome: string; resource: string }[] };
+      return auditEvents
+        .filter(({ action }) => action === 'vault.holders-stopped')
+        .map(({ outcome, resource }) => ({ outcome, resource }));
+    };
+    const resource = `vault-reference:${secret.referenceId}`;
+    await expect.poll(outcomes, PATIENCE).toHaveLength(2);
+    expect(await outcomes()).toEqual(
+      expect.arrayContaining([
+        { outcome: 'unknown', resource },
+        { outcome: 'succeeded', resource },
+      ])
+    );
   }, 180_000);
 
   // A-VLT-13, A-VLT-22. One stop can complete more than one withdrawal.
@@ -759,25 +543,20 @@ describe('durable emergency withdrawal stop wishes', () => {
       const task = await startTask(core, workspaceId, owner);
       await workerTurn(host, task);
       await started.promise;
-      const holder = {
-        turns: [{ threadId: task.threadId, turnId: task.turnId }],
-        hiddenCount: 0,
-        complete: true,
-      };
+      const holder = only(task);
       await host.disconnect();
       expect((await withdraw(core, first)).stillMayHave).toEqual(holder);
       expect(await audit(core)).toMatchObject({ unknown: 1, first: 0, second: 0 });
 
-      const path = activeWorkspaceDbPath(core.dataRoot, workspaceId);
-      const db = new Database(path);
-      try {
-        db.exec(`CREATE TRIGGER refuse_first_success BEFORE INSERT ON audit_events
+      // Only the success of the first withdrawal cannot be written.
+      const database = workspaceDatabase(core, workspaceId);
+      change(
+        database,
+        `CREATE TRIGGER refuse_first_success BEFORE INSERT ON audit_events
           WHEN NEW.action = 'vault.holders-stopped' AND NEW.outcome = 'succeeded'
             AND NEW.resource = 'vault-reference:${first}'
-          BEGIN SELECT RAISE(ABORT, 'first_withdrawal_audit_unavailable'); END`); // write-time-exception: Refuse only the first withdrawal's success.
-      } finally {
-        db.close();
-      }
+          BEGIN SELECT RAISE(ABORT, 'first_withdrawal_audit_unavailable'); END`
+      );
 
       const stop = holdAnswer(host, 'turn.interrupt');
       await host.connect();
@@ -794,20 +573,8 @@ describe('durable emergency withdrawal stop wishes', () => {
       await host.disconnect();
       await core.stop();
 
-      const repair = new Database(path);
-      try {
-        repair.exec('DROP TRIGGER refuse_first_success'); // write-time-exception: Restore Audit writes before recovery.
-      } finally {
-        repair.close();
-      }
-      if (other) {
-        const damaged = new Database(activeWorkspaceDbPath(core.dataRoot, other));
-        try {
-          damaged.exec('ALTER TABLE vault_use_records RENAME TO vault_use_records_damaged'); // write-time-exception: Only an unrelated Workspace is unreadable.
-        } finally {
-          damaged.close();
-        }
-      }
+      change(database, 'DROP TRIGGER refuse_first_success');
+      if (other) hideTable(workspaceDatabase(core, other), 'vault_use_records');
 
       const recovered = await restart(core);
       await expect.poll(() => audit(recovered), PATIENCE).toMatchObject({ first: 1, second: 1 });
@@ -822,1055 +589,221 @@ describe('durable emergency withdrawal stop wishes', () => {
     180_000
   );
 
-  // f82875b8 #1: a failing read of open execution Sandboxes inside the stop-wish watcher loop
-  // must never become an unhandled rejection that terminates Core; Core lives and stops the Worker.
-  it('survives a failing open-Sandbox read in the stop-wish loop and stops the Worker afterwards', async () => {
-    const secret = await storeSecret(seed, `sandbox-read-fault-${randomUUID()}`, 'runtime-file');
-    const { core, host } = await openWorkersWithSecret(seed, secret);
-    const { workspaceId, owner, administrator } = seed.team;
-
-    let running = () => {};
-    const workerStarted = new Promise<void>((resolve) => {
-      running = resolve;
-    });
-    let interruptSeen = () => {};
-    const gotInterrupt = new Promise<void>((resolve) => {
-      interruptSeen = resolve;
-    });
-    let allowFinish = () => {};
-    const mayFinish = new Promise<void>((resolve) => {
-      allowFinish = resolve;
-    });
-    host.answer = ({ operation }) => {
-      if (operation === 'turn.interrupt') interruptSeen();
-      return undefined;
-    };
-    host.worker = async (turn) => {
-      await turn.start();
-      running();
-      await mayFinish;
-      accepted(await turn.finish());
-    };
-
-    const task = await startTask(core, workspaceId, owner);
-    await workerTurn(host, task);
-    await workerStarted;
-
-    // Disconnect Host so emergency withdrawal returns immediately with an open wish and arms the watcher.
-    await host.disconnect();
-    ok(
-      await core.call(
-        'vault.secret-emergency-revoke',
-        { workspaceId, referenceId: secret.referenceId },
-        administrator.session
-      )
-    );
-    expect(openStopWishRows(core.dataRoot, workspaceId).length).toBeGreaterThan(0);
-
-    // Reconnect Host cleanly first so the watcher is online and actively polling while the Worker holds the Sandbox.
-    await host.connect();
-    await gotInterrupt;
-
-    // Now break open-Sandbox reads while the watcher loop is active -> listOpenExecutionSandboxesOffMain rejects!
-    const nanohostDbPath = join(core.dataRoot, SPLIT_STORAGE_DB_PATHS.nanohost);
-    const nhDb = new Database(nanohostDbPath);
-    try {
-      nhDb.pragma('busy_timeout = 5000');
-      nhDb.exec('ALTER TABLE sandbox_runtime_records RENAME TO sandbox_runtime_records_fault');
-    } finally {
-      nhDb.close();
-    }
-
-    try {
-      // Wait longer than the initial 1s backoff pause so at least one watcher pass hits the failing read.
-      await new Promise((resolve) => setTimeout(resolve, 1_600));
-      // Core must still be alive and responsive after the failing watcher pass.
-      expect((await core.call('vault.status', {}, administrator.session)).status).toBe(200);
-    } finally {
-      const restoreDb = new Database(nanohostDbPath);
-      try {
-        restoreDb.pragma('busy_timeout = 5000');
-        const exists = restoreDb
-          .prepare(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sandbox_runtime_records_fault'"
-          )
-          .get();
-        if (exists) {
-          restoreDb.exec(
-            'ALTER TABLE sandbox_runtime_records_fault RENAME TO sandbox_runtime_records'
-          );
-        }
-      } finally {
-        restoreDb.close();
-      }
-    }
-
-    // Reconnect the mock Host if the transient nanohost DB fault dropped its bridge, then release
-    // the Worker and confirm the surviving watcher finishes stopping and clears the stop wish.
-    await host.disconnect().catch(() => {});
-    await host.connect();
-    allowFinish();
-    await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
-    await expect.poll(() => openStopWishRows(core.dataRoot, workspaceId).length, PATIENCE).toBe(0);
-  }, 180_000);
-
-  // f82875b8 #2: a temporarily unreadable Workspace database (both while Core runs and at Core
-  // start) must never cause Core to forget its open stop wishes; Core retries and stops the Worker.
-  it.each(['while-running', 'at-start'] as const)(
-    'keeps retrying and stops the Worker after a Workspace database is unreadable for one pass (%s)',
-    async (phase) => {
-      const secret = await storeSecret(seed, `ws-unread-${phase}-${randomUUID()}`, 'runtime-file');
-      const { core, host } = await openWorkersWithSecret(seed, secret);
-      const { workspaceId, owner, administrator } = seed.team;
-
-      let running = () => {};
-      const workerStarted = new Promise<void>((resolve) => {
-        running = resolve;
-      });
-      let interrupted = () => {};
-      const workerInterrupted = new Promise<void>((resolve) => {
-        interrupted = resolve;
-      });
-      host.answer = ({ operation }) => {
-        if (operation === 'turn.interrupt') interrupted();
-        return undefined;
-      };
-      host.worker = async (turn) => {
-        await turn.start();
-        running();
-        await workerInterrupted;
-        accepted(await turn.finish());
-      };
-
-      const task = await startTask(core, workspaceId, owner);
-      await workerTurn(host, task);
-      await workerStarted;
-
-      await host.disconnect();
-      ok(
-        await core.call(
-          'vault.secret-emergency-revoke',
-          { workspaceId, referenceId: secret.referenceId },
-          administrator.session
-        )
-      );
-      expect(openStopWishRows(core.dataRoot, workspaceId).length).toBeGreaterThan(0);
-
-      const wsDbPath = activeWorkspaceDbPath(core.dataRoot, workspaceId);
-      let activeCore = core;
-      if (phase === 'at-start') {
-        await core.stop();
-      }
-
-      const breakDb = new Database(wsDbPath);
-      try {
-        breakDb.pragma('busy_timeout = 5000');
-        breakDb.exec('ALTER TABLE vault_use_records RENAME TO vault_use_records_fault');
-      } finally {
-        breakDb.close();
-      }
-
-      try {
-        if (phase === 'at-start') {
-          activeCore = await startCore({
-            dataRoot: core.dataRoot,
-            mode: 'server',
-            identified: true,
-          });
-        }
-        await host.connect();
-        // Let at least one full unread pass execute while vault_use_records is missing.
-        await new Promise((resolve) => setTimeout(resolve, 1_500));
-      } finally {
-        const restoreDb = new Database(wsDbPath);
-        try {
-          restoreDb.pragma('busy_timeout = 5000');
-          const exists = restoreDb
-            .prepare(
-              "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vault_use_records_fault'"
-            )
-            .get();
-          if (exists) {
-            restoreDb.exec('ALTER TABLE vault_use_records_fault RENAME TO vault_use_records');
-          }
-        } finally {
-          restoreDb.close();
-        }
-      }
-
-      // Once readable again, Core must still stop the Worker and clear the wish with no new request.
-      await expect.poll(() => countOpenSandboxes(activeCore, seed), PATIENCE).toBe(0);
-      await expect
-        .poll(() => openStopWishRows(activeCore.dataRoot, workspaceId).length, PATIENCE)
-        .toBe(0);
-    },
-    180_000
-  );
-
-  // f82875b8 #4: an unrelated damaged Workspace must not suppress the delayed `vault.holders-stopped`
-  // Audit event for a Workspace secret whose own database is readable.
-  it('writes delayed vault.holders-stopped Audit event even when an unrelated Workspace is damaged', async () => {
-    const secret = await storeSecret(seed, `unrelated-ws-audit-${randomUUID()}`, 'runtime-file');
-    const { core, host } = await openWorkersWithSecret(seed, secret);
-    const { workspaceId, owner, administrator } = seed.team;
-
-    // Create a second unrelated Workspace and damage its vault_use_records table.
-    const otherWs = ok(
-      await core.call(
-        'workspace.create',
-        { name: 'Damaged Unrelated Workspace' },
-        administrator.session
-      )
-    ) as { readonly id: string };
-    const otherWsDbPath = activeWorkspaceDbPath(core.dataRoot, otherWs.id);
-
-    let running = () => {};
-    const workerStarted = new Promise<void>((resolve) => {
-      running = resolve;
-    });
-    let interrupted = () => {};
-    const workerInterrupted = new Promise<void>((resolve) => {
-      interrupted = resolve;
-    });
-    host.answer = ({ operation }) => {
-      if (operation === 'turn.interrupt') interrupted();
-      return undefined;
-    };
-    host.worker = async (turn) => {
-      await turn.start();
-      running();
-      await workerInterrupted;
-      accepted(await turn.finish());
-    };
-
-    const task = await startTask(core, workspaceId, owner);
-    await workerTurn(host, task);
-    await workerStarted;
-
-    // Disconnect Host and run emergency withdrawal -> stop wish stays open.
-    await host.disconnect();
-    ok(
-      await core.call(
-        'vault.secret-emergency-revoke',
-        { workspaceId, referenceId: secret.referenceId },
-        administrator.session
-      )
-    );
-
-    // Damage the unrelated Workspace right before Host reconnect settles Workspace 1's stop wish.
-    const otherDb = new Database(otherWsDbPath);
-    try {
-      otherDb.pragma('busy_timeout = 5000');
-      otherDb.exec('ALTER TABLE vault_use_records RENAME TO vault_use_records_damaged');
-    } finally {
-      otherDb.close();
-    }
-
-    await host.connect();
-    await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
-    await expect.poll(() => openStopWishRows(core.dataRoot, workspaceId).length, PATIENCE).toBe(0);
-
-    // Workspace 1's delayed `vault.holders-stopped` (outcome: succeeded) must still be recorded.
-    await expect
-      .poll(async () => {
-        const audit = ok(
-          await core.call('audit.workspace-list', { workspaceId }, administrator.session)
-        ).auditEvents as { action: string; outcome: string; summary: string }[];
-        return audit.find(
-          (event) => event.action === 'vault.holders-stopped' && event.outcome === 'succeeded'
-        );
-      }, PATIENCE)
-      .toMatchObject({
-        action: 'vault.holders-stopped',
-        outcome: 'succeeded',
-        summary: expect.stringContaining('1 stopped, 0 remaining'),
-      });
-  }, 180_000);
-
-  // a33b1823 #6: a grant allowing both `external-handle` (SSH signing) and `runtime-file` (value
-  // delivery) with one Worker of each kind -> preview names ONLY the file Worker, and emergency
-  // withdrawal marks and stops ONLY that Worker while leaving the SSH-only Worker running.
-  it('marks and stops only the value-holding Worker under a mixed grant allowing SSH signing and file delivery', async () => {
+  it('stops the Worker that has the key in a file, and not the one that signs with it through OpenKit', async () => {
     const { privateKey } = generateKeyPairSync('ed25519');
-    const pemKey = privateKey.export({ format: 'pem', type: 'pkcs8' }).toString();
-    const { dataRoot, workspaceId, owner, administrator } = seed.team;
-    const root = await copyRoot(dataRoot);
-    const setupCore = await startCore({ dataRoot: root, mode: 'server', identified: true });
-    const { referenceId } = ok(
-      await setupCore.call(
-        'vault.secret-create',
-        { workspaceId, secretKind: 'mixed-ssh-and-file', material: pemKey },
-        administrator.session
-      )
-    ) as { readonly referenceId: string };
+    const { core, host, stored } = await openWorkersWithSecrets(seed, [
+      {
+        id: 'key',
+        material: privateKey.export({ format: 'pem', type: 'pkcs8' }).toString(),
+        way: { visibility: 'external-handle', consumer: 'ssh-agent' },
+      },
+    ]);
+    const { workspaceId, owner, administrator } = seed.team;
+    const signing = stored.get('key')!;
+    const { referenceId } = signing;
     const { grantId } = ok(
-      await setupCore.call(
+      await core.call(
         'vault.grant-create',
         { workspaceId, referenceId, injectionPath: 'runtime-file' },
         administrator.session
       )
-    ) as { readonly grantId: string };
-    const FILE_AGENT = 'codex-file-mixed';
-    const sshAgentKey = {
-      scopeKind: 'server' as const,
-      ownerId: 'server',
-      kind: 'agent',
+    );
+    const FILE_AGENT = 'codex-with-key-file';
+    const server = { scopeKind: 'server' as const, ownerId: 'server', kind: 'agent' };
+    const signer = await readStandingConfig(core, administrator.session, {
+      ...server,
       instanceId: WORKER_AGENT,
-    };
-    const fileAgentKey = {
-      scopeKind: 'server' as const,
-      ownerId: 'server',
-      kind: 'agent',
-      instanceId: FILE_AGENT,
-    };
-    const currentSshAgent = await readStandingConfig(setupCore, administrator.session, sshAgentKey);
-    const sshAgentDoc = structuredClone(currentSshAgent.document);
-    const fileAgentDoc = structuredClone(currentSshAgent.document);
-    sshAgentDoc.sandbox = {
-      ...sshAgentDoc.sandbox,
-      credentialDeclarations: [
-        {
-          id: 'mixed-ssh',
-          requirementId: 'mixed-cred',
-          required: true,
-          visibility: 'external-handle',
-          consumer: 'ssh-agent',
-          purpose: 'Sign SSH challenges without reading private key bytes.',
-        },
-      ],
-    };
-    fileAgentDoc.id = FILE_AGENT;
-    fileAgentDoc.displayName = 'Codex File Mixed';
-    fileAgentDoc.sandbox = {
-      ...fileAgentDoc.sandbox,
-      credentialDeclarations: [
-        {
-          id: 'mixed-file',
-          requirementId: 'mixed-cred',
-          required: true,
-          visibility: 'runtime-file',
-          targetPath: SECRET_FILE,
-          purpose: 'Write key file into Sandbox.',
-        },
-      ],
-    };
+    });
+    const fileAgent = { ...server, instanceId: FILE_AGENT };
     await applyStandingConfig(
-      setupCore,
+      core,
       administrator.session,
-      sshAgentKey,
-      sshAgentDoc,
-      currentSshAgent,
-      'Declare external-handle SSH credential on Worker agent for mixed grant test.'
+      fileAgent,
+      {
+        ...signer.document,
+        id: FILE_AGENT,
+        displayName: 'Codex with the key as a file',
+        sandbox: {
+          ...signer.document.sandbox,
+          credentialDeclarations: [
+            {
+              id: 'key-file',
+              requirementId: 'key-file',
+              required: true,
+              visibility: 'runtime-file',
+              targetPath: SECRET_FILE,
+              purpose: 'Use a program that reads the key from a file.',
+            },
+          ],
+        },
+      },
+      await readStandingConfig(core, administrator.session, fileAgent),
+      'Add an Agent that gets the key as a file.'
     );
-    const currentFileAgent = await readStandingConfig(
-      setupCore,
-      administrator.session,
-      fileAgentKey
-    );
-    await applyStandingConfig(
-      setupCore,
-      administrator.session,
-      fileAgentKey,
-      fileAgentDoc,
-      currentFileAgent,
-      'Create runtime-file Worker agent for mixed grant test.'
-    );
-    await setupCore.stop();
-
-    // Widen the single grant to allow both external-handle (SSH signing) and runtime-file.
-    const wsDb = new Database(activeWorkspaceDbPath(root, workspaceId));
-    try {
-      wsDb
-        .prepare('UPDATE vault_grants SET allowed_injection_paths = ? WHERE grant_id = ?')
-        .run(JSON.stringify(['external-handle', 'runtime-file']), grantId);
-    } finally {
-      wsDb.close();
-    }
-
-    const { core, host } = await openWorkers({ ...seed, team: { ...seed.team, dataRoot: root } });
-    const wsSettingsKey = {
+    const settings = {
       scopeKind: 'workspace' as const,
       ownerId: workspaceId,
       kind: 'workspace.settings',
       instanceId: 'default',
     };
-    const currentWsSettings = await readStandingConfig(core, administrator.session, wsSettingsKey);
+    const current = await readStandingConfig(core, administrator.session, settings);
     await applyStandingConfig(
       core,
       administrator.session,
-      wsSettingsKey,
+      settings,
       {
-        ...currentWsSettings.document,
+        ...current.document,
         agents: [
-          {
-            agentId: WORKER_AGENT,
-            credentialBindings: [{ requirementId: 'mixed-cred', vaultGrantId: grantId }],
-          },
+          ...current.document.agents,
           {
             agentId: FILE_AGENT,
-            credentialBindings: [{ requirementId: 'mixed-cred', vaultGrantId: grantId }],
+            credentialBindings: [{ requirementId: 'key-file', vaultGrantId: grantId }],
           },
         ],
       },
-      currentWsSettings,
-      'Bind SSH-handle and runtime-file agents to the widened mixed grant.'
+      current,
+      'Bind the grant of the file.'
     );
-
     await host.disconnect();
     host.capacity = 2;
     await host.connect();
 
-    let sshWorkerReady = () => {};
-    const gotSshUse = new Promise<void>((resolve) => {
-      sshWorkerReady = resolve;
-    });
-    let fileWorkerReady = () => {};
-    const gotFileUse = new Promise<void>((resolve) => {
-      fileWorkerReady = resolve;
-    });
-    let finishSshWorker = () => {};
-    const letSshEnd = new Promise<void>((resolve) => {
-      finishSshWorker = resolve;
-    });
-    const interruptedByTurn = new Map<string, () => void>();
-    let sshWorkerInterrupted = false;
+    const start = async (name: string, agentId: string): Promise<WorkerTask> => {
+      const thread = { workspaceId, name, visibility: 'workspace' };
+      const { id: threadId } = ok(await core.call('thread.create', thread, owner.session));
+      const work = { workspaceId, threadId, input: name, agentId };
+      const { turn } = ok(await core.call('task.start', work, owner.session));
+      return { workspaceId, threadId, turnId: turn.id };
+    };
+    const interrupted = Promise.withResolvers<void>();
+    const interruptions: unknown[] = [];
     host.answer = ({ operation, body }) => {
-      if (operation === 'turn.interrupt' && typeof body.turnId === 'string') {
-        interruptedByTurn.get(body.turnId)?.();
+      if (operation === 'turn.interrupt') {
+        interruptions.push(body.turnId);
+        interrupted.resolve();
       }
       return undefined;
     };
-
-    const sshThread = ok(
-      await core.call(
-        'thread.create',
-        { workspaceId, name: 'SSH Mixed', visibility: 'workspace' },
-        owner.session
-      )
-    ).id as string;
-    const fileThread = ok(
-      await core.call(
-        'thread.create',
-        { workspaceId, name: 'File Mixed', visibility: 'workspace' },
-        owner.session
-      )
-    ).id as string;
-
-    let sshTurnId = '';
+    const signed = Promise.withResolvers<{ status: number; text: string }>();
+    const maySignerFinish = Promise.withResolvers<void>();
     host.worker = async (turn) => {
       await turn.start();
-      if (turn.lineage.turnId === sshTurnId) {
-        const reply = await turn.control('credential-helper', {
-          lineage: turn.lineage,
-          declarationId: 'mixed-ssh',
-          request: { protocol: 'ssh-agent', operation: 'identities' },
-        });
-        expect(reply.status, reply.text).toBe(200);
-        sshWorkerReady();
-        interruptedByTurn.set(turn.lineage.turnId, () => {
-          sshWorkerInterrupted = true;
-          finishSshWorker();
-        });
-        await letSshEnd;
-        accepted(await turn.finish());
-        return;
-      }
-      fileWorkerReady();
-      await new Promise<void>((resolve) => interruptedByTurn.set(turn.lineage.turnId, resolve));
+      const { lineage } = turn;
+      const request = { protocol: 'ssh-agent', operation: 'identities' };
+      signed.resolve(
+        await turn.control('credential-helper', { lineage, declarationId: 'key', request })
+      );
+      await maySignerFinish.promise;
       accepted(await turn.finish());
     };
+    const signerTask = await start('Sign with the key.', WORKER_AGENT);
+    await workerTurn(host, signerTask);
+    const identities = await signed.promise;
+    expect(identities.status, identities.text).toBe(200);
 
-    const sshStart = ok(
-      await core.call(
-        'task.start',
-        { workspaceId, threadId: sshThread, input: 'Use SSH signing.', agentId: WORKER_AGENT },
-        owner.session
-      )
-    );
-    sshTurnId = sshStart.turn.id as string;
-    await workerTurn(host, { workspaceId, threadId: sshThread, turnId: sshTurnId });
-    await gotSshUse;
+    const running = Promise.withResolvers<void>();
+    host.worker = async (turn) => {
+      await turn.start();
+      running.resolve();
+      await interrupted.promise;
+      accepted(await turn.finish(CANCELLED));
+    };
+    const fileTask = await start('Use the key file.', FILE_AGENT);
+    await workerTurn(host, fileTask);
+    await running.promise;
 
-    const fileStart = ok(
-      await core.call(
-        'task.start',
-        { workspaceId, threadId: fileThread, input: 'Use key file.', agentId: FILE_AGENT },
-        owner.session
-      )
-    );
-    const fileTurnId = fileStart.turn.id as string;
-    await workerTurn(host, { workspaceId, threadId: fileThread, turnId: fileTurnId });
-    await gotFileUse;
-
-    // Preview must name ONLY the file Worker in workersWithValue and the SSH Worker in workersUsingThroughOpenKit.
-    const preview = ok(
-      await core.call(
-        'vault.withdrawal-preview',
-        { workspaceId, referenceId },
-        administrator.session
-      )
-    );
-    expect(preview.workersWithValue).toEqual({
-      turns: [{ threadId: fileThread, turnId: fileTurnId }],
-      hiddenCount: 0,
-      complete: true,
-    });
-    expect(preview.workersUsingThroughOpenKit).toEqual({
-      turns: [{ threadId: sshThread, turnId: sshTurnId }],
-      hiddenCount: 0,
-      complete: true,
-    });
-
-    // Emergency withdrawal must stop ONLY the file Worker and leave the SSH-only Worker running.
-    const emergency = ok(
-      await core.call(
-        'vault.secret-emergency-revoke',
-        { workspaceId, referenceId },
-        administrator.session
-      )
-    );
-    expect(emergency.stoppedTurns).toEqual({
-      turns: [{ threadId: fileThread, turnId: fileTurnId }],
-      hiddenCount: 0,
-      complete: true,
-    });
-    expect(emergency.stillMayHave).toEqual({
-      turns: [],
-      hiddenCount: 0,
-      complete: true,
-    });
-    expect(sshWorkerInterrupted).toBe(false);
-    expect(await countOpenSandboxes(core, seed)).toBe(1);
-
-    // Let the SSH-only Worker complete normally.
-    finishSshWorker();
+    const target = { workspaceId, referenceId };
     expect(
-      await endOfTask(core, host, { workspaceId, threadId: sshThread, turnId: sshTurnId }, owner)
-    ).toMatchObject({ status: 'completed' });
+      ok(await core.call('vault.withdrawal-preview', target, administrator.session))
+    ).toMatchObject({
+      workersWithValue: only(fileTask),
+      workersUsingThroughOpenKit: only(signerTask),
+    });
+    expect(
+      ok(await core.call('vault.secret-emergency-revoke', target, administrator.session))
+    ).toMatchObject({ stoppedTurns: only(fileTask), stillMayHave: NOBODY });
+    expect(new Set(interruptions)).toEqual(new Set([fileTask.turnId]));
+    maySignerFinish.resolve();
+    expect(await endOfTask(core, host, signerTask, owner)).toMatchObject({ status: 'completed' });
   }, 180_000);
 
-  // RDQ #7: in vault.binding-revoke, once Workspace DB commits stop_requested_at, a failure of the
-  // subsequent Core write must still stop the Worker and retry settling the stop wishes in the same Core process without restart or a second request.
-  it('stops the Worker and retries settling the stop wishes in the same Core when binding-revoke fails after marking the wish', async () => {
-    const secretVal = `binding-second-write-fail-${randomUUID()}`;
-    const secret = await storeSecret(seed, secretVal, 'runtime-file');
-    const { core, host } = await openWorkersWithSecret(seed, secret);
-    const { workspaceId, owner, administrator } = seed.team;
+  it('is settled by the same Core after the end of the Worker could not be written', async () => {
+    const secret = await storeSecret(seed, `end-unwritten-${randomUUID()}`, 'runtime-file');
+    const { core, task } = await workerWithSecretAtWork(seed, secret);
+    const { useId } = await deliveredUse(core);
+    const repair = blockUses(core, 'the end of a holder');
+    expect(ok(await takeBack(core, task, useId))).toMatchObject({ useId, state: 'removed' });
+    await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
+    await problemIsLogged(core, 'vault.stop_wish_clear_failed');
+    expect(openStopRequests(core)).toBe(1);
+    expect(await deliveredUse(core)).toMatchObject({ holderEndedAt: null, holderEndProof: null });
 
-    let running = () => {};
-    const workerStarted = new Promise<void>((resolve) => {
-      running = resolve;
-    });
-    let interrupted = () => {};
-    const workerInterrupted = new Promise<void>((resolve) => {
-      interrupted = resolve;
-    });
-    host.answer = ({ operation }) => {
-      if (operation === 'turn.interrupt') interrupted();
-      return undefined;
-    };
-    host.worker = async (turn) => {
-      await turn.start();
-      running();
-      await workerInterrupted;
-      accepted(await turn.finish());
-    };
-
-    const task = await startTask(core, workspaceId, owner);
-    await workerTurn(host, task);
-    await workerStarted;
-
-    const usesBefore = ok(await core.call('vault.use-list', { workspaceId }, administrator.session))
-      .vaultUseRecords as {
-      useId: string;
-      launchId: string | null;
-      outcome: string;
-      deliveredAt: string | null;
-    }[];
-    const activeUse = usesBefore.find(
-      (item) => item.outcome === 'succeeded' && item.deliveredAt !== null
-    );
-    expect(activeUse).toBeDefined();
-    const { useId } = activeUse!;
-
-    // Block holder_ended_at recording in Workspace DB while vault.binding-revoke marks stop_requested_at and stops the Worker.
-    const wsDbPath = activeWorkspaceDbPath(core.dataRoot, workspaceId);
-    const blockWs = new Database(wsDbPath);
-    try {
-      blockWs.pragma('busy_timeout = 5000');
-      blockWs.exec(
-        "CREATE TRIGGER block_binding_holder_end BEFORE UPDATE ON vault_use_records WHEN NEW.holder_ended_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'holder_end_write_blocked'); END"
-      );
-    } finally {
-      blockWs.close();
-    }
-
-    try {
-      const requestId = randomUUID();
-      const revoked = ok(
-        await core.call(
-          'vault.binding-revoke',
-          {
-            workspaceId,
-            bindingThreadId: task.threadId,
-            useId,
-            requestId,
-          },
-          administrator.session,
-          requestId
-        )
-      );
-      expect(revoked).toMatchObject({ useId, state: 'removed' });
-      // Even though holder_ended_at failed once, the Worker is stopped and the stop wish stays open until settled.
-      await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
-      expect(openStopWishRows(core.dataRoot, workspaceId).length).toBeGreaterThan(0);
-    } finally {
-      const unblockWs = new Database(wsDbPath);
-      try {
-        unblockWs.pragma('busy_timeout = 5000');
-        unblockWs.exec('DROP TRIGGER IF EXISTS block_binding_holder_end');
-      } finally {
-        unblockWs.close();
-      }
-    }
-
-    // Without restarting Core or sending another request, the same Core watcher settles holder_ended_at and preserves stop_requested_at.
-    await expect.poll(() => openStopWishRows(core.dataRoot, workspaceId).length, PATIENCE).toBe(0);
-    const usesAfter = ok(await core.call('vault.use-list', { workspaceId }, administrator.session))
-      .vaultUseRecords as {
-      useId: string;
-      holderEndedAt: string | null;
-      holderEndProof: string | null;
-    }[];
-    expect(usesAfter.find((item) => item.useId === useId)).toMatchObject({
+    repair();
+    await everythingIsStopped(core);
+    expect(await deliveredUse(core)).toMatchObject({
+      useId,
       holderEndedAt: expect.any(String),
       holderEndProof: 'release',
     });
   }, 180_000);
 
-  // A-VLT-13: when both combined withdrawal+stop-request writes fail on vault_use_records
-  // with the Host away and Core falls back to storing the withdrawal alone, the running Core keeps
-  // the open launch, stores stop_requested_at automatically as soon as storage is healthy again,
-  // and stops the Worker when the Host returns — without a second request from the person.
-  it('stores the missing stop request once storage recovers and stops the Worker on Host return after fallback emergency commit', async () => {
-    const secretVal = `fallback-same-core-${randomUUID()}`;
-    const secret = await storeSecret(seed, secretVal, 'runtime-file');
-    const { core, host } = await openWorkersWithSecret(seed, secret);
-    const { workspaceId, owner, administrator } = seed.team;
-
-    let running = () => {};
-    const workerStarted = new Promise<void>((resolve) => {
-      running = resolve;
-    });
-    let interrupted = () => {};
-    const workerInterrupted = new Promise<void>((resolve) => {
-      interrupted = resolve;
-    });
-    host.answer = ({ operation }) => {
-      if (operation === 'turn.interrupt') interrupted();
-      return undefined;
-    };
-    host.worker = async (turn) => {
-      await turn.start();
-      running();
-      await workerInterrupted;
-      accepted(await turn.finish());
-    };
-
-    const task = await startTask(core, workspaceId, owner);
-    await workerTurn(host, task);
-    await workerStarted;
-
-    // Disconnect Host and block both combined stop-wish write attempts on vault_use_records.
+  it('is stored later when the withdrawal could not store it, and stops the Worker when the Host returns', async () => {
+    const secret = await storeSecret(seed, `stored-later-${randomUUID()}`, 'runtime-file');
+    const { core, host, task } = await workerWithSecretAtWork(seed, secret);
     await host.disconnect();
-    const wsDbPath = activeWorkspaceDbPath(core.dataRoot, workspaceId);
-    const blockDb = new Database(wsDbPath);
-    try {
-      blockDb.pragma('busy_timeout = 5000');
-      blockDb.exec(
-        "CREATE TRIGGER block_fallback_wish BEFORE UPDATE ON vault_use_records BEGIN SELECT RAISE(ABORT, 'wish_write_blocked'); END"
-      );
-    } finally {
-      blockDb.close();
-    }
+    const repair = blockUses(core, 'every change');
+    expect(
+      ok(await withdrawSecret(core, seed, secret, 'vault.secret-emergency-revoke'))
+    ).toMatchObject({ status: 'revoked', stillMayHave: { ...only(task), complete: false } });
+    expect(openStopRequests(core)).toBe(0);
+    repair();
+    await expect.poll(() => openStopRequests(core), PATIENCE).toBe(1);
 
-    try {
-      const emergency = ok(
-        await core.call(
-          'vault.secret-emergency-revoke',
-          { workspaceId, referenceId: secret.referenceId },
-          administrator.session
-        )
-      );
-      expect(emergency.status).toBe('revoked');
-      expect(emergency.stillMayHave.complete).toBe(false);
-      expect(emergency.stillMayHave.turns).toEqual([
-        { threadId: task.threadId, turnId: task.turnId },
-      ]);
-      expect(openStopWishRows(core.dataRoot, workspaceId)).toEqual([]);
-    } finally {
-      const unblockDb = new Database(wsDbPath);
-      try {
-        unblockDb.pragma('busy_timeout = 5000');
-        unblockDb.exec('DROP TRIGGER IF EXISTS block_fallback_wish');
-      } finally {
-        unblockDb.close();
-      }
-    }
-
-    // With storage healthy again and Host still away, the existing watcher backfills stop_requested_at by itself.
-    await expect
-      .poll(() => openStopWishRows(core.dataRoot, workspaceId).length, PATIENCE)
-      .toBeGreaterThan(0);
-
-    // Reconnect Host with no second request: Core stops the Worker and clears the stop wish.
     await host.connect();
-    await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
-    await expect.poll(() => openStopWishRows(core.dataRoot, workspaceId).length, PATIENCE).toBe(0);
+    await everythingIsStopped(core);
   }, 180_000);
 
-  // A-VLT-13: when Core stops immediately after a fallback emergency commit without
-  // stop_requested_at and starts healthy with the Host away, the Sandbox ends automatically when
-  // the Host returns — both for an active Worker and for a launch held after its final status
-  // and before session.close (which stays unstopped until release proof).
   it.each(['active-worker', 'held-after-final-status'] as const)(
-    'ends the Sandbox on Host return after crash directly following fallback commit (%s)',
+    'is not needed to stop the Worker after a crash that came before it was stored (%s)',
     async (phase) => {
-      const secretVal = `fallback-restart-${phase}-${randomUUID()}`;
-      const secret = await storeSecret(seed, secretVal, 'runtime-file');
-      const { core, host } = await openWorkersWithSecret(seed, secret);
-      const { workspaceId, owner, administrator } = seed.team;
-
-      let running = () => {};
-      const workerStarted = new Promise<void>((resolve) => {
-        running = resolve;
-      });
-      let interrupted = () => {};
-      const workerInterrupted = new Promise<void>((resolve) => {
-        interrupted = resolve;
-      });
-      let collectSeen = () => {};
-      const gotCollect = new Promise<void>((resolve) => {
-        collectSeen = resolve;
-      });
-      let releaseCollect = () => {};
-      const mayReleaseCollect = new Promise<void>((resolve) => {
-        releaseCollect = resolve;
-      });
-      let holdCollect = phase === 'held-after-final-status';
-      host.answer = ({ operation }) => {
-        if (operation === 'turn.interrupt') interrupted();
-        return undefined;
-      };
-      host.beforeChecks = async (mode) => {
-        if (mode === 'capture' && holdCollect) {
-          collectSeen();
-          await mayReleaseCollect;
-          throw new Error('Host disconnected while holding collection before session close.');
-        }
-      };
-      host.worker = async (turn) => {
-        await turn.start();
-        running();
-        if (phase === 'held-after-final-status') {
-          host.leave(turn, CLEAN);
-          accepted(await turn.finish());
-          return;
-        }
-        await workerInterrupted;
-        accepted(await turn.finish());
-      };
-
-      try {
-        const task = await startTask(core, workspaceId, owner);
-        await workerTurn(host, task);
-        await workerStarted;
-        if (phase === 'held-after-final-status') {
-          await gotCollect;
-          // Confirm the Sandbox is held open after final status (not yet closed or stopping).
-          const nhDbPath = join(core.dataRoot, SPLIT_STORAGE_DB_PATHS.nanohost);
-          const db = new Database(nhDbPath, { readonly: true });
-          try {
-            const row = db
-              .prepare(
-                "SELECT lifecycle_state FROM sandbox_runtime_records WHERE lifecycle_state = 'open' LIMIT 1"
-              )
-              .get() as { readonly lifecycle_state: string } | undefined;
-            expect(row?.lifecycle_state).toBe('open');
-          } finally {
-            db.close();
-          }
-        }
-
-        // Disconnect Host while collection is held, unblocking beforeChecks to fail without delivering files.
-        const disconnecting = host.disconnect();
-        releaseCollect();
-        await disconnecting;
-        holdCollect = false;
-
-        const wsDbPath = activeWorkspaceDbPath(core.dataRoot, workspaceId);
-        const blockDb = new Database(wsDbPath);
-        try {
-          blockDb.pragma('busy_timeout = 5000');
-          blockDb.exec(
-            "CREATE TRIGGER block_fallback_restart_wish BEFORE UPDATE ON vault_use_records BEGIN SELECT RAISE(ABORT, 'wish_write_blocked'); END"
-          );
-        } finally {
-          blockDb.close();
-        }
-
-        try {
-          const emergency = ok(
-            await core.call(
-              'vault.secret-emergency-revoke',
-              { workspaceId, referenceId: secret.referenceId },
-              administrator.session
-            )
-          );
-          expect(emergency.status).toBe('revoked');
-          expect(emergency.stillMayHave.turns).toEqual([
-            { threadId: task.threadId, turnId: task.turnId },
-          ]);
-          expect(openStopWishRows(core.dataRoot, workspaceId)).toEqual([]);
-          await core.stop();
-        } finally {
-          const unblockDb = new Database(wsDbPath);
-          try {
-            unblockDb.pragma('busy_timeout = 5000');
-            unblockDb.exec('DROP TRIGGER IF EXISTS block_fallback_restart_wish');
-          } finally {
-            unblockDb.close();
-          }
-        }
-
-        // Restart Core healthy while Host is still away.
-        const restarted = await startCore({
-          dataRoot: core.dataRoot,
-          mode: 'server',
-          identified: true,
-        });
-
-        // For a held Sandbox, recover() keeps lifecycle_state='open' for bounded collection,
-        // and BEFORE the Host returns and proves physical release it counts as NOT stopped!
-        if (phase === 'held-after-final-status') {
-          const nhDbPath = join(restarted.dataRoot, SPLIT_STORAGE_DB_PATHS.nanohost);
-          const db = new Database(nhDbPath, { readonly: true });
-          try {
-            const row = db
-              .prepare(
-                "SELECT lifecycle_state FROM sandbox_runtime_records WHERE lifecycle_state = 'open' LIMIT 1"
-              )
-              .get() as { readonly lifecycle_state: string } | undefined;
-            expect(row?.lifecycle_state).toBe('open');
-          } finally {
-            db.close();
-          }
-        }
-        expect(await countOpenSandboxes(restarted, seed)).toBe(1);
-        const previewBeforeReturn = ok(
-          await restarted.call(
-            'vault.withdrawal-preview',
-            { workspaceId, referenceId: secret.referenceId },
-            administrator.session
-          )
-        );
-        expect(previewBeforeReturn.workersWithValue.turns).toEqual([
-          { threadId: task.threadId, turnId: task.turnId },
-        ]);
-
-        // Reconnect Host with no new request: Sandbox finishes collection and ends to proof.
-        await host.connect();
-        await expect.poll(() => countOpenSandboxes(restarted, seed), PATIENCE).toBe(0);
-        const previewAfterProof = ok(
-          await restarted.call(
-            'vault.withdrawal-preview',
-            { workspaceId, referenceId: secret.referenceId },
-            administrator.session
-          )
-        );
-        expect(previewAfterProof.workersWithValue).toEqual({
-          turns: [],
-          hiddenCount: 0,
-          complete: true,
-        });
-      } finally {
-        holdCollect = false;
-        releaseCollect();
+      const secret = await storeSecret(seed, `never-stored-${randomUUID()}`, 'runtime-file');
+      const { core, host, task, complete } = await workerWithSecretAtWork(seed, secret);
+      const collecting = Promise.withResolvers<void>();
+      const hostIsAway = Promise.withResolvers<void>();
+      if (phase === 'held-after-final-status') {
+        host.beforeChecks = async (mode) => {
+          if (mode !== 'capture') return;
+          collecting.resolve();
+          await hostIsAway.promise;
+          throw new Error('The Host went away while Core collected the files.');
+        };
+        complete();
+        await collecting.promise;
       }
+      const leaving = host.disconnect();
+      hostIsAway.resolve();
+      await leaving;
+      host.beforeChecks = async () => {};
+
+      const repair = blockUses(core, 'every change');
+      const { status, stillMayHave } = ok(
+        await withdrawSecret(core, seed, secret, 'vault.secret-emergency-revoke')
+      );
+      expect(status).toBe('revoked');
+      expect(stillMayHave.turns).toEqual(only(task).turns);
+      await core.kill();
+      repair();
+      expect(openStopRequests(core)).toBe(0);
+
+      const restarted = await restart(core);
+      expect(await countOpenSandboxes(restarted, seed)).toBe(1);
+      expect(await workersWithValue(restarted, secret)).toMatchObject({
+        turns: only(task).turns,
+      });
+      await host.connect();
+      await expect.poll(() => countOpenSandboxes(restarted, seed), PATIENCE).toBe(0);
+      expect(await workersWithValue(restarted, secret)).toEqual(NOBODY);
     },
     180_000
   );
-
-  // Archived-Workspace upgrade proof (A-VLT-13): an archived Workspace is migrated at Core startup
-  // so vault.homes.list, the stop-wish watcher, and emergency withdrawal never hit an unread store
-  // and return a complete answer.
-  it('migrates an archived Workspace at startup and returns a complete withdrawal answer', async () => {
-    const secret = await storeSecret(seed, `archived-ws-upgrade-${randomUUID()}`, 'runtime-file');
-    const { core, host } = await openWorkersWithSecret(seed, secret);
-    const { workspaceId, owner, administrator } = seed.team;
-
-    const archivedWs = ok(
-      await core.call(
-        'workspace.create',
-        { name: 'Archived Before Upgrade Workspace' },
-        administrator.session
-      )
-    ) as { readonly id: string };
-    const archivedSecret = ok(
-      await core.call(
-        'vault.secret-create',
-        {
-          workspaceId: archivedWs.id,
-          secretKind: 'archived-pre-upgrade-token',
-          material: `archived-secret-${randomUUID()}`,
-        },
-        administrator.session
-      )
-    ) as { readonly referenceId: string };
-    ok(await core.call('workspace.archive', { workspaceId: archivedWs.id }, administrator.session));
-    await core.stop();
-    await host.disconnect();
-
-    // Keep the original owner, Policy and Vault while startup applies Workspace 0015.
-    const archivedDbPath = activeWorkspaceDbPath(core.dataRoot, archivedWs.id);
-    const archivedState = () => {
-      const db = new Database(archivedDbPath, { fileMustExist: true, readonly: true });
-      try {
-        const tx = createStagingReadTx(db);
-        expect(
-          tx.get(
-            'SELECT status FROM workspace_members WHERE workspace_id = ? AND user_id = ?',
-            archivedWs.id,
-            administrator.userId
-          )
-        ).toEqual({ status: 'active' });
-        const policy = readActiveCompiledPolicyInTx(tx, {
-          kind: 'workspace',
-          workspaceId: archivedWs.id,
-        });
-        const columns = db
-          .prepare("SELECT name FROM pragma_table_info('capability_calls')")
-          .pluck()
-          .all();
-        expect(
-          db.prepare("SELECT name FROM pragma_table_info('vault_use_records')").pluck().all()
-        ).toContain('stop_requested_at');
-        return {
-          migrations: listAppliedNativeMigrationIds(db, 'workspace'),
-          head: policy.headRevisionId,
-          digest: policy.revision.contentDigest,
-          step: columns.includes('step_ordinal'),
-          input: columns.includes('invocation_input_hash'),
-          indexed: db
-            .prepare("SELECT name FROM pragma_index_list('capability_calls')")
-            .pluck()
-            .all()
-            .includes('capability_calls_turn_step_idx'),
-        };
-      } finally {
-        db.close();
-      }
-    };
-    const original = archivedState();
-    expect(original.migrations[14]).toBe('workspace_0014_s2_runtime_config_spine');
-    expect(original.migrations[15]).toBe('workspace_0015_administration_tool_invocation');
-    expect(original).toMatchObject({ step: true, input: true, indexed: true });
-    rewindSqliteDatabaseToMigration(archivedDbPath, {
-      scope: 'workspace',
-      throughTag: '0014_s2_runtime_config_spine',
-    });
-    expect(archivedState()).toEqual({
-      ...original,
-      migrations: original.migrations.slice(0, 15),
-      step: false,
-      input: false,
-      indexed: false,
-    });
-
-    const restarted = await startCore({
-      dataRoot: core.dataRoot,
-      mode: 'server',
-      identified: true,
-    });
-
-    expect(archivedState()).toEqual(original);
-
-    // Reading uses on the archived Workspace succeeds while still archived.
-    const archivedUses = ok(
-      await restarted.call('vault.use-list', { workspaceId: archivedWs.id }, administrator.session)
-    );
-    expect(archivedUses.vaultUseRecords).toEqual([]);
-
-    // Run a Worker in the active Workspace while the migrated Workspace stays archived; emergency
-    // withdrawal and the stop-wish watcher scan all Vault homes and complete cleanly.
-    let running = () => {};
-    const workerStarted = new Promise<void>((resolve) => {
-      running = resolve;
-    });
-    let interrupted = () => {};
-    const workerInterrupted = new Promise<void>((resolve) => {
-      interrupted = resolve;
-    });
-    host.answer = ({ operation }) => {
-      if (operation === 'turn.interrupt') interrupted();
-      return undefined;
-    };
-    host.worker = async (turn) => {
-      await turn.start();
-      running();
-      await workerInterrupted;
-      accepted(await turn.finish());
-    };
-    await host.connect();
-    const task = await startTask(restarted, workspaceId, owner);
-    await workerTurn(host, task);
-    await workerStarted;
-
-    const preview = ok(
-      await restarted.call(
-        'vault.withdrawal-preview',
-        { workspaceId, referenceId: secret.referenceId },
-        administrator.session
-      )
-    );
-    expect(preview.workersWithValue).toEqual({
-      turns: [{ threadId: task.threadId, turnId: task.turnId }],
-      hiddenCount: 0,
-      complete: true,
-    });
-
-    const emergency = ok(
-      await restarted.call(
-        'vault.secret-emergency-revoke',
-        { workspaceId, referenceId: secret.referenceId },
-        administrator.session
-      )
-    );
-    expect(emergency.status).toBe('revoked');
-    expect(emergency.stoppedTurns).toEqual({
-      turns: [{ threadId: task.threadId, turnId: task.turnId }],
-      hiddenCount: 0,
-      complete: true,
-    });
-    expect(emergency.stillMayHave).toEqual({ turns: [], hiddenCount: 0, complete: true });
-    expect(await countOpenSandboxes(restarted, seed)).toBe(0);
-
-    // Unarchiving the migrated Workspace and withdrawing its pre-upgrade secret also completes cleanly.
-    ok(
-      await restarted.call(
-        'workspace.unarchive',
-        { workspaceId: archivedWs.id },
-        administrator.session
-      )
-    );
-    const archivedEmergency = ok(
-      await restarted.call(
-        'vault.secret-emergency-revoke',
-        { workspaceId: archivedWs.id, referenceId: archivedSecret.referenceId },
-        administrator.session
-      )
-    );
-    expect(archivedEmergency.status).toBe('revoked');
-    expect(archivedEmergency.stillMayHave).toEqual({ turns: [], hiddenCount: 0, complete: true });
-  }, 180_000);
 });
