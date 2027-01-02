@@ -55,21 +55,6 @@ async function setup() {
     durationMs: null,
   };
   const scopeKey = JSON.stringify([workspaceId, 1, 'chat', threadId]);
-  function seed(state: 'Stopped' | 'Stopping' | 'Active', active_turn_id: string | null = null) {
-    const agent = {
-      workspaceId,
-      dbGeneration: 1,
-      scope_kind: 'chat',
-      scope_ref: threadId,
-      state,
-      active_turn_id,
-      original_key: 'seed',
-      revision: 9,
-    };
-    workspace
-      .prepare('UPDATE control_threads SET agent_scopes_json=? WHERE id=?')
-      .run(JSON.stringify({ [scopeKey]: agent }), threadId);
-  }
   function agent() {
     const row = workspace
       .prepare<[string], { scopes: string }>(
@@ -78,29 +63,75 @@ async function setup() {
       .get(threadId);
     return JSON.parse(row!.scopes)[scopeKey];
   }
+  function corruptActiveTurn(activeTurnId: string) {
+    const current = agent();
+    workspace
+      .prepare('UPDATE control_threads SET agent_scopes_json=? WHERE id=?')
+      .run(JSON.stringify({ [scopeKey]: { ...current, active_turn_id: activeTurnId } }), threadId); // write-time-exception: corrupt active_turn_id to test T5 slot mismatch refusal
+  }
+  function corruptStoppingAgent(activeTurnId: string) {
+    const current = agent();
+    workspace.prepare('UPDATE control_threads SET agent_scopes_json=? WHERE id=?').run(
+      JSON.stringify({
+        [scopeKey]: { ...current, state: 'Stopping', active_turn_id: activeTurnId },
+      }),
+      threadId
+    ); // write-time-exception: inject Stopping state while a queued Turn exists on the same Thread because createTurn enforces thread_busy
+  }
   const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
-  const input = { workspaceId, scopeKey, caller, expectedRevision: 9, requestId: randomUUID() };
-  const start = (changes: Partial<typeof input> = {}) =>
+  const start = (
+    changes: Partial<{
+      workspaceId: string;
+      scopeKey: string;
+      caller: typeof caller;
+      expectedRevision: number;
+      requestId: string;
+    }> = {}
+  ) =>
     getCoreStorageClient(dataRoot).write(target, agentOperations.ops.start, {
-      ...input,
+      workspaceId,
+      scopeKey,
+      caller,
+      expectedRevision: agent().revision,
+      requestId: randomUUID(),
       ...changes,
     });
-  function stop() {
+  function stop(leavesTurn = false) {
     const key = { threadId, scopeKey };
     controlStoreFor(workspace).write((tx) => {
       const writer = { tx, owner, contentRoot: null, now, requestId: randomUUID(), generation: 1 };
-      declareLifecycleEffects(tx, stopAgentEffects(writer, key));
-      stopAgent(writer, key, '2026-12-22T00:00:30.000Z');
+      declareLifecycleEffects(tx, stopAgentEffects(writer, key, leavesTurn));
+      stopAgent(writer, key, '2026-12-22T00:00:30.000Z', leavesTurn);
       assertLifecycleEffects(tx);
     });
   }
-  return { scope, scopeKey, turn, seed, agent, start, stop };
+  async function becomeActive() {
+    const prior = { ...turn, id: allocateEntityId('tu'), agentId: 'writer' };
+    await createTurn(scope, { turn: prior, preview: 'seed', start: true });
+    await endTurn(scope, prior.id, { outcome: 'completed' });
+  }
+  async function becomeStopped() {
+    await becomeActive();
+    stop();
+  }
+  return {
+    scope,
+    scopeKey,
+    turn,
+    agent,
+    start,
+    stop,
+    becomeActive,
+    becomeStopped,
+    corruptActiveTurn,
+    corruptStoppingAgent,
+  };
 }
 
 it('the start of a queued Turn starts its stopped chat Agent and gives it the Turn', async () => {
-  const { scope, turn, seed, agent } = await setup();
+  const { scope, turn, becomeStopped, agent } = await setup();
+  await becomeStopped();
   await createTurn(scope, { turn: { ...turn, agentId: 'writer' }, preview: 'queue', start: false });
-  seed('Stopped');
   await recordTurn(scope, turn.id, { start: true });
   expect(agent()).toMatchObject({ state: 'Active', active_turn_id: turn.id });
   expect(await getTurn(scope, turn.id)).toMatchObject({ status: 'running' });
@@ -109,14 +140,20 @@ it('the start of a queued Turn starts its stopped chat Agent and gives it the Tu
 });
 
 it('the start of a queued Turn is refused while its Agent is stopping, and changes nothing', async () => {
-  const { scope, turn, seed, agent } = await setup();
+  const { scope, turn, becomeActive, corruptStoppingAgent, agent } = await setup();
+  await becomeActive();
   await createTurn(scope, { turn: { ...turn, agentId: 'writer' }, preview: 'queue', start: false });
   const ending = allocateEntityId('tu');
-  seed('Stopping', ending);
+  corruptStoppingAgent(ending);
+  const stoppingRevision = agent().revision;
   await expect(recordTurn(scope, turn.id, { start: true })).rejects.toMatchObject({
     code: 'conflict',
   });
-  expect(agent()).toMatchObject({ state: 'Stopping', active_turn_id: ending, revision: 9 });
+  expect(agent()).toMatchObject({
+    state: 'Stopping',
+    active_turn_id: ending,
+    revision: stoppingRevision,
+  });
   expect(await getTurn(scope, turn.id)).toMatchObject({ status: 'pending', startedAt: null });
 });
 
@@ -133,15 +170,15 @@ it('the first T1 claims a late-bound Agent, freezes its identity and releases on
 });
 
 it('a user-selected Assistant name does not prove a Core-run Turn', async () => {
-  const { scope, turn, seed, agent } = await setup();
-  seed('Stopped');
+  const { scope, turn, becomeStopped, agent } = await setup();
+  await becomeStopped();
   await createTurn(scope, { turn: { ...turn, agentId: 'assistant' }, preview: 'run', start: true });
   // A Core-run Turn holds no Agent.
   expect(agent()).toMatchObject({ state: 'Active', active_turn_id: turn.id });
 });
 
 it('T5 protects the exact slot through the wait and on resume', async () => {
-  const { scope, turn, seed, agent } = await setup();
+  const { scope, turn, corruptActiveTurn, agent } = await setup();
   const { workspaceId, dataRoot, workspace } = fixture;
   const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
   await createTurn(scope, { turn: { ...turn, agentId: 'writer' }, preview: 'run', start: true });
@@ -182,24 +219,29 @@ it('T5 protects the exact slot through the wait and on resume', async () => {
       expectedGeneration: 1,
       expectedTurnRevision: revision(),
     });
-  seed('Active', allocateEntityId('tu'));
+  corruptActiveTurn(allocateEntityId('tu'));
   await expect(respond()).rejects.toMatchObject({ status: 409 });
   expect(workspace.prepare('SELECT state FROM pending_requests').pluck().get()).toBe('pending');
-  seed('Active', turn.id);
+  corruptActiveTurn(turn.id);
   await respond();
   await recordTurn(scope, turn.id, { start: true });
-  expect(agent()).toMatchObject({ state: 'Active', active_turn_id: turn.id, revision: 9 });
+  expect(agent()).toMatchObject({ state: 'Active', active_turn_id: turn.id, revision: 1 });
   await endTurn(scope, turn.id, { outcome: 'completed' });
-  expect(agent()).toMatchObject({ active_turn_id: null, revision: 10 });
+  expect(agent()).toMatchObject({ active_turn_id: null, revision: 2 });
 });
 
 it('A1 stops an idle Agent without rewriting a repeated stop', async () => {
-  const { seed, agent, stop } = await setup();
-  seed('Active');
+  const { becomeActive, agent, stop } = await setup();
+  await becomeActive();
+  const activeRevision = agent().revision;
   stop();
   stop();
   // [C-A1]
-  expect(agent()).toMatchObject({ state: 'Stopped', revision: 10, active_turn_id: null });
+  expect(agent()).toMatchObject({
+    state: 'Stopped',
+    revision: activeRevision + 1,
+    active_turn_id: null,
+  });
 });
 
 it('A2 and A3 cancel the exact running Turn and settle the claim in one commit', async () => {
@@ -212,57 +254,88 @@ it('A2 and A3 cancel the exact running Turn and settle the claim in one commit',
 });
 
 it('A3 settles a stopping Agent in the same write as its Turn', async () => {
-  const { scope, turn, seed, agent } = await setup();
+  const { scope, turn, stop, agent } = await setup();
   await createTurn(scope, { turn: { ...turn, agentId: 'writer' }, preview: 'run', start: true });
-  seed('Stopping', turn.id);
+  stop(true);
+  const stoppingRevision = agent().revision;
   await endTurn(scope, turn.id, {
     outcome: 'failed',
     error: { code: 'worker_error', message: 'Worker stopped.' },
   });
   // [C-A3]
-  expect(agent()).toMatchObject({ state: 'Stopped', revision: 10, active_turn_id: null });
+  expect(agent()).toMatchObject({
+    state: 'Stopped',
+    revision: stoppingRevision + 1,
+    active_turn_id: null,
+  });
 });
 
 it('A4 enforces a closed Thread on first start and on replay', async () => {
-  const { seed, agent, start, turn } = await setup();
+  const { becomeStopped, agent, start, turn } = await setup();
   const threadIds = [turn.threadId];
   const closed = {
     ...caller,
     closed: { threadIds, restrictedThreadIds: threadIds, workspaceIds: [] },
   };
-  seed('Stopped');
-  await expect(start({ caller: closed })).rejects.toMatchObject({
+  await becomeStopped();
+  const stoppedRevision = agent().revision;
+  const requestId = randomUUID();
+  await expect(
+    start({ caller: closed, expectedRevision: stoppedRevision, requestId })
+  ).rejects.toMatchObject({
     code: 'workspace_access_denied',
   });
-  expect(agent()).toMatchObject({ state: 'Stopped', revision: 9 });
-  await start();
-  await expect(start({ caller: closed })).rejects.toMatchObject({
+  expect(agent()).toMatchObject({ state: 'Stopped', revision: stoppedRevision });
+  await start({ expectedRevision: stoppedRevision, requestId });
+  await expect(
+    start({ caller: closed, expectedRevision: stoppedRevision, requestId })
+  ).rejects.toMatchObject({
     code: 'workspace_access_denied',
   });
-  expect(agent()).toMatchObject({ state: 'Active', revision: 10 });
+  expect(agent()).toMatchObject({ state: 'Active', revision: stoppedRevision + 1 });
 });
 
 it('A4 starts an idle retained Chat Agent once, checks current visibility on replay, and preserves Thread revision', async () => {
-  const { scopeKey, seed, agent, start } = await setup();
-  seed('Stopped');
+  const { scopeKey, becomeStopped, agent, start } = await setup();
+  await becomeStopped();
+  const stoppedRevision = agent().revision;
+  const requestId = randomUUID();
   const revision = () =>
     fixture.workspace.prepare('SELECT revision FROM control_threads').pluck().get();
   const before = revision();
-  await expect(start({ caller: other })).rejects.toMatchObject({ code: 'workspace_access_denied' });
-  await expect(start({ expectedRevision: 8 })).rejects.toMatchObject({
+  await expect(
+    start({ caller: other, expectedRevision: stoppedRevision, requestId })
+  ).rejects.toMatchObject({ code: 'workspace_access_denied' });
+  await expect(start({ expectedRevision: stoppedRevision - 1, requestId })).rejects.toMatchObject({
     code: 'agent_start_conflict',
   });
-  await expect(start({ scopeKey: scopeKey.replace('chat', 'task') })).rejects.toMatchObject({
+  await expect(
+    start({
+      scopeKey: scopeKey.replace('chat', 'task'),
+      expectedRevision: stoppedRevision,
+      requestId,
+    })
+  ).rejects.toMatchObject({
     code: 'agent_start_conflict',
   });
-  await expect(start({ scopeKey: scopeKey.replace(',1,', ',2,') })).rejects.toMatchObject({
+  await expect(
+    start({
+      scopeKey: scopeKey.replace(',1,', ',2,'),
+      expectedRevision: stoppedRevision,
+      requestId,
+    })
+  ).rejects.toMatchObject({
     code: 'agent_start_conflict',
   });
-  const expected = { scopeKey, state: 'Active', revision: 10 };
-  expect((await start()).value).toEqual(expected);
-  expect((await start()).value).toEqual(expected);
+  const expected = { scopeKey, state: 'Active', revision: stoppedRevision + 1 };
+  expect((await start({ expectedRevision: stoppedRevision, requestId })).value).toEqual(expected);
+  expect((await start({ expectedRevision: stoppedRevision, requestId })).value).toEqual(expected);
   // [C-A4]
-  expect(agent()).toMatchObject({ state: 'Active', revision: 10, active_turn_id: null });
+  expect(agent()).toMatchObject({
+    state: 'Active',
+    revision: stoppedRevision + 1,
+    active_turn_id: null,
+  });
   expect(revision()).toBe(before);
   expect(
     fixture.workspace
@@ -271,5 +344,7 @@ it('A4 starts an idle retained Chat Agent once, checks current visibility on rep
       .get()
   ).toBe(1);
   fixture.workspace.exec("UPDATE workspace_members SET status='removed',removed_at=updated_at");
-  await expect(start()).rejects.toMatchObject({ code: 'workspace_access_denied' });
+  await expect(start({ expectedRevision: stoppedRevision, requestId })).rejects.toMatchObject({
+    code: 'workspace_access_denied',
+  });
 });

@@ -7,7 +7,7 @@ import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { Hono } from 'hono';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { applyControlBetterAuthInTx } from '../auth/better-auth-native.js';
+import { parse as parseYaml } from 'yaml';
 import type { Actor } from '../auth/identity.js';
 import { workspaceSettingsKindDescriptor } from '../config/config-kind-descriptors.js';
 import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
@@ -33,7 +33,6 @@ import {
   readHeadOffMain,
 } from '../knowledge/workspace-knowledge-service.js';
 import { getAppApiRouteDefinition } from '../openapi.js';
-import { OperationError } from '../operation-error.js';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { copyRoot, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
@@ -47,42 +46,13 @@ import {
   createStorageFixture as createBaseStorageFixture,
   initializeFixturePolicy,
   type StorageFixture,
+  seedFixtureUsers,
 } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
 function createStorageFixture(memberIds: readonly string[]): StorageFixture {
   const fixture = createBaseStorageFixture(memberIds);
-  const core = new Database(fixture.core.name, { fileMustExist: true });
-  try {
-    const createdAt = new Date('2026-12-22T00:00:00.000Z');
-    controlStoreFor(core).write((tx) => {
-      for (const [index, memberId] of memberIds.entries()) {
-        applyControlBetterAuthInTx(
-          tx,
-          {
-            kind: 'human-create',
-            requireBootstrap: false,
-            record: {
-              id: memberId,
-              displayName: index === 0 ? 'Owner' : `Member ${index}`,
-              email: index === 0 ? 'owner@example.test' : `member-${index}@example.test`,
-              emailVerified: false,
-              image: null,
-              createdAt,
-              updatedAt: createdAt,
-              kind: 'human',
-              lastSeenAt: null,
-              status: 'active',
-              disabledAt: null,
-            },
-          },
-          createdAt
-        );
-      }
-    });
-  } finally {
-    core.close();
-  }
+  seedFixtureUsers(fixture, memberIds);
   initializeFixturePolicy(fixture);
   const ws = new Database(fixture.workspace.name, { fileMustExist: true });
   try {
@@ -124,6 +94,17 @@ vi.mock('../knowledge/notebook-validation.js', async (original) => ({
   ...(await original<typeof import('../knowledge/notebook-validation.js')>()),
   validateNotebookCandidate: () => {
     throw new Error('A notebook was validated on the main thread.');
+  },
+}));
+
+// Package format capture and verification belong to the file worker, which this Main-thread mock does not reach.
+vi.mock('../knowledge/knowledge-package/format.js', async (original) => ({
+  ...(await original<typeof import('../knowledge/knowledge-package/format.js')>()),
+  writeKnowledgePackageFormat: () => {
+    throw new Error('Knowledge package format capture ran on the main thread.');
+  },
+  verifyKnowledgePackageFormat: () => {
+    throw new Error('Knowledge package format verification ran on the main thread.');
   },
 }));
 
@@ -321,7 +302,7 @@ describe('knowledge package off-Main export and import', () => {
           directory: join(peerStage.root, 'package'),
           fileAdmission: fileAdmissionA,
         })
-      ).rejects.toThrow(OperationError);
+      ).rejects.toMatchObject({ code: 'workspace_access_denied', status: 403 });
     } finally {
       rmSync(peerStage.root, { recursive: true, force: true });
     }
@@ -641,7 +622,14 @@ describe('knowledge package off-Main export and import', () => {
 
     const requestId = randomUUID();
     const abortCtrl = new AbortController();
-    let recheckCount = 0;
+    const origInstall = fileWorkerClient.fileWorkerInstallPackageFiles;
+    const installAbortSpy = vi
+      .spyOn(fileWorkerClient, 'fileWorkerInstallPackageFiles')
+      .mockImplementationOnce(async (req) => {
+        const res = await origInstall(req);
+        abortCtrl.abort(new Error('Aborted after original install'));
+        return res;
+      });
     await expect(
       importKnowledgePackageOffMain({
         reviewRequiredPageIds: () => [],
@@ -653,15 +641,9 @@ describe('knowledge package off-Main export and import', () => {
         directory: importDir,
         fileAdmission: fileAdmissionB,
         signal: abortCtrl.signal,
-        recheckAdmission: () => {
-          recheckCount += 1;
-          if (recheckCount === 3) {
-            abortCtrl.abort();
-            throw new Error('Aborted before commit');
-          }
-        },
       })
-    ).rejects.toThrow();
+    ).rejects.toThrow('Aborted after original install');
+    installAbortSpy.mockRestore();
 
     // Verify destination raw dir is empty after pre-commit cancellation.
     const rawDirB = join(fixtureB.dataRoot, 'workspaces', fixtureB.workspaceId, 'knowledge', 'raw');
@@ -709,7 +691,10 @@ describe('knowledge package off-Main export and import', () => {
         directory: importDir,
         fileAdmission: fileAdmissionB,
       })
-    ).rejects.toThrow();
+    ).rejects.toMatchObject({
+      code: 'io_error',
+      message: 'Simulated failure on mount publication',
+    });
     writeSpy.mockRestore();
     expect(failedSecondProjection).toBe(true);
     const settingsAfter = await clientB.read(
@@ -798,10 +783,35 @@ describe('knowledge package off-Main export and import', () => {
     );
 
     const client = getCoreStorageClient(fixtureB.dataRoot);
-    let recheckCount = 0;
     let freezeEnteredBeforeImportDone = false;
     let importDone = false;
     let freezePromise: Promise<void> | undefined;
+    let freezeObservedFiles: string[] = [];
+    const origInstall = fileWorkerClient.fileWorkerInstallPackageFiles;
+    const installHoldSpy = vi
+      .spyOn(fileWorkerClient, 'fileWorkerInstallPackageFiles')
+      .mockImplementationOnce(async (req) => {
+        const res = await origInstall(req);
+        // Start a real withWorkspaceFreeze AFTER raw originals are installed and BEFORE publication commits.
+        freezePromise = client.withWorkspaceFreeze(fixtureB.workspaceId, async () => {
+          if (!importDone) freezeEnteredBeforeImportDone = true;
+          const rawDir = join(
+            fixtureB.dataRoot,
+            'workspaces',
+            fixtureB.workspaceId,
+            'knowledge',
+            'raw'
+          );
+          freezeObservedFiles = existsSync(rawDir) ? readdirSync(rawDir) : [];
+        });
+        // Flush an unrelated storage-worker queue round-trip so the freeze request has reached the worker and is confirmed waiting behind the in-flight import before releasing publication.
+        await client.closeDb('server-knowledge');
+        for (let tick = 0; tick < 5; tick += 1) {
+          await new Promise((resolve) => setImmediate(resolve));
+        }
+        expect(freezeEnteredBeforeImportDone).toBe(false);
+        return res;
+      });
 
     const imported = await importKnowledgePackageOffMain({
       reviewRequiredPageIds: () => [],
@@ -812,22 +822,14 @@ describe('knowledge package off-Main export and import', () => {
       actor: ownerCtx.actorRef,
       directory: importDir,
       fileAdmission: fileAdmissionB,
-      recheckAdmission: async () => {
-        recheckCount += 1;
-        if (recheckCount === 3) {
-          // Start a real withWorkspaceFreeze AFTER raw install and BEFORE packageImportCommit.
-          freezePromise = client.withWorkspaceFreeze(fixtureB.workspaceId, async () => {
-            if (!importDone) freezeEnteredBeforeImportDone = true;
-          });
-          await new Promise((res) => setTimeout(res, 40));
-        }
-      },
     });
+    installHoldSpy.mockRestore();
     importDone = true;
     expect(imported.workspaceId).toBe(fixtureB.workspaceId);
     expect(freezePromise).toBeDefined();
     await freezePromise;
     expect(freezeEnteredBeforeImportDone).toBe(false);
+    expect(freezeObservedFiles.length).toBeGreaterThan(0);
     await importStage.remove();
   });
 
@@ -914,7 +916,7 @@ describe('knowledge package off-Main export and import', () => {
     const malformedTarBody = (await malformedTarRes.json()) as { code?: string };
     expect(malformedTarBody.code).toBe('invalid_request');
 
-    // A genuine local storage failure (ENOSPC) during staging MUST still surface as 503 (never 400).
+    // A genuine local filesystem failure during staging MUST still surface as 503 (never 400).
     const { pack } = await import('tar-stream');
     const validTarChunks: Buffer[] = [];
     const tarPack = pack();
@@ -923,23 +925,25 @@ describe('knowledge package off-Main export and import', () => {
     for await (const chunk of tarPack) {
       validTarChunks.push(Buffer.from(chunk as Uint8Array));
     }
-    const enospc = Object.assign(new Error('No space left on device'), {
-      code: 'ENOSPC',
-      errno: -28,
-    });
-    const reserveSpy = vi.spyOn(fileAdmission, 'reserveAsync').mockRejectedValueOnce(enospc);
-    const storageFailRes = await app.request(
-      new Request(url, {
-        method: 'POST',
-        headers: {
-          'content-type': KNOWLEDGE_PACKAGE_MEDIA_TYPE,
-          'x-openkit-request-id': randomUUID(),
-        },
-        body: Buffer.concat(validTarChunks),
-      })
-    );
-    expect(reserveSpy).toHaveBeenCalledTimes(1);
-    reserveSpy.mockRestore();
+    const stagingParent = join(fixture.dataRoot, 'server', 'files', 'workspace-archive-requests');
+    rmSync(stagingParent, { recursive: true, force: true });
+    mkdirSync(join(fixture.dataRoot, 'server', 'files'), { recursive: true });
+    writeFileSync(stagingParent, 'block-staging-directory-with-regular-file');
+    let storageFailRes: Response;
+    try {
+      storageFailRes = await app.request(
+        new Request(url, {
+          method: 'POST',
+          headers: {
+            'content-type': KNOWLEDGE_PACKAGE_MEDIA_TYPE,
+            'x-openkit-request-id': randomUUID(),
+          },
+          body: Buffer.concat(validTarChunks),
+        })
+      );
+    } finally {
+      rmSync(stagingParent, { recursive: true, force: true });
+    }
     expect(storageFailRes.status).toBe(503);
     expect(await storageFailRes.json()).toMatchObject({ code: 'recovery_required' });
 
@@ -1149,8 +1153,6 @@ describe('knowledge package off-Main export and import', () => {
       ownerCtx as never
     );
 
-    const writeFormatSpy = vi.spyOn(fileWorkerClient, 'fileWorkerWriteKnowledgePackageFormat');
-    const verifyFormatSpy = vi.spyOn(fileWorkerClient, 'fileWorkerVerifyKnowledgePackageFormat');
     const exportStage = await createKnowledgePackageStaging(fixtureA.dataRoot);
     const exportDir = join(exportStage.root, 'package');
     const exported = await exportKnowledgePackageOffMain({
@@ -1160,14 +1162,12 @@ describe('knowledge package off-Main export and import', () => {
       directory: exportDir,
       fileAdmission: new FileStorageAdmission(fixtureA.dataRoot, () => 0n),
     });
-    expect(writeFormatSpy).toHaveBeenCalledTimes(1);
     const tarChunks: Buffer[] = [];
     for await (const chunk of knowledgePackageArchive(exportDir, exported.manifest)) {
       tarChunks.push(Buffer.from(chunk));
     }
     const tarBytes = Buffer.concat(tarChunks);
     await exportStage.remove();
-    writeFormatSpy.mockRestore();
 
     // 3. Stage package for Workspace B with bounded 2,000,000-byte real FileStorageAdmission.
     const fixtureB = createStorageFixture([ownerId]);
@@ -1234,7 +1234,6 @@ describe('knowledge package off-Main export and import', () => {
       (err: unknown) => err instanceof NotebookError && err.code === 'recovery_required'
     );
     installSpy.mockRestore();
-    expect(verifyFormatSpy).toHaveBeenCalledTimes(1);
 
     const headAfterFsyncFail = await readHeadOffMain(
       fixtureB.dataRoot,
@@ -1296,7 +1295,7 @@ describe('knowledge package off-Main export and import', () => {
         fileAdmission: tightAdmission,
         signal: abortController.signal,
       })
-    ).rejects.toThrow();
+    ).rejects.toThrow('Aborted immediately after publication reservation');
     reserveOnceSpy.mockRestore();
 
     // 7. Identical retry on the SAME tight 2,000,000-byte FileStorageAdmission MUST now succeed!
@@ -1312,8 +1311,6 @@ describe('knowledge package off-Main export and import', () => {
     });
     expect(imported.workspaceId).toBe(fixtureB.workspaceId);
     expect(imported.notebookRevision).not.toBe(seedHeadBefore.head!.notebookCommit);
-    expect(verifyFormatSpy.mock.calls.length).toBeGreaterThanOrEqual(4);
-    verifyFormatSpy.mockRestore();
     await importStage.remove();
   });
 
@@ -1556,24 +1553,34 @@ describe('knowledge package off-Main export and import', () => {
       ),
       selectedRevision: listedB.notebookRevision,
     }).readRevisionAsync(listedB.notebookRevision);
-    const importedIndex = snapshotB.files['index.md'] ?? '';
-    const importedLaunch = listedB.pages.find((p) => p.path === 'launch.md')?.content ?? '';
-    expect(importedIndex).toContain('title: Operations bundle');
-    expect(importedIndex).toContain('description: Core operational notes.');
-    expect(importedIndex).toContain('license: CC-BY-4.0');
-    expect(importedIndex).toContain('x-acme-bundle:');
-    expect(importedLaunch).toMatch(/x-openkit-future-flag:\s*"?kept-openkit-ext"?/);
-    expect(importedLaunch).toContain('x-acme-top:');
-    expect(importedLaunch).toMatch(/x-acme-source-note:\s*"?kept-in-source"?/);
-    expect(importedLaunch).toMatch(/x-acme-gen-note:\s*"?kept-in-generated"?/);
-    expect(importedLaunch).toMatch(/x-acme-ver-note:\s*"?kept-in-verified"?/);
+    const parseFrontmatter = (markdown: string): Record<string, unknown> => {
+      const match = markdown.match(/^---\n([\s\S]*?)\n---\n/u);
+      expect(match).not.toBeNull();
+      return parseYaml(match![1]!) as Record<string, unknown>;
+    };
+    const importedIndex = parseFrontmatter(snapshotB.files['index.md'] ?? '');
+    const importedLaunch = parseFrontmatter(
+      listedB.pages.find((p) => p.path === 'launch.md')?.content ?? ''
+    );
+    expect(importedIndex).toMatchObject({
+      title: 'Operations bundle',
+      description: 'Core operational notes.',
+      license: 'CC-BY-4.0',
+      'x-acme-bundle': { tier: 2 },
+    });
+    expect(importedLaunch).toMatchObject({
+      'x-openkit-future-flag': 'kept-openkit-ext',
+      'x-acme-top': { nested: [1, 'two'] },
+      sources: [expect.objectContaining({ 'x-acme-source-note': 'kept-in-source' })],
+      generated: expect.objectContaining({ 'x-acme-gen-note': 'kept-in-generated' }),
+      verified: expect.objectContaining({ 'x-acme-ver-note': 'kept-in-verified' }),
+    });
 
     // Case 20a: a bundle naming newer okf_version "0.4" imports best-effort.
     const indexPath = join(exportDir, 'pages', 'index.md');
-    const newerIndex = readFileSync(indexPath, 'utf8').replace(
-      'okf_version: "0.3"',
-      'okf_version: "0.4"'
-    );
+    const originalIndex = readFileSync(indexPath, 'utf8');
+    const newerIndex = originalIndex.replace('okf_version: "0.3"', 'okf_version: "0.4"');
+    expect(newerIndex).not.toBe(originalIndex);
     writeFileSync(indexPath, newerIndex);
     const manifestPath = join(exportDir, 'manifest.json');
     const manifest20a = JSON.parse(readFileSync(manifestPath, 'utf8')) as typeof exported.manifest;

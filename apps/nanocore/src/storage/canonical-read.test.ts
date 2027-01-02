@@ -31,6 +31,7 @@ const io = vi.hoisted(() => ({
   live: new Set<number>(),
   beforeOpen: undefined as (() => void) | undefined,
   afterRead: undefined as (() => void) | undefined,
+  reads: 0,
 }));
 
 // Real files and reads decide the result. Faults affect only the selected fixture's descriptor.
@@ -59,11 +60,13 @@ vi.mock('node:fs', async (importOriginal) => {
       return descriptor;
     }) as typeof actual.openSync,
     readSync: ((...args: Parameters<typeof actual.readSync>) => {
+      io.reads += 1;
       const count = actual.readSync(...args);
       afterRead(args[0]);
       return count;
     }) as typeof actual.readSync,
     readFileSync: ((...args: Parameters<typeof actual.readFileSync>) => {
+      io.reads += 1;
       const bytes = actual.readFileSync(...args);
       if (typeof args[0] === 'number') afterRead(args[0]);
       return bytes;
@@ -82,6 +85,7 @@ afterEach(() => {
   for (const descriptor of io.live) closeSync(descriptor);
   io.path = undefined;
   io.opened = undefined;
+  io.reads = 0;
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -165,17 +169,22 @@ describe('canonical byte reads and integrity measurement', () => {
     symlinkSync(path, link);
     const directory = `${path}-directory`;
     mkdirSync(directory);
+    io.reads = 0;
+    io.opened = undefined;
     for (const read of [...readers, measureCanonicalFile]) {
-      expect(() => read(link)).toThrow();
-      expect(() => read(directory)).toThrow();
+      expect(() => read(link)).toThrow(/symbolic link|ELOOP/i);
+      expect(() => read(directory)).toThrow(/regular file|cannot be measured/i);
     }
+    expect(io.reads).toBe(0);
+    expect(io.opened).toBeUndefined();
     const descriptor = openSync(directory, 'r');
     try {
-      expect(() => measureCanonicalFileDescriptor(descriptor)).toThrow();
+      expect(() => measureCanonicalFileDescriptor(descriptor)).toThrow(/cannot be measured/i);
       expect(fstatSync(descriptor).isDirectory()).toBe(true);
     } finally {
       closeSync(descriptor);
     }
+    expect(io.reads).toBe(0);
     expect(readFileSync(path, 'utf8')).toBe('original bytes');
   });
 

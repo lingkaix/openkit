@@ -3,13 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
-import { workspaceHistory } from '../history/work-history.js';
-import { createTurn, endTurn, recordTurn } from '../history/work-history-writes.js';
-import { readMaintenancePriorState } from '../knowledge/knowledge-learning-read.js';
-import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
   applyStandingConfig,
   type Core,
@@ -28,9 +23,7 @@ import {
   startModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { page } from '../test-support/workspace-content.js';
-import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { workspaceGenerationPath } from './fs-layout.js';
-import { CORE_CALLER } from './storage-caller.js';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let seed: string;
@@ -38,18 +31,9 @@ let provider: ModelProvider;
 let core: Core;
 let bin: string;
 const start = () => startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
-beforeAll(async () => {
-  team = await seedTeam();
-  seed = team.dataRoot;
-  provider = await startModelProvider();
-  const setup = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
-  await configureModelProvider(setup, team.administrator.session, provider);
-  await setup.stop();
-  await arrangeConversationPolicy(team.dataRoot, team.administrator.userId);
-});
-beforeEach(async () => {
-  team = { ...team, dataRoot: await copyRoot(seed) };
-  // Pause Git while it names the Proposal revision. The notebook already stored the Proposal.
+
+/** Starts Core with a Git pause right after durable Proposal commit for the three crash/interrupt cases. */
+async function startWithProposalPause() {
   bin = await fixtureRoot();
   await writeFile(
     join(bin, 'git'),
@@ -76,6 +60,19 @@ exec git "$@"
     identified: true,
     env: { PATH: `${bin}:${process.env.PATH}` },
   });
+}
+
+beforeAll(async () => {
+  team = await seedTeam();
+  seed = team.dataRoot;
+  provider = await startModelProvider();
+  const setup = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+  await configureModelProvider(setup, team.administrator.session, provider);
+  await setup.stop();
+});
+beforeEach(async () => {
+  team = { ...team, dataRoot: await copyRoot(seed) };
+  core = await start();
 });
 afterAll(async () => {
   await disposeCores();
@@ -240,6 +237,8 @@ async function storeProposal(requestId: string) {
 }
 
 it('reconciles a stored Proposal after a stop before completion and still learns the next message (A-KNW-14)', async () => {
+  await core.stop();
+  await startWithProposalPause();
   const first = await say('The harbour closes at eight.');
   const requestId = randomUUID();
   const interrupted = await storeProposal(requestId);
@@ -300,6 +299,8 @@ it('reconciles a stored Proposal after a stop before completion and still learns
 });
 
 it('a stop before hand-in leaves the message for another run, a stop after a stored Proposal completes it (A-KNW-14)', async () => {
+  await core.stop();
+  await startWithProposalPause();
   const first = await say('The harbour closes at eight.');
   provider.answer = () => ({ text: 'Reviewing.', hold: true });
   const before = learn();
@@ -345,6 +346,8 @@ it('a stop before hand-in leaves the message for another run, a stop after a sto
 });
 
 it('an unreadable Proposal interrupts only its own recovery and leaves its messages for another run (A-KNW-14)', async () => {
+  await core.stop();
+  await startWithProposalPause();
   const first = await say('The harbour closes at eight.');
   const { id: threadId } = ok(
     await call('thread.create', { name: 'Question', visibility: 'workspace' })
@@ -394,53 +397,44 @@ it('an unreadable Proposal interrupts only its own recovery and leaves its messa
 });
 
 it('retains a full list of deferred work across a failed run, a revision and a restart (A-KNW-14)', async () => {
-  const { workspaceId, owner, dataRoot } = team;
-  await writeFile(join(bin, 'release'), '');
   proposeHours();
   const proposal = ok(await learn());
   expect(proposal.outcome).toBe('review-required');
-  const { id: threadId } = ok(
-    await call('thread.create', { name: 'Seats', visibility: 'workspace' })
-  );
-  const append = async (text: string) =>
-    ok(await call('thread.message-append', { threadId, text })).turnId;
-  const ids: string[] = [];
-  for (let n = 0; n < 64; n++) ids.push(await append(`Seat ${n}`));
 
-  // Arrange a completed run which saw these 64 Turns while they were still running.
-  // All have ended by the time Core opens the Workspace again.
-  await core.stop();
-  const scope = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
-  const id = allocateEntityId('tu');
+  // Build the full 64-entry deferred queue through real running Turns while maintenance runs.
+  const seatThreads = await Promise.all(
+    Array.from(
+      { length: 64 },
+      async (_, n) =>
+        ok(await call('thread.create', { name: `Seat ${n}`, visibility: 'workspace' })).id as string
+    )
+  );
+  provider.answer = ({ raw }) => (raw.includes('Seat ') ? { text: 'Noted.', hold: true } : submit);
+  const runningSeats = seatThreads.map((threadId, n) =>
+    call('conversation.submit', {
+      threadId,
+      input: `Seat ${n}`,
+      targetRef: 'internal-role:knowledge-manager',
+    })
+  );
+  let seatReplies: Awaited<ReturnType<typeof call>>[] = [];
   try {
-    await createTurn(scope, {
-      turn: {
-        id,
-        owner: { kind: 'workspace', workspaceId },
-        threadId: proposal.threadId,
-        triggerActor: { kind: 'user', id: owner.userId },
-        error: null,
-        configVersion: null,
-        startedAt: new Date().toISOString(),
-        completedAt: null,
-        durationMs: null,
-      },
-      preview: 'Maintain',
-      start: true,
-    });
-    const { currentAdmissionOrder } = await readMaintenancePriorState(scope, proposal.threadId, id);
-    await recordTurn(scope, id, {
-      knowledgeMaintenance: {
-        learnedThroughAdmissionOrder: currentAdmissionOrder - 1,
-        deferredRunningTurnIds: ids,
-      },
-    });
-    await endTurn(scope, id, { outcome: 'completed' });
+    await expect.poll(provider.waiting, { timeout: 20_000 }).toBe(64);
+    expect(ok(await learn()).outcome).toBe('no-change');
   } finally {
-    await shutdownCoreStorageClient(dataRoot);
+    provider.settle('lose');
+    seatReplies = await Promise.all(runningSeats);
   }
-  core = await start();
-  ids.push(await append('Last seat.'));
+  const seatIds = seatReplies.map((reply) => ok(reply).turn.id as string);
+  expect(seatIds).toHaveLength(64);
+
+  const { id: tailThreadId } = ok(
+    await call('thread.create', { name: 'Last seat thread', visibility: 'workspace' })
+  );
+  const lastSeatId = ok(
+    await call('thread.message-append', { threadId: tailThreadId, text: 'Last seat.' })
+  ).turnId as string;
+  const ids = [...seatIds, lastSeatId];
   provider.answer = () => ({ status: 400, message: 'Model setting refused.' });
   expect(ok(await learn()).outcome).toBe('failed');
 
@@ -490,5 +484,8 @@ it('retains a full list of deferred work across a failed run, a revision and a r
     .toMatchObject({ outcome: 'no-change', sourceId: kept.sourceId });
   expect(delivered).toEqual([note]);
   for (let i = 0; i < 6; i++) expect(ok(await learn()).outcome).toBe('no-change');
-  expect(delivered).toEqual([note, ...ids]);
+  expect(delivered).toHaveLength(ids.length + 1);
+  expect(delivered[0]).toBe(note);
+  expect(delivered.at(-1)).toBe(lastSeatId);
+  expect(new Set(delivered.slice(1, -1))).toEqual(new Set(seatIds));
 }, 180000);

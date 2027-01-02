@@ -54,7 +54,7 @@ import { sealDataRootBackup } from '../workspace/data-root-backup.js';
 import { captureDataRoot } from '../workspace/data-root-capture.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { databasePathIsAtRest } from './cold-databases.js';
-import { controlStoreFor } from './control-store.js';
+import { controlStoreFor, executeRunnerStatement } from './control-store.js';
 import {
   getCoreStorageClient,
   shutdownAllCoreStorageClients,
@@ -900,6 +900,26 @@ describe('at-rest close after a lost storage worker', () => {
       access: 'read',
     });
 
+    // Seed one expired Workspace receipt so we can prove the scheduled prune pass stays out of core.sqlite while core is held and actually prunes the receipt once core is released.
+    const expiredKey = 'key-expired-prune-probe';
+    const seedDb = new Database(workspacePath(), { fileMustExist: true });
+    try {
+      controlStoreFor(seedDb).write((tx) => {
+        executeRunnerStatement(
+          tx,
+          [{ table: 'idempotency_requests', action: 'INSERT' }],
+          `INSERT INTO idempotency_requests (
+             request_key, command_name, request_id, scope_json, input_hash,
+             response_kind, response_id, created_at, expires_at
+           ) VALUES (?, 'workspace.update', 'req-prune-probe', '{}', ?, 'workspace', ?, '2026-01-01T00:00:00.000Z', '2026-01-08T00:00:00.000Z')`,
+          [expiredKey, 'a'.repeat(64), fixture.workspaceId]
+        );
+      });
+      controlStoreFor(seedDb).closeClean({ requireCleanAtRest: true });
+    } finally {
+      seedDb.close();
+    }
+
     // Warm Core and the Workspace so both are open, then enqueue a real Workspace write
     // (which schedules a setImmediate prune batch on the worker) immediately followed by
     // holding core in the same worker queue turn so the prune pass runs while core is held.
@@ -915,7 +935,6 @@ describe('at-rest close after a lost storage worker', () => {
         summary: 'Schedule Workspace prune pass before Core hold.',
       }),
     });
-    let pruneBarrierRan = false;
     await root().withDatabaseHold('core', async () => {
       // Flush the worker event loop (including any setImmediate prune pass) via an independent
       // non-held queue round-trip rather than a timer sleep.
@@ -923,14 +942,36 @@ describe('at-rest close after a lost storage worker', () => {
       await settle();
       expect(sidecarPresent(corePath)).toBe(false);
       expect(await databasePathIsAtRest(corePath)).toBe(true);
-      pruneBarrierRan = true;
     });
     await writePromise;
-    expect(pruneBarrierRan).toBe(true);
 
-    // Close the Workspace handle so the next open/read must consult Core selection, then hold core
-    // and overlap a waiting Workspace open, a waiting Workspace read, and an aborted Workspace read.
+    // Close and verify the expired receipt survived while core was held, then trigger a write with core unheld and confirm the scheduled prune pass actually deletes it.
     await root().closeDb(wsWriteTarget.dbKey);
+    const countExpired = () =>
+      withReadOnlySqliteInWorker(
+        workspacePath(),
+        (sqlite) =>
+          (
+            sqlite
+              .prepare('SELECT count(*) AS count FROM idempotency_requests WHERE request_key = ?')
+              .get(expiredKey) as { readonly count: number }
+          ).count
+      );
+    expect(countExpired()).toBe(1);
+
+    await root().write(wsWriteTarget, auditStorageOperations.ops.record, {
+      dbKey: wsWriteTarget.dbKey,
+      event: prepareAuditEvent({
+        workspaceId: fixture.workspaceId,
+        action: 'probe',
+        outcome: 'succeeded',
+        summary: 'Schedule Workspace prune pass after Core release.',
+      }),
+    });
+    await root().closeDb('server-knowledge');
+    await settle();
+    await root().closeDb(wsWriteTarget.dbKey);
+    expect(countExpired()).toBe(0);
     expect(sidecarPresent(workspacePath())).toBe(false);
 
     let openSettled = false;

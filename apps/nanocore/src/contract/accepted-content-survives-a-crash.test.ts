@@ -149,7 +149,10 @@ describe('accepted content after a crash', () => {
         owner.session
       )
     );
-    const acknowledged = { threads: [] as string[], records: [] as string[] };
+    const acknowledged = {
+      threads: [] as string[],
+      records: [] as { readonly id: string; readonly note: string }[],
+    };
     const materials: { materialId: string; revisionId: string; content: string }[] = [];
     const files: { artifactId: string; bytes: string }[] = [];
     let alive = true;
@@ -174,13 +177,14 @@ describe('accepted content after a crash', () => {
         acknowledged.threads.push(id);
       }),
       repeat(async (index) => {
+        const note = `Entry ${index}`;
         const { id } = await call('kernel.records.create', {
           appId: app.appId,
           collection: 'entries',
           schemaRevision: 1,
-          data: { note: `Entry ${index}` },
+          data: { note },
         });
-        acknowledged.records.push(id);
+        acknowledged.records.push({ id, note });
       }),
       repeat(async (index) => {
         const { materialId } = await call('material.create', {
@@ -223,7 +227,7 @@ describe('accepted content after a crash', () => {
 
     const threads = (await call('thread.list', {})).items.map(({ id }: { id: string }) => id);
     expect(threads).toEqual(expect.arrayContaining(acknowledged.threads));
-    for (const recordId of acknowledged.records)
+    for (const { id: recordId, note } of acknowledged.records)
       expect(
         await call('kernel.records.get', {
           appId: app.appId,
@@ -231,7 +235,7 @@ describe('accepted content after a crash', () => {
           recordId,
           schemaRevision: 1,
         })
-      ).toMatchObject({ id: recordId });
+      ).toMatchObject({ id: recordId, data: { note } });
     for (const { materialId, revisionId, content } of materials)
       expect(await call('material.revision-read', { materialId, revisionId })).toMatchObject({
         revision: { content },
@@ -244,9 +248,14 @@ describe('accepted content after a crash', () => {
       );
       expect([file.status, file.raw.endsWith(`\n\n${bytes}`)]).toEqual([200, true]);
     }
-    expect(Math.min(acknowledged.threads.length, materials.length, files.length)).toBeGreaterThan(
-      7
-    );
+    expect(
+      Math.min(
+        acknowledged.threads.length,
+        acknowledged.records.length,
+        materials.length,
+        files.length
+      )
+    ).toBeGreaterThan(7);
     // The interrupted requests leave no partial record behind that breaks later work.
     await writeWorkspaceContent(core, workspaceId, owner);
   });

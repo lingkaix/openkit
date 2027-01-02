@@ -522,24 +522,28 @@ describe('a deployment that starts again after a crash', () => {
   it('lets the known Host finish the open work without a new enrollment', async () => {
     // A-FLT-57, A-PRT-67
     needHost();
-    let input = '';
+    let finished: { readonly input: string; readonly turnId: string } | undefined;
     host.worker = async (turn) => {
-      input = turn.input;
       await completeTurn(turn);
+      finished = { input: turn.input, turnId: turn.lineage.turnId };
     };
     await host.connect();
     ok(await answerQuestion(core, owner, open.task, open.requestId, 'Left, exactly'));
-    await eventually('the answered Worker', async () => input || undefined, host);
-    expect(input).toContain('Left, exactly');
+    const done = await eventually('the answered Worker', async () => finished, host);
+    expect(done.input).toContain('Left, exactly');
+    const settled = await endOfTask(
+      core,
+      host,
+      { workspaceId, threadId: open.task.threadId, turnId: done.turnId },
+      owner
+    );
+    expect(settled.status).toBe('completed');
   });
 
   it('still shows the repository that the stored catalog of a Workspace names', async () => {
     // A-STO-12, A-EVO-25
     // The operation that supplies a repository asks GitHub for its commit, so the case writes the stored catalog.
     const { dataRoot } = core;
-    await host.disconnect();
-    await core.stop();
-    core = await startCore({ dataRoot, mode: 'server', identified: true });
     const key = {
       scopeKind: 'workspace' as const,
       ownerId: workspaceId,
@@ -570,6 +574,9 @@ describe('a deployment that starts again after a crash', () => {
       current,
       'Attach the stored Workspace repository.'
     );
+    await host.disconnect();
+    await core.stop();
+    core = await startCore({ dataRoot, mode: 'server', identified: true });
     const workspace = await core.call('workspace.read', { workspaceId }, owner.session);
     expect(workspace.raw).toContain(REPOSITORY);
   });

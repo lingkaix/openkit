@@ -37,16 +37,26 @@ describe('untilStored', () => {
   it('begins no attempt after its signal ended the wait', async () => {
     const over = new AbortController();
     let attempts = 0;
+    let waitedMs: number | undefined;
+    let signalPassed: AbortSignal | undefined;
     const stored = untilStored(
       async () => {
         attempts += 1;
-        setTimeout(() => over.abort(), 10);
         throw busy();
       },
       () => true,
-      { signal: over.signal }
+      {
+        signal: over.signal,
+        sleep: async (ms, signal) => {
+          waitedMs = ms;
+          signalPassed = signal;
+          over.abort();
+        },
+      }
     );
     await expect(stored).rejects.toMatchObject({ code: 'busy' });
     expect(attempts).toBe(1);
+    expect(waitedMs).toBeGreaterThan(0);
+    expect(signalPassed).toBe(over.signal);
   });
 });

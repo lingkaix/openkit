@@ -171,16 +171,27 @@ describe('receipt-pruning (S3 §4.5, §5.2, A-PRT-109/115-117)', () => {
       });
       expect(released.eligibleKeys).toEqual(['key_1']);
 
-      // Missing Turn for a prepare receipt is a damaged proof and must NOT be skipped silently.
+      // Missing Turn for a prepare receipt (both turn and artifact response kinds) is a damaged proof and must fail closed.
       tx.run(
         `INSERT INTO idempotency_requests VALUES ('key_bad_prep', 'worker_environment.prepare', 'req_bad', lower(hex(zeroblob(32))), 'turn', 'trn_missing', '2026-12-19T00:00:00.000Z', '2026-12-26T00:00:00.000Z', 1)`
-      );
+      ); // write-time-exception: seed damaged prepare receipt with missing turn proof
       expect(() =>
         selectEligibleExpiredReceiptKeysInTx(tx, {
           scope: 'workspace',
           nowIso: '2026-12-28T12:00:00.000Z',
         })
-      ).toThrow();
+      ).toThrowError(expect.objectContaining({ code: 'recovery_required', status: 409 }));
+
+      tx.run(`DELETE FROM idempotency_requests WHERE request_key = 'key_bad_prep'`); // write-time-exception: clear turn-kind damaged fixture before checking artifact-kind damaged proof
+      tx.run(
+        `INSERT INTO idempotency_requests VALUES ('key_bad_prep_artifact', 'worker_environment.prepare', 'req_bad_art', lower(hex(zeroblob(32))), 'artifact', 'art_missing', '2026-12-19T00:00:00.000Z', '2026-12-26T00:00:00.000Z', 1)`
+      ); // write-time-exception: seed damaged artifact-kind prepare receipt with no matching turn proof
+      expect(() =>
+        selectEligibleExpiredReceiptKeysInTx(tx, {
+          scope: 'workspace',
+          nowIso: '2026-12-28T12:00:00.000Z',
+        })
+      ).toThrowError(expect.objectContaining({ code: 'recovery_required', status: 409 }));
     } finally {
       db.close();
     }
@@ -292,20 +303,120 @@ describe('receipt-pruning (S3 §4.5, §5.2, A-PRT-109/115-117)', () => {
         })
       ).toThrow();
 
-      // 4. Failed runner delete (e.g. >256 keys) aborts tx and leaves permit closed (cannot reuse after failure).
-      const tooManyKeys = Array.from({ length: 257 }, (_, i) => `k-${i}`);
-      expect(() =>
-        store.write((tx) => {
-          try {
-            executeRunnerIdempotencyReceiptDelete(tx, nowIso, tooManyKeys);
-          } catch {
-            // Attempting a participant DELETE after failure MUST STILL FAIL!
-            tx.run(`DELETE FROM idempotency_requests WHERE request_key = 'key-expired'`);
-          }
-        })
-      ).toThrow();
+      // 4. A failure while the runner delete permit is open must still close the SQLite DELETE barrier in finally and abort the transaction handle.
+      store.write((tx) => {
+        executeRunnerStatement(
+          tx,
+          [{ table: 'idempotency_requests', action: 'INSERT' }],
+          `INSERT INTO idempotency_requests (
+             request_key, command_name, request_id, scope_json, input_hash,
+             response_kind, response_id, created_at, expires_at
+           ) VALUES (?, 'workspace.update', 'r3', '{}', 'h3', 'ws', 'ws_1', ?, ?)`,
+          ['key-trigger-fail', expiredIso, expiredIso]
+        );
+      });
+      db.exec(`
+        CREATE TRIGGER fail_one_receipt_delete
+        BEFORE DELETE ON idempotency_requests
+        WHEN OLD.request_key = 'key-trigger-fail'
+        BEGIN
+          SELECT RAISE(ABORT, 'injected_delete_failure');
+        END;
+      `);
+      let triggerError: unknown;
+      let barrierError: unknown;
+      let abortedHandleError: unknown;
+      let outerWriteError: unknown;
+      try {
+        try {
+          store.write((tx) => {
+            try {
+              executeRunnerIdempotencyReceiptDelete(tx, nowIso, ['key-trigger-fail']);
+            } catch (error) {
+              triggerError = error;
+            }
+            // Direct SQLite DELETE bypasses tx.aborted and hits the SQLite barrier directly: if the permit leaked open on error, this would succeed instead of throwing LIFECYCLE_BARRIER.
+            try {
+              db.prepare(
+                `DELETE FROM idempotency_requests WHERE request_key = 'key-expired'`
+              ).run(); // write-time-exception: probe that SQLite DELETE barrier closed after failed runner delete
+            } catch (error) {
+              barrierError = error;
+            }
+            // An otherwise permitted read on the same transaction handle must fail with precondition/not-committed because runUnderRunnerReceiptDeleteBarrier marked state.aborted = true.
+            try {
+              tx.get<{ ok: number }>('SELECT 1 AS ok');
+            } catch (error) {
+              abortedHandleError = error;
+            }
+            throw triggerError ?? new Error('expected_injected_delete_failure');
+          });
+        } catch (error) {
+          outerWriteError = error;
+        }
+      } finally {
+        db.exec('DROP TRIGGER IF EXISTS fail_one_receipt_delete');
+      }
+      expect(triggerError).toBeInstanceOf(Error);
+      expect((triggerError as Error).message).toMatch(/injected_delete_failure/);
+      expect(barrierError).toBeInstanceOf(Error);
+      expect((barrierError as Error).message).toMatch(
+        /LIFECYCLE_BARRIER:idempotency_requests:DELETE/
+      );
+      expect(abortedHandleError).toMatchObject({ code: 'precondition', commit: 'not-committed' });
+      expect(outerWriteError).toBe(triggerError);
+      const deletedAfterFail = store.write(
+        (tx) => executeRunnerIdempotencyReceiptDelete(tx, nowIso, ['key-trigger-fail']).changes
+      );
+      expect(deletedAfterFail).toBe(1);
 
-      // 5. Private runner delete removes ONLY expired key <= nowIso, leaves live key and lifecycle_original_commits intact!
+      // 5. Runner delete accepts the maximum 256 unique keys and refuses 257 unique keys in a separate write without deleting an expired key present in the rejected batch.
+      store.write((tx) => {
+        executeRunnerStatement(
+          tx,
+          [{ table: 'idempotency_requests', action: 'INSERT' }],
+          `INSERT INTO idempotency_requests (
+             request_key, command_name, request_id, scope_json, input_hash,
+             response_kind, response_id, created_at, expires_at
+           ) VALUES (?, 'workspace.update', 'r4', '{}', 'h4', 'ws', 'ws_1', ?, ?)`,
+          ['key-bound-256', expiredIso, expiredIso]
+        );
+        executeRunnerStatement(
+          tx,
+          [{ table: 'idempotency_requests', action: 'INSERT' }],
+          `INSERT INTO idempotency_requests (
+             request_key, command_name, request_id, scope_json, input_hash,
+             response_kind, response_id, created_at, expires_at
+           ) VALUES (?, 'workspace.update', 'r5', '{}', 'h5', 'ws', 'ws_1', ?, ?)`,
+          ['key-bound-257', expiredIso, expiredIso]
+        );
+      });
+      const keys256 = ['key-bound-256', ...Array.from({ length: 255 }, (_, i) => `key-pad-${i}`)];
+      const deletedAtBound = store.write(
+        (tx) => executeRunnerIdempotencyReceiptDelete(tx, nowIso, keys256).changes
+      );
+      expect(deletedAtBound).toBe(1);
+      const keys257 = ['key-bound-257', ...Array.from({ length: 256 }, (_, i) => `key-over-${i}`)];
+      let boundRejectError: unknown;
+      try {
+        store.write((tx) => {
+          executeRunnerIdempotencyReceiptDelete(tx, nowIso, keys257);
+        });
+      } catch (error) {
+        boundRejectError = error;
+      }
+      expect(boundRejectError).toMatchObject({ code: 'precondition', commit: 'not-committed' });
+      const preservedKey257 = db
+        .prepare(`SELECT request_key FROM idempotency_requests WHERE request_key = 'key-bound-257'`)
+        .get();
+      expect(preservedKey257).toEqual({ request_key: 'key-bound-257' });
+      expect(
+        store.write(
+          (tx) => executeRunnerIdempotencyReceiptDelete(tx, nowIso, ['key-bound-257']).changes
+        )
+      ).toBe(1);
+
+      // 6. Private runner delete removes ONLY expired key <= nowIso, leaves live key and lifecycle_original_commits intact!
       const deleted = store.write((tx) => {
         const res = executeRunnerIdempotencyReceiptDelete(tx, nowIso, ['key-expired', 'key-live']);
         return res.changes;

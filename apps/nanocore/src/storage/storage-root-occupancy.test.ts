@@ -66,6 +66,7 @@ interface Control {
 class ControlledWorker extends EventEmitter {
   private readonly channel = new MessageChannel();
   private exited = false;
+  closeCalls = 0;
   terminateCalls = 0;
 
   constructor(
@@ -78,6 +79,7 @@ class ControlledWorker extends EventEmitter {
   }
 
   postMessage(message: { readonly id: number; readonly kind: string }): void {
+    if (message.kind === 'close') this.closeCalls += 1;
     if (this.control.holdNextWrite && message.kind === 'write') {
       this.control.holdNextWrite = false;
       this.control.writePosted.resolve();
@@ -313,9 +315,16 @@ describe('occupancy of a data root by posted storage work', () => {
     await control.writePosted.promise;
     abort.abort();
     await expect(posted).rejects.toMatchObject({ commit: 'unknown' });
+
+    // While the client is still open, the aborted posted mutation alone must keep backups out.
+    const backupBeforeShutdown = startBackup();
+    await settle();
+    expect(backupBeforeShutdown.state.ran).toBe(false);
+
     control.workers[0]!.fail();
     await expect(shutdownCoreStorageClient(fixture.dataRoot)).rejects.toBeTruthy();
     expect(root()).toBe(client);
+    expect(backupBeforeShutdown.state.ran).toBe(false);
 
     const backup = startBackup();
     await settle();
@@ -324,7 +333,8 @@ describe('occupancy of a data root by posted storage work', () => {
 
     control.terminate = 'exit';
     control.workers[0]!.exit();
-    await backup.done;
+    await Promise.all([backupBeforeShutdown.done, backup.done]);
+    expect(backupBeforeShutdown.state.ran).toBe(false);
     const after = startBackup();
     await after.done;
     expect(after.state.ran).toBe(true);
@@ -360,13 +370,21 @@ describe('occupancy of a data root by posted storage work', () => {
     const client = root();
     await read(client);
     control.failClose = true;
-    await expect(shutdownCoreStorageClient(fixture.dataRoot)).rejects.toBeTruthy();
+    await expect(shutdownCoreStorageClient(fixture.dataRoot)).rejects.toMatchObject({
+      code: 'unavailable',
+      commit: 'unknown',
+    });
+    expect(control.workers[0]!.closeCalls).toBe(1);
     expect(control.workers[0]!.terminateCalls).toBe(1);
 
+    // Close fixture handles so the replacement worker proves clean at-rest shutdown on its own.
+    fixture.workspace.close();
+    fixture.core.close();
     control.failClose = false;
     const successor = root();
     expect(successor).not.toBe(client);
     expect(await outcome(read(successor))).toBe('resolved');
+    await expect(shutdownCoreStorageClient(fixture.dataRoot)).resolves.toBeUndefined();
   });
 
   it('never reports a clean shutdown after the worker failed before a verified close', async () => {
@@ -380,22 +398,31 @@ describe('occupancy of a data root by posted storage work', () => {
     control.holdNextWrite = true;
     const posted = postFileWrite(client);
     await control.writePosted.promise;
-    const shutdown = outcome(shutdownCoreStorageClient(fixture.dataRoot, { drain: true }));
+    let shutdownSettled = false;
+    const shutdown = shutdownCoreStorageClient(fixture.dataRoot, { drain: true }).finally(() => {
+      shutdownSettled = true;
+    });
     await settle();
+    expect(shutdownSettled).toBe(false);
+    expect(control.workers[0]!.terminateCalls).toBe(0);
     control.workers[0]!.exit();
     await expect(posted).rejects.toMatchObject({ commit: 'unknown' });
-    expect(await shutdown).toBe('rejected');
+    await expect(shutdown).rejects.toMatchObject({ code: 'unavailable', commit: 'unknown' });
   });
 
   it('reports a shutdown whose terminate never settles as failed within the drain budget', async () => {
+    fixture.workspace.close();
+    fixture.core.close();
     await read(root());
     control.terminate = 'wait';
     const started = performance.now();
     const result = await Promise.race([
       outcome(shutdownCoreStorageClient(fixture.dataRoot, { drainTimeoutMs: 50 })),
-      new Promise<'pending'>((resolve) => setTimeout(() => resolve('pending'), 1_000)),
+      new Promise<'pending'>((resolve) => setTimeout(() => resolve('pending'), 300)),
     ]);
+    const elapsed = performance.now() - started;
     expect(result).toBe('rejected');
-    expect(performance.now() - started).toBeLessThan(1_000);
+    expect(elapsed).toBeGreaterThanOrEqual(45);
+    expect(elapsed).toBeLessThan(300);
   });
 });

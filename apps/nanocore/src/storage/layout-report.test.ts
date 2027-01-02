@@ -42,6 +42,7 @@ describe('storage layout report', () => {
         )
         .all();
       expect(tables).toEqual([{ name: 'control_execution_steps' }, { name: 'control_executions' }]);
+      const beforeCore = core.sqlite.serialize();
       const before = workspace.sqlite.serialize();
       const report = await createStorageLayoutReport(
         root,
@@ -98,6 +99,7 @@ describe('storage layout report', () => {
       expect(report.serverDb.appliedMigrations).not.toContain(
         'workspace_0003_permission_decision_evaluated_rules'
       );
+      expect(core.sqlite.serialize().equals(beforeCore)).toBe(true);
       expect(workspace.sqlite.serialize().equals(before)).toBe(true);
     } finally {
       workspace.sqlite.close();
