@@ -38,13 +38,17 @@ import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { configStorageOperations } from '../storage-operations/config.js';
-import { workspaceStorageOperations } from '../storage-operations/workspace.js';
+import {
+  changedRepositoryFields,
+  workspaceStorageOperations,
+} from '../storage-operations/workspace.js';
 import { resolveRepositoryCommit } from './repository-ref.js';
 import {
   admitsWorkspaceRepositoryGitRead,
   hasUnprovedWorkspaceSourcePolicy,
   publicWorkspaceRepositoryUrl,
   requireWorkspaceRepositoryLocator,
+  WORKSPACE_REPOSITORY_SOURCE,
   workspaceRepositorySource,
 } from './repository-source.js';
 
@@ -52,10 +56,17 @@ type RepositorySupplyView = NonNullable<OperationOutput<'workspace.read'>['repos
 const configureAccess = { policyOperation: 'workspace.configure', mutating: true } as const;
 
 type WorkspaceDataSourcesHeadState =
-  | { readonly missingAuthority: true; readonly catalog: null; readonly readSet: null }
+  | {
+      readonly missingAuthority: true;
+      readonly catalog: null;
+      readonly saved: undefined;
+      readonly readSet: null;
+    }
   | {
       readonly missingAuthority: false;
       readonly catalog: WorkspaceDataSourceCatalog;
+      /** The repository as it is saved; the catalog has no branch. */
+      readonly saved: WorkspaceDataSourcesConfigV2['sources'][number] | undefined;
       readonly readSet: z.output<typeof ExistingConfigReadSetSchema>;
     };
 
@@ -86,6 +97,7 @@ async function readWorkspaceDataSourcesHeadOffMain(
       missingAuthority: true,
       readSet: null,
       catalog: null,
+      saved: undefined,
     };
   }
   const doc = selected.document as WorkspaceDataSourcesConfigV2;
@@ -94,6 +106,7 @@ async function readWorkspaceDataSourcesHeadOffMain(
       missingAuthority: false,
       readSet: ExistingConfigReadSetSchema.parse(read.readSet),
       catalog: projectWorkspaceDataSourcesV2ToCatalog(doc),
+      saved: doc.sources.find(({ id }) => id === WORKSPACE_REPOSITORY_SOURCE),
     };
   } catch (cause) {
     throw new OperationError(
@@ -149,11 +162,8 @@ export function createWorkspaceRepositoryOperations(dependencies: {
   ): Promise<RepositorySupplyView | undefined> {
     if (!canConfigure(context, workspaceId)) return;
     try {
-      const { missingAuthority, catalog, readSet } = await readWorkspaceDataSourcesHeadOffMain(
-        dataRoot,
-        workspaceId,
-        context.signal
-      );
+      const { missingAuthority, catalog, saved, readSet } =
+        await readWorkspaceDataSourcesHeadOffMain(dataRoot, workspaceId, context.signal);
       if (missingAuthority) return { state: 'unavailable' };
       if (!catalog?.sources.length)
         return { state: 'empty', revision: readSet.expectedRevision, readSet };
@@ -163,6 +173,7 @@ export function createWorkspaceRepositoryOperations(dependencies: {
       return {
         state: 'configured',
         url: locator.url,
+        ...branchOf(saved?.repository?.defaultBranch),
         revision: readSet.expectedRevision,
         readSet,
         active: isDeepStrictEqual(source, activeSource(workspaceId)),
@@ -284,7 +295,7 @@ export function createWorkspaceRepositoryOperations(dependencies: {
             );
           }
 
-          if (existingLocator?.commit === commit) {
+          if (current.saved && !changedRepositoryFields(current.saved, { commit, branch }).length) {
             // No publication follows this branch, so the post-fetch observation decides it.
             if (!isDeepStrictEqual(current.readSet, expectedReadSet)) {
               throw new OperationError(
@@ -296,6 +307,7 @@ export function createWorkspaceRepositoryOperations(dependencies: {
             return {
               state: 'configured',
               url: repository,
+              ...branchOf(branch),
               revision: current.readSet.expectedRevision,
               readSet: current.readSet,
               active: isDeepStrictEqual(existing, activeSource(workspaceId)),
@@ -318,6 +330,7 @@ export function createWorkspaceRepositoryOperations(dependencies: {
               url: repository,
               expectedReadSet,
               commit,
+              ...branchOf(branch),
               ...(authentication ? { authentication } : {}),
               dataRoot,
             },
@@ -358,6 +371,7 @@ export function createWorkspaceRepositoryOperations(dependencies: {
           return {
             state: 'configured',
             url: repository,
+            ...branchOf(branch),
             revision: published.value.revisionId,
             readSet: { ...expectedReadSet, expectedRevision: published.value.revisionId },
             active,
@@ -415,6 +429,8 @@ export function createWorkspaceRepositoryOperations(dependencies: {
 
   return { read, operations };
 }
+
+const branchOf = (branch: string | undefined) => (branch ? { branch } : {});
 
 /** Uses the normal Worker selection. With no default, only one eligible generic Agent is unambiguous. */
 function hasGenericWorkerGitRead(

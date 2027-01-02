@@ -60990,6 +60990,10 @@
                   "url": {
                     "type": "string"
                   },
+                  "branch": {
+                    "type": "string",
+                    "minLength": 1
+                  },
                   "revision": {
                     "type": "string",
                     "pattern": "^sha256:[a-f0-9]{64}$"
@@ -63102,6 +63106,10 @@
           },
           "url": {
             "type": "string"
+          },
+          "branch": {
+            "type": "string",
+            "minLength": 1
           },
           "revision": {
             "type": "string",
@@ -297746,5 +297754,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:92f86a2cbe029528be5335b85fab0dae22b0b82ccb931725793cefbfedd46972"
+  "x-openkit-source-digest": "sha256:56dc38c3d98b85b2c0121f69fdc5c9bd9c33100d0873db52f9b29563a6f72b47"
 }

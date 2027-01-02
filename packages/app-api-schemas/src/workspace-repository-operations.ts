@@ -11,6 +11,8 @@ export const workspaceRepositoryConfiguredSchema = z
   .object({
     state: z.literal('configured'),
     url: z.string(),
+    /** The saved branch. Without it, Core does not know one: none was given, or it was not saved. */
+    branch: z.string().min(1).optional(),
     revision: ResourceDigestSchema,
     readSet: ExistingConfigReadSetSchema,
     active: z.boolean(),

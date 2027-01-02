@@ -483,6 +483,62 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
     expect(corruptView).toEqual({ state: 'unavailable' });
   });
 
+  it('keeps the branch that a person gave, until the next refresh names another one or none', async () => {
+    const ownerId = allocateEntityId('usr');
+    const fixture = createStorageFixture([ownerId]);
+    fixtures.push(fixture);
+    const supply = createWorkspaceRepositoryOperations({
+      dataRoot: fixture.dataRoot,
+      runtimeConfig: await seedSupplyConfig(fixture, ownerId),
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
+    const { workspaceId, dataRoot } = fixture;
+    const ctx = makeContext(ownerId);
+    // Every branch here points to the same commit, so only the branch can make a difference.
+    vi.spyOn(repositoryRef, 'resolveRepositoryCommit').mockResolvedValue(COMMIT_1);
+    const asOwner = <T>(fn: () => Promise<T>) =>
+      withWorkerWorkspaceMembership(
+        { dataRoot },
+        { mode: 'workspace', workspaceId, actor: { kind: 'local', userId: ownerId } },
+        fn
+      );
+    let readSet = await readRepositorySet(fixture);
+    const refresh = async (branch?: string, expectedReadSet = readSet) => {
+      const answer = await asOwner(() =>
+        supply.operations['workspace.repository-supply'](
+          { workspaceId, url: REPO_URL, expectedReadSet, ...(branch ? { branch } : {}) },
+          ctx
+        )
+      );
+      readSet = answer.readSet;
+      expect(await asOwner(() => supply.read(workspaceId, ctx))).toEqual(answer);
+      return answer;
+    };
+
+    const first = await refresh('next');
+    expect(first).toMatchObject({ branch: 'next', active: true });
+    expect(await refresh('next')).toEqual(first);
+    expect(readWorkspaceAuditRows(fixture)).toHaveLength(1);
+
+    const second = await refresh('stable');
+    expect(second).toMatchObject({ branch: 'stable', active: true });
+    expect(second.revision).not.toBe(first.revision);
+    await expect(refresh('next', first.readSet)).rejects.toMatchObject({
+      code: 'config_revision_conflict',
+    });
+
+    const third = await refresh();
+    expect(third).not.toHaveProperty('branch');
+    expect(third.revision).not.toBe(second.revision);
+    expect(await refresh()).toEqual(third);
+    const [, ...changes] = readWorkspaceAuditRows(fixture).map(({ summary }) => summary);
+    expect(changes).toHaveLength(2);
+    for (const change of changes) {
+      expect(change).toContain(': branch.');
+      expect(change).not.toContain('locator');
+    }
+  });
+
   it('A3: refuses repository supply during a held Workspace freeze without changing catalog, and makes freeze wait for an admitted writer', async () => {
     const ownerId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId]);

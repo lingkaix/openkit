@@ -10481,6 +10481,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         readonly workspaceId?: unknown;
         readonly url?: unknown;
         readonly commit?: unknown;
+        readonly branch?: unknown;
         readonly authentication?: unknown;
         readonly dataRoot?: unknown;
       } | null;
@@ -10495,6 +10496,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           expectedReadSet: ExistingConfigReadSetSchema,
           url: z.string().min(1),
           commit: z.string().regex(/^[0-9a-f]{40}$/),
+          branch: z.string().min(1).max(255).optional(),
           authentication: z.unknown().optional(),
           dataRoot: z.string().min(1).optional(),
         })
@@ -10504,6 +10506,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           expectedReadSet: record?.expectedReadSet,
           url: record?.url,
           commit: record?.commit,
+          ...(record?.branch !== undefined ? { branch: record.branch } : {}),
           ...(record?.authentication !== undefined
             ? { authentication: record.authentication }
             : {}),
@@ -10579,6 +10582,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         readonly workspaceId: string;
         readonly url: string;
         readonly commit: string;
+        readonly branch?: string | undefined;
         readonly authentication?: unknown;
         readonly dataRoot?: string | undefined;
       },
@@ -10635,7 +10639,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         if (!isManagedAttachment || only.locator.kind !== 'git' || only.locator.url !== input.url) {
           throw refusal('conflict', 'workspace-repository-supply-unavailable', 'execute');
         }
-        if (only.locator.commit === input.commit) {
+        if (!changedRepositoryFields(only, input).length) {
           checkConfigReadSet(
             input.expectedReadSet,
             currentConfigReadSet(wsSql, ctx.coreTx, dsKey, currentHead, grant.generationDigest)
@@ -10646,10 +10650,16 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       }
 
       const displayName = input.url.split('/').at(-1)!.slice(0, -4);
+      const repository = {
+        role: 'primary' as const,
+        worktreeMode: 'public-readonly' as const,
+        ...(input.branch ? { defaultBranch: input.branch } : {}),
+      };
       const nextSource: WorkspaceDataSourcesConfigV2['sources'][number] = existingAttached
         ? {
             ...existingAttached,
             locator: { kind: 'git', url: input.url, commit: input.commit },
+            repository,
           }
         : {
             id: WORKSPACE_REPOSITORY_SOURCE_ID,
@@ -10660,10 +10670,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             sensitivity: 'public',
             allowedSlotKinds: ['worktree'],
             status: 'active',
-            repository: {
-              role: 'primary',
-              worktreeMode: 'public-readonly',
-            },
+            repository,
             requiredFeatures: [],
           };
       const nextDoc = WorkspaceDataSourcesConfigV2Schema.parse({
@@ -10675,6 +10682,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         sources: [nextSource],
       });
 
+      const changedFields = existingAttached
+        ? changedRepositoryFields(existingAttached, input)
+        : ['id', 'kind', 'locator', 'access', 'sensitivity', 'allowedSlotKinds', 'status'];
       const decisionId = allocateEntityId('pd');
       publishConfigRevisionInTx(wsSql, workspaceDataSourcesKindDescriptor, {
         key: dsKey,
@@ -10683,12 +10693,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         document: nextDoc,
         proposer: { kind: 'user', id: input.caller.userId },
         reason: existingAttached
-          ? `Refresh Workspace repository commit to ${input.commit}`
+          ? `Refresh Workspace repository ${changedFields.join(', ')} at ${input.commit}`
           : `Attach Workspace repository at ${input.commit}`,
         recordDecision: () => {
-          const changedFields = existingAttached
-            ? ['locator']
-            : ['id', 'kind', 'locator', 'access', 'sensitivity', 'allowedSlotKinds', 'status'];
           const audit = prepareAuditEvent({
             workspaceId: input.workspaceId,
             category: 'system',
@@ -10748,6 +10755,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           workspaceId: input.workspaceId,
           url: input.url,
           commit: input.commit,
+          ...(input.branch ? { branch: input.branch } : {}),
         }),
       });
     },
@@ -11021,6 +11029,17 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
 });
 
 const WORKSPACE_REPOSITORY_SOURCE_ID = 'workspace-repository';
+
+/** What a refresh changes in the saved repository; nothing when it names the same commit and branch. */
+export function changedRepositoryFields(
+  { locator, repository }: WorkspaceDataSourcesConfigV2['sources'][number],
+  next: { readonly commit: string; readonly branch?: string | undefined }
+): ('locator' | 'branch')[] {
+  return [
+    ...(locator.kind === 'git' && locator.commit === next.commit ? [] : (['locator'] as const)),
+    ...(repository?.defaultBranch === next.branch ? [] : (['branch'] as const)),
+  ];
+}
 
 /** Off-Main Core Workspace registry read helper. */
 export async function readCoreWorkspaceRegistryOffMain(
