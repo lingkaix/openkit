@@ -1,4 +1,4 @@
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import {
   type CatalogTargetKey,
   digestOpenKitTree,
@@ -17,7 +17,6 @@ import {
 } from '../config/config-spine-sql.js';
 import { OperationError } from '../operation-error-core.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
-import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import type { WorkspaceRecords, WorkspaceRestore } from '../storage/workspace-copy.js';
 import {
   AGENT_RESOURCE_CATALOG_EXPORT_PATH,
@@ -232,18 +231,6 @@ export function projectSupplyToolResetInTx(
 }
 
 /**
- * Backwards-compatible wrapper for M1 callers passing a legacy `catalogPath`; delegates directly
- * to SQLite `projectSupplyToolResetInTx` with zero `catalog.json` reads.
- */
-export function projectCatalogToolResetInTx(
-  tx: StorageReadTx,
-  _catalogPath: string,
-  owner: ResourceCatalogOwner
-): CatalogToolResetProjection {
-  return projectSupplyToolResetInTx(tx, owner);
-}
-
-/**
  * Switches off every enabled tool and connector (and clears MCP `personActions` even on an
  * already-disabled MCP binding) in ONE SQLite transaction on `supply.catalog/default` (`A-FLT-71`,
  * `SUP-RESTORE-DECISION-VIA-AUDIT-1228`, decision logs 8999/9003, S2 §5.4).
@@ -358,44 +345,6 @@ export function disableSupplyToolsOnRestoreInTx(input: {
     );
   }
   return targets;
-}
-
-/**
- * Temporary backwards-compatible wrapper for M1 callers passing a legacy `catalogPath` prior to
- * caller cutover; resolves the real owner generation (never `'0'`) and delegates directly to
- * SQLite `disableSupplyToolsOnRestoreInTx` with zero `catalog.json` reads or writes.
- */
-export function disableCatalogToolsOnRestore(input: {
-  readonly tx: StorageWriteTx;
-  readonly catalogPath: string;
-  readonly owner: ResourceCatalogOwner;
-  readonly now: string;
-  readonly actor: ActorRef;
-  readonly requestId: string;
-  readonly targetGeneration?: string | undefined;
-  readonly actionPrefix?:
-    | 'workspace.restore.supply-deactivate'
-    | 'backup.restore.supply-deactivate'
-    | undefined;
-}): readonly CatalogTargetRef[] {
-  let targetGeneration = input.targetGeneration;
-  if (targetGeneration === undefined) {
-    if (input.owner.kind === 'server') {
-      const stagingRoot = dirname(dirname(dirname(input.catalogPath)));
-      targetGeneration = readDataRootLayoutMarker(stagingRoot).deploymentId;
-    } else {
-      const headState = readSupplyCatalogHeadStateInTx(input.tx, input.owner);
-      if (headState.document === null || enabledTargets(headState.document).length === 0) {
-        return [];
-      }
-      throw new OperationError(
-        'recovery_required',
-        'Missing Workspace targetGeneration for Supply restore deactivation.',
-        409
-      );
-    }
-  }
-  return disableSupplyToolsOnRestoreInTx({ ...input, targetGeneration });
 }
 
 /**

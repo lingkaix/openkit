@@ -18,9 +18,8 @@ import {
   compileConnectorDeclaration,
 } from '../catalog/connector-compiler.js';
 import { readSupplyPolicy } from '../catalog/connector-review.js';
-import { connectorCatalog, resourceCatalogDocumentPath } from '../catalog/resource-catalog.js';
+import { connectorCatalog } from '../catalog/resource-catalog.js';
 import { evaluateSupplyRestrictionHold } from '../catalog/restriction-hold.js';
-import { projectCatalogToolResetInTx } from '../catalog/supply-copy.js';
 import {
   projectServerCatalogToolResetOffMain,
   readServerCatalogOffMain,
@@ -829,15 +828,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     );
     expect(recordedReceipt?.status).toBe('succeeded');
 
-    // 7) Verify M3 -> M1 projectCatalogToolResetInTx fails closed without SQLite proof and confirms
-    //    the active general connector with exact audiences through the storage owner off Main.
-    const unverifiedProjection = projectCatalogToolResetInTx(
-      {} as never,
-      resourceCatalogDocumentPath(dataRoot, { kind: 'server' }),
-      { kind: 'server' }
-    );
-    expect(unverifiedProjection).toMatchObject({ available: false, reason: 'proof-unverified' });
-
+    // 7) Verify the active general connector with exact audiences through the storage owner off Main.
     const projection = await projectServerCatalogToolResetOffMain(dataRoot, CORE_CALLER);
     expect(projection.available).toBe(true);
     expect(projection.reason).toBe('confirmed');
