@@ -107,14 +107,6 @@ export class ProviderRegistry {
     return this.providersById.get(id) ?? null;
   }
 
-  /** Check a replacement key binding without resolving material or recording a Provider use. */
-  public canActivateKeyBinding(id: string, configured?: ProviderCredentialConfigured): boolean {
-    const profile = this.get(id);
-    return Boolean(
-      profile && (!providerRequiresCredentials(profile) || configured?.(profile.secretRef))
-    );
-  }
-
   /**
    * Checks whether a provider has every credential required for use.
    *
