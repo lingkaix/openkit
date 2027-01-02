@@ -1,7 +1,11 @@
 import { isDeepStrictEqual } from 'node:util';
 import { GoalBoardChangeAuditSchema, type Item, type Thread, type Turn } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
-import type { GoalEvidenceSchema, GoalUpstreamInputSchema } from '@openkit/protocol/retained';
+import type {
+  GoalCard as CardView,
+  GoalEvidenceSchema,
+  GoalUpstreamInputSchema,
+} from '@openkit/protocol/retained';
 import type { z } from 'zod';
 import { findCapabilityCallByIdInTx } from '../capability/gateway-storage.js';
 import { artifactOriginThread } from '../history/artifact-version-records.js';
@@ -31,6 +35,9 @@ import { type GoalAttempt, type GoalCard, readTaskLink, readTaskLinks } from './
 
 type EvidenceName = Pick<z.output<typeof GoalEvidenceSchema>, 'kind' | 'id'>;
 export type GoalUpstreamInput = z.output<typeof GoalUpstreamInputSchema>;
+type GoalEntry = NonNullable<Extract<Item, { type: 'status' }>['goalEntry']>;
+export type GoalReview = Extract<GoalEntry, { kind: 'review' }>;
+type ArtifactVersionName = { readonly artifactId: string; readonly artifactVersion: number };
 interface FoundEvidence {
   readonly digest: string;
   /** The Thread that it belongs to. Null means that it belongs to the whole Workspace. */
@@ -235,14 +242,18 @@ export function artifactVersionInfo(
   readonly version: number;
   readonly contentDigest: string;
   readonly threadId: string | null;
+  /** The Turn that produced this version. An import has none, and an edit has a Turn of its own. */
+  readonly turnId: string | null;
 } | null {
   return (
     tx.get<{
       readonly version: number;
       readonly contentDigest: string;
       readonly threadId: string | null;
+      readonly turnId: string | null;
     }>(
-      `SELECT accepted_version_id AS version, content_digest AS contentDigest, thread_id AS threadId
+      `SELECT accepted_version_id AS version, content_digest AS contentDigest,
+              thread_id AS threadId, turn_id AS turnId
        FROM artifact_version_heads
        WHERE artifact_id = ? AND accepted_version_id = ?`,
       artifactId,
@@ -320,118 +331,158 @@ const unverified = (flags: Partial<VerifiedUpstreamInput> = {}): VerifiedUpstrea
   ...flags,
 });
 
-interface VerifiedWorkerDelivery {
+type ArtifactResultRef = NonNullable<CardView['acceptedDelivery']>['resultRefs'][number];
+
+/** What the Worker of a card handed in with one completed Turn. */
+export interface WorkerDelivery {
+  /** The Item that a verdict cites: the last answer, or the last delivered file without one. */
   readonly itemId: string;
   readonly digest: string;
-  readonly resultRefs: readonly {
-    readonly artifactId: string;
-    readonly artifactVersion: number;
-    readonly digest: string;
-  }[];
+  readonly threadId: string;
+  readonly agentId: string;
+  readonly attempt: GoalAttempt;
+  readonly resultRefs: ArtifactResultRef[];
 }
 
-/** Resolves the completed Worker Turn's exact final delivery Item and Artifact result refs. */
-function resolveWorkerDeliveryInTx(
+/** The Items of these types in one Turn. Null stands for one whose content cannot be read. */
+export function* goalItemsOfTurn(
+  tx: StorageReadTx,
+  workspaceId: string,
+  turnId: string,
+  types: readonly Item['type'][],
+  contentRoot: string | null = null
+): Generator<Item | null> {
+  for (let after = 0; ; ) {
+    const page = listTurnItems(tx, { kind: 'workspace', workspaceId }, turnId, after);
+    for (const entry of page.items) {
+      if ('value' in entry) {
+        if (types.includes(entry.value.type)) yield entry.value;
+        continue;
+      }
+      const row = tx.get<{ type: Item['type'] }>(
+        `SELECT json_extract(identity_json, '$.type') AS type FROM control_product_entries WHERE kind='item' AND id=? AND is_current=1`,
+        entry.file.id
+      );
+      // Goal entry writers require inline status Items. A large ordinary status is not a verdict.
+      if (row && (!types.includes(row.type) || row.type === 'status')) continue;
+      const value = readGoalItemFile(tx, workspaceId, entry.file.id, contentRoot);
+      yield value && value.type === row?.type ? value : null;
+    }
+    if (page.next === null) return;
+    after = page.next;
+  }
+}
+
+/**
+ * Tells whether the Turn itself produced this Artifact version. A Turn also shows the files that a
+ * person attached to its message and the version that a person sent back; these are its input.
+ */
+const producedBy = (tx: StorageReadTx, turnId: string, ref: ArtifactVersionName): boolean =>
+  artifactVersionInfo(tx, ref.artifactId, ref.artifactVersion)?.turnId === turnId;
+
+/**
+ * The only reader of what a Worker handed in. The boundary is the completed Task Turn, never its
+ * handoff. The answer is null when the Turn handed in nothing.
+ *
+ * A Turn without an answer and without a file of its own handed in nothing. Before this rule a file
+ * that a person attached could stand for its delivery. `judged` names the Items that stored verdicts
+ * cite, so a verdict on such a file keeps what it decided.
+ */
+export function readWorkerDelivery(
   tx: StorageReadTx,
   workspaceId: string,
   threadId: string,
   attempt: GoalAttempt,
+  judged: ReadonlySet<string>,
   contentRoot: string | null = null
-): VerifiedWorkerDelivery | null {
+): WorkerDelivery | 'unreadable' | null {
   if (attempt.role !== 'worker') return null;
-  const owner = { kind: 'workspace' as const, workspaceId };
-  const turn = readTurnRow(tx, owner, attempt.turnId)?.turn;
+  const turn = readTurnRow(tx, { kind: 'workspace', workspaceId }, attempt.turnId)?.turn;
   if (!turn?.agentId || turn.threadId !== threadId || turn.status !== 'completed') return null;
   let answer: Item | undefined;
-  let artifact: Item | undefined;
-  const resultRefs: {
-    readonly artifactId: string;
-    readonly artifactVersion: number;
-    readonly digest: string;
-  }[] = [];
-  for (let after = 0; ; ) {
-    const page = listTurnItems(tx, owner, turn.id, after);
-    for (const entry of page.items) {
-      let item: Item | null;
-      if ('value' in entry) {
-        if (entry.value.type !== 'assistant-message' && entry.value.type !== 'artifact-reference')
-          continue;
-        item = entry.value;
-      } else {
-        const row = tx.get<{ type: string }>(
-          `SELECT json_extract(identity_json, '$.type') AS type FROM control_product_entries WHERE kind='item' AND id=? AND is_current=1`,
-          entry.file.id
-        );
-        if (row && row.type !== 'assistant-message' && row.type !== 'artifact-reference') continue;
-        item = readGoalItemFile(tx, workspaceId, entry.file.id, contentRoot);
-        if (!item || item.type !== row?.type) return null;
-      }
-      if (item.status !== 'completed') continue;
-      if (item.type === 'assistant-message') answer = item;
-      if (item.type === 'artifact-reference') {
-        const version = artifactVersionInfo(tx, item.artifactId, item.artifactVersion);
-        if (!version) return null;
-        resultRefs.push({
-          artifactId: item.artifactId,
-          artifactVersion: item.artifactVersion,
-          digest: version.contentDigest,
-        });
-        artifact = item;
-      }
-    }
-    if (page.next === null) break;
-    after = page.next;
+  let file: Item | undefined;
+  const resultRefs: ArtifactResultRef[] = [];
+  const types = ['assistant-message', 'artifact-reference'] as const;
+  for (const item of goalItemsOfTurn(tx, workspaceId, turn.id, types, contentRoot)) {
+    if (!item) return 'unreadable';
+    if (item.status !== 'completed') continue;
+    if (item.type === 'assistant-message') answer = item;
+    if (item.type !== 'artifact-reference') continue;
+    const { artifactId, artifactVersion } = item;
+    const version = artifactVersionInfo(tx, artifactId, artifactVersion);
+    if (!version) return 'unreadable';
+    const produced = version.turnId === turn.id;
+    if (produced) resultRefs.push({ artifactId, artifactVersion, digest: version.contentDigest });
+    if (produced || judged.has(item.id)) file = item;
   }
-  const final = answer ?? artifact;
+  const final = answer ?? file;
   return final
-    ? { itemId: final.id, digest: `sha256:${sha256CanonicalJson(final)}`, resultRefs }
+    ? {
+        itemId: final.id,
+        digest: `sha256:${sha256CanonicalJson(final)}`,
+        threadId,
+        agentId: turn.agentId,
+        attempt,
+        resultRefs,
+      }
     : null;
 }
 
-/** Verifies that one exact historical Worker delivery has a unique available acceptance verdict. */
-function hasAcceptedDeliveryVerdictInTx(
+/**
+ * Tells whether a stored verdict judged exactly this delivery. Older verdicts also name the files
+ * that a person had attached. These say nothing about the delivery, so they do not count here.
+ */
+export function judgesDelivery(
+  tx: StorageReadTx,
+  review: GoalReview,
+  delivery: WorkerDelivery
+): boolean {
+  const { attempt } = delivery;
+  return (
+    review.outcome !== 'finding' &&
+    review.deliveryItemId === delivery.itemId &&
+    review.deliveryDigest === delivery.digest &&
+    review.cardRevision === attempt.cardRevision &&
+    review.requirementRevision === attempt.requirementRevision &&
+    isDeepStrictEqual(
+      (review.artifactRefs ?? []).filter((ref) => producedBy(tx, attempt.turnId, ref)),
+      delivery.resultRefs
+    )
+  );
+}
+
+/** The only verdict on one exact Worker delivery, when it is an available acceptance. */
+function acceptanceOfDeliveryInTx(
   tx: StorageReadTx,
   workspaceId: string,
   goalId: string,
   cardId: string,
-  attempt: GoalAttempt,
-  delivery: VerifiedWorkerDelivery,
+  delivery: WorkerDelivery,
   caller: StorageCaller,
   goalThread?: Thread
-): boolean {
+): GoalReview | null {
   const goal = readGoal(tx, { workspaceId, goalId })?.goal;
-  if (!goal) return false;
+  if (!goal) return null;
   const owner = { kind: 'workspace' as const, workspaceId };
   const threadIds = [goal.threadId, ...readTaskLinks(tx, goalId).map((link) => link.threadId)];
-  const outcomes: string[] = [];
+  const verdicts: GoalReview[] = [];
   for (const threadId of new Set(threadIds)) {
     if (!isThreadAvailableOnGoalInTx(tx, workspaceId, goalThread, threadId, caller)) continue;
     for (const { turn } of listThreadTurnRows(tx, owner, threadId)) {
-      for (let after = 0; ; ) {
-        const page = listTurnItems(tx, owner, turn.id, after);
-        for (const entry of page.items) {
-          if (!('value' in entry) || entry.value.type !== 'status') continue;
-          const review = entry.value.goalEntry;
-          if (
-            review?.kind === 'review' &&
-            review.outcome !== 'finding' &&
-            review.goalId === goalId &&
-            review.cardId === cardId &&
-            review.deliveryItemId === delivery.itemId &&
-            review.cardRevision === attempt.cardRevision &&
-            review.requirementRevision === attempt.requirementRevision &&
-            review.deliveryDigest === delivery.digest &&
-            isDeepStrictEqual(review.artifactRefs ?? [], delivery.resultRefs)
-          ) {
-            outcomes.push(review.outcome);
-          }
-        }
-        if (page.next === null) break;
-        after = page.next;
+      for (const item of goalItemsOfTurn(tx, workspaceId, turn.id, ['status'])) {
+        const review = item?.type === 'status' ? item.goalEntry : undefined;
+        if (
+          review?.kind === 'review' &&
+          review.goalId === goalId &&
+          review.cardId === cardId &&
+          judgesDelivery(tx, review, delivery)
+        )
+          verdicts.push(review);
       }
     }
   }
-  return outcomes.length === 1 && outcomes[0] === 'accept';
+  const [verdict] = verdicts;
+  return verdicts.length === 1 && verdict?.outcome === 'accept' ? verdict : null;
 }
 
 /**
@@ -481,23 +532,15 @@ export function verifyUpstreamInputInTx(
         return unverified();
       }
       if (!admitted(deliveryEntry.threadId)) return narrower;
-      const delivery = resolveWorkerDeliveryInTx(
+      const delivery = readWorkerDelivery(
         tx,
         workspaceId,
         deliveryEntry.threadId,
         attempt,
+        new Set([pin.sourceDeliveryItemId]),
         options?.contentRoot ?? null
       );
-      if (
-        !delivery ||
-        delivery.itemId !== pin.sourceDeliveryItemId ||
-        !delivery.resultRefs.some(
-          (ref) =>
-            ref.artifactId === pin.artifactId &&
-            ref.artifactVersion === pin.artifactVersion &&
-            ref.digest === versionRow.contentDigest
-        )
-      ) {
+      if (!delivery || delivery === 'unreadable' || delivery.itemId !== pin.sourceDeliveryItemId) {
         return unverified();
       }
       const destLink = options?.reviewThreadId ? readTaskLink(tx, options.reviewThreadId) : null;
@@ -507,17 +550,26 @@ export function verifyUpstreamInputInTx(
         destLink.cardId === link.cardId &&
         destLink.role === 'reviewer' &&
         destLink.deliveryItemId === delivery.itemId;
+      const acceptance = isReviewTarget
+        ? null
+        : acceptanceOfDeliveryInTx(
+            tx,
+            workspaceId,
+            link.goalId,
+            link.cardId,
+            delivery,
+            caller,
+            goalThread
+          );
+      // A pin that somebody set on an accepted file stays valid while its acceptance names the file.
+      const given = [...delivery.resultRefs, ...(acceptance?.artifactRefs ?? [])];
       if (
-        !isReviewTarget &&
-        !hasAcceptedDeliveryVerdictInTx(
-          tx,
-          workspaceId,
-          link.goalId,
-          link.cardId,
-          attempt,
-          delivery,
-          caller,
-          goalThread
+        (!isReviewTarget && !acceptance) ||
+        !given.some(
+          (ref) =>
+            ref.artifactId === pin.artifactId &&
+            ref.artifactVersion === pin.artifactVersion &&
+            ref.digest === versionRow.contentDigest
         )
       ) {
         return unverified();

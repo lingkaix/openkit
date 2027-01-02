@@ -3,9 +3,10 @@ import { readThreadRow } from '../history/history-records.js';
 import {
   StorageOperationRefusalError,
   type StorageReadTx,
+  type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
 import { type GoalRow, readGoal } from '../storage/lifecycle-bindings-agents.js';
-import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
+import type { StorageCaller } from '../storage/storage-caller.js';
 import { assertDispatchAllowedByBoard, verifiedCardPath } from './goal-board-check.js';
 import {
   type GoalCard,
@@ -23,6 +24,56 @@ import {
   assertValidUpstreamInputsInTx,
 } from './goal-evidence.js';
 import { goalResults } from './goal-results.js';
+
+/**
+ * The stores that decide whether a Task of a Goal may take one more Turn. Every operation that
+ * admits a Worker Turn declares them, because any Thread of a Worker can belong to a card.
+ */
+export const WORKER_TURN_ADMISSION_READS = { readsCore: true, readsNanoHost: 'optional' } as const;
+
+/**
+ * One transaction that admits a Worker Turn, with everything that the admission checks. Its fields
+ * are required, so a caller that leaves one out does not compile.
+ */
+export interface WorkerTurnAdmission extends HistoryWriter {
+  readonly coreTx: StorageReadTx;
+  readonly nanohostTx: StorageReadTx | undefined;
+  readonly nanohostUnavailable: boolean;
+  readonly dataRoot: string | undefined;
+  readonly coreMode: StorageWriteContext['coreMode'];
+  readonly caller: StorageCaller;
+}
+
+/** The only place that builds the admission of a Worker Turn from the transaction of a command. */
+export function workerTurnAdmission(
+  ctx: StorageWriteContext,
+  input: Pick<HistoryWriter, 'owner' | 'contentRoot' | 'requestId'> & {
+    readonly caller: StorageCaller;
+  }
+): WorkerTurnAdmission {
+  const { tx, coreTx, nanohostTx, nanohostUnavailable = false, dataRoot, coreMode } = ctx;
+  if (!coreTx)
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'History',
+      check: 'worker-turn-admission.core-view',
+      stage: 'load',
+    });
+  const { owner, contentRoot, requestId, caller } = input;
+  return {
+    tx,
+    coreTx,
+    nanohostTx,
+    nanohostUnavailable,
+    dataRoot,
+    coreMode,
+    now: ctx.now,
+    generation: ctx.generation,
+    owner,
+    contentRoot,
+    requestId,
+    caller,
+  };
+}
 
 /** Single Workspace-wide and available-acceptance boundary for Goal Task start, follow-up, outcome, and launch (`A-POL-53`, `A-WRK-37`). */
 export function assertGoalTaskVisibilityBoundaryInTx(
@@ -83,14 +134,14 @@ export function assertGoalTaskVisibilityBoundaryInTx(
 
 /** A person's follow-up and a Worker outcome start a new Turn without a Coordinator handoff. */
 export function continueGoalTask(
-  { tx, coreTx, nanohostTx, nanohostUnavailable, dataRoot, now, contentRoot }: HistoryWriter,
+  admission: WorkerTurnAdmission,
   workspaceId: string,
   threadId: string,
   turnId: string,
-  agentId: string,
-  caller: StorageCaller = CORE_CALLER,
-  authority?: GoalAuthorityReadContext
+  agentId: string
 ): void {
+  const { tx, coreTx, nanohostTx, nanohostUnavailable, dataRoot, now, contentRoot, caller } =
+    admission;
   const link = readTaskLink(tx, threadId);
   // Coordinator dispatch already bound this Turn to the selected role and dependencies.
   if (!link || link.turnId === turnId) return;
@@ -102,7 +153,7 @@ export function continueGoalTask(
     link,
     contentRoot,
   });
-  requireTaskGrant(tx, row, link.cardId, agentId, nowMs, authority ?? { coreTx });
+  requireTaskGrant(tx, row, link.cardId, agentId, nowMs, admission);
   assertDispatchAllowedByBoard(tx, row, card, nowMs, {
     role: link.role,
     ...(contentRoot ? { contentRoot } : {}),

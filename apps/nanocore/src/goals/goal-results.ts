@@ -1,13 +1,6 @@
-import { isDeepStrictEqual } from 'node:util';
 import type { Item, Thread } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
-import type { GoalCard as CardView } from '@openkit/protocol/retained';
-import {
-  listThreadTurnRows,
-  listTurnItems,
-  readThreadRow,
-  readTurnRow,
-} from '../history/history-records.js';
+import { listThreadTurnRows, readThreadRow } from '../history/history-records.js';
 import {
   StorageOperationRefusalError,
   type StorageReadTx,
@@ -23,56 +16,17 @@ import {
   readTaskLinks,
 } from './goal-cards.js';
 import {
-  artifactVersionInfo,
+  type GoalReview,
   type GoalUpstreamInput,
+  goalItemsOfTurn,
   isAcceptedDeliveryAvailableInTx,
-  readGoalItemFile,
+  judgesDelivery,
+  readWorkerDelivery,
+  type WorkerDelivery,
 } from './goal-evidence.js';
 import { returnAllowance } from './goal-retained-v1.js';
 
 type EntryItem = Extract<Item, { type: 'status' }>;
-type Review = Extract<NonNullable<EntryItem['goalEntry']>, { kind: 'review' }>;
-type Delivery = {
-  itemId: string;
-  digest: string;
-  threadId: string;
-  agentId: string;
-  attempt: GoalAttempt;
-  resultRefs: NonNullable<CardView['acceptedDelivery']>['resultRefs'];
-};
-
-/** Never interpret an unreadable verdict as absence, or an earlier message as the final answer. */
-function* itemsOf(
-  tx: StorageReadTx,
-  workspaceId: string,
-  turnId: string,
-  types: readonly string[],
-  contentRoot: string | null = null
-) {
-  let after = 0;
-  for (;;) {
-    const page = listTurnItems(tx, { kind: 'workspace', workspaceId }, turnId, after);
-    for (const entry of page.items) {
-      if ('value' in entry) {
-        if (types.includes(entry.value.type)) yield entry.value;
-      } else {
-        const row = tx.get<{ type: string }>(
-          `SELECT json_extract(identity_json, '$.type') AS type FROM control_product_entries WHERE kind='item' AND id=? AND is_current=1`,
-          entry.file.id
-        );
-        if (row && !types.includes(row.type)) continue;
-        // Goal entry writers require inline status Items. A large ordinary status is not a verdict.
-        if (row?.type === 'status') continue;
-        const value = readGoalItemFile(tx, workspaceId, entry.file.id, contentRoot);
-        if (!value || value.type !== row?.type)
-          throw new StorageOperationRefusalError('goal_evidence_unavailable');
-        yield value;
-      }
-    }
-    if (page.next === null) break;
-    after = page.next;
-  }
-}
 
 export function listGoalEntryItemsInTx(
   tx: StorageReadTx,
@@ -83,55 +37,12 @@ export function listGoalEntryItemsInTx(
   const entries: EntryItem[] = [];
   for (const threadId of threadIds) {
     for (const { turn } of listThreadTurnRows(tx, { kind: 'workspace', workspaceId }, threadId)) {
-      for (const item of itemsOf(tx, workspaceId, turn.id, ['status'])) {
-        if (item.type === 'status' && item.goalEntry?.goalId === goalId) entries.push(item);
+      for (const item of goalItemsOfTurn(tx, workspaceId, turn.id, ['status'])) {
+        if (item?.type === 'status' && item.goalEntry?.goalId === goalId) entries.push(item);
       }
     }
   }
   return entries;
-}
-
-/** Same result boundary as turns/task-projection: the completed Task Turn, never its handoff. */
-function readDelivery(
-  tx: StorageReadTx,
-  workspaceId: string,
-  threadId: string,
-  attempt: GoalAttempt,
-  contentRoot: string | null
-): Delivery | null {
-  if (attempt.role !== 'worker') return null;
-  const turn = readTurnRow(tx, { kind: 'workspace', workspaceId }, attempt.turnId)?.turn;
-  if (!turn?.agentId || turn.threadId !== threadId || turn.status !== 'completed') return null;
-  let answer: Item | undefined;
-  let artifact: Item | undefined;
-  const resultRefs: Delivery['resultRefs'] = [];
-  for (const item of itemsOf(
-    tx,
-    workspaceId,
-    turn.id,
-    ['assistant-message', 'artifact-reference'],
-    contentRoot
-  )) {
-    if (item.status !== 'completed') continue;
-    if (item.type === 'assistant-message') answer = item;
-    if (item.type === 'artifact-reference') {
-      const { artifactId, artifactVersion } = item;
-      const version = artifactVersionInfo(tx, artifactId, artifactVersion);
-      if (!version) throw new StorageOperationRefusalError('goal_evidence_unavailable');
-      resultRefs.push({ artifactId, artifactVersion, digest: version.contentDigest });
-      artifact = item;
-    }
-  }
-  const final = answer ?? artifact;
-  if (!final) return null;
-  return {
-    itemId: final.id,
-    digest: `sha256:${sha256CanonicalJson(final)}`,
-    threadId,
-    agentId: turn.agentId,
-    attempt,
-    resultRefs,
-  };
 }
 
 /** One transaction's canonical full-board view of attempts, deliveries, and verdicts. Selection precedes validation and projection: no fallback to older visible attempts. */
@@ -161,30 +72,37 @@ export function goalResults(
       }
     }
   }
-  const deliveries = new Map<string, Delivery | null>();
+  const entries = listGoalEntryItemsInTx(tx, goal.workspaceId, goal.goalId, [
+    goal.threadId,
+    ...links.map((link) => link.threadId),
+  ]);
+  const judged = new Set(
+    entries.flatMap(({ goalEntry: entry }) =>
+      entry?.kind === 'review' && entry.outcome !== 'finding' && entry.deliveryItemId
+        ? [entry.deliveryItemId]
+        : []
+    )
+  );
+  const deliveries = new Map<string, WorkerDelivery | null>();
   const unreadable = new Set<string>();
   function delivery(turnId: string) {
     const start = attempts.get(turnId);
     if (!start) return null;
     if (!deliveries.has(turnId)) {
-      try {
-        deliveries.set(
-          turnId,
-          readDelivery(tx, goal.workspaceId, start.link.threadId, start.attempt, contentRoot)
-        );
-      } catch (error) {
-        if (
-          !(error instanceof StorageOperationRefusalError) ||
-          error.code !== 'goal_evidence_unavailable'
-        )
-          throw error;
-        unreadable.add(turnId);
-        deliveries.set(turnId, null);
-      }
+      const read = readWorkerDelivery(
+        tx,
+        goal.workspaceId,
+        start.link.threadId,
+        start.attempt,
+        judged,
+        contentRoot
+      );
+      if (read === 'unreadable') unreadable.add(turnId);
+      deliveries.set(turnId, read === 'unreadable' ? null : read);
     }
     return deliveries.get(turnId) ?? null;
   }
-  const verdicts = new Map<string, Review & { at: string; threadId: string }>();
+  const verdicts = new Map<string, GoalReview & { at: string; threadId: string }>();
   const returns = new Map<
     string,
     Map<
@@ -196,10 +114,6 @@ export function goalResults(
       }
     >
   >();
-  const entries = listGoalEntryItemsInTx(tx, goal.workspaceId, goal.goalId, [
-    goal.threadId,
-    ...links.map((link) => link.threadId),
-  ]);
   for (const item of entries) {
     const review = item.goalEntry;
     if (
@@ -238,18 +152,12 @@ export function goalResults(
       returns.set(card.cardId, cardReturns);
     }
     const result = delivery(start.attempt.turnId);
-    if (
-      !result ||
-      result.itemId !== review.deliveryItemId ||
-      result.digest !== review.deliveryDigest ||
-      !isDeepStrictEqual(result.resultRefs, review.artifactRefs ?? [])
-    )
-      continue;
+    if (!result || !judgesDelivery(tx, review, result)) continue;
     if (verdicts.has(result.itemId)) throw new StorageOperationRefusalError('recovery_required');
     verdicts.set(result.itemId, { ...review, at: item.createdAt, threadId: item.threadId });
   }
-  const accepted = new Map<string, Delivery | null>();
-  function acceptedResult(cardId: string): Delivery | null {
+  const accepted = new Map<string, WorkerDelivery | null>();
+  function acceptedResult(cardId: string): WorkerDelivery | null {
     if (accepted.has(cardId)) return accepted.get(cardId) ?? null;
     accepted.set(cardId, null); // A cycle cannot establish its own basis.
     const card = byId.get(cardId);
@@ -307,7 +215,7 @@ export function goalResults(
     if (attempt.requirementRevision !== card.requirementRevision || upstreamChanged(card, attempt))
       throw new StorageOperationRefusalError('revision_conflict');
     const pins: GoalUpstreamInput[] = [...card.upstreamInputs];
-    function include(sourceCardId: string, result: Delivery) {
+    function include(sourceCardId: string, result: WorkerDelivery) {
       pins.push({
         kind: 'item',
         threadId: result.threadId,

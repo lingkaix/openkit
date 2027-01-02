@@ -1,5 +1,6 @@
 import type { Item, Thread } from '@openkit/protocol';
 import { deriveEntityId } from '@openkit/protocol';
+import { WORKER_TURN_ADMISSION_READS, workerTurnAdmission } from '../goals/goal-task-admission.js';
 import {
   defineOwnerStorageOperations,
   type ReceiptDescriptor,
@@ -33,7 +34,6 @@ import {
   type ThreadCommandRequest,
   text,
   visibleThread,
-  writerOf,
 } from './thread-command-operations.js';
 import { DEFAULT_THREAD_SEGMENTATION } from './thread-segmentation.js';
 import {
@@ -102,7 +102,7 @@ export const conversationWorkerTurnOperations = defineOwnerStorageOperations('Hi
     kind: 'write',
     op: 'history.conversation.give-to-worker',
     families: ['workspace'],
-    readsCore: true,
+    ...WORKER_TURN_ADMISSION_READS,
     lifecycleObjects: ['Turn', 'Item', 'Gate', 'Agent'],
     bindSubject: (input: GiveToWorkerInput) => historyDbKey(input.owner),
     effects: (
@@ -191,7 +191,7 @@ export const conversationWorkerTurnOperations = defineOwnerStorageOperations('Hi
       const { tx, now } = ctx;
       const { owner, actor, facts } = input;
       if (!facts) refuse('invalid_request', 'facts');
-      const writer = writerOf(ctx, input);
+      const writer = workerTurnAdmission(ctx, input);
       const written = writtenThread(tx, input);
       const { threadId, turnId, originTurnId } = placesOf(input);
       const artifacts = selectedArtifacts(tx, input);
@@ -268,8 +268,7 @@ export const conversationWorkerTurnOperations = defineOwnerStorageOperations('Hi
           ...(input.fileInputs ? { fileInputs: input.fileInputs } : {}),
         },
         facts,
-        input.ingress,
-        input.caller
+        input.ingress
       );
       putItems(writer, turnId, selectionItems(input, artifacts, { threadId, turnId, at: now }));
       audit(ctx, input, 'conversation.submit', threadId, 'Message accepted.', turnId);

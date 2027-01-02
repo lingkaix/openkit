@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile, rename } from 'node:fs/promises';
 import { basename, dirname } from 'node:path';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
@@ -23,7 +23,7 @@ import {
   type WorkerSeed,
   type WorkerTurn,
 } from '../test-support/outside-host.js';
-import { useTool } from '../test-support/worker-tools.js';
+import { reportOf, SUBMIT, useTool } from '../test-support/worker-tools.js';
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -599,6 +599,122 @@ it('A-WRK-16/A-WRK-20: a repeated verdict consumes one return and a same-Thread 
   ok(await review(goal, revised, final.delivery, 'accept'));
   expect(await state()).toMatchObject({ returnCount: 0, status: 'done' });
   expect(goal.host.turns).toHaveLength(3);
+}, 240_000);
+
+/** Writes to the Worker of one Thread as a person does in the Web app. */
+async function writeTo(goal: OpenGoal, threadId: string, message: object) {
+  const { targets } = ok(await goal.call('conversation.targets', { threadId }));
+  const { targetRef } = targets.find((target: { targetRef: string }) =>
+    target.targetRef.startsWith('running-worker:')
+  );
+  return goal.call('conversation.submit', { threadId, targetRef, artifactRefs: [], ...message });
+}
+
+/** One Turn of a Task as the board shows it, once its delivery is there. */
+const delivered = (goal: OpenGoal, { lineage: { threadId, turnId } }: WorkerTurn) =>
+  goal.shows('the delivery of one Turn', ({ tasks }) =>
+    tasks
+      .find((task: { threadId: string }) => task.threadId === threadId)
+      ?.turns.find((turn: { turnId: string; delivery?: object }) =>
+        turn.turnId === turnId ? turn.delivery : undefined
+      )
+  );
+
+it('a file that a person sends back and a message to the Worker of a card become its next attempts', async () => {
+  const goal = await openGoal(seed, provider, idle);
+  const card = await select(goal, 'Describe the lighthouse');
+  expect(await dispatch(goal, card)).not.toHaveProperty('code');
+  const first = await goal.worker();
+  const { artifactId } = await useTool(first, SUBMIT, reportOf(first));
+  first.say('Draft one.');
+  accepted(await first.finish());
+  expect((await delivered(goal, first)).delivery.resultRefs).toMatchObject([{ artifactId }]);
+  await waitForRelease(goal, first);
+
+  const { threadId } = first.lineage;
+  const { followUpTurnId } = ok(
+    await goal.call('artifact.review.decide', {
+      ...{ artifactId, artifactVersion: 1, decision: 'needs_refinement' },
+      feedback: 'Say how high it is.',
+    })
+  );
+  const second = await goal.worker([first]);
+  expect(second.lineage).toMatchObject({ threadId, turnId: followUpTurnId });
+  expect(second.input).toContain('Say how high it is.');
+  second.say('It is 30 metres high.');
+  accepted(await second.finish());
+  // The Turn shows the file that came back, but it is its input and not a new result.
+  expect((await delivered(goal, second)).delivery.resultRefs).toEqual([]);
+  await waitForRelease(goal, second);
+
+  ok(await writeTo(goal, threadId, { input: 'Name its builder too.' }));
+  const third = await goal.worker([first, second]);
+  expect(third.lineage.threadId).toBe(threadId);
+  expect(third.input).toContain('Name its builder too.');
+  third.say('Ada built it.');
+  accepted(await third.finish());
+  await delivered(goal, third);
+
+  const turns = [first, second, third].map(({ lineage }) => lineage.turnId);
+  expect((await goal.read()).tasks).toMatchObject([
+    {
+      ...{ threadId, cardId: card.cardId, taskSequence: 3 },
+      turns: turns.map((turnId, index) => ({
+        turnId,
+        attempt: {
+          ...{ role: 'worker', taskSequence: index + 1 },
+          continuesTurnId: turns[index - 1] ?? null,
+        },
+      })),
+    },
+  ]);
+}, 240_000);
+
+it('the results of a card are the files that its Worker delivered, not a file that a person attached', async () => {
+  const goal = await openGoal(seed, provider, idle);
+  const card = await select(goal, 'Describe the harbour');
+  const first = await deliver(goal, card, 'Draft one.');
+  ok(await review(goal, card, first.delivery, 'request-changes'));
+  await waitForRelease(goal, first.worker);
+
+  const notes = Buffer.from('The harbour is closed in winter.');
+  const attached = ok(
+    await goal.call('artifact.import-inline', {
+      title: 'Notes of the person',
+      mediaType: 'text/plain',
+      byteLength: notes.byteLength,
+      contentDigest: `sha256:${createHash('sha256').update(notes).digest('hex')}`,
+      contentBase64: notes.toString('base64'),
+    })
+  ).artifactId as string;
+  const { threadId } = first.worker.lineage;
+  ok(
+    await writeTo(goal, threadId, {
+      input: 'Use my notes.',
+      artifactRefs: [{ artifactId: attached, artifactVersion: 1 }],
+    })
+  );
+  const worker = await goal.worker([first.worker]);
+  expect(worker.lineage.threadId).toBe(threadId);
+  const { artifactId: made } = await useTool(worker, SUBMIT, reportOf(worker));
+  worker.say('Draft two.');
+  accepted(await worker.finish());
+
+  const { turnId } = worker.lineage;
+  const { delivery } = await delivered(goal, worker);
+  // The Turn shows both files, so its references alone do not tell which one is a result.
+  expect(
+    (await goal.items(threadId))
+      .filter(
+        (item: { turnId: string; type: string }) =>
+          item.turnId === turnId && item.type === 'artifact-reference'
+      )
+      .map(({ artifactId }: { artifactId: string }) => artifactId)
+      .sort()
+  ).toEqual([attached, made].sort());
+  expect(delivery.resultRefs.map(({ artifactId }: { artifactId: string }) => artifactId)).toEqual([
+    made,
+  ]);
 }, 240_000);
 
 it('A-WRK-20: a person can continue one stopped card without changing the limit or releasing its sibling', async () => {

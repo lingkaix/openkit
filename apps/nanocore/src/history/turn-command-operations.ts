@@ -8,8 +8,12 @@ import {
   isActiveConfigRevisionInTx,
   recordTurnConfigRefsInTx,
 } from '../config/config-spine-sql.js';
-import type { GoalAuthorityReadContext } from '../goals/goal-decisions.js';
-import { continueGoalTask } from '../goals/goal-task-admission.js';
+import {
+  continueGoalTask,
+  WORKER_TURN_ADMISSION_READS,
+  type WorkerTurnAdmission,
+  workerTurnAdmission,
+} from '../goals/goal-task-admission.js';
 import { requireTaskTakesWork, whyNoTaskWork } from '../goals/goal-task-state.js';
 import {
   type DeliveredOutcomes,
@@ -34,10 +38,9 @@ import {
 } from '../storage/core-write-operation-table.js';
 import { readRevisionGenerationContextInTx } from '../storage/installation-audit.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
-import type { StorageCaller } from '../storage/storage-caller.js';
 import { workerInputId } from './core-run-turns.js';
 import { decidedGateEffect, type ShownOutcome } from './gate-outcomes.js';
-import type { HistoryReader, HistoryWriter } from './history-events.js';
+import type { HistoryReader } from './history-events.js';
 import { putItems } from './history-items.js';
 import {
   authorizeHistoryCaller,
@@ -298,42 +301,32 @@ export function admitWorkerTurnEffects(
  * Thread is open.
  */
 export function admitWorkerTurn(
-  writer: HistoryWriter,
+  admission: WorkerTurnAdmission,
   thread: ThreadRow,
   turn: Pick<Turn, 'id' | 'triggerActor' | 'delegatedBy' | 'fileInputs'> & {
     readonly triggerSource: NonNullable<Turn['triggerSource']>;
   },
   facts: WorkerTurnFacts,
   /** Where the message came in. */
-  ingress: 'api' | 'remote-mcp' = 'api',
-  caller?: StorageCaller,
-  authority?: GoalAuthorityReadContext
+  ingress: 'api' | 'remote-mcp' = 'api'
 ): void {
-  const { owner, now } = writer;
+  const { owner, now } = admission;
   const threadId = thread.thread.id;
   // The other kinds of Thread belong to an Assistant that Core runs itself.
   if (thread.thread.entryPath !== 'conversation') refuse('invalid_request', 'thread-entry-path');
   // A Task Thread takes work only while its Goal gives out work, whoever writes to it.
   if (owner.kind === 'workspace') {
-    requireTaskTakesWork(writer.tx, owner.workspaceId, threadId);
-    continueGoalTask(
-      writer,
-      owner.workspaceId,
-      threadId,
-      turn.id,
-      facts.agentId,
-      caller,
-      authority
-    );
+    requireTaskTakesWork(admission.tx, owner.workspaceId, threadId);
+    continueGoalTask(admission, owner.workspaceId, threadId, turn.id, facts.agentId);
   }
   const outcomes = readyForWorker(
-    writer.tx,
+    admission.tx,
     threadId,
     facts.agentId,
     personOfOutcomes(facts.text, turn)
   );
   if (facts.text === null && outcomes.length === 0) refuse('invalid_request', 'worker-input');
-  const row = createTurn(writer, thread, {
+  const row = createTurn(admission, thread, {
     turn: {
       ...turn,
       owner,
@@ -356,18 +349,18 @@ export function admitWorkerTurn(
   });
   if (facts.configRefs && facts.configRefs.length > 0) {
     const hasTurnConfigRefsTable =
-      writer.tx.get<{ readonly ok: number }>(
+      admission.tx.get<{ readonly ok: number }>(
         `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'turn_config_refs'`
       )?.ok === 1;
     if (hasTurnConfigRefsTable) {
       recordTurnConfigRefsInTx(
         {
           get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
-            writer.tx.get<T>(sql, ...params),
+            admission.tx.get<T>(sql, ...params),
           all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
-            writer.tx.all<T>(sql, ...params),
+            admission.tx.all<T>(sql, ...params),
           run: (sql: string, ...params: unknown[]) => ({
-            changes: writer.tx.run(sql, ...params).changes,
+            changes: admission.tx.run(sql, ...params).changes,
           }),
         },
         row.turn.id,
@@ -389,9 +382,9 @@ export function admitWorkerTurn(
       createdAt: now,
       completedAt: now,
     };
-    putItems(writer, turn.id, [message as Item]);
+    putItems(admission, turn.id, [message as Item]);
   }
-  freezeOutcomes(writer, row, outcomes, facts.text === null ? 'outcome' : 'carried');
+  freezeOutcomes(admission, row, outcomes, facts.text === null ? 'outcome' : 'carried');
 }
 
 /** A Turn without a message of its own works for one person and takes only what concerns that person. */
@@ -435,8 +428,7 @@ function startCommand(command: StartCommand) {
     kind: 'write',
     op: `history.turn-command.${command}`,
     families: ['workspace'],
-    readsCore: true,
-    readsNanoHost: 'optional',
+    ...WORKER_TURN_ADMISSION_READS,
     lifecycleObjects: ['Turn', 'Item', 'Gate'],
     bindSubject: (input: StartTurnInput) => historyDbKey(input.owner),
     effects: ({ tx, coreTx, generation }: StorageReadContext, input: StartTurnInput) =>
@@ -510,12 +502,7 @@ function startCommand(command: StartCommand) {
       if (command === 'task.start' && thread.thread.visibility !== 'workspace')
         refuse('shared_thread_required', 'task-thread');
       admitWorkerTurn(
-        {
-          ...writerOf(ctx, input),
-          nanohostTx: ctx.nanohostTx,
-          nanohostUnavailable: ctx.nanohostUnavailable,
-          dataRoot: ctx.dataRoot,
-        },
+        workerTurnAdmission(ctx, input),
         thread,
         {
           id,
@@ -527,9 +514,7 @@ function startCommand(command: StartCommand) {
               : { kind: 'user-input', summary: 'Direct Worker input.' },
         },
         input.facts,
-        input.ingress,
-        input.caller,
-        { coreTx: ctx.coreTx, dataRoot: ctx.dataRoot, coreMode: ctx.coreMode }
+        input.ingress
       );
       audit(ctx, input, command, input.threadId, 'Turn accepted.', id);
     },
@@ -577,8 +562,7 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
     kind: 'write',
     op: 'history.turn-command.start-for-outcomes',
     families: ['workspace'],
-    readsCore: true,
-    readsNanoHost: 'optional',
+    ...WORKER_TURN_ADMISSION_READS,
     lifecycleObjects: ['Turn', 'Item', 'Gate'],
     bindSubject: (input: StartForOutcomesInput) => historyDbKey(input.owner),
     authorize: authorizeHistoryCaller,
@@ -621,45 +605,20 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
             input.facts
           )
         : [],
-    handler: (
-      {
-        tx,
-        coreTx,
-        nanohostTx,
-        nanohostUnavailable,
-        dataRoot,
-        coreMode,
-        generation,
-        now,
-      }: StorageWriteContext,
-      input: StartForOutcomesInput
-    ): boolean => {
+    handler: (ctx: StorageWriteContext, input: StartForOutcomesInput): boolean => {
+      const { tx } = ctx;
       const outcomes = outcomesToStart(tx, input);
       if (outcomes.length === 0) return false;
       const approvals = outcomes.filter(({ gate }) => gate.kind === 'approval').length;
       admitWorkerTurn(
-        {
-          tx,
-          coreTx,
-          nanohostTx,
-          nanohostUnavailable,
-          dataRoot,
-          generation,
-          now,
-          owner: input.owner,
-          contentRoot: input.contentRoot,
-          requestId: null,
-        },
+        workerTurnAdmission(ctx, { ...input, requestId: null }),
         visibleThread(tx, input, input.threadId),
         {
           id: input.turnId,
           triggerActor: { kind: 'user', id: input.userId },
           triggerSource: outcomeTrigger(approvals, outcomes.length - approvals),
         },
-        input.facts,
-        'api',
-        input.caller,
-        { coreTx, dataRoot, coreMode }
+        input.facts
       );
       return true;
     },

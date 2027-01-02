@@ -1,13 +1,20 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { allocateEntityId, type Item } from '@openkit/protocol';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { commitArtifactVersion, importArtifact, withUploadedFile } from '../files/artifacts.js';
+import {
+  commitArtifactVersion,
+  importArtifact,
+  outputArtifact,
+  withUploadedFile,
+} from '../files/artifacts.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { goalOperations } from '../goals/goal-commands.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import { goalWakeOperations } from '../goals/goal-wake-operations.js';
 import { readProjectedGoalTaskContext } from '../goals/index.js';
+import { artifactReferenceItemId } from '../history/artifact-reference-id.js';
 import { workerInputId } from '../history/core-run-turns.js';
 import { openThread } from '../history/thread-commands.js';
 import { workspaceHistory } from '../history/work-history.js';
@@ -26,6 +33,12 @@ const USER_ID = 'usr_00000000-0000-7000-8000-000000000201';
 const WORKER_AGENT_ID = 'agent_codex_host';
 const REVIEWER_AGENT_ID = 'agent_claude_reviewer';
 
+/** How a verdict names the Item that it judged. */
+const citationOf = (item: Item) => ({
+  itemId: item.id,
+  digest: `sha256:${sha256CanonicalJson(item)}`,
+});
+
 const digestOf = (bytes: string) => `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
 
 describe('Finding 11: Artifact inputs must match the cited delivery and verdict', () => {
@@ -40,6 +53,7 @@ describe('Finding 11: Artifact inputs must match the cited delivery and verdict'
     fixture.close();
   });
 
+  /** A file that a person brings. No Turn produced it. */
   async function createArtifactVersion(bytes: string, title: string) {
     const { dataRoot, workspaceId } = fixture;
     const caller = {
@@ -155,14 +169,18 @@ describe('Finding 11: Artifact inputs must match the cited delivery and verdict'
     };
   }
 
+  /** One Worker Turn that shows the files of a person and hands in its own file and answer. */
   async function dispatchAndDeliver(
     env: Awaited<ReturnType<typeof setupGoalWithWorker>>,
-    deliveredArtifact: {
-      readonly artifactId: string;
-      readonly version: number;
-      readonly lastMutationRequestId: string;
-    },
-    taskThreadId: string | null = null
+    {
+      file = 'delivered-v1-content',
+      answer = 'Delivered specification Artifact v1.',
+      attached = [],
+    }: {
+      readonly file?: string | null;
+      readonly answer?: string | null;
+      readonly attached?: readonly Awaited<ReturnType<typeof createArtifactVersion>>[];
+    } = {}
   ) {
     const { client, target, caller, owner, contentRoot, goal, sourceCard, coordinatorTurnId } = env;
     const { value: task } = await client.write(target, goalTaskOperations.ops.dispatch, {
@@ -174,7 +192,7 @@ describe('Finding 11: Artifact inputs must match the cited delivery and verdict'
       intentRevision: goal.intentRevision,
       threadId: goal.threadId,
       coordinatorTurnId,
-      taskThreadId,
+      taskThreadId: null,
       agentId: WORKER_AGENT_ID,
       role: 'worker',
       deliveryItemId: null,
@@ -195,50 +213,69 @@ describe('Finding 11: Artifact inputs must match the cited delivery and verdict'
 
     const coreHistory = workspaceHistory(fixture.dataRoot, owner.workspaceId, CORE_CALLER);
     const now = new Date().toISOString();
-    const artifactRefItem: Item = {
-      id: allocateEntityId('it'),
-      owner,
-      threadId: task.threadId,
-      turnId: task.turnId,
-      type: 'artifact-reference',
-      status: 'completed',
-      artifactId: deliveredArtifact.artifactId,
-      artifactVersion: deliveredArtifact.version,
-      lastMutationRequestId: deliveredArtifact.lastMutationRequestId,
-      title: 'Delivered spec',
-      summary: null,
-      createdAt: now,
-      completedAt: now,
-    };
-    const finalAnswerItem: Item = {
-      id: allocateEntityId('it'),
-      owner,
-      threadId: task.threadId,
-      turnId: task.turnId,
-      type: 'assistant-message',
-      status: 'completed',
-      text: 'Delivered specification Artifact v1.',
-      createdAt: now,
-      completedAt: now,
-    };
-    await recordTurn(coreHistory, task.turnId, {
-      start: true,
-      items: [artifactRefItem, finalAnswerItem],
-    });
+    const place = { owner, threadId: task.threadId, turnId: task.turnId };
+    const attachedItems = attached.map(
+      ({ artifactId, version, lastMutationRequestId }): Item => ({
+        ...place,
+        id: artifactReferenceItemId(artifactId, task.turnId),
+        type: 'artifact-reference',
+        status: 'completed',
+        artifactId,
+        artifactVersion: version,
+        lastMutationRequestId,
+        title: 'Attached by a person',
+        summary: null,
+        createdAt: now,
+        completedAt: now,
+      })
+    );
+    await recordTurn(coreHistory, task.turnId, { start: true, items: attachedItems });
+    const delivered =
+      file === null
+        ? null
+        : await outputArtifact(coreHistory, {
+            turnId: task.turnId,
+            requestId: randomUUID(),
+            artifactId: allocateEntityId('ar'),
+            kind: 'report',
+            title: 'Delivered spec',
+            content: { format: 'json', body: JSON.stringify(file) },
+          });
+    const answerItem: Item | null =
+      answer === null
+        ? null
+        : {
+            ...place,
+            id: allocateEntityId('it'),
+            type: 'assistant-message',
+            status: 'completed',
+            text: answer,
+            createdAt: now,
+            completedAt: now,
+          };
+    if (answerItem) await recordTurn(coreHistory, task.turnId, { items: [answerItem] });
     await endTurn(coreHistory, task.turnId, { outcome: 'completed' });
 
     const view = await client.read(target, goalOperations.ops.read, env.address);
-    const projectedDelivery = view.tasks
+    const delivery = view.tasks
       .find((t) => t.threadId === task.threadId)
       ?.turns.find((t) => t.turnId === task.turnId)?.delivery;
-    expect(projectedDelivery?.itemId).toBe(finalAnswerItem.id);
+    // The Turn also shows files, but what it cites is its final answer.
+    if (answerItem) expect(delivery).toMatchObject(citationOf(answerItem));
+    return { task, delivered, delivery, attachedItems, answerItem };
+  }
 
+  /** The usual delivery: one file and one answer. */
+  async function deliverSpec(env: Awaited<ReturnType<typeof setupGoalWithWorker>>, file: string) {
+    const { task, delivered, answerItem } = await dispatchAndDeliver(env, { file });
+    if (!delivered || !answerItem) throw new Error('The Turn handed in nothing.');
+    const { itemId: finalItemId, digest: finalDigest } = citationOf(answerItem);
     return {
-      task,
+      delivered,
       inputItemId: workerInputId(task.turnId),
-      artifactRefItem,
-      finalAnswerItem,
-      finalDigest: projectedDelivery!.digest,
+      referenceItemId: artifactReferenceItemId(delivered.id, task.turnId),
+      finalItemId,
+      finalDigest,
     };
   }
 
@@ -246,12 +283,11 @@ describe('Finding 11: Artifact inputs must match the cited delivery and verdict'
     const env = await setupGoalWithWorker([WORKER_AGENT_ID, REVIEWER_AGENT_ID]);
     const { client, target, actor, address, contentRoot, sourceCard } = env;
 
-    const delivered = await createArtifactVersion('delivered-v1-content', 'Delivered spec');
     const unrelated = await createArtifactVersion('unrelated-secret-spec', 'Unrelated artifact');
 
-    const { inputItemId, artifactRefItem, finalAnswerItem, finalDigest } = await dispatchAndDeliver(
+    const { delivered, inputItemId, referenceItemId, finalItemId, finalDigest } = await deliverSpec(
       env,
-      delivered
+      'delivered-v1-content'
     );
 
     // Reviewer's exact example: naming a Worker Turn's input Item as sourceDeliveryItemId
@@ -292,8 +328,8 @@ describe('Finding 11: Artifact inputs must match the cited delivery and verdict'
           {
             kind: 'artifact',
             sourceCardId: sourceCard.cardId,
-            sourceDeliveryItemId: finalAnswerItem.id,
-            artifactId: delivered.artifactId,
+            sourceDeliveryItemId: finalItemId,
+            artifactId: delivered.id,
             artifactVersion: delivered.version,
             digest: delivered.contentDigest,
           },
@@ -314,7 +350,7 @@ describe('Finding 11: Artifact inputs must match the cited delivery and verdict'
       taskThreadId: null,
       agentId: REVIEWER_AGENT_ID,
       role: 'reviewer',
-      deliveryItemId: finalAnswerItem.id,
+      deliveryItemId: finalItemId,
       cadenceTickAt: null,
       text: 'Review the delivered Artifact.',
       requestId: randomUUID(),
@@ -342,8 +378,8 @@ describe('Finding 11: Artifact inputs must match the cited delivery and verdict'
       expect.objectContaining({
         kind: 'artifact',
         sourceCardId: sourceCard.cardId,
-        sourceDeliveryItemId: finalAnswerItem.id,
-        artifactId: delivered.artifactId,
+        sourceDeliveryItemId: finalItemId,
+        artifactId: delivered.id,
         artifactVersion: delivered.version,
         readable: true,
         exists: true,
@@ -365,7 +401,7 @@ describe('Finding 11: Artifact inputs must match the cited delivery and verdict'
         cardRevision: sourceCard.revision,
         outcome: 'accept',
         category: null,
-        deliveryItemId: finalAnswerItem.id,
+        deliveryItemId: finalItemId,
         deliveryDigest: finalDigest,
         body: 'Accepted delivered specification.',
       },
@@ -385,7 +421,7 @@ describe('Finding 11: Artifact inputs must match the cited delivery and verdict'
           {
             kind: 'artifact',
             sourceCardId: sourceCard.cardId,
-            sourceDeliveryItemId: finalAnswerItem.id,
+            sourceDeliveryItemId: finalItemId,
             artifactId: unrelated.artifactId,
             artifactVersion: unrelated.version,
             digest: unrelated.contentDigest,
@@ -408,8 +444,8 @@ describe('Finding 11: Artifact inputs must match the cited delivery and verdict'
           {
             kind: 'artifact',
             sourceCardId: sourceCard.cardId,
-            sourceDeliveryItemId: artifactRefItem.id,
-            artifactId: delivered.artifactId,
+            sourceDeliveryItemId: referenceItemId,
+            artifactId: delivered.id,
             artifactVersion: delivered.version,
             digest: delivered.contentDigest,
           },
@@ -430,7 +466,7 @@ describe('Finding 11: Artifact inputs must match the cited delivery and verdict'
     const v2 = await commitArtifactVersion(userHistory, {
       actor: { kind: 'user', id: USER_ID },
       requestId: randomUUID(),
-      artifactId: delivered.artifactId,
+      artifactId: delivered.id,
       expectedArtifactVersion: delivered.version,
       threadId: notesThreadId,
       title: 'Delivered spec',
@@ -450,8 +486,8 @@ describe('Finding 11: Artifact inputs must match the cited delivery and verdict'
           {
             kind: 'artifact',
             sourceCardId: sourceCard.cardId,
-            sourceDeliveryItemId: finalAnswerItem.id,
-            artifactId: delivered.artifactId,
+            sourceDeliveryItemId: finalItemId,
+            artifactId: delivered.id,
             artifactVersion: v2.artifact.version,
             digest: v2.artifact.contentDigest,
           },
@@ -464,8 +500,8 @@ describe('Finding 11: Artifact inputs must match the cited delivery and verdict'
     const exactAcceptedPin = {
       kind: 'artifact' as const,
       sourceCardId: sourceCard.cardId,
-      sourceDeliveryItemId: finalAnswerItem.id,
-      artifactId: delivered.artifactId,
+      sourceDeliveryItemId: finalItemId,
+      artifactId: delivered.id,
       artifactVersion: delivered.version,
       digest: delivered.contentDigest,
     };
@@ -515,9 +551,7 @@ describe('Finding 11: Artifact inputs must match the cited delivery and verdict'
   it('refuses citing a returned (request-changes) delivery', async () => {
     const env = await setupGoalWithWorker([WORKER_AGENT_ID]);
     const { client, target, actor, address, contentRoot, sourceCard } = env;
-    const delivered = await createArtifactVersion('returned-v1-content', 'Returned spec');
-
-    const { finalAnswerItem, finalDigest } = await dispatchAndDeliver(env, delivered);
+    const { delivered, finalItemId, finalDigest } = await deliverSpec(env, 'returned-v1-content');
 
     await client.write(target, goalOperations.ops['goal.entry.add'], {
       ...address,
@@ -532,7 +566,7 @@ describe('Finding 11: Artifact inputs must match the cited delivery and verdict'
         cardRevision: sourceCard.revision,
         outcome: 'request-changes',
         category: null,
-        deliveryItemId: finalAnswerItem.id,
+        deliveryItemId: finalItemId,
         deliveryDigest: finalDigest,
         body: 'Needs revision before acceptance.',
       },
@@ -551,8 +585,8 @@ describe('Finding 11: Artifact inputs must match the cited delivery and verdict'
           {
             kind: 'artifact',
             sourceCardId: sourceCard.cardId,
-            sourceDeliveryItemId: finalAnswerItem.id,
-            artifactId: delivered.artifactId,
+            sourceDeliveryItemId: finalItemId,
+            artifactId: delivered.id,
             artifactVersion: delivered.version,
             digest: delivered.contentDigest,
           },
@@ -560,4 +594,90 @@ describe('Finding 11: Artifact inputs must match the cited delivery and verdict'
       })
     ).rejects.toMatchObject({ code: 'goal_evidence_unavailable' });
   });
+
+  it.each([
+    ['beside the file of its Worker', {}],
+    ['as the only thing that its Turn showed', { file: null, answer: null }],
+  ])(
+    'a card that was accepted with an attached file keeps its acceptance, but the file is no result (%s)',
+    async (_where, handedIn) => {
+      const env = await setupGoalWithWorker([WORKER_AGENT_ID]);
+      const { client, target, actor, owner, address, contentRoot, sourceCard } = env;
+      const attached = await createArtifactVersion('notes of a person', 'Attached notes');
+      const { task, delivered, delivery, attachedItems, answerItem } = await dispatchAndDeliver(
+        env,
+        {
+          ...handedIn,
+          attached: [attached],
+        }
+      );
+      const nameOf = (artifactId: string, artifactVersion: number, digest: string) => ({
+        artifactId,
+        artifactVersion,
+        digest,
+      });
+      const notes = nameOf(attached.artifactId, attached.version, attached.contentDigest);
+      const results = delivered
+        ? [nameOf(delivered.id, delivered.version, delivered.contentDigest)]
+        : [];
+      expect(delivery?.resultRefs ?? []).toEqual(results);
+      // A Turn that only shows the file of a person handed in nothing that anyone can judge.
+      if (!delivered) expect(delivery).toBeUndefined();
+
+      // Before the rule, a verdict named the attached file as a result, and judged it when the Turn
+      // had no answer.
+      const judged = citationOf(answerItem ?? attachedItems[0]!);
+      const verdictId = allocateEntityId('it');
+      const at = new Date().toISOString();
+      await recordTurn(
+        workspaceHistory(fixture.dataRoot, owner.workspaceId, CORE_CALLER),
+        env.coordinatorTurnId,
+        {
+          items: [
+            {
+              ...{ id: verdictId, owner, turnId: env.coordinatorTurnId },
+              ...{ threadId: address.threadId, type: 'status', ingress: 'core' },
+              ...{ status: 'completed', level: 'info', title: 'Goal review' },
+              summary: 'Accepted.',
+              goalEntry: {
+                ...{ kind: 'review', goalId: address.goalId, cardId: sourceCard.cardId },
+                ...{ cardRevision: sourceCard.revision, outcome: 'accept', category: null },
+                requirementRevision: sourceCard.requirementRevision,
+                changeRevision: env.goal.changeRevision,
+                deliveryItemId: judged.itemId,
+                deliveryDigest: judged.digest,
+                artifactRefs: [notes, ...results],
+                author: { kind: 'user', id: USER_ID },
+                body: 'Accepted.',
+              },
+              ...{ createdAt: at, completedAt: at },
+            },
+          ],
+        }
+      );
+
+      const view = await client.read(target, goalOperations.ops.read, address);
+      expect(view.board?.cardStates[sourceCard.cardId]?.status).toBe('done');
+      expect(view.cards[0]?.acceptedDelivery).toMatchObject({
+        itemId: judged.itemId,
+        turnId: task.turnId,
+        resultRefs: results,
+        acceptedBy: { kind: 'user', id: USER_ID },
+        acceptedAt: at,
+      });
+      // A card that somebody gave this file as an input of the accepted card keeps that input.
+      const pin = {
+        ...{ kind: 'artifact' as const, sourceCardId: sourceCard.cardId },
+        ...{ sourceDeliveryItemId: judged.itemId, ...notes },
+      };
+      const { value } = await client.write(target, goalOperations.ops['goal.card.create'], {
+        ...{ ...address, actor, contentRoot, requestId: randomUUID() },
+        ...{ operation: 'goal.card.create', description: 'Read the notes', upstreamInputs: [pin] },
+        disposition: 'selected',
+      });
+      expect(
+        value.cards.find(({ description }) => description === 'Read the notes')?.upstreamInputs
+      ).toEqual([pin]);
+    }
+  );
 });

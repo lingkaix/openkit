@@ -112,9 +112,6 @@ import {
   writerOf,
 } from './thread-command-operations.js';
 import {
-  admitWorkerTurn,
-  admitWorkerTurnEffects,
-  parseWorkerTurnFacts,
   type StartCommand,
   startedTurnId,
   visibleTurn,
@@ -546,31 +543,6 @@ export function startedTurnIdForCommand(
   input: Parameters<typeof startedTurnId>[1]
 ): string {
   return startedTurnId(command, input);
-}
-
-/** Parses and validates `WorkerTurnFacts` for an in-transaction Worker Turn admission. */
-export function parseWorkerTurnFactsInTx(value: unknown): WorkerTurnFacts {
-  return parseWorkerTurnFacts(value);
-}
-
-/** Declares lifecycle effects for admitting a queued Worker Turn with its input and outcomes. */
-export function admitWorkerTurnEffectsInTx(
-  reader: HistoryReader,
-  turn: Parameters<typeof admitWorkerTurnEffects>[1],
-  facts: Parameters<typeof admitWorkerTurnEffects>[2]
-): LifecycleEffect[] {
-  return admitWorkerTurnEffects(reader, turn, facts);
-}
-
-/** Admits a queued Worker Turn, its input Item, and ready outcomes in the caller's transaction. */
-export function admitWorkerTurnInTx(
-  writer: HistoryWriter,
-  thread: ThreadRow,
-  turn: Parameters<typeof admitWorkerTurn>[2],
-  facts: WorkerTurnFacts,
-  ingress: 'api' | 'remote-mcp' = 'api'
-): void {
-  admitWorkerTurn(writer, thread, turn, facts, ingress);
 }
 
 /** Reads one pending/resolved/ended Gate row by request id inside a Workspace transaction. */

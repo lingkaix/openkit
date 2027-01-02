@@ -29,6 +29,7 @@ import {
   queueProposalBase,
   saveWorkspaceMaterialRevision,
 } from '../files/materials.js';
+import { WORKER_TURN_ADMISSION_READS, workerTurnAdmission } from '../goals/goal-task-admission.js';
 import type {
   StorageReadContext,
   StorageReadTx,
@@ -417,8 +418,8 @@ function startFollowUp(
   artifact: Artifact,
   review: ArtifactReviewRecord
 ): string {
-  const { tx, now, generation } = ctx;
-  const { workspaceId, followUp, contentRoot, requestId, actor } = input;
+  const { tx, now } = ctx;
+  const { workspaceId, followUp, contentRoot, requestId, actor, caller } = input;
   const { sourceThreadId: threadId, sourceTurnId, sourceAgentId, materialProposal } = review;
   if (!threadId || !sourceTurnId || !sourceAgentId)
     return refuseArtifact('recovery_required', 'review-source');
@@ -440,7 +441,7 @@ function startFollowUp(
       )
     );
   const id = followUpTurnId(input);
-  const writer = { tx, now, owner, contentRoot, requestId, generation };
+  const writer = workerTurnAdmission(ctx, { owner, contentRoot, requestId, caller });
   admitWorkerTurn(
     writer,
     thread,
@@ -587,6 +588,7 @@ export const artifactReviewStorageOperations = defineOwnerStorageOperations('His
     ...shared,
     kind: 'write',
     op: 'history.artifact-review.decide',
+    ...WORKER_TURN_ADMISSION_READS,
     lifecycleObjects: ['Turn', 'Item', 'Gate'],
     effects: ({ tx }: StorageReadContext, input: Decide): LifecycleEffect[] => {
       const { workspaceId, artifactId, contentRoot, followUp, actor } = input;

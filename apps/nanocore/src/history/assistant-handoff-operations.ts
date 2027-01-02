@@ -8,6 +8,7 @@ import {
   responsibleUserIdForActor,
   type Thread,
 } from '@openkit/protocol';
+import { WORKER_TURN_ADMISSION_READS, workerTurnAdmission } from '../goals/goal-task-admission.js';
 import { outcomeTrigger, recordDelivery } from '../runtime/worker-outcomes.js';
 import {
   ANSWERS_NO_RECORD,
@@ -384,6 +385,7 @@ export const assistantHandoffOperations = defineOwnerStorageOperations('History'
     kind: 'write',
     op: 'history.assistant-handoff.start-task',
     families: ['workspace'],
+    ...WORKER_TURN_ADMISSION_READS,
     lifecycleObjects: ['Turn', 'Item', 'Gate'],
     bindSubject: (input: StartTaskRequest) => historyDbKey(input.owner),
     authorize: authorizeHistoryCaller,
@@ -441,7 +443,7 @@ export const assistantHandoffOperations = defineOwnerStorageOperations('History'
       }
       if (existingThread) return refuse('recovery_required', 'assistant-handoff-child-thread');
       if (parentThreadId) visibleThread(tx, input, parentThreadId);
-      const writer = writerOf(ctx, input);
+      const writer = workerTurnAdmission(ctx, input);
       createThread(writer, taskThread(owner, facts.text, parentThreadId, taskThreadId, now));
       admitWorkerTurn(
         writer,

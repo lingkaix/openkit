@@ -74,7 +74,12 @@ import {
 import { approvedDomain, type GoalAuthorityReadContext } from './goal-decisions.js';
 import { assertValidUpstreamInputsInTx } from './goal-evidence.js';
 import { listGoalEntryItemsInTx } from './goal-results.js';
-import { assertGoalTaskVisibilityBoundaryInTx, requireTaskGrant } from './goal-task-admission.js';
+import {
+  assertGoalTaskVisibilityBoundaryInTx,
+  requireTaskGrant,
+  WORKER_TURN_ADMISSION_READS,
+  workerTurnAdmission,
+} from './goal-task-admission.js';
 import { requireTaskTakesWork, taskKey } from './goal-task-state.js';
 import { createTask, createTaskEffects } from './goal-tasks.js';
 
@@ -477,8 +482,7 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
     kind: 'write',
     op: 'history.goal.task.dispatch',
     families: ['workspace'],
-    readsCore: true,
-    readsNanoHost: 'optional',
+    ...WORKER_TURN_ADMISSION_READS,
     lifecycleObjects: ['Task', 'Agent', 'Turn', 'Item', 'Gate'],
     bindSubject: dbKeyOf,
     validateInput: (payload: unknown): DispatchInput => {
@@ -563,39 +567,23 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
         input.caller,
         { contentRoot }
       );
-      const authority: GoalAuthorityReadContext = {
-        coreTx: ctx.coreTx,
-        dataRoot: ctx.dataRoot,
-        coreMode: ctx.coreMode,
-      };
-      requireTaskGrant(tx, row, cardId, agentId, nowMs, authority);
-      if (!approvedDomain(tx, row, nowMs, authority)) {
-        throw new StorageOperationRefusalError('goal_task_not_allowed');
-      }
-      assertDispatchAllowedByBoard(tx, row, card, nowMs, {
-        role,
-        contentRoot,
-        caller: input.caller,
-        coreTx: ctx.coreTx,
-        nanohostTx: ctx.nanohostTx,
-        nanohostUnavailable: ctx.nanohostUnavailable,
-        dataRoot: ctx.dataRoot,
-        now,
-      });
-      if (!input.hasRoom && hasWork(tx, input)) refuse('scheduler_queue_full', 'goal-task-room');
       const owner = ownerOf(input);
-      const writer = {
-        tx,
-        coreTx: ctx.coreTx,
-        nanohostTx: ctx.nanohostTx,
-        nanohostUnavailable: ctx.nanohostUnavailable,
-        dataRoot: ctx.dataRoot,
-        now,
+      const writer = workerTurnAdmission(ctx, {
         owner,
         contentRoot,
         requestId,
-        generation,
-      };
+        caller: input.caller,
+      });
+      requireTaskGrant(tx, row, cardId, agentId, nowMs, writer);
+      if (!approvedDomain(tx, row, nowMs, writer)) {
+        throw new StorageOperationRefusalError('goal_task_not_allowed');
+      }
+      assertDispatchAllowedByBoard(tx, row, card, nowMs, {
+        ...writer,
+        role,
+        contentRoot,
+      });
+      if (!input.hasRoom && hasWork(tx, input)) refuse('scheduler_queue_full', 'goal-task-room');
       const { threadId, turnId } = idsOf(input);
       const allCardsById = new Map(cards.map((item) => [item.cardId, item]));
       const candidate = results.current(card);
@@ -651,7 +639,7 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
           createdAt: now,
           updatedAt: now,
         });
-        createTask(writer, workspaceId, link);
+        createTask({ ...writer, generation }, workspaceId, link);
       }
       const thread = readThreadRow(tx, owner, threadId);
       if (!thread) throw historyIntegrityError('goal-task-thread');
