@@ -500,7 +500,7 @@ it('shows each call of the server once in the Thread, with how it ended and what
   }
 
   accepted(await worker.finish());
-  await endOfTask(core, host, task, owner);
+  expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
   expect(await shownIn(core, task)).toEqual(shown);
   await core.stop();
   await expectBaseline(core, owner.userId, completed, ['hello', token, 'a'.repeat(100), 'hunter2']);
