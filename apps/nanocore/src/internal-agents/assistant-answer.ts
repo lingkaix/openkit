@@ -102,6 +102,7 @@ export interface AssistantQuestion {
 
 /** Failures of one call that come from what was asked, or from what was answered. */
 const REQUEST_FAILURES = [
+  'gateway_request_context_exceeded',
   'gateway_context_overflow',
   'gateway_output_limit',
   'gateway_provider_refused',

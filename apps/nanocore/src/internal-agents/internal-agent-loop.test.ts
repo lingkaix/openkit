@@ -790,6 +790,86 @@ describe('Assistant Tool calls in one Turn', () => {
     }
   });
 
+  it('treats Core local context estimate refusals as request failures rather than unavailable models', async () => {
+    const logicalModel = {
+      id: 'assistant',
+      displayName: 'Assistant',
+      capabilities: ['responses', 'tool-calling'],
+      contextManagement: { type: 'compaction' as const, compactThreshold: 16_000 },
+      contract: {
+        context: 32_768,
+        output: 4_096,
+        inputModalities: ['text'],
+        reasoning: false,
+      },
+      modelFamilyId: 'gpt-5',
+      reasoningEffortLevels: [],
+      routing: { strategy: 'order' as const },
+      routes: [],
+    };
+    const { GatewayAttemptFailure } = await import('../llm/gateway-execution.js');
+    const { ModelRequestAdmissionError } = await import('../llm/model-request-admission.js');
+    const localRefusal = new ModelRequestAdmissionError(
+      'internal_agent_context_exceeded',
+      'The complete request estimate exceeds the selected model context capacity.'
+    );
+    const provider = vi
+      .fn()
+      .mockRejectedValue(
+        new GatewayAttemptFailure({ kind: 'context_overflow', settled: true }, localRefusal, true)
+      );
+    const record = vi.spyOn(capture, 'recordTurnEnvironment').mockResolvedValue(undefined);
+    const supply = vi
+      .spyOn(gateway, 'createInternalAgentGatewayProvider')
+      .mockReturnValue(provider);
+    const prepare = vi
+      .spyOn(context, 'prepareInternalAgentContext')
+      .mockImplementation(async ({ requiredMessages, limits, signal, assertCurrent }) => ({
+        messages: requiredMessages,
+        limits,
+        signal,
+        assertCurrent,
+      }));
+    try {
+      type Args = Parameters<typeof answerWithModel>;
+      const result = await answerWithModel(
+        { runtimeConfig: { current: () => ({ openKitConfig: {} }) } } as Args[0],
+        {} as Args[1],
+        {
+          history: { owner: { kind: 'workspace', workspaceId: 'ws_home' } },
+          turn: { id: 'tu_ctx', threadId: 'th_ctx' },
+          signal: new AbortController().signal,
+        } as Args[2],
+        {
+          name: 'Assistant',
+          actorRef: { kind: 'user', id: 'user' },
+          authentication: undefined,
+          selection: { profile: null, logicalModel, logicalModels: [logicalModel] },
+          systemPrompt: 'Answer.',
+          text: 'Too large.',
+          tools: [],
+          assertCurrent: async () => {},
+          usage: {
+            agentId: 'assistant',
+            operation: 'edit',
+            summary: 'Edit',
+            endpoint: 'responses',
+          },
+        }
+      );
+      expect(result).toMatchObject({
+        kind: 'refused',
+        code: 'gateway_request_context_exceeded',
+      });
+      expect(result).not.toHaveProperty('isUnavailable', true);
+      expect((result as { explanation: string }).explanation).not.toMatch(/provider/i);
+    } finally {
+      prepare.mockRestore();
+      supply.mockRestore();
+      record.mockRestore();
+    }
+  });
+
   it('stops on an unknown effect before model feedback or another Tool in the same response', async () => {
     const execute = vi.fn(async () => {
       throw new ToolOutcomeUnknown();

@@ -3480,3 +3480,125 @@ describe('fail-closed managed Skill loading', () => {
     TIMEOUT
   );
 });
+
+describe('shared-window output cap handling on Pi loopback inference', () => {
+  it(
+    'omits synthesized max_completion_tokens/max_tokens for a shared-window model and keeps separate ceilings',
+    async () => {
+      const f = await fixture(() => ({ text: 'ok' }));
+      const host = f.start();
+      expect(
+        await f.open(host, {
+          mcpServers: [],
+          model: modelDescriptor('logical-a', { contextWindow: 500_000, maxOutputTokens: 500_000 }),
+        })
+      ).toMatchObject({ ok: true });
+      expect((await turn(host, 't_shared', 'Say hello.')).outcome.status).toBe('completed');
+      expect(f.inference.requests).toHaveLength(1);
+      expect(f.inference.requests[0]!.body).not.toHaveProperty('max_completion_tokens');
+      expect(f.inference.requests[0]!.body).not.toHaveProperty('max_tokens');
+
+      // Reconfigure to a separate ceiling (30,000 < 500,000) and verify the cap is sent verbatim.
+      expect(
+        await host.request({
+          model: modelDescriptor('logical-a', { contextWindow: 500_000, maxOutputTokens: 30_000 }),
+          op: 'configure',
+        })
+      ).toMatchObject({ ok: true });
+      expect((await turn(host, 't_sep', 'Short.')).outcome.status).toBe('completed');
+      expect(f.inference.requests).toHaveLength(2);
+      const sepBody = f.inference.requests[1]!.body;
+      expect(sepBody.max_completion_tokens ?? sepBody.max_tokens).toBe(30_000);
+      expect((await host.request({ op: 'close' })).ok).toBe(true);
+    },
+    TIMEOUT
+  );
+
+  it(
+    'preserves explicit maxTokens above pi-ai clamp, small explicit caps, and async replacement onPayload on registerModel streamSimple',
+    async () => {
+      const { InMemoryCredentialStore } = await import('@earendil-works/pi-ai');
+      const { normalizeContext } = await import('@earendil-works/pi-ai/utils/transcript');
+      const { ModelRuntime } = await import('@earendil-works/pi-coding-agent');
+      const { PI_PROVIDER_ALIAS, registerModel } = await import('./host.ts');
+      const f = await fixture(() => ({ text: 'ok' }));
+      const runtime = await ModelRuntime.create({
+        credentials: new InMemoryCredentialStore(),
+        modelsPath: null,
+        refreshOnCreate: true,
+      });
+      cleanups.push(async () => runtime.dispose());
+
+      const sendWith = async (
+        descriptor: ReturnType<typeof modelDescriptor>,
+        options?: {
+          readonly maxTokens?: number;
+          readonly onPayload?: (payload: unknown) => Promise<unknown>;
+        }
+      ) => {
+        registerModel(runtime, f.inference.url, descriptor);
+        const provider = runtime.getRegisteredProviderConfig(PI_PROVIDER_ALIAS);
+        const registered = runtime.getModel(PI_PROVIDER_ALIAS, descriptor.modelId);
+        expect(provider?.streamSimple).toBeTypeOf('function');
+        expect(registered).toBeDefined();
+        const stream = provider!.streamSimple!(
+          registered!,
+          normalizeContext({
+            messages: [{ role: 'user', content: 'ping', timestamp: Date.now() }],
+          }),
+          {
+            apiKey: f.inferenceCredential,
+            ...(options?.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
+            ...(options?.onPayload ? { onPayload: options.onPayload } : {}),
+          }
+        );
+        await stream.result();
+        return f.inference.requests.at(-1)!.body as Record<string, unknown>;
+      };
+
+      const shared = modelDescriptor('logical-shared', {
+        contextWindow: 500_000,
+        maxOutputTokens: 500_000,
+      });
+
+      // 1. Omitted cap on shared-window model -> deletes synthesized max_completion_tokens & max_tokens.
+      const omittedBody = await sendWith(shared);
+      expect(omittedBody).not.toHaveProperty('max_completion_tokens');
+      expect(omittedBody).not.toHaveProperty('max_tokens');
+
+      // 2. Explicit 498_000 and 500_000 (above pi-ai's ~495_901 clamp) survive verbatim on the wire.
+      const explicit498k = await sendWith(shared, { maxTokens: 498_000 });
+      expect(explicit498k.max_completion_tokens).toBe(498_000);
+      expect(explicit498k).not.toHaveProperty('max_tokens');
+
+      const explicit500k = await sendWith(shared, { maxTokens: 500_000 });
+      expect(explicit500k.max_completion_tokens).toBe(500_000);
+      expect(explicit500k).not.toHaveProperty('max_tokens');
+
+      // 3. Small explicit cap (32) survives verbatim.
+      const explicit32 = await sendWith(shared, { maxTokens: 32 });
+      expect(explicit32.max_completion_tokens).toBe(32);
+
+      // 4. Async replacement-object caller onPayload runs once, preserves caller edits, and applies cap rule to final object.
+      let onPayloadCalls = 0;
+      const replacedBody = await sendWith(shared, {
+        onPayload: async (payload) => {
+          onPayloadCalls += 1;
+          await Promise.resolve();
+          return { ...(payload as Record<string, unknown>), openkit_test_tag: 'preserved' };
+        },
+      });
+      expect(onPayloadCalls).toBe(1);
+      expect(replacedBody.openkit_test_tag).toBe('preserved');
+      expect(replacedBody).not.toHaveProperty('max_completion_tokens');
+      expect(replacedBody).not.toHaveProperty('max_tokens');
+
+      // 5. Separate ceiling (30_000 < 500_000) keeps pi-ai's cap untouched.
+      const separateBody = await sendWith(
+        modelDescriptor('logical-separate', { contextWindow: 500_000, maxOutputTokens: 30_000 })
+      );
+      expect(separateBody.max_completion_tokens ?? separateBody.max_tokens).toBe(30_000);
+    },
+    TIMEOUT
+  );
+});

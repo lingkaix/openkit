@@ -16,6 +16,7 @@ const inspect = {
 it.each([
   ['tests_failed', 'work'],
   ['provider_call_failed', 'system'],
+  ['gateway_request_context_exceeded', 'work'],
   ['workspace_collection_failed', 'system'],
   ['worker_files_contain_secret', 'needs-you'],
   ['workspace_access_denied', 'needs-you'],

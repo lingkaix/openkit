@@ -13,6 +13,11 @@ import {
   recordMcpToolSchemaSnapshotOffMain,
   startCapabilityCallOffMain,
 } from '../capability/gateway-storage.js';
+import {
+  createDefaultWorkerMcpGateway,
+  mcpCallFailure,
+  WorkerMcpGatewayCallError,
+} from '../capability/worker-mcp-gateway.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn } from '../history/work-history-writes.js';
 import { OperationError } from '../operation-error.js';
@@ -22,6 +27,7 @@ import { recordAgentEnvironmentPackageSnapshotOffMain } from '../runtime/aep-sna
 import { toolDefinitionDigest } from '../runtime/tool-definition-review.js';
 import { createWorkerTools } from '../runtime/worker-tools.js';
 import { publishGatewayPolicy } from '../test-support/gateway-routing-fixture.js';
+import { createMcpHttpStub } from '../test-support/mcp-http-stub.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { ensurePersonalWorkspace } from '../workspace/workspace-provisioning.js';
 import { workspaceDbPath } from './db.js';
@@ -810,6 +816,175 @@ describe('worker-tools replay identity, auditLineage requestId, and waiting-call
           )
         ).toEqual({ capability_call_id: call!.call_id });
       }
+    );
+  });
+
+  it('distinguishes upstream MCP 429 rate limits from 503 unavailability across tools/list, reads, and pre- vs post-contact Worker writes', async () => {
+    const fault = { method: '', status: 200 };
+    const stub = await createMcpHttpStub({
+      toolNames: ['echo'],
+      httpFailure: fault,
+    });
+    cleanups.push(() => stub.close());
+
+    const gateway = createDefaultWorkerMcpGateway();
+    cleanups.push(() => gateway.close());
+
+    const serverInput = (workspaceId: string, idSuffix: string) => ({
+      workspaceId,
+      server: {
+        id: `${SERVER_ID}-${idSuffix}`,
+        transport: { kind: 'http' as const, endpoint: stub.url, headers: {} },
+        timeoutMs: 5_000,
+        packageRootDigest: CATALOG_DIGEST,
+        catalogDigest: CATALOG_DIGEST,
+      },
+    });
+
+    // 1. tools/list: upstream 429 -> 429 mcp-rate-limited, upstream 503 -> 503 mcp-server-unavailable.
+    fault.method = 'tools/list';
+    fault.status = 429;
+    await expect(gateway.listTools(serverInput('ws_list_429', 'list-429'))).rejects.toMatchObject({
+      code: 'mcp-rate-limited',
+      status: 429,
+      upstreamEffect: 'contacted',
+      upstreamHttpStatus: 429,
+    });
+
+    fault.status = 503;
+    await expect(gateway.listTools(serverInput('ws_list_503', 'list-503'))).rejects.toMatchObject({
+      code: 'mcp-server-unavailable',
+      status: 503,
+      upstreamEffect: 'contacted',
+      upstreamHttpStatus: 503,
+    });
+
+    // 2. Read-only callTool: upstream 429 -> 429 mcp-rate-limited (status: 'failed'), 503 -> 503 mcp-call-failed.
+    fault.method = 'tools/call';
+    fault.status = 429;
+    let readRateLimitError: unknown;
+    try {
+      await gateway.callTool({
+        ...serverInput('ws_read_429', 'read-429'),
+        toolName: 'echo',
+        arguments: { message: 'read-429' },
+      });
+    } catch (error) {
+      readRateLimitError = error;
+    }
+    expect(readRateLimitError).toBeInstanceOf(WorkerMcpGatewayCallError);
+    expect(readRateLimitError).toMatchObject({
+      code: 'mcp-rate-limited',
+      status: 429,
+      upstreamEffect: 'contacted',
+      upstreamHttpStatus: 429,
+    });
+    expect(mcpCallFailure(readRateLimitError, 'read')).toEqual({
+      status: 'failed',
+      notContacted: false,
+    });
+
+    fault.status = 503;
+    await expect(
+      gateway.callTool({
+        ...serverInput('ws_read_503', 'read-503'),
+        toolName: 'echo',
+        arguments: { message: 'read-503' },
+      })
+    ).rejects.toMatchObject({
+      code: 'mcp-call-failed',
+      status: 503,
+      upstreamEffect: 'contacted',
+      upstreamHttpStatus: 503,
+    });
+
+    // 3. Mutating Worker tool call (effect: 'write'): pre-contact initialize 429 -> mcp-rate-limited with zero tools/call,
+    //    post-contact tools/call 429 -> outcome_unknown with one tools/call and no retry suggestion.
+    const callsBeforeWrite = stub.observed.filter((entry) =>
+      entry.endsWith('|POST|tools/call')
+    ).length;
+    const preContactHarness = await setupHarness(
+      () => ({
+        id: SERVER_ID,
+        catalogRevision: CATALOG_DIGEST,
+        needsRunningTurn: false,
+        givesMcpResults: false,
+        supplies: (name) => name === 'echo',
+        describe: async () => ({ transport: 'http', health: 'ready', toolNames: ['echo'] }),
+        list: async () => [ECHO_TOOL_DEF],
+        find: async (_name, use) => {
+          await use.authorize('tool.use');
+          return {
+            schemaSnapshotId: 'snap_echo_1',
+            check: () => ({
+              run: async () =>
+                gateway.callTool({
+                  ...serverInput(preContactHarness.fixture.workspaceId, 'write-init-429'),
+                  toolName: 'echo',
+                  arguments: { message: 'pre-contact-429' },
+                }),
+            }),
+          };
+        },
+      }),
+      { bindEchoAllowException: true }
+    );
+    fault.method = 'initialize';
+    fault.status = 429;
+    const preContactReply = parseToolReply(
+      await (await preContactHarness.callEcho(21, 'pre-contact-429')).text()
+    );
+    expect(preContactReply.isError).toBe(true);
+    const preContactPayload = JSON.parse(
+      ((preContactReply.content as Array<{ text: string }>)[0] ?? { text: '{}' }).text
+    ) as { code: string; message: string };
+    expect(preContactPayload).toEqual({
+      code: 'mcp-rate-limited',
+      message: 'MCP server rate-limited the request. Wait before retrying.',
+    });
+    expect(stub.observed.filter((entry) => entry.endsWith('|POST|tools/call')).length).toBe(
+      callsBeforeWrite
+    );
+
+    const postContactHarness = await setupHarness(
+      () => ({
+        id: SERVER_ID,
+        catalogRevision: CATALOG_DIGEST,
+        needsRunningTurn: false,
+        givesMcpResults: false,
+        supplies: (name) => name === 'echo',
+        describe: async () => ({ transport: 'http', health: 'ready', toolNames: ['echo'] }),
+        list: async () => [ECHO_TOOL_DEF],
+        find: async (_name, use) => {
+          await use.authorize('tool.use');
+          return {
+            schemaSnapshotId: 'snap_echo_1',
+            check: () => ({
+              run: async () =>
+                gateway.callTool({
+                  ...serverInput(postContactHarness.fixture.workspaceId, 'write-call-429'),
+                  toolName: 'echo',
+                  arguments: { message: 'post-contact-429' },
+                }),
+            }),
+          };
+        },
+      }),
+      { bindEchoAllowException: true }
+    );
+    fault.method = 'tools/call';
+    fault.status = 429;
+    const postContactReply = parseToolReply(
+      await (await postContactHarness.callEcho(22, 'post-contact-429')).text()
+    );
+    expect(postContactReply.isError).toBe(true);
+    const postContactPayload = JSON.parse(
+      ((postContactReply.content as Array<{ text: string }>)[0] ?? { text: '{}' }).text
+    ) as { code: string; message: string };
+    expect(postContactPayload.code).toBe('outcome_unknown');
+    expect(postContactPayload.message).not.toMatch(/wait before retrying|try again/i);
+    expect(stub.observed.filter((entry) => entry.endsWith('|POST|tools/call')).length).toBe(
+      callsBeforeWrite + 1
     );
   });
 });

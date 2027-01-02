@@ -71,6 +71,7 @@ const STOP_TIMEOUT_MS = 1_000;
 const TERMINAL_FAILURE_CODES = new Set([
   'gateway_provider_authentication_failed',
   'gateway_provider_rate_limited',
+  'gateway_request_context_exceeded',
   'gateway_context_overflow',
   'gateway_provider_request_invalid',
   'gateway_provider_unavailable',

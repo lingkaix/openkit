@@ -283,8 +283,7 @@ async function smart(id: string) {
   const remote = vi
     .spyOn(globalThis, 'fetch')
     .mockRejectedValue(new Error('Planning cannot refresh quota'));
-  async function observe(slot: typeof a, percent: number, hours: number) {
-    const seconds = hours * 3600;
+  const answerQuotaOnce = (percent: number, seconds: number) =>
     remote.mockResolvedValueOnce(
       Response.json({
         plan_type: 'pro',
@@ -301,6 +300,8 @@ async function smart(id: string) {
         },
       })
     );
+  async function observe(slot: typeof a, percent: number, hours: number) {
+    answerQuotaOnce(percent, hours * 3600);
     const read = await accounts.manager.getCodexQuota(slot.pair, undefined, true);
     expect(read.quota).toMatchObject({
       availability: 'available',
@@ -321,7 +322,7 @@ async function smart(id: string) {
     expect(remote).not.toHaveBeenCalled();
     return selected;
   };
-  return { a, b, cold, observe, routes, remote };
+  return { a, b, accounts: accounts.manager, answerQuotaOnce, cold, observe, routes, remote };
 }
 
 it('smart prefers the earlier reset while both accounts are plentiful, then changes cold selection at 90 percent', async () => {
@@ -872,6 +873,230 @@ it('quota_exhausted cools an account until its valid cached reset time or Provid
   vi.setSystemTime(Date.now() + 61_000);
   expect(await callPlain()).toBe('q1');
   expect(plainContacted).toEqual(['q1', 'q2', 'q2', 'q1']);
+});
+
+it('refuses a full account without credits until its quota resets, then asks for its quota again', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const f = await smart('quota-reset');
+  await f.accounts.updateCodexSettings(
+    f.a.pair,
+    { codexUseCredits: false, codexAutoUseWeeklyReset: false },
+    (await f.accounts.getStatus(f.a.pair)).readSet
+  );
+  const routes = supply(
+    gateway(model('quota-reset-one', [leaf('first', 'a', 'gpt-5.4')])),
+    [subscription('first')],
+    f.accounts
+  );
+  const contacted: string[] = [];
+  const call = () =>
+    dispatchLogicalModel({
+      logicalModel: routes.resolve().logicalModel,
+      resolveGatewayProvider: routes.provider,
+      providerSubscriptionAccountManager: f.accounts,
+      signal: new AbortController().signal,
+      attempt: async ({ provider }) => {
+        contacted.push(provider.id);
+        return provider.id;
+      },
+    });
+
+  // Before reset: cached 100% observation is reused by both admission and smart routing with no remote read.
+  const startMs = Math.floor(Date.now() / 1000) * 1000;
+  vi.setSystemTime(startMs);
+  await f.observe(f.a, 100, 15 / 3600);
+  expect(await f.accounts.getCachedQuotaForSmart(f.a.pair, startMs + 10_000)).not.toBeNull();
+  await expect(call()).rejects.toMatchObject({ failure: { kind: 'quota_exhausted' } });
+  expect(contacted).toEqual([]);
+  expect(f.remote).not.toHaveBeenCalled();
+
+  // Exact reset boundary (resetsAtMs === nowMs): both smart routing and inference admission treat it as expired.
+  vi.setSystemTime(startMs + 15_000);
+  expect(await f.accounts.getCachedQuotaForSmart(f.a.pair, startMs + 15_000)).toBeNull();
+  f.remote.mockRejectedValueOnce(new Error('quota endpoint temporarily unavailable'));
+  // A failed refresh after reset with credits off never refuses on the expired observation.
+  await expect(call()).resolves.toBe('first');
+  expect(f.remote).toHaveBeenCalledTimes(1);
+
+  // After reset (20 s < 60 s age): a successful fresh read refreshes the balance and allows dispatch.
+  vi.setSystemTime(startMs + 20_000);
+  f.answerQuotaOnce(1, 604_800);
+  await expect(call()).resolves.toBe('first');
+  expect(f.remote).toHaveBeenCalledTimes(2);
+});
+
+it('forced quota refresh (fresh=true) never falls back to a cached observation when Codex or xAI fails', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const startMs = Math.floor(Date.now() / 1000) * 1000;
+  vi.setSystemTime(startMs);
+  const accounts = await subscriptions();
+  onTestFinished(accounts.close);
+  const codex = await accounts.login('fresh-codex');
+  const xai = await accounts.login('fresh-xai', 'xai');
+
+  const remote = vi
+    .spyOn(globalThis, 'fetch')
+    .mockRejectedValue(new Error('provider quota endpoint down'));
+
+  // Populate reusable Codex observation (future reset, 20% used).
+  remote.mockResolvedValueOnce(
+    Response.json({
+      plan_type: 'pro',
+      rate_limit: {
+        allowed: true,
+        limit_reached: false,
+        primary_window: {
+          used_percent: 20,
+          limit_window_seconds: 604_800,
+          reset_at: Math.floor(startMs / 1000) + 3_600,
+          reset_after_seconds: 3_600,
+        },
+        secondary_window: null,
+      },
+    })
+  );
+  const codexFirst = await accounts.manager.getCodexQuota(codex.pair, undefined, true);
+  expect(codexFirst.quota?.availability).toBe('available');
+
+  // Populate reusable xAI observation (future reset, 25% used).
+  const xaiEnd = startMs + 3_600_000;
+  remote
+    .mockResolvedValueOnce(Response.json({ userId: 'fresh-xai', subscriptionTier: 'SuperGrok' }))
+    .mockResolvedValueOnce(
+      Response.json({
+        config: {
+          creditUsagePercent: 25,
+          currentPeriod: {
+            start: new Date(xaiEnd - 7 * 86_400_000).toISOString(),
+            end: new Date(xaiEnd).toISOString(),
+            type: 'USAGE_PERIOD_TYPE_WEEKLY',
+          },
+        },
+      })
+    );
+  const xaiFirst = await accounts.manager.getXaiQuota(xai.pair, undefined, true);
+  expect(xaiFirst.quota?.availability).toBe('available');
+
+  // 10s later (cache still valid): forced refresh (fresh=true) against failing provider must return wait/null, never cached available.
+  vi.setSystemTime(startMs + 10_000);
+  const codexForced = await accounts.manager.getCodexQuota(codex.pair, undefined, true);
+  expect(codexForced).toMatchObject({ quota: null, gap: 'wait' });
+
+  const xaiForced = await accounts.manager.getXaiQuota(xai.pair, undefined, true);
+  expect(xaiForced).toMatchObject({ quota: null, gap: 'wait' });
+});
+
+it('delayed pending quota read racing a confirmed reset consults a newer post-reset full observation with credits off', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const startMs = Math.floor(Date.now() / 1000) * 1000;
+  vi.setSystemTime(startMs);
+  const f = await smart('quota-reset-race');
+  await f.accounts.updateCodexSettings(
+    f.a.pair,
+    { codexUseCredits: false, codexAutoUseWeeklyReset: false },
+    (await f.accounts.getStatus(f.a.pair)).readSet
+  );
+
+  const codexUsageBody = (percent: number, resetAfterSeconds: number) =>
+    Response.json({
+      plan_type: 'pro',
+      rate_limit: {
+        allowed: percent < 100,
+        limit_reached: percent >= 100,
+        primary_window: {
+          used_percent: percent,
+          limit_window_seconds: 604_800,
+          reset_at: Math.floor(Date.now() / 1000) + resetAfterSeconds,
+          reset_after_seconds: resetAfterSeconds,
+        },
+        secondary_window: null,
+      },
+    });
+
+  const queueConfirmedReset = () => {
+    f.remote
+      .mockResolvedValueOnce(
+        Response.json({
+          plan_type: 'pro',
+          rate_limit: {
+            allowed: false,
+            limit_reached: true,
+            primary_window: {
+              used_percent: 100,
+              limit_window_seconds: 604_800,
+              reset_at: Math.floor(Date.now() / 1000) + 3_600,
+              reset_after_seconds: 3_600,
+            },
+            secondary_window: null,
+          },
+          rate_limit_reset_credits: { available_count: 1 },
+        })
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          available_count: 1,
+          credits: [
+            {
+              id: `credit_${randomUUID()}`,
+              reset_type: 'weekly',
+              status: 'available',
+              expires_at: null,
+            },
+          ],
+        })
+      )
+      .mockResolvedValueOnce(Response.json({ code: 'reset', windows_reset: true }));
+  };
+
+  // Expire smart()'s pre-populated cache so Case A triggers a live quota read.
+  vi.setSystemTime(startMs + 70_000);
+
+  // Case A: delayed first read FAILS while a confirmed reset + newer 100% post-reset read land.
+  const firstStarted = Promise.withResolvers<void>();
+  const firstFailedDeferred = Promise.withResolvers<Response>();
+  f.remote.mockImplementationOnce(() => {
+    firstStarted.resolve();
+    return firstFailedDeferred.promise;
+  });
+  const pendingFailedAdmission = f.accounts.codexInferenceAllowed(f.a.pair);
+  await firstStarted.promise;
+
+  // Confirm reset (advances quotaResetGeneration and clears cache) then cache a post-reset 100% observation.
+  queueConfirmedReset();
+  const resetA = await f.accounts.useCodexReset(f.a.pair, randomUUID(), { trigger: 'manual' });
+  expect(resetA.outcome).toBe('reset');
+  f.remote.mockResolvedValueOnce(codexUsageBody(100, 3_600));
+  const postResetFull = await f.accounts.getCodexQuota(f.a.pair, undefined, true);
+  expect(postResetFull.quota?.availability).toBe('available');
+
+  firstFailedDeferred.reject(new Error('delayed first read failed'));
+  expect(await pendingFailedAdmission).toBe(false);
+  const callsAfterFirst = f.remote.mock.calls.length;
+  expect(await f.accounts.codexInferenceAllowed(f.a.pair)).toBe(false);
+  expect(f.remote).toHaveBeenCalledTimes(callsAfterFirst);
+
+  // Case B: delayed first read SUCCEEDS with stale pre-reset 0% while a confirmed reset + newer 100% read land.
+  vi.setSystemTime(Date.now() + 70_000);
+  const secondStarted = Promise.withResolvers<void>();
+  const firstStaleDeferred = Promise.withResolvers<Response>();
+  f.remote.mockImplementationOnce(() => {
+    secondStarted.resolve();
+    return firstStaleDeferred.promise;
+  });
+  const pendingStaleAdmission = f.accounts.codexInferenceAllowed(f.a.pair);
+  await secondStarted.promise;
+
+  queueConfirmedReset();
+  const resetB = await f.accounts.useCodexReset(f.a.pair, randomUUID(), { trigger: 'manual' });
+  expect(resetB.outcome).toBe('reset');
+  f.remote.mockResolvedValueOnce(codexUsageBody(100, 3_600));
+  await f.accounts.getCodexQuota(f.a.pair, undefined, true);
+
+  firstStaleDeferred.resolve(codexUsageBody(0, 3_600));
+  expect(await pendingStaleAdmission).toBe(false);
+  const callsAfterSecond = f.remote.mock.calls.length;
+  expect(await f.accounts.codexInferenceAllowed(f.a.pair)).toBe(false);
+  expect(f.remote).toHaveBeenCalledTimes(callsAfterSecond);
 });
 
 it('quota_exhausted without Retry-After or valid quota cache invents no cooldown', async () => {

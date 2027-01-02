@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { rmdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { setImmediate as nextEventLoopTurn } from 'node:timers/promises';
-import { InMemoryCredentialStore } from '@earendil-works/pi-ai';
+import { InMemoryCredentialStore, type Model } from '@earendil-works/pi-ai';
+import { streamSimple as streamSimpleOpenAICompletions } from '@earendil-works/pi-ai/api/openai-completions';
 import {
   type AgentSession,
   type AgentSessionEvent,
@@ -1134,10 +1135,52 @@ function cancelled(turn: ActiveTurn): boolean {
 }
 
 /** Registers the adapter-owned provider alias with exactly the admitted logical model. */
-function registerModel(runtime: ModelRuntime, baseUrl: string, model: PiModelDescriptor): void {
+export function registerModel(
+  runtime: ModelRuntime,
+  baseUrl: string,
+  model: PiModelDescriptor
+): void {
   runtime.registerProvider(PI_PROVIDER_ALIAS, {
     api: 'openai-completions',
     baseUrl,
+    streamSimple(registeredModel, context, options) {
+      // Capture caller maxTokens before pi-ai's clampMaxTokensToContext synthesizes or clamps it.
+      const explicitMaxTokens = options?.maxTokens;
+      const callerOnPayload = options?.onPayload;
+      return streamSimpleOpenAICompletions(
+        registeredModel as Model<'openai-completions'>,
+        context,
+        {
+          ...options,
+          onPayload: async (payload, targetModel) => {
+            const replaced = callerOnPayload
+              ? await callerOnPayload(payload, targetModel)
+              : undefined;
+            const finalPayload = replaced === undefined ? payload : replaced;
+            if (
+              targetModel.maxTokens >= targetModel.contextWindow &&
+              finalPayload !== null &&
+              typeof finalPayload === 'object' &&
+              !Array.isArray(finalPayload)
+            ) {
+              const body = finalPayload as Record<string, unknown>;
+              if (explicitMaxTokens === undefined) {
+                delete body.max_completion_tokens;
+                delete body.max_tokens;
+              } else {
+                const compat = targetModel.compat as { maxTokensField?: string } | undefined;
+                const field =
+                  compat?.maxTokensField === 'max_tokens' ? 'max_tokens' : 'max_completion_tokens';
+                const other = field === 'max_tokens' ? 'max_completion_tokens' : 'max_tokens';
+                delete body[other];
+                body[field] = explicitMaxTokens;
+              }
+            }
+            return finalPayload;
+          },
+        }
+      );
+    },
     models: [
       {
         contextWindow: model.contextWindow,

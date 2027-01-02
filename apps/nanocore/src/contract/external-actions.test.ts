@@ -2816,4 +2816,167 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       await stub.close();
     }
   }, 120_000);
+
+  it('distinguishes upstream MCP 429 rate limits from 503 failures on public action.read and separates pre-contact action_not_run from post-contact recovery_required on action.call writes', async () => {
+    const fault = { method: '', status: 200 };
+    const stub = await createMcpHttpStub({
+      toolNames: ['read_note', 'write_note'],
+      httpFailure: fault,
+    });
+    const local = localMcp(stub);
+    const core = await startCore({
+      dataRoot: await copyRoot(team.dataRoot),
+      mode: 'server',
+      env: local.env,
+    });
+    try {
+      const operator = await openOperator(core, team.administrator);
+      await setupWorkspaceMcpServer(core, operator, {
+        mcpId: 'rate-limit-notes',
+        endpoint: local.endpoint(stub),
+        allowedTools: ['read_note', 'write_note'],
+        personTools: [
+          { name: 'read_note', effect: 'read', description: 'Read one note.' },
+          { name: 'write_note', effect: 'write', description: 'Write one note.' },
+        ],
+      });
+      const agent = await agentOf(core, team.member, { scope: 'workspace', forMcpClient: true });
+      const readSummary = await findAction(agent, team.workspaceId, 'read_note');
+      const writeSummary = await findAction(agent, team.workspaceId, 'write_note');
+      expect(readSummary).toBeDefined();
+      expect(writeSummary).toBeDefined();
+
+      const readInput = {
+        workspaceId: team.workspaceId,
+        key: readSummary!.key,
+        version: readSummary!.version,
+        bindingRevision: readSummary!.bindingRevision,
+        arguments: { message: 'probe' },
+      };
+
+      // 1. action.read with upstream tools/call 429 -> HTTP 429, mcp-rate-limited.
+      fault.method = 'tools/call';
+      fault.status = 429;
+      const read429 = await core.call('action.read', readInput, team.member.session);
+      expect(read429.status).toBe(429);
+      expect(read429.body).toMatchObject({
+        code: 'mcp-rate-limited',
+        message: 'MCP server rate-limited the request. Wait before retrying.',
+      });
+
+      // 2. action.read with upstream tools/call 503 -> HTTP 503, mcp-call-failed.
+      fault.status = 503;
+      const read503 = await core.call('action.read', readInput, team.member.session);
+      expect(read503.status).toBe(503);
+      expect(read503.body).toMatchObject({
+        code: 'mcp-call-failed',
+      });
+
+      // 3. action.call (approved write) with post-contact tools/call 429 -> replay returns
+      //    409 recovery_required (A-PRT-106), one POST tools/call observed, durable status=unknown
+      //    with errorCode=mcp-rate-limited, never suggests retrying.
+      fault.method = '';
+      fault.status = 200;
+      const writeReq = randomUUID();
+      const writeInput: Issue = {
+        workspaceId: team.workspaceId,
+        key: writeSummary!.key,
+        version: writeSummary!.version,
+        bindingRevision: writeSummary!.bindingRevision,
+        arguments: { message: 'post-contact-write-429' },
+        requestId: writeReq,
+      };
+      const asked = await expectRefused(
+        agent.call('action.call', writeInput, writeReq),
+        'approval_required'
+      );
+      const { details } = asked.answer as {
+        details: { approvalRequestId: string; threadId: string; turnId: string };
+      };
+      const callsBefore = stub.observed.filter((entry) =>
+        entry.endsWith('|POST|tools/call')
+      ).length;
+      fault.method = 'tools/call';
+      fault.status = 429;
+      ok(
+        await core.call(
+          'approval.respond',
+          { workspaceId: team.workspaceId, ...details, decision: 'granted' },
+          team.member.session
+        )
+      );
+      await expect
+        .poll(async () => (await agent.call('action.call', writeInput, writeReq)).answer.code, {
+          timeout: 15_000,
+        })
+        .toBe('recovery_required');
+      const finalReply = await agent.call('action.call', writeInput, writeReq);
+      expect(finalReply.refused).toBe(true);
+      expect(finalReply.answer.code).toBe('recovery_required');
+      expect(JSON.stringify(finalReply.answer)).not.toMatch(/wait before retrying|try again/i);
+      expect(stub.observed.filter((entry) => entry.endsWith('|POST|tools/call')).length).toBe(
+        callsBefore + 1
+      );
+      const outcome = await readWriteOutcome(core, team.administrator.session, writeReq);
+      expect(outcome.call.status).toBe('unknown');
+      expect(outcome.call.errorCode).toBe('mcp-rate-limited');
+
+      // 4. action.call (approved write) on cold connection where initialize returns 429 ->
+      //    replay returns 409 action_not_run with reason=mcp-rate-limited (NOT recovery_required),
+      //    zero new POST tools/call requests, and zero write receipt created.
+      const writeInitReq = randomUUID();
+      const writeInitInput: Issue = {
+        workspaceId: team.workspaceId,
+        key: writeSummary!.key,
+        version: writeSummary!.version,
+        bindingRevision: writeSummary!.bindingRevision,
+        arguments: { message: 'pre-contact-init-429' },
+        requestId: writeInitReq,
+      };
+      const askedInit = await expectRefused(
+        agent.call('action.call', writeInitInput, writeInitReq),
+        'approval_required'
+      );
+      const { details: initDetails } = askedInit.answer as {
+        details: { approvalRequestId: string; threadId: string; turnId: string };
+      };
+      const callsBeforeInit = stub.observed.filter((entry) =>
+        entry.endsWith('|POST|tools/call')
+      ).length;
+      fault.method = 'initialize';
+      fault.status = 429;
+      ok(
+        await core.call(
+          'approval.respond',
+          { workspaceId: team.workspaceId, ...initDetails, decision: 'granted' },
+          team.member.session
+        )
+      );
+      await expect
+        .poll(
+          async () => (await agent.call('action.call', writeInitInput, writeInitReq)).answer.code,
+          { timeout: 15_000 }
+        )
+        .toBe('action_not_run');
+      const initReply = await agent.call('action.call', writeInitInput, writeInitReq);
+      expect(initReply.refused).toBe(true);
+      expect(initReply.answer).toMatchObject({
+        code: 'action_not_run',
+        details: { reason: 'mcp-rate-limited' },
+      });
+      expect(stub.observed.filter((entry) => entry.endsWith('|POST|tools/call')).length).toBe(
+        callsBeforeInit
+      );
+      const initUsage = ok(
+        await core.call('usage.read', { workspaceId: team.workspaceId }, team.administrator.session)
+      );
+      expect(
+        (initUsage.capabilityCalls as CapabilityCall[]).filter(
+          (call) => call.requestId === writeInitReq
+        )
+      ).toHaveLength(0);
+    } finally {
+      await stub.close();
+    }
+  }, 120_000);
 });

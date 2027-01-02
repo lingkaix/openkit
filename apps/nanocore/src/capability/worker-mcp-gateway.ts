@@ -1343,6 +1343,17 @@ function normalizeMcpListError(
     });
   }
   const diagnostics = mcpHttpFailureDiagnostics(error);
+  if (diagnostics.upstreamHttpStatus === 429)
+    return new WorkerMcpGatewayCallError(
+      'mcp-rate-limited',
+      'MCP server rate-limited the request. Wait before retrying.',
+      429,
+      'not-contacted',
+      false,
+      false,
+      diagnostics,
+      { cause: error }
+    );
   if (diagnostics.upstreamHttpStatus !== undefined)
     return new WorkerMcpGatewayCallError(
       'mcp-server-unavailable',
@@ -1448,6 +1459,17 @@ function normalizeMcpCallError(
       504,
       upstreamEffect,
       cancelled
+    );
+  }
+  if (diagnostics.upstreamHttpStatus === 429) {
+    return new WorkerMcpGatewayCallError(
+      'mcp-rate-limited',
+      'MCP server rate-limited the request. Wait before retrying.',
+      429,
+      upstreamEffect,
+      cancelled,
+      false,
+      diagnostics
     );
   }
   return new WorkerMcpGatewayCallError(

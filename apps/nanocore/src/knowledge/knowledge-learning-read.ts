@@ -50,6 +50,7 @@ const SELECT_TURN_COLUMNS =
 
 /** A failed batch warrants a smaller input. It cannot establish which message was at fault. */
 const RETRY_ALONE = new Set([
+  'gateway_request_context_exceeded',
   'gateway_context_overflow',
   'gateway_output_limit',
   'gateway_provider_refused',

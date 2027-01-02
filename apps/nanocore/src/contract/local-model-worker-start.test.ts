@@ -227,7 +227,8 @@ async function authorLocalModels(
   administrator: {
     readonly session: { readonly cookie?: string; readonly authorization?: string };
   },
-  preferredLogicalModelId: 'local-chat' | 'image-only'
+  preferredLogicalModelId: 'local-chat' | 'image-only',
+  chatLimit: { readonly context: number; readonly output?: number } = { context: 64_000 }
 ): Promise<void> {
   const session = administrator.session;
   const runtime = await readStandingConfig(core, session, SERVER_RUNTIME_KEY);
@@ -291,7 +292,7 @@ async function authorLocalModels(
       defaultModel: 'local/context-only',
       modelMetadata: {
         'local/context-only': {
-          limit: { context: 64_000 },
+          limit: chatLimit,
         },
         'local/image-only': {
           limit: { context: 64_000 },
@@ -420,6 +421,61 @@ it('starts and completes a real Pi Worker against a local context-only model eve
   const requestedCap = reqBody.max_completion_tokens ?? reqBody.max_tokens;
   expect(requestedCap).toBeGreaterThan(0);
   expect(requestedCap).toBeLessThanOrEqual(16_000);
+}, 120_000);
+
+/** Runs one Task on a real Pi Worker whose model states `limit`, and keeps what the Worker asked Core for. */
+async function askRealPiWorker(
+  limit: { readonly context: number; readonly output: number },
+  text: string
+) {
+  provider.requests.length = 0;
+  provider.answer = () => ({ text: LOCAL_ANSWER });
+  const { workspaceId, owner, administrator } = seed.team;
+  const { core, host } = await openBeforeTheHost(seed);
+  await authorLocalModels(core, administrator, 'local-chat', limit);
+  await installRealPiWorker(host);
+  const answers: string[] = [];
+  const forward = host.forward.bind(host);
+  host.forward = async (path, body, headers) => {
+    const reply = await forward(path, body, headers);
+    if (path.startsWith('/inference/')) answers.push(reply.text);
+    return reply;
+  };
+  await host.connect();
+  const task = await startTask(core, workspaceId, owner, undefined, text);
+  return { answers, end: await endOfTask(core, host, task, owner) };
+}
+
+it('sends a short Task of a real Pi Worker to a model whose output limit is its whole context window', async () => {
+  const { answers, end } = await askRealPiWorker(
+    { context: 500_000, output: 500_000 },
+    'Say hello.'
+  );
+  // Without this text a refusal shows only as a failed Turn.
+  expect(answers.join('\n')).not.toContain('"error"');
+  expect(end).toMatchObject({ status: 'completed', error: null });
+  expect(provider.requests).toHaveLength(1);
+}, 120_000);
+
+it('sends the separate output limit of a model with the request of a real Pi Worker', async () => {
+  const { end } = await askRealPiWorker({ context: 500_000, output: 30_000 }, 'Say hello.');
+  expect(end).toMatchObject({ status: 'completed', error: null });
+  expect(
+    provider.requests.map(({ body }) => body.max_completion_tokens ?? body.max_tokens)
+  ).toEqual([30_000]);
+}, 120_000);
+
+it('refuses a request of a real Pi Worker that does not fit before the model gets it, and does not name the Provider as the one who refused', async () => {
+  const { answers, end } = await askRealPiWorker(
+    { context: 32_768, output: 32_768 },
+    'word '.repeat(18_000)
+  );
+  expect(end.status).toBe('failed');
+  expect(provider.requests).toEqual([]);
+  // Approved V-5 expectation (Q-TEST-OPUS): local admission refusal carries its own code and type without provider attribution.
+  expect(answers).toEqual([expect.stringContaining('gateway_request_context_exceeded')]);
+  expect(answers[0]).toContain('invalid_request_error');
+  expect(answers[0]).not.toMatch(/provider/i);
 }, 120_000);
 
 it('surfaces model settings refusals and missing limit.context warnings through public Core seams', async () => {

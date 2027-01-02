@@ -610,6 +610,44 @@ it('ignores provider outages for poison-pill counts, isolates and skips a failin
   expect(skipEvent!.summary).not.toContain('POISON_PILL_MESSAGE');
 });
 
+it('treats Core local context estimate refusals as splittable batch failures in learning retry selection', async () => {
+  const { retryInputs } = await import('./knowledge-learning-read.js');
+  const split = retryInputs(
+    [
+      {
+        turnId: 'tu_1',
+        admissionOrder: 1,
+        errorCode: 'gateway_request_context_exceeded',
+        sourceRangeTurnIds: ['tu_a', 'tu_b'],
+        toldSourceIds: [],
+      },
+    ],
+    'sourceRangeTurnIds'
+  );
+  expect(split).toEqual({ alone: ['tu_a', 'tu_b'], suspect: undefined });
+
+  const isolated = retryInputs(
+    [
+      {
+        turnId: 'tu_2',
+        admissionOrder: 2,
+        errorCode: 'gateway_request_context_exceeded',
+        sourceRangeTurnIds: ['tu_a'],
+        toldSourceIds: [],
+      },
+      {
+        turnId: 'tu_1',
+        admissionOrder: 1,
+        errorCode: 'gateway_request_context_exceeded',
+        sourceRangeTurnIds: ['tu_a', 'tu_b'],
+        toldSourceIds: [],
+      },
+    ],
+    'sourceRangeTurnIds'
+  );
+  expect(isolated).toEqual({ alone: ['tu_b'], suspect: 'tu_a' });
+});
+
 const learn = async (instruction = 'Learn the latest news.') =>
   ok(
     await core.call(

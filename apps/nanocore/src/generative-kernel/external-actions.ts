@@ -48,7 +48,11 @@ import {
 } from '../catalog/connector-review.js';
 import { hiddenServerMcpIds, mcpTransportFromDeclaration } from '../catalog/resource-catalog.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { ActionLoginRequiredError, OperationError } from '../operation-error.js';
+import {
+  ActionLoginRequiredError,
+  OperationError,
+  WorkerControlGatewayError,
+} from '../operation-error.js';
 import type { ActionAuthorityTarget } from '../policy/policy-port.js';
 import {
   inspectConnectorGrant,
@@ -1108,7 +1112,13 @@ export async function executeMcpActionWrite(
 ): Promise<OperationOutput<'action.call'>> {
   const prepared = await prepareMcpActionCall(runtime, input, 'write', context);
   const callId = allocateEntityId('cap');
-  const ready = await prepared.openAndVerify(callId);
+  // Discovery runs before receipt creation; preserve known pre-contact MCP setup refusals as OperationError.
+  const ready = await prepared.openAndVerify(callId).catch((error: unknown) => {
+    if (error instanceof WorkerControlGatewayError) {
+      throw new OperationError(error.code, error.message, error.status, { cause: error });
+    }
+    throw error;
+  });
   await ready.recheckAdmission();
 
   const baseReceipt: ActionReceiptExtension = {

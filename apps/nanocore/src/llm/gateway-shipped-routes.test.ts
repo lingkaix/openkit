@@ -1562,6 +1562,8 @@ function workerInference({
   resolveGatewayProvider,
   providerSubscriptionAccountManager,
   providerCredentialConfigured = () => true,
+  runtimeConfig: runtimeConfigOverride,
+  runtimeAdapter,
 }: {
   readonly config: GatewayConfig;
   readonly registry: ProviderRegistry;
@@ -1578,10 +1580,15 @@ function workerInference({
   readonly providerCredentialConfigured?: Parameters<
     typeof registerWorkerInferenceRoutes
   >[0]['providerCredentialConfigured'];
+  readonly runtimeConfig?: () => Partial<RuntimeConfigSnapshot>;
+  readonly runtimeAdapter?: string;
 }) {
-  const manifest = agentManifest({
+  const baseManifest = agentManifest({
     models: { preferredLogicalModelId: 'core', allowedLogicalModelIds: ['core'] },
   });
+  const manifest: AuthoredAgentConfig = runtimeAdapter
+    ? { ...baseManifest, runtime: { ...baseManifest.runtime, adapter: runtimeAdapter } }
+    : baseManifest;
   const setupResult = resolveAgentSetup(manifest, {
     gatewayConfig: config,
     providerRegistry: registry,
@@ -1671,7 +1678,11 @@ function workerInference({
     ...(providerSubscriptionAccountManager ? { providerSubscriptionAccountManager } : {}),
     providerCredentialConfigured,
     workerControlGateway: controlGateway,
-    runtimeConfig: () => liveSnapshot,
+    runtimeConfig: () =>
+      ({
+        ...liveSnapshot,
+        ...runtimeConfigOverride?.(),
+      }) as RuntimeConfigSnapshot,
     resolveGatewayProvider,
     readWorkerAdmission: async () => ({
       workspaceId: fixture.workspaceId,
@@ -1827,6 +1838,20 @@ it('serves grok-4.7 (real catalog output = context) through Worker inference and
   });
   expect(workerExplicitFull.status).toBe(400);
   expect(capturedPayloads).toHaveLength(1);
+
+  // 1b'. A smaller limit that the Worker chose reaches the model as it is.
+  const workerExplicitSmall = await app.request('/api/worker-inference/v1/responses', {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${workerInferenceToken}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({ model: 'core', input: 'A short answer', max_output_tokens: 20_000 }),
+  });
+  expect(workerExplicitSmall.status, await workerExplicitSmall.clone().text()).toBe(200);
+  expect(capturedPayloads.splice(1)).toEqual([
+    expect.objectContaining({ max_output_tokens: 20_000 }),
+  ]);
 
   // 1c. Worker inference whose input fills the 500,000 context window is still refused before HTTP.
   const workerOverflow = await app.request('/api/worker-inference/v1/responses', {
@@ -2299,4 +2324,353 @@ it('keeps a running Worker on transient shipped subscription bounds and dispatch
       secondPayload.max_completion_tokens ??
       secondPayload.max_tokens
   ).toBe(1_024);
+});
+
+it('distinguishes missing model catalog entries, catalog resolution errors, and provider exhaustion on Worker inference', async () => {
+  const userId = allocateEntityId('usr');
+  const fixture = await createWorkspaceFixture([userId]);
+  onTestFinished(fixture.close);
+  const { workspaceId } = fixture;
+  const started = await startedTurn(fixture, userId);
+  const { stubBaseUrl } = await modelStub();
+
+  const validRegistry = new ProviderRegistry([
+    {
+      id: 'direct-openai',
+      displayName: 'OpenAI',
+      kind: 'direct',
+      vendor: 'openai',
+      secretRef: 'vault_openai',
+      models: ['gpt-5.4'],
+      modelMetadata: {
+        'gpt-5.4': {
+          limit: { context: 128_000, output: 16_000 },
+          modalities: { input: ['text'], output: ['text'] },
+        },
+      },
+    },
+  ]);
+  const validConfig: GatewayConfig = {
+    schemaVersion: 1,
+    enabled: true,
+    requiredFeatures: [GATEWAY_ROUTING_FEATURE],
+    defaultLogicalModelId: 'core',
+    logicalModels: [
+      {
+        id: 'core',
+        displayName: 'Core',
+        contextManagement: [{ type: 'compaction', compactThreshold: 64_000 }],
+        routes: [
+          {
+            id: 'r-direct',
+            providerProfileId: 'direct-openai',
+            providerModel: 'gpt-5.4',
+          },
+        ],
+      },
+    ],
+  };
+
+  let liveConfig: GatewayConfig = validConfig;
+  const liveRegistry = validRegistry;
+  let providerAvailable = true;
+  const { app, workerInferenceToken } = workerInference({
+    config: validConfig,
+    registry: validRegistry,
+    fixture,
+    ...started,
+    runtimeConfig: () => ({
+      gatewayConfig: liveConfig,
+      providerRegistry: liveRegistry,
+      modelPresets: SUPPLIED_MODEL_PRESETS,
+    }),
+    providerCredentialConfigured: () => providerAvailable,
+    dispatcher: new LLMGatewayProviderDispatcher({ piAiClient: new PiAiGatewayClient() }),
+    resolveGatewayProvider: async (id, nativeModel, _context, profiles) => {
+      const profile = profiles.get(id)!;
+      const resolved = await resolveProviderProfileToLLMConfig(
+        profile,
+        () => 'test-openai-key',
+        nativeModel
+      );
+      return { ...resolved, baseUrl: stubBaseUrl };
+    },
+  });
+
+  const post = () =>
+    app.request('/api/worker-inference/v1/responses', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${workerInferenceToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ model: 'core', input: 'Hello' }),
+    });
+
+  // 1. Model removed from catalog -> 400 model_not_configured (not worker_inference_provider_unavailable).
+  liveConfig = {
+    schemaVersion: 1,
+    enabled: true,
+    requiredFeatures: [GATEWAY_ROUTING_FEATURE],
+    logicalModels: [],
+  };
+  const missingResp = await post();
+  expect(missingResp.status).toBe(400);
+  expect(await missingResp.json()).toMatchObject({
+    error: { code: 'model_not_configured', type: 'invalid_request_error' },
+  });
+
+  // 2. Catalog resolution throws (cyclic nested logical model route) -> 503 gateway_not_configured.
+  liveConfig = {
+    schemaVersion: 1,
+    enabled: true,
+    requiredFeatures: [GATEWAY_ROUTING_FEATURE],
+    defaultLogicalModelId: 'core',
+    logicalModels: [
+      {
+        id: 'core',
+        displayName: 'Core',
+        contextManagement: [{ type: 'compaction', compactThreshold: 64_000 }],
+        routes: [{ id: 'r-cycle', logicalModelId: 'core' }],
+      },
+    ],
+  };
+  const brokenCatalogResp = await post();
+  expect(brokenCatalogResp.status).toBe(503);
+  expect(await brokenCatalogResp.json()).toMatchObject({
+    error: { code: 'gateway_not_configured', type: 'provider_error' },
+  });
+
+  // 3. Valid catalog with all providers unavailable -> HTTP 503 gateway_logical_model_unavailable
+  //    and durable capability call records worker_inference_provider_unavailable.
+  liveConfig = validConfig;
+  providerAvailable = false;
+  const exhaustedResp = await post();
+  expect(exhaustedResp.status).toBe(503);
+  expect(await exhaustedResp.json()).toMatchObject({
+    error: { code: 'gateway_logical_model_unavailable' },
+  });
+
+  const recordedCodes = (
+    await listCapabilityCallsOffMain({
+      scope: 'workspace',
+      dataRoot: fixture.dataRoot,
+      workspaceId,
+    })
+  )
+    .filter((call) => call.family === 'llm')
+    .map((call) => call.errorCode);
+  expect(recordedCodes).toEqual([
+    'model_not_configured',
+    'gateway_not_configured',
+    'worker_inference_provider_unavailable',
+  ]);
+});
+
+it('distinguishes Core local context estimation from upstream provider overflow on ordinary, streaming, and compaction requests', async () => {
+  const userId = allocateEntityId('usr');
+  const fixture = await createWorkspaceFixture([userId]);
+  onTestFinished(fixture.close);
+  const { workspaceId } = fixture;
+  const started = await startedTurn(fixture, userId);
+
+  let nextStubMode: 'ok' | 'overflow' | 'unavailable' = 'ok';
+  const localServer = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      if (nextStubMode === 'overflow') {
+        res.statusCode = 400;
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            error: {
+              message: 'This model maximum context length is 32768 tokens.',
+              type: 'invalid_request_error',
+              code: 'context_length_exceeded',
+            },
+          })
+        );
+        return;
+      }
+      if (nextStubMode === 'unavailable') {
+        res.statusCode = 503;
+        res.setHeader('content-type', 'application/json');
+        res.setHeader('retry-after', '60');
+        res.end(JSON.stringify({ error: { message: 'Service unavailable' } }));
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ id: 'resp_1', output: [], status: 'completed' }));
+    });
+  });
+  await new Promise<void>((resolveListen) => localServer.listen(0, '127.0.0.1', resolveListen));
+  const localAddr = localServer.address();
+  const localBaseUrl = `http://127.0.0.1:${(localAddr as { port: number }).port}/v1`;
+  onTestFinished(() => {
+    localServer.closeAllConnections();
+    return new Promise<void>((resolveClose) => localServer.close(() => resolveClose()));
+  });
+
+  const registry = new ProviderRegistry([
+    {
+      id: 'direct-openai',
+      displayName: 'OpenAI',
+      kind: 'direct',
+      vendor: 'openai',
+      secretRef: 'vault_openai',
+      models: ['gpt-5.4'],
+      modelMetadata: {
+        'gpt-5.4': {
+          limit: { context: 32_768, output: 4_096 },
+          modalities: { input: ['text'], output: ['text'] },
+        },
+      },
+    },
+  ]);
+  const config: GatewayConfig = {
+    schemaVersion: 1,
+    enabled: true,
+    requiredFeatures: [GATEWAY_ROUTING_FEATURE],
+    defaultLogicalModelId: 'core',
+    logicalModels: [
+      {
+        id: 'core',
+        displayName: 'Core',
+        contextManagement: [{ type: 'compaction', compactThreshold: 16_000 }],
+        routes: [
+          {
+            id: 'r-direct',
+            providerProfileId: 'direct-openai',
+            providerModel: 'gpt-5.4',
+          },
+        ],
+      },
+    ],
+  };
+
+  const { app, workerInferenceToken } = workerInference({
+    config,
+    registry,
+    fixture,
+    ...started,
+    runtimeAdapter: 'codex',
+    dispatcher: new LLMGatewayProviderDispatcher({ piAiClient: new PiAiGatewayClient() }),
+    resolveGatewayProvider: async (id, nativeModel, _context, profiles) => {
+      const profile = profiles.get(id)!;
+      const resolved = await resolveProviderProfileToLLMConfig(
+        profile,
+        () => 'test-openai-key',
+        nativeModel
+      );
+      return { ...resolved, baseUrl: localBaseUrl };
+    },
+  });
+
+  const post = (body: object) =>
+    app.request('/api/worker-inference/v1/responses', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${workerInferenceToken}`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ model: 'core', ...body }),
+    });
+  const compactionHint = {
+    openkit_runtime_hint: {
+      nativeSessionId: 'ses-1',
+      nativeThreadId: 'thr-1',
+      runtimeFamily: 'codex',
+      requestKind: 'compaction',
+    },
+  };
+
+  // 1. Local estimate refusal (ordinary JSON) -> 400 gateway_request_context_exceeded without blaming provider.
+  const localJson = await post({ input: 'word '.repeat(25_000) });
+  expect(localJson.status).toBe(400);
+  const localJsonBody = await localJson.json();
+  expect(localJsonBody).toMatchObject({
+    error: { code: 'gateway_request_context_exceeded', type: 'invalid_request_error' },
+  });
+  expect(localJsonBody.error.message).not.toMatch(/provider/i);
+
+  // 2. Local estimate refusal (SSE streaming) -> 400 gateway_request_context_exceeded.
+  const localStream = await post({ input: 'word '.repeat(25_000), stream: true });
+  expect(localStream.status).toBe(400);
+  expect(await localStream.json()).toMatchObject({
+    error: { code: 'gateway_request_context_exceeded', type: 'invalid_request_error' },
+  });
+
+  // 3. Upstream provider overflow (ordinary) -> keeps 400 gateway_context_overflow (provider_error).
+  nextStubMode = 'overflow';
+  const providerOverflow = await post({ input: 'Short prompt rejected by provider' });
+  expect(providerOverflow.status).toBe(400);
+  expect(await providerOverflow.json()).toMatchObject({
+    error: { code: 'gateway_context_overflow', type: 'provider_error' },
+  });
+
+  // 4. Compaction local estimate refusal -> keeps 400 gateway_request_context_exceeded (NOT 503 context_compaction_unavailable).
+  const compactionLocal = await post({ input: 'word '.repeat(25_000), ...compactionHint });
+  expect(compactionLocal.status).toBe(400);
+  expect(await compactionLocal.json()).toMatchObject({
+    error: { code: 'gateway_request_context_exceeded', type: 'invalid_request_error' },
+  });
+
+  // 5. Compaction provider overflow -> keeps 400 gateway_context_overflow (NOT 503 context_compaction_unavailable).
+  const compactionProvider = await post({
+    input: 'Short compaction rejected by provider',
+    ...compactionHint,
+  });
+  expect(compactionProvider.status).toBe(400);
+  expect(await compactionProvider.json()).toMatchObject({
+    error: { code: 'gateway_context_overflow', type: 'provider_error' },
+  });
+
+  // 6. Compaction provider unavailability -> still returns 503 context_compaction_unavailable.
+  nextStubMode = 'unavailable';
+  const compactionUnavailable = await post({
+    input: 'Short compaction during outage',
+    ...compactionHint,
+  });
+  expect(compactionUnavailable.status).toBe(503);
+  expect(await compactionUnavailable.json()).toMatchObject({
+    error: { code: 'context_compaction_unavailable', type: 'provider_error' },
+  });
+
+  const recordedCodes = (
+    await listCapabilityCallsOffMain({
+      scope: 'workspace',
+      dataRoot: fixture.dataRoot,
+      workspaceId,
+    })
+  )
+    .filter((call) => call.family === 'llm')
+    .map((call) => call.errorCode);
+  expect(recordedCodes).toEqual([
+    'gateway_request_context_exceeded',
+    'gateway_request_context_exceeded',
+    'gateway_context_overflow',
+    'gateway_request_context_exceeded',
+    'gateway_context_overflow',
+    'gateway_provider_unavailable',
+  ]);
+
+  // 7. Missing physical bounds (internal_agent_context_unavailable) stays invalid_request, not context exceeded.
+  const { GatewayAttemptFailure } = await import('./gateway-execution.js');
+  const { ModelRequestAdmissionError } = await import('./model-request-admission.js');
+  const { projectGatewayFailure } = await import('./gateway-routes.js');
+  expect(
+    projectGatewayFailure(
+      new GatewayAttemptFailure(
+        { kind: 'invalid_request', settled: true },
+        new ModelRequestAdmissionError(
+          'internal_agent_context_unavailable',
+          'The selected model has no usable physical context bounds.'
+        ),
+        true
+      ),
+      'gateway_request_failed'
+    )
+  ).toEqual({ type: 'provider_error', code: 'gateway_provider_request_invalid' });
 });

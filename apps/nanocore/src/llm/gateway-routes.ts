@@ -1909,6 +1909,7 @@ function asWorkerInferenceError(error: unknown): Response {
   }
 
   if (
+    localContextExceeded(error) ||
     error instanceof GatewayAttemptFailure ||
     (error as { failure?: PiAiFailure } | null)?.failure ||
     error instanceof LogicalModelRoutesExhaustedError ||
@@ -2027,6 +2028,19 @@ function asOpenAIGatewayError(error: unknown): Response {
         { error: { message: refusal.message, type: refusal.type, code: error.code } },
         { status: refusal.status }
       );
+  }
+
+  if (localContextExceeded(error)) {
+    return Response.json(
+      {
+        error: {
+          code: 'gateway_request_context_exceeded',
+          type: 'invalid_request_error',
+          message: gatewayProviderFailureMessage('gateway_request_context_exceeded'),
+        },
+      },
+      { status: 400 }
+    );
   }
 
   const failure = (error as { failure?: PiAiFailure } | null)?.failure;
@@ -2401,7 +2415,8 @@ function createGatewayTerminalErrorSse(
     error: {
       message: isWorkerInferenceStorageRefusal(error)
         ? WORKER_INFERENCE_STORAGE_MESSAGE
-        : publicCode === 'gateway_context_overflow'
+        : publicCode === 'gateway_context_overflow' ||
+            publicCode === 'gateway_request_context_exceeded'
           ? gatewayProviderFailureMessage(publicCode)
           : (failureMessage ?? gatewayProviderFailureMessage(publicCode)),
       type: normalized.type,
@@ -2435,6 +2450,8 @@ function createGatewayTerminalErrorSse(
 export function projectGatewayFailure(error: unknown, fallbackCode: string) {
   if (isWorkerInferenceStorageRefusal(error))
     return { type: 'service_unavailable', code: error.code };
+  if (localContextExceeded(error))
+    return { type: 'invalid_request_error', code: 'gateway_request_context_exceeded' };
   if (error instanceof LogicalModelRoutesExhaustedError)
     return { type: error.type, code: error.code };
   const failure = (error as { failure?: PiAiFailure } | null)?.failure;
@@ -2473,8 +2490,48 @@ function invalidOutput(error: unknown) {
   return original instanceof GatewayInvalidModelOutputError ? original : undefined;
 }
 
+/** Returns the Core pre-dispatch context refusal when a Gateway failure came from local estimation. */
+function localContextExceeded(error: unknown): ModelRequestAdmissionError | undefined {
+  let current: unknown = error;
+  while (current instanceof GatewayAttemptFailure) {
+    current = current.cause;
+  }
+  return current instanceof ModelRequestAdmissionError &&
+    current.code === 'internal_agent_context_exceeded'
+    ? current
+    : undefined;
+}
+
+/** Single classification for missing (`400 model_not_configured`) vs broken (`503 gateway_not_configured`) logical model catalog lookups. */
+function resolveRequiredLogicalModel(resolve: () => LogicalModelSupply | null): LogicalModelSupply {
+  let supply: LogicalModelSupply | null;
+  try {
+    supply = resolve();
+  } catch (cause) {
+    throw new OpenAICompatibleProviderError(
+      {
+        code: 'gateway_not_configured',
+        message: 'Gateway logical model configuration is unavailable.',
+        status: 503,
+        type: 'provider_error',
+      },
+      { cause }
+    );
+  }
+  if (!supply) {
+    throw new OpenAICompatibleProviderError({
+      code: 'model_not_configured',
+      message: 'Requested logical model is not configured.',
+      status: 400,
+      type: 'invalid_request_error',
+    });
+  }
+  return supply;
+}
+
 /** A Turn can explain the last attempted member even when the public Gateway reports exhaustion. */
 export function gatewayProviderProblem(error: unknown) {
+  if (localContextExceeded(error)) return providerProblem('gateway_request_context_exceeded');
   const failure = (error as { failure?: PiAiFailure } | null)?.failure;
   if (invalidOutput(error)) return providerProblem('gateway_invalid_model_output');
   const kind =
@@ -2527,6 +2584,8 @@ function gatewayProviderFailureMessage(code: string): string {
       return 'Request was cancelled.';
     case 'gateway_provider_rate_limited':
       return 'Provider rate limit exceeded.';
+    case 'gateway_request_context_exceeded':
+      return "Request exceeds OpenKit's estimated model context capacity. Reduce input or retrieve a smaller excerpt.";
     case 'gateway_context_overflow':
       return 'Provider context limit exceeded. Reduce input or retrieve a smaller excerpt.';
     case 'gateway_provider_request_invalid':
@@ -2742,12 +2801,6 @@ export function registerWorkerInferenceRoutes({
           providerSubscriptionAccountManager,
           providerCredentialConfigured
         );
-      let admittedRoute: LogicalModelSupply | null = null;
-      try {
-        admittedRoute = resolveSupply(currentConfig);
-      } catch {
-        admittedRoute = null;
-      }
       const requiredCapabilities = [endpoint === 'responses' ? 'responses' : 'chat-completions'];
       const pinnedLimits = route.modelParameters
         ? {
@@ -2944,7 +2997,12 @@ export function registerWorkerInferenceRoutes({
         const kind =
           failure?.kind ??
           (error instanceof LogicalModelRoutesExhaustedError ? error.cause : undefined);
-        let code: string | undefined = gatewayProviderProblem(error)?.code;
+        let code: string | undefined =
+          error instanceof OpenAICompatibleProviderError &&
+          (error.code === 'model_not_configured' || error.code === 'gateway_not_configured')
+            ? error.code
+            : (gatewayProviderProblem(error)?.code ??
+              (kind === 'context_overflow' ? GATEWAY_FAILURE_CODES.context_overflow : undefined));
         const storageRefusal = isWorkerInferenceStorageRefusal(error) ? error : undefined;
         let check = invalidOutput(error)?.check ?? requestCheck;
         // Only local selection and provider authority failures ask about current supply.
@@ -3080,14 +3138,8 @@ export function registerWorkerInferenceRoutes({
             'admission'
           );
         }
+        const admittedRoute = resolveRequiredLogicalModel(() => resolveSupply(currentConfig));
         providerCheck = 'provider_selection';
-        if (!admittedRoute) {
-          throw new WorkerInferenceRouteError(
-            'worker_inference_provider_unavailable',
-            'Worker inference provider is unavailable.',
-            503
-          );
-        }
         const { logicalModel, registry } = admittedRoute;
         const requestedEffort =
           endpoint === 'chat_completions'
@@ -3488,8 +3540,7 @@ export function registerWorkerInferenceRoutes({
           !isWorkerInferenceStorageRefusal(failure) &&
           runtimeHint?.requestKind === 'compaction' &&
           !activeExecution?.outputBegan &&
-          (activeExecution !== undefined ||
-            failure instanceof LogicalModelRoutesExhaustedError ||
+          (failure instanceof LogicalModelRoutesExhaustedError ||
             providerFailure?.kind === 'provider_unavailable' ||
             providerFailure?.kind === 'auth_rejected') &&
           providerFailure?.kind !== 'cancelled'
@@ -4655,31 +4706,14 @@ export function registerLlmGatewayRoutes({
   }
 
   function requireLogicalModel(logicalModelId: string): LogicalModelSupply {
-    try {
-      const supply = resolveLogicalModelSupply(
+    return resolveRequiredLogicalModel(() =>
+      resolveLogicalModelSupply(
         runtimeConfig(),
         logicalModelId,
         providerSubscriptionAccountManager,
         providerCredentialConfigured
-      );
-      if (supply) return supply;
-    } catch (cause) {
-      throw new OpenAICompatibleProviderError(
-        {
-          code: 'gateway_not_configured',
-          message: 'Gateway logical model configuration is unavailable.',
-          status: 503,
-          type: 'provider_error',
-        },
-        { cause }
-      );
-    }
-    throw new OpenAICompatibleProviderError({
-      code: 'model_not_configured',
-      message: 'Requested logical model is not configured.',
-      status: 400,
-      type: 'invalid_request_error',
-    });
+      )
+    );
   }
 
   app.get('/v1/models', async (c) => {

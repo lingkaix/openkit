@@ -662,7 +662,68 @@ export class ProviderSubscriptionAccountManager {
     );
   }
 
-  /** Reads current-material quota; only successful observations may be reused for one minute. */
+  /** Single owner for cached subscription quota expiry (version match, 60s age bound, and unpassed reset timestamps). */
+  private isCachedQuotaValid(
+    observedAt: string,
+    cachedVersion: string,
+    currentVersion: string | undefined,
+    windows: ReadonlyArray<{ readonly resetsAt?: string | undefined }>,
+    nowMs: number
+  ): boolean {
+    if (currentVersion === undefined || cachedVersion !== currentVersion) return false;
+    const age = nowMs - Date.parse(observedAt);
+    if (!Number.isFinite(age) || age < 0 || age >= 60_000) return false;
+    for (const window of windows) {
+      if (window.resetsAt === undefined) continue;
+      const resetsAtMs = Date.parse(window.resetsAt);
+      if (Number.isFinite(resetsAtMs) && resetsAtMs <= nowMs) return false;
+    }
+    return true;
+  }
+
+  private readValidCachedCodexQuota(
+    key: string,
+    currentVersion: string | undefined,
+    nowMs: number
+  ): CodexAccountQuota | undefined {
+    const cached = this.codexQuotas.get(key);
+    if (
+      !cached ||
+      cached.quota?.availability !== 'available' ||
+      !this.isCachedQuotaValid(
+        cached.observedAt,
+        cached.version,
+        currentVersion,
+        cached.quota.windows,
+        nowMs
+      )
+    )
+      return undefined;
+    return cached;
+  }
+
+  private readValidCachedXaiQuota(
+    key: string,
+    currentVersion: string | undefined,
+    nowMs: number
+  ): XaiAccountQuota | undefined {
+    const cached = this.xaiQuotas.get(key);
+    if (
+      !cached ||
+      cached.quota?.availability !== 'available' ||
+      !this.isCachedQuotaValid(
+        cached.observedAt,
+        cached.version,
+        currentVersion,
+        cached.quota.windows,
+        nowMs
+      )
+    )
+      return undefined;
+    return cached;
+  }
+
+  /** Reads current-material quota; only successful observations may be reused for one minute until a window resets. */
   public async getCodexQuota(
     pair: ProviderSubscriptionAccountPair,
     signal?: AbortSignal,
@@ -670,21 +731,16 @@ export class ProviderSubscriptionAccountManager {
   ): Promise<Pick<CodexAccountQuota, 'observedAt' | 'quota'> & { gap: 'refresh' | 'wait' | null }> {
     const exactPair = requireCodexPair(this.requirePair(pair));
     signal?.throwIfAborted();
+    const key = pairKey(exactPair);
     const handle = await this.getPairHandle(exactPair);
     const version = await handle.getCredentialVersion();
-    const pairState = this.handles.get(pairKey(exactPair));
+    const pairState = this.handles.get(key);
     const quotaGeneration = pairState?.quotaResetGeneration;
+    if (!fresh) {
+      const cached = this.readValidCachedCodexQuota(key, version, Date.parse(this.canonicalNow()));
+      if (cached) return { observedAt: cached.observedAt, quota: cached.quota, gap: null };
+    }
     const observedAt = this.canonicalNow();
-    /** Rechecks the existing projection at consumption time, including overlapping successful reads. */
-    const cachedObservation = (): CodexAccountQuota | undefined => {
-      if (fresh || version === undefined) return undefined;
-      const cached = this.codexQuotas.get(pairKey(exactPair));
-      if (!cached || cached.version !== version) return undefined;
-      const age = Date.parse(this.canonicalNow()) - Date.parse(cached.observedAt);
-      return age >= 0 && age < 60_000 ? cached : undefined;
-    };
-    const cached = cachedObservation();
-    if (cached) return { ...cached, gap: null };
     const quota = await readCodexQuota(
       handle.credentials,
       async () => version !== undefined && (await handle.getCredentialVersion()) === version,
@@ -697,27 +753,47 @@ export class ProviderSubscriptionAccountManager {
     )
       return { observedAt, quota: null, gap: 'refresh' as const };
     if (quota?.availability === 'available') {
-      if (pairState?.quotaResetGeneration !== quotaGeneration)
-        return cachedObservation()
-          ? { ...cachedObservation()!, gap: null }
-          : { observedAt, quota: null, gap: 'refresh' as const };
+      if (pairState?.quotaResetGeneration !== quotaGeneration) {
+        if (!fresh) {
+          const latest = this.readValidCachedCodexQuota(
+            key,
+            version,
+            Date.parse(this.canonicalNow())
+          );
+          if (latest) return { observedAt: latest.observedAt, quota: latest.quota, gap: null };
+        }
+        return { observedAt, quota: null, gap: 'refresh' as const };
+      }
       const observation = { version, observedAt, quota };
-      this.codexQuotas.set(pairKey(exactPair), observation);
+      this.codexQuotas.set(key, observation);
       await handle.observeQuota(version, quota.availability, true, signal);
-      if (pairState?.quotaResetGeneration !== quotaGeneration)
-        return cachedObservation()
-          ? { ...cachedObservation()!, gap: null }
-          : { observedAt, quota: null, gap: 'refresh' as const };
+      if (pairState?.quotaResetGeneration !== quotaGeneration) {
+        if (!fresh) {
+          const latest = this.readValidCachedCodexQuota(
+            key,
+            version,
+            Date.parse(this.canonicalNow())
+          );
+          if (latest) return { observedAt: latest.observedAt, quota: latest.quota, gap: null };
+        }
+        return { observedAt, quota: null, gap: 'refresh' as const };
+      }
     }
-    // A failed overlapping read cannot erase another call's fresh full-window proof.
     if (quota === null) {
-      const cached = cachedObservation();
-      return cached ? { ...cached, gap: null } : { observedAt, quota, gap: 'wait' as const };
+      if (!fresh) {
+        const latest = this.readValidCachedCodexQuota(
+          key,
+          version,
+          Date.parse(this.canonicalNow())
+        );
+        if (latest) return { observedAt: latest.observedAt, quota: latest.quota, gap: null };
+      }
+      return { observedAt, quota, gap: 'wait' as const };
     }
     return { observedAt, quota, gap: null };
   }
 
-  /** Reads current-material xAI quota; only successful observations may be reused for one minute. */
+  /** Reads current-material xAI quota; only successful observations may be reused for one minute until a window resets. */
   public async getXaiQuota(
     pair: ProviderSubscriptionAccountPair,
     signal?: AbortSignal,
@@ -726,18 +802,14 @@ export class ProviderSubscriptionAccountManager {
     const exactPair = this.requirePair(pair);
     if (exactPair.subscriptionProviderId !== 'xai') throw codexRequestError();
     signal?.throwIfAborted();
+    const key = pairKey(exactPair);
     const handle = await this.getPairHandle(exactPair);
     const version = await handle.getCredentialVersion();
+    if (!fresh) {
+      const cached = this.readValidCachedXaiQuota(key, version, Date.parse(this.canonicalNow()));
+      if (cached) return { observedAt: cached.observedAt, quota: cached.quota, gap: null };
+    }
     const observedAt = this.canonicalNow();
-    const cachedObservation = (): XaiAccountQuota | undefined => {
-      if (fresh || version === undefined) return undefined;
-      const cached = this.xaiQuotas.get(pairKey(exactPair));
-      if (!cached || cached.version !== version) return undefined;
-      const age = Date.parse(this.canonicalNow()) - Date.parse(cached.observedAt);
-      return age >= 0 && age < 60_000 ? cached : undefined;
-    };
-    const cached = cachedObservation();
-    if (cached) return { ...cached, gap: null };
     const verifyVersion = async () =>
       version !== undefined && (await handle.getCredentialVersion()) === version;
     const quota = await readXaiQuota(handle.models, () => this.canonicalNow(), verifyVersion);
@@ -752,11 +824,14 @@ export class ProviderSubscriptionAccountManager {
     }
     if (quota?.availability === 'available') {
       const observation: XaiAccountQuota = { version, observedAt, quota };
-      this.xaiQuotas.set(pairKey(exactPair), observation);
+      this.xaiQuotas.set(key, observation);
     }
     if (quota === null || quota?.availability === 'temporarily_unavailable') {
-      const again = cachedObservation();
-      return again ? { ...again, gap: null } : { observedAt, quota: null, gap: 'wait' as const };
+      if (!fresh) {
+        const latest = this.readValidCachedXaiQuota(key, version, Date.parse(this.canonicalNow()));
+        if (latest) return { observedAt: latest.observedAt, quota: latest.quota, gap: null };
+      }
+      return { observedAt, quota: null, gap: 'wait' as const };
     }
     return { observedAt, quota, gap: null };
   }
@@ -776,15 +851,11 @@ export class ProviderSubscriptionAccountManager {
       return null;
     }
     const key = pairKey(exactPair);
-    const cachedCodex =
-      exactPair.subscriptionProviderId === 'openai-codex' ? this.codexQuotas.get(key) : undefined;
-    const cachedXai =
-      exactPair.subscriptionProviderId === 'xai' ? this.xaiQuotas.get(key) : undefined;
-    const cached = cachedCodex ?? cachedXai;
-    if (!cached) return null;
-
-    const age = nowMs - Date.parse(cached.observedAt);
-    if (!Number.isFinite(age) || age < 0 || age >= 60_000) return null;
+    if (
+      (exactPair.subscriptionProviderId === 'openai-codex' && !this.codexQuotas.has(key)) ||
+      (exactPair.subscriptionProviderId === 'xai' && !this.xaiQuotas.has(key))
+    )
+      return null;
 
     let currentVersion: string | undefined;
     try {
@@ -793,33 +864,30 @@ export class ProviderSubscriptionAccountManager {
     } catch {
       return null;
     }
-    if (currentVersion === undefined || cached.version !== currentVersion) return null;
 
-    if (cachedCodex) {
-      if (cachedCodex.quota?.availability !== 'available') return null;
-      const windows: CachedSubscriptionQuotaWindow[] = [];
-      for (const window of cachedCodex.quota.windows) {
+    if (exactPair.subscriptionProviderId === 'openai-codex') {
+      const cachedCodex = this.readValidCachedCodexQuota(key, currentVersion, nowMs);
+      if (!cachedCodex?.quota || cachedCodex.quota.availability !== 'available') return null;
+      const windows: CachedSubscriptionQuotaWindow[] = cachedCodex.quota.windows.map((window) => {
         const resetsAtMs = Date.parse(window.resetsAt);
-        if (Number.isFinite(resetsAtMs) && resetsAtMs <= nowMs) return null;
-        windows.push({
+        return {
           usedPercent: window.usedPercent,
           ...(window.limitWindowSeconds === undefined
             ? {}
             : { limitWindowSeconds: window.limitWindowSeconds }),
           ...(Number.isFinite(resetsAtMs) ? { resetsAtMs } : {}),
-        });
-      }
+        };
+      });
       return windows.length > 0 ? { windows } : null;
     }
 
-    if (cachedXai?.quota?.availability === 'available') {
+    if (exactPair.subscriptionProviderId === 'xai') {
+      const cachedXai = this.readValidCachedXaiQuota(key, currentVersion, nowMs);
+      if (!cachedXai?.quota || cachedXai.quota.availability !== 'available') return null;
       const windows: CachedSubscriptionQuotaWindow[] = [];
       for (const window of cachedXai.quota.windows) {
         if (window.usedPercent === undefined) continue;
         const resetsAtMs = window.resetsAt === undefined ? undefined : Date.parse(window.resetsAt);
-        if (resetsAtMs !== undefined && Number.isFinite(resetsAtMs) && resetsAtMs <= nowMs) {
-          return null;
-        }
         const limitWindowSeconds =
           window.periodType === 'monthly'
             ? 30 * 86_400

@@ -22,6 +22,7 @@ export const TURN_ERROR_CODE_CLASSES: Readonly<Record<string, ErrorClass>> = Obj
   internal_agent_model_turns_limit: 'work',
   internal_agent_tool_calls_limit: 'work',
   internal_agent_deadline_limit: 'work',
+  gateway_request_context_exceeded: 'work',
   gateway_provider_rate_limited: 'system',
   gateway_provider_unavailable: 'system',
   gateway_invalid_model_output: 'system',
@@ -115,6 +116,12 @@ const summaries: Record<ErrorClass, string> = {
 /** A fixed reason safe for every reader of a Turn. Never interpret a provider or harness message. */
 export function providerProblem(code: string | null | undefined) {
   switch (code) {
+    case 'gateway_request_context_exceeded':
+      return {
+        code,
+        message:
+          "Request exceeds OpenKit's estimated model context capacity. Reduce input or retrieve a smaller excerpt.",
+      };
     case 'gateway_provider_rate_limited':
       return {
         code,
