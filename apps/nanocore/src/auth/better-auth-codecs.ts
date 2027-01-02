@@ -45,14 +45,6 @@ const account = z.object({
   createdAt: z.date(),
   updatedAt: z.date(),
 });
-const verification = z.object({
-  id: z.string(),
-  identifier: z.string(),
-  value: z.string(),
-  expiresAt: z.date(),
-  createdAt: z.date(),
-  updatedAt: z.date(),
-});
 const userCreate = user.omit({ personalWorkspaceId: true }).extend({
   image: z.string().nullable().optional(),
   lastSeenAt: z.string().nullable().optional(),
@@ -97,7 +89,6 @@ export const ControlBetterAuthInputSchema = z.discriminatedUnion('kind', [
     .object({
       kind: z.literal('credential-account-create'),
       record: accountCreate.strict(),
-      actor: actor.optional(),
     })
     .strict(),
   z.object({ kind: z.literal('session-create'), record: sessionCreate.strict() }).strict(),
@@ -115,7 +106,6 @@ export const ControlBetterAuthInputSchema = z.discriminatedUnion('kind', [
       kind: z.literal('session-delete'),
       requireExpired: z.literal(true).optional(),
       token: z.string(),
-      actor: actor.optional(),
     })
     .strict(),
   z
@@ -139,22 +129,11 @@ export const ControlBetterAuthInputSchema = z.discriminatedUnion('kind', [
   z
     .object({
       kind: z.literal('account-password-update'),
-      requireUnsetPassword: z.literal(true).optional(),
       revokeActorSession: z.literal(true).optional(),
       actor: actor.optional(),
       accountId: z.string(),
       password: z.string(),
       updatedAt: z.date(),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal('account-unlink'),
-      accountId: z.string(),
-      userId: z.string(),
-      sessionToken: z.string(),
-      freshAgeSeconds: z.number().nonnegative(),
-      allowUnlinkingAll: z.boolean(),
     })
     .strict(),
   z.strictObject({
@@ -170,21 +149,6 @@ export const ControlBetterAuthInputSchema = z.discriminatedUnion('kind', [
     name: HumanDisplayNameInputLimitSchema.trim().min(1),
     passwordHash: z.string().min(1),
   }),
-  z.object({ kind: z.literal('expired-verifications-delete'), before: z.date() }).strict(),
-  z.object({ kind: z.literal('verification-consume'), verificationId: z.string() }).strict(),
-  z.object({ kind: z.literal('verification-delete'), identifier: z.string() }).strict(),
-  z
-    .object({ kind: z.literal('user-mark-verified'), email: z.string(), updatedAt: z.date() })
-    .strict(),
-  z
-    .object({
-      kind: z.literal('user-address-replace'),
-      userId: z.string(),
-      nextEmail: z.string(),
-      emailVerified: z.boolean(),
-      updatedAt: z.date(),
-    })
-    .strict(),
 ]);
 export type ControlBetterAuthInput = z.infer<typeof ControlBetterAuthInputSchema>;
 
@@ -193,7 +157,6 @@ export const ControlBetterAuthResultSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('user'), record: user.nullable() }).strict(),
   z.object({ kind: z.literal('session'), record: session.nullable() }).strict(),
   z.object({ kind: z.literal('account'), record: account.nullable() }).strict(),
-  z.object({ kind: z.literal('verification'), record: verification.nullable() }).strict(),
   z
     .object({
       kind: z.literal('mutation'),
@@ -223,23 +186,11 @@ export const BETTER_AUTH_REFUSALS = {
   bootstrap_incomplete: { message: 'Server bootstrap is incomplete.', status: 403 },
   user_disabled: { message: 'User is disabled.', status: 403 },
   session_invalid: { message: 'Unauthorized', status: 401, apiCode: 'UNAUTHORIZED' },
-  session_not_fresh: { message: 'Session is not fresh', status: 403, apiCode: 'SESSION_NOT_FRESH' },
-  last_account: {
-    message: "You can't unlink your last account",
-    status: 400,
-    apiCode: 'FAILED_TO_UNLINK_LAST_ACCOUNT',
-  },
   credential_account_not_found: {
     message: 'Credential account not found',
     status: 400,
     apiCode: 'CREDENTIAL_ACCOUNT_NOT_FOUND',
   },
-  password_already_set: {
-    message: 'User already has a password set',
-    status: 400,
-    apiCode: 'PASSWORD_ALREADY_SET',
-  },
-  account_not_found: { message: 'Account not found', status: 400, apiCode: 'ACCOUNT_NOT_FOUND' },
 } as const;
 export type BetterAuthRefusalCode = keyof typeof BETTER_AUTH_REFUSALS;
 

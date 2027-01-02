@@ -444,14 +444,9 @@ export function betterAuthRequestedKey(input: ControlBetterAuthInput): string | 
     case 'session-refresh':
       return input.token;
     case 'profile-update':
-    case 'user-address-replace':
       return input.userId;
     case 'account-password-update':
       return input.accountId;
-    case 'verification-consume':
-      return input.verificationId;
-    case 'user-mark-verified':
-      return input.email;
     default:
       // The other writes report only how many rows changed.
       return null;
@@ -466,9 +461,6 @@ export function betterAuthResultKey(
   if (result.kind === 'mutation' || !result.record) return null;
   if (input.kind === 'session-refresh') {
     return result.kind === 'session' ? result.record.token : null;
-  }
-  if (input.kind === 'user-mark-verified') {
-    return result.kind === 'user' ? result.record.email : null;
   }
   return result.record.id;
 }
@@ -639,12 +631,7 @@ export function applyControlBetterAuthInTx(
     if (!readCurrentSessionInTx(tx, actor, nowMs)) {
       return { ok: false, refusal: 'session_invalid' };
     }
-    const targetUser =
-      'userId' in input
-        ? input.userId
-        : input.kind === 'credential-account-create'
-          ? input.record.userId
-          : undefined;
+    const targetUser = 'userId' in input ? input.userId : undefined;
     if (targetUser !== undefined && targetUser !== actor.userId) {
       return { ok: false, refusal: 'session_invalid' };
     }
@@ -678,15 +665,6 @@ export function applyControlBetterAuthInTx(
     }
 
     case 'credential-account-create': {
-      if (actor) {
-        const existing = tx.all<{ provider_id: string; password: string | null }>(
-          'SELECT provider_id, password FROM account WHERE user_id = ? LIMIT 100',
-          actor.userId
-        );
-        if (existing.some((row) => row.provider_id === 'credential' && row.password)) {
-          return { ok: false, refusal: 'password_already_set' };
-        }
-      }
       const r = input.record;
       tx.run(
         `INSERT INTO account (
@@ -788,12 +766,9 @@ export function applyControlBetterAuthInTx(
           selected.user_id !== actor.userId ||
           selected.provider_id !== 'credential' ||
           selected.account_id !== actor.userId ||
-          (!input.requireUnsetPassword && !selected.password)
+          !selected.password
         ) {
           return { ok: false, refusal: 'credential_account_not_found' };
-        }
-        if (input.requireUnsetPassword && selected.password) {
-          return { ok: false, refusal: 'password_already_set' };
         }
       }
       const updated = actor
@@ -832,10 +807,6 @@ export function applyControlBetterAuthInTx(
         clauses.push('expires_at < ?');
         params.push(nowMs);
       }
-      if (actor) {
-        clauses.push('user_id = ?');
-        params.push(actor.userId);
-      }
       const runResult = tx.run(`DELETE FROM session WHERE ${clauses.join(' AND ')}`, ...params);
       return {
         ok: true,
@@ -856,115 +827,6 @@ export function applyControlBetterAuthInTx(
               actor.sessionToken
             )
           : tx.run('DELETE FROM session WHERE user_id = ?', input.userId);
-      return {
-        ok: true,
-        result: {
-          kind: 'mutation',
-          changes: runResult.changes,
-          lastInsertRowid: runResult.lastInsertRowid,
-        },
-      };
-    }
-
-    case 'expired-verifications-delete': {
-      const runResult = tx.run(
-        'DELETE FROM verification WHERE expires_at < ?',
-        input.before.getTime()
-      );
-      return {
-        ok: true,
-        result: {
-          kind: 'mutation',
-          changes: runResult.changes,
-          lastInsertRowid: runResult.lastInsertRowid,
-        },
-      };
-    }
-
-    case 'verification-consume': {
-      const existing = tx.get<RawVerificationRow>(
-        'SELECT * FROM verification WHERE id = ?',
-        input.verificationId
-      );
-      if (existing) {
-        tx.run('DELETE FROM verification WHERE id = ?', input.verificationId);
-      }
-      return {
-        ok: true,
-        result: { kind: 'verification', record: existing ? projectVerification(existing) : null },
-      };
-    }
-
-    case 'verification-delete': {
-      const runResult = tx.run('DELETE FROM verification WHERE identifier = ?', input.identifier);
-      return {
-        ok: true,
-        result: {
-          kind: 'mutation',
-          changes: runResult.changes,
-          lastInsertRowid: runResult.lastInsertRowid,
-        },
-      };
-    }
-
-    case 'user-mark-verified': {
-      const updated = tx.run(
-        'UPDATE users SET email_verified = 1, updated_at = ? WHERE email = ?',
-        input.updatedAt.getTime(),
-        input.email
-      );
-      const saved =
-        updated.changes > 0
-          ? tx.get<RawUserRow>('SELECT * FROM users WHERE email = ?', input.email)
-          : undefined;
-      return { ok: true, result: { kind: 'user', record: saved ? projectUser(saved) : null } };
-    }
-
-    case 'user-address-replace': {
-      const updated = tx.run(
-        'UPDATE users SET email = ?, email_verified = ?, updated_at = ? WHERE id = ?',
-        input.nextEmail,
-        input.emailVerified ? 1 : 0,
-        input.updatedAt.getTime(),
-        input.userId
-      );
-      const saved =
-        updated.changes > 0
-          ? tx.get<RawUserRow>('SELECT * FROM users WHERE id = ?', input.userId)
-          : undefined;
-      return { ok: true, result: { kind: 'user', record: saved ? projectUser(saved) : null } };
-    }
-
-    case 'account-unlink': {
-      const selected = tx.get<RawAccountRow>('SELECT * FROM account WHERE id = ?', input.accountId);
-      if (!selected) {
-        return { ok: true, result: { kind: 'mutation', changes: 0, lastInsertRowid: 0 } };
-      }
-      const current = readCurrentSessionInTx(
-        tx,
-        { userId: input.userId, sessionToken: input.sessionToken },
-        nowMs
-      );
-      if (!current) {
-        return { ok: false, refusal: 'session_invalid' };
-      }
-      if (
-        input.freshAgeSeconds !== 0 &&
-        nowMs - current.createdAt.getTime() >= input.freshAgeSeconds * 1000
-      ) {
-        return { ok: false, refusal: 'session_not_fresh' };
-      }
-      if (selected.user_id !== input.userId) {
-        return { ok: false, refusal: 'account_not_found' };
-      }
-      const countRow = tx.get<{ n: number }>(
-        'SELECT COUNT(*) AS n FROM account WHERE user_id = ?',
-        input.userId
-      );
-      if ((countRow?.n ?? 0) === 1 && !input.allowUnlinkingAll) {
-        return { ok: false, refusal: 'last_account' };
-      }
-      const runResult = tx.run('DELETE FROM account WHERE id = ?', input.accountId);
       return {
         ok: true,
         result: {

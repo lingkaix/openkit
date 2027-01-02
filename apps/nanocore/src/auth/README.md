@@ -15,7 +15,7 @@ This directory finds out who calls, and whether that caller may do what they ask
 - `better-auth.ts` needs a `BETTER_AUTH_SECRET` of at least 32 characters in server mode. It accepts the browser origins `server.publicBaseUrl` and `server.cors.origins`; `BETTER_AUTH_URL` replaces the first one for authentication only. Sign-up works only with `auth.signup.enabled: true`, and not before the first setup. `better-auth.ts` and `sign-in-limiter.ts` enforce source and per-account rate limits across authentication routes regardless of `NODE_ENV`; `auth.trustedProxyHops` sets how many rightmost proxy hops are trusted as the client source, and zero uses the socket peer.
 - A new session of a person is stored only after their personal Workspace exists.
 - The public answer to a refused sign-in says little, because a stranger reads it too. An administrator reads the reason with `user.sign-in-read`: `canonical-user-records.ts` gives the stored facts, and `sign-in-limiter.ts` gives the waiting time and the last refusal, which are gone after a restart. Core creates one limiter in `../composition/compose.ts`, so sign-in and this read use the same one.
-- The password reset of the sign-in library is closed in `better-auth.ts`.
+- `better-auth.ts` opens only the nine sign-in paths the product uses (`POST /api/auth/sign-up/email`, `POST /api/auth/sign-in/email`, `POST /api/auth/sign-out`, `GET /api/auth/get-session`, `POST /api/auth/change-password`, `POST /api/auth/update-user`, `GET /api/auth/registration/open`, `POST /api/auth/registration/lookup`, and `POST /api/auth/registration/complete`); every other path or method under `/api/auth/` answers 404 before reaching the library.
 
 ## What a Token may do
 

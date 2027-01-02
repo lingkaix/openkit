@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { betterAuth } from 'better-auth';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   type Caller,
@@ -377,5 +378,57 @@ describe('an account whose person cannot sign in', () => {
       expect(reply.status, `${path} ${reply.raw}`).toBe(404);
     }
     expect((await attempt('administrator', PASSWORD)).status).toBe(200);
+  });
+
+  it('reaches the sign-in paths of the product, and every other path of the sign-in library answers as unknown', async () => {
+    ok(await setUpAdministrator(core, setupToken));
+    const { session } = await openSession(core, 'administrator');
+    const send = (path: string, method: string) =>
+      core.request(
+        `/api/auth${path}`,
+        {
+          method,
+          redirect: 'manual',
+          headers: { 'content-type': 'application/json', origin: WEB_ORIGIN },
+          ...(method === 'GET' ? {} : { body: '{}' }),
+        },
+        session
+      );
+    const offered = [
+      '/sign-up/email',
+      '/sign-in/email',
+      '/get-session',
+      '/change-password',
+      '/update-user',
+    ];
+    // The library names its own paths, so a path that a later version adds is asked here too.
+    const library = Object.values(
+      betterAuth({ secret: randomUUID(), emailAndPassword: { enabled: true } }).api
+    ).flatMap(({ path, options }: { path?: string; options: { method: string | string[] } }) =>
+      path ? [options.method].flat().map((method) => ({ path, method })) : []
+    );
+    expect(library.map(({ path }) => path)).toEqual(
+      expect.arrayContaining([...offered, '/sign-out', '/list-sessions'])
+    );
+    const spellings = [
+      (path: string) => path,
+      (path: string) => `${path}/`,
+      (path: string) => `/${path}`,
+      (path: string) => path.toUpperCase(),
+      (path: string) => path.replace(/[a-z]/, (letter) => `%${letter.charCodeAt(0).toString(16)}`),
+    ];
+    const open: string[] = [];
+    for (const { path, method } of library) {
+      if (path === '/sign-out') continue;
+      const asked = path.replaceAll(/:\w+/g, 'x');
+      for (const spell of offered.includes(path) ? spellings.slice(0, 1) : spellings) {
+        const reply = await send(spell(asked), method);
+        const unknown = await send(spell('/no-such-path'), method);
+        expect(unknown.status).toBe(404);
+        if (reply.status !== 404 || reply.raw !== unknown.raw) open.push(spell(path));
+      }
+    }
+    expect([...new Set(open)].sort()).toEqual([...offered].sort());
+    expect((await send('/sign-out', 'POST')).status).toBe(200);
   });
 });

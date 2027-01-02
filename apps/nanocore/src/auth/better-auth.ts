@@ -39,6 +39,30 @@ const LOCAL_DEVELOPMENT_SECRET = 'openkit-local-development-secret-at-least-32-c
 
 const USER_DISABLED_MESSAGE = 'User is disabled.';
 
+/** The only sign-in HTTP routes exposed by NanoCore; every other path or method answers 404. */
+const OPEN_AUTH_ROUTES: ReadonlySet<string> = new Set([
+  'POST /api/auth/sign-up/email',
+  'POST /api/auth/sign-in/email',
+  'POST /api/auth/sign-out',
+  'GET /api/auth/get-session',
+  'POST /api/auth/change-password',
+  'POST /api/auth/update-user',
+  'GET /api/auth/registration/open',
+  'POST /api/auth/registration/lookup',
+  'POST /api/auth/registration/complete',
+]);
+
+/** Returns the exact canonical pathname only when method and spelling match an open sign-in route. */
+function openAuthPathname(request: Request): string | null {
+  let pathname: string;
+  try {
+    pathname = new URL(request.url).pathname;
+  } catch {
+    return null;
+  }
+  return OPEN_AUTH_ROUTES.has(`${request.method.toUpperCase()} ${pathname}`) ? pathname : null;
+}
+
 /** True only when Better Auth rejected password change for a wrong current password. */
 async function isInvalidPasswordResponse(response: Response): Promise<boolean> {
   if (response.status !== 400) return false;
@@ -222,6 +246,10 @@ export function createBetterAuth(
       return requests.run(snapshot(input), proceed);
     },
     handler(request: Request, peerAddress?: string) {
+      const pathname = openAuthPathname(request);
+      if (pathname === null) {
+        return Promise.resolve(new Response('404 Not Found', { status: 404 }));
+      }
       const view = current();
       const currentSdk = select(view);
       const handle = currentSdk.handler;
@@ -235,10 +263,8 @@ export function createBetterAuth(
         // An unavailable transport peer shares a conservative bucket, never an SDK limiter bypass.
         headers.set(SIGN_IN_SOURCE_HEADER, source ?? '0.0.0.0');
         const trusted = new Request(request, { headers });
-        const pathname = new URL(trusted.url).pathname.replace(/\/+$/, '');
-        const signIn = trusted.method === 'POST' && pathname === '/api/auth/sign-in/email';
-        const changePassword =
-          trusted.method === 'POST' && pathname === '/api/auth/change-password';
+        const signIn = pathname === '/api/auth/sign-in/email';
+        const changePassword = pathname === '/api/auth/change-password';
         let account: string | null = null;
         if (signIn) {
           account = await limiter.account(trusted);
@@ -334,30 +360,8 @@ function createSdk(
         },
       },
     },
-    // An administrator decides who gets back into an account; the library's own reset stays closed.
-    disabledPaths: ['/request-password-reset', '/reset-password'],
     database: nativeBetterAuthAdapter(coreDb, mode === 'server'),
     databaseHooks: {
-      account: {
-        delete: {
-          before: async (account, context) => {
-            const current = context?.context.session;
-            if (!current)
-              throw new APIError('UNAUTHORIZED', { message: 'Unauthorized', code: 'UNAUTHORIZED' });
-            await commitBetterAuthStage(coreDb, {
-              kind: 'account-unlink',
-              accountId: account.id,
-              userId: current.user.id,
-              sessionToken: current.session.token,
-              freshAgeSeconds: context.context.sessionConfig.freshAge,
-              allowUnlinkingAll:
-                context.context.options.account?.accountLinking?.allowUnlinkingAll ?? false,
-            });
-            // The SDK ignores deleteAccount's return. Suppress its default writer only after FULL ACK.
-            return false;
-          },
-        },
-      },
       user: {
         create: {
           before: async (user) => {
@@ -489,9 +493,7 @@ function createSdk(
             },
             {
               matcher: (context) =>
-                // Server-only setPassword has no public path in the hook context.
-                context.path === undefined ||
-                ['/sign-up/email', '/change-password'].includes(context.path),
+                ['/sign-up/email', '/change-password'].includes(context.path ?? ''),
               handler: createAuthMiddleware(async (context) => {
                 const value =
                   context.path === '/sign-up/email'

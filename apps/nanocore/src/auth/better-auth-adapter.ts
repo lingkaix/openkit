@@ -25,17 +25,9 @@ export async function commitBetterAuthStage(
     context?.method === 'POST' &&
     ((input.kind === 'profile-update' && context.path === '/update-user') ||
       (input.kind === 'account-password-update' && context.path === '/change-password') ||
-      (input.kind === 'user-sessions-delete' &&
-        ['/change-password', '/revoke-sessions'].includes(context.path ?? '')) ||
-      (input.kind === 'session-delete' &&
-        ['/revoke-session', '/revoke-other-sessions'].includes(context.path ?? '')));
-  const virtualPassword =
-    ['credential-account-create', 'account-password-update'].includes(input.kind) &&
-    context?.method === 'POST' &&
-    context.path === 'virtual:' &&
-    context.context.session;
+      (input.kind === 'user-sessions-delete' && context.path === '/change-password'));
   let actor: ControlBetterAuthActor | undefined;
-  if (authenticated || virtualPassword) {
+  if (authenticated) {
     const current = context?.context.session;
     if (!current) {
       throw new APIError('UNAUTHORIZED', { message: 'Unauthorized', code: 'UNAUTHORIZED' });
@@ -45,9 +37,6 @@ export async function commitBetterAuthStage(
   const admitted = ControlBetterAuthInputSchema.parse({
     ...input,
     ...(actor ? { actor } : {}),
-    ...(virtualPassword && input.kind === 'account-password-update'
-      ? { requireUnsetPassword: true }
-      : {}),
     ...(context?.path === '/change-password' && context.body?.revokeOtherSessions === true
       ? input.kind === 'user-sessions-delete'
         ? { retainActorSession: true }
@@ -232,22 +221,6 @@ export function nativeBetterAuthAdapter(
           (exact(['displayName', 'updatedAt']) || exact(['displayName', 'image', 'updatedAt']))
         ) {
           input = { kind: 'profile-update', userId: predicate(where, 'id'), ...update };
-        } else if (model === 'users' && exact(['email', 'emailVerified', 'updatedAt'])) {
-          input =
-            update.email === undefined
-              ? {
-                  kind: 'user-mark-verified',
-                  email: predicate(where, 'email'),
-                  updatedAt: update.updatedAt,
-                }
-              : {
-                  kind: 'user-address-replace',
-                  userId: predicate(where, 'id'),
-                  nextEmail: update.email,
-                  emailVerified: update.emailVerified,
-                  updatedAt: update.updatedAt,
-                };
-          if (update.email === undefined && update.emailVerified !== true) unsupported();
         } else if (model === 'account' && exact(['password', 'updatedAt'])) {
           input = { kind: 'account-password-update', accountId: predicate(where, 'id'), ...update };
         } else {
@@ -259,52 +232,27 @@ export function nativeBetterAuthAdapter(
         );
         return result.kind === 'mutation' ? unsupported() : (result.record as T | null);
       },
-      // The library's password reset was the only bulk writer, and its routes are closed.
+      // No open sign-in path performs bulk updates or verification writes through the SDK adapter.
       updateMany: async () => unsupported(),
       delete: async ({ model, where }) => {
         const input =
           model === 'session'
             ? { kind: 'session-delete', token: predicate(where, 'token') }
-            : model === 'verification'
-              ? { kind: 'verification-delete', identifier: predicate(where, 'identifier') }
-              : unsupported();
+            : unsupported();
         await commitBetterAuthStage(coreDb, ControlBetterAuthInputSchema.parse(input));
       },
       deleteMany: async ({ model, where }) => {
         const input =
           model === 'session'
             ? { kind: 'user-sessions-delete', userId: predicate(where, 'userId') }
-            : model === 'verification'
-              ? where[0]?.field === 'identifier'
-                ? { kind: 'verification-delete', identifier: predicate(where, 'identifier') }
-                : {
-                    kind: 'expired-verifications-delete',
-                    before: predicate(where, 'expiresAt', 'lt'),
-                  }
-              : unsupported();
+            : unsupported();
         const result = await commitBetterAuthStage(
           coreDb,
           ControlBetterAuthInputSchema.parse(input)
         );
         return result.kind === 'mutation' ? result.changes : unsupported();
       },
-      consumeOne: async <T>({
-        model,
-        where,
-      }: {
-        model: string;
-        where: Parameters<typeof predicate>[0];
-      }) => {
-        if (model !== 'verification') return unsupported();
-        const result = await commitBetterAuthStage(
-          coreDb,
-          ControlBetterAuthInputSchema.parse({
-            kind: 'verification-consume',
-            verificationId: predicate(where, 'id'),
-          })
-        );
-        return result.kind === 'verification' ? (result.record as T | null) : unsupported();
-      },
+      consumeOne: async () => unsupported(),
     }),
   });
 }
