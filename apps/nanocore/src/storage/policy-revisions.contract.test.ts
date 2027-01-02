@@ -12,11 +12,16 @@ import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { hashOpenKitAccessTokenSecret } from '../auth/access-token.js';
 import type { Actor } from '../auth/identity.js';
 import { insertOpenKitAccessTokenRecordInTx } from '../auth/identity-tx.js';
+import {
+  authorityActorFromActor,
+  withWorkerWorkspaceMembership,
+} from '../auth/workspace-membership-worker-read.js';
 import { acquireDataRootLock } from '../bootstrap/lock.js';
 import {
   createConfigurationRevisionRegistry,
   createConfigurationRevisionService,
 } from '../config/index.js';
+import { preparePolicyConfiguration } from '../policy/configuration.js';
 import { applyPolicyOffline } from '../policy/policy-offline-apply.js';
 import {
   ensureInitialPolicyRevisionInTx,
@@ -434,6 +439,7 @@ function insertApprovedWorkspaceGate(
 const cleanups: (() => Promise<void>)[] = [];
 
 afterEach(async () => {
+  vi.useRealTimers();
   vi.unstubAllEnvs();
   while (cleanups.length > 0) {
     const close = cleanups.pop()!;
@@ -1194,6 +1200,76 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
     );
     expect(removal).toMatchObject({ outcome: 'active', contentDigest: policyDigest(after) });
   });
+
+  // A-POL-93, A-POL-83
+  it.each([
+    { when: 'just before it ends', offset: -1, accepted: false },
+    { when: 'at the moment it ends', offset: 0, accepted: true },
+    { when: 'after it ended', offset: 1, accepted: true },
+  ])(
+    'prepares the removal of a restriction by the person whom it restricts only once it has ended: $when',
+    async ({ offset, accepted }) => {
+      const h = createHarness();
+      cleanups.push(h.close);
+      const service = createRevisionService();
+      const scope = { kind: 'server' } as const;
+      const { headRevisionId } = await service.readHead(h.dataRoot, 'policy', scope, h.adminCaller);
+      const endsAt = Date.now() + 3_600_000;
+      const rule = serverProhibition('ends', h.secondAdminUserId, h.adminUserId);
+      const restriction = {
+        ...rule,
+        lifetime: { ...rule.lifetime, notAfter: new Date(endsAt).toISOString() },
+      };
+      const kept = serverProhibition('kept', h.secondAdminUserId, h.memberUserId);
+      const proposed: PolicyDocumentV1 = { schemaVersion: 1, statements: [restriction, kept] };
+      const rationale = 'Record a restriction that ends';
+      const current = await service.publish(
+        h.dataRoot,
+        'policy',
+        scope,
+        {
+          requestId: randomUUID(),
+          expectedHeadRevisionId: headRevisionId,
+          proposed,
+          rationale,
+          actor: toStoragePolicyActor(h.secondAdminActor),
+          proposer: { kind: 'human', id: h.secondAdminUserId },
+          serverMode: true,
+          reviewContextDigest: await review(h, headRevisionId, proposed, rationale, {
+            userId: h.secondAdminUserId,
+          }),
+        },
+        h.adminCaller
+      );
+
+      vi.useFakeTimers({ toFake: ['Date'], now: endsAt + offset });
+      const prepared = withWorkerWorkspaceMembership(
+        { dataRoot: h.dataRoot },
+        { mode: 'all', actor: authorityActorFromActor(h.adminActor) },
+        () =>
+          preparePolicyConfiguration({
+            request: {
+              targetFamily: 'policy',
+              targetId: 'server',
+              expectedRevision: current.revisionId,
+              changes: {
+                proposed: { schemaVersion: 1, statements: [kept] },
+                rationale: 'Remove the restriction',
+              },
+            },
+            actor: h.adminActor,
+            mode: 'server',
+            coreDb: { dataRoot: h.dataRoot },
+          })
+      );
+      if (accepted) {
+        const { policyProposal } = await prepared;
+        expect(policyProposal.proposed.statements.map(({ id }) => id)).toEqual(['kept']);
+      } else {
+        await expect(prepared).rejects.toThrow('Policy authors cannot widen their own authority.');
+      }
+    }
+  );
 
   it.each(['deleted', 'live offline'] as const)(
     'A-POL-34: removes the final Server reference to a %s Workspace',

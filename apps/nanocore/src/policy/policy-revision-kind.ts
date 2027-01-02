@@ -755,7 +755,51 @@ function verifyOwningWorkspaceInTx(
   }
 }
 
-/** Checks for self-widening restrictions (preserving the narrow route-group-switch removal rule). */
+/** The restrictions in force that a new document removes or weakens. An ended restriction holds nobody (A-POL-93). */
+export function weakenedRestrictions(
+  base: PolicyDocumentV1,
+  proposed: PolicyDocumentV1,
+  replacedIds: ReadonlySet<string>
+): PolicyStatement[] {
+  return base.statements.filter(
+    (previous) =>
+      replacedIds.has(previous.id) &&
+      isActiveRestriction(previous) &&
+      !preservesRestriction(
+        previous,
+        proposed.statements.find((candidate) => candidate.id === previous.id),
+        base.groups,
+        proposed.groups
+      )
+  );
+}
+
+/**
+ * Whether a weakened restriction holds the person who makes the change. Nobody lifts their own. Removing
+ * the switch of a route group is the one exception: it is the way back from a closed entry.
+ */
+export function liftsOwnRestriction(
+  weakened: PolicyStatement,
+  removedIds: readonly string[],
+  actorUserId: string,
+  groups: readonly PolicyGroupV1[] | undefined
+): boolean {
+  const removesExposureControl =
+    removedIds.includes(weakened.id) &&
+    weakened.kind === 'permission' &&
+    weakened.scope.resources.some(
+      (resource) =>
+        resource.kind === 'container' && resource.container.kind === 'route-group-switch'
+    );
+  return (
+    !removesExposureControl &&
+    weakened.scope.subjects.some((subject) =>
+      policySubjectMatchesPerson(subject, actorUserId, groups)
+    )
+  );
+}
+
+/** Refuses a change with which a person lifts a restriction on themselves. */
 function assertNoSelfWidening(
   baseDoc: PolicyDocumentV1,
   proposedDoc: PolicyDocumentV1,
@@ -763,30 +807,16 @@ function assertNoSelfWidening(
   actorUserId: string
 ): void {
   const replacedIds = new Set([...diff.changedStatementIds, ...diff.removedStatementIds]);
-  for (const previous of baseDoc.statements) {
-    if (!replacedIds.has(previous.id) || !isActiveRestriction(previous)) continue;
-    const candidate = proposedDoc.statements.find((s) => s.id === previous.id);
-    if (preservesRestriction(previous, candidate, baseDoc.groups, proposedDoc.groups)) continue;
-    const removesExposureControl =
-      diff.removedStatementIds.includes(previous.id) &&
-      previous.kind === 'permission' &&
-      previous.scope.resources.some(
-        (resource) =>
-          resource.kind === 'container' && resource.container.kind === 'route-group-switch'
-      );
-    if (
-      previous.scope.subjects.some((subject) =>
-        policySubjectMatchesPerson(subject, actorUserId, baseDoc.groups)
-      ) &&
-      !removesExposureControl
-    ) {
-      throw new StorageOperationRefusalError('forbidden', {
-        owner: 'Policy',
-        check: 'policy-self-widening',
-        stage: 'authorize',
-      });
-    }
-  }
+  if (
+    weakenedRestrictions(baseDoc, proposedDoc, replacedIds).some((previous) =>
+      liftsOwnRestriction(previous, diff.removedStatementIds, actorUserId, baseDoc.groups)
+    )
+  )
+    throw new StorageOperationRefusalError('forbidden', {
+      owner: 'Policy',
+      check: 'policy-self-widening',
+      stage: 'authorize',
+    });
 }
 
 /** Stored retired or unsupported switches can stay unchanged or be removed. */

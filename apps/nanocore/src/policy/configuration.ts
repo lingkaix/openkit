@@ -8,10 +8,8 @@ import {
   PolicyDigestV1Schema,
   type PolicyDocumentV1,
   PolicyDocumentV1Schema,
-  type PolicyGroupV1,
   type PolicyPermissionScopeSubjectV1Schema,
   PolicyWriteProposalV1Schema,
-  policySubjectMatchesPerson,
   SHIPPED_CONTEXT_PRESETS,
   type ShippedContextPreset,
 } from '@openkit/protocol';
@@ -34,7 +32,6 @@ import { OPENKIT_GENERATIVE_TOOLS } from '../runtime/openkit-generative-supply.j
 import { OPENKIT_WORK_TOOLS } from '../runtime/openkit-work-supply.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import {
-  isPolicyRestriction,
   isServerUserProhibitionStatement,
   POLICY_ADMIN_LOCKOUT_REFUSAL,
   type PolicyStatement,
@@ -55,6 +52,7 @@ import {
   type StoredPermissionDecisionRecord,
   toStoragePolicyActor,
 } from './permission-decisions.js';
+import { liftsOwnRestriction, weakenedRestrictions } from './policy-revision-kind.js';
 import { isStandingPolicyDocument } from './policy-revision-sql.js';
 import { readActiveServerPolicyOffMain } from './policy-storage.js';
 import {
@@ -64,7 +62,7 @@ import {
   preparePolicyDocument,
   validatePolicyDocument,
 } from './statements.js';
-import { canPersonChangePolicy, policyScopeContains } from './workspace-access.js';
+import { canPersonChangePolicy } from './workspace-access.js';
 
 /** Container kinds where each Policy right actually occurs across declared operations and routes. */
 const POLICY_OPERATION_CONTAINERS: ReadonlyMap<
@@ -117,44 +115,6 @@ export async function readPolicyShadowEvidenceOffMain(
     listWorkspacePermissionDecisionsOffMain(dataRoot, workspaceId, CORE_CALLER),
   ]);
   return { auditEvents, permissionDecisions };
-}
-
-/** Only active restrictions constrain existing rights (A-POL-93). */
-function isActiveRestriction(statement: PolicyStatement): boolean {
-  return statement.state === 'active' && isPolicyRestriction(statement);
-}
-
-/** A self-targeted restriction may be strengthened, but not withdrawn or weakened by its subject. */
-function preservesRestriction(
-  before: PolicyStatement,
-  after: PolicyStatement | undefined,
-  beforeGroups?: readonly PolicyGroupV1[],
-  afterGroups?: readonly PolicyGroupV1[]
-): boolean {
-  if (!after || !isActiveRestriction(after)) return false;
-  const fixed = (statement: PolicyStatement) => {
-    const {
-      author: _author,
-      authoredAt: _time,
-      scope: _scope,
-      lifetime: _lifetime,
-      ...rest
-    } = statement;
-    return rest;
-  };
-  const bound = (value: string | number | undefined) =>
-    value === undefined
-      ? Number.POSITIVE_INFINITY
-      : typeof value === 'string'
-        ? Date.parse(value)
-        : value;
-  return (
-    policyDigest(fixed(before)) === policyDigest(fixed(after)) &&
-    policyScopeContains(after.scope, before.scope, afterGroups, beforeGroups) &&
-    policyDigest(before.lifetime.anchor) === policyDigest(after.lifetime.anchor) &&
-    bound(after.lifetime.notAfter) >= bound(before.lifetime.notAfter) &&
-    bound(after.lifetime.uses) >= bound(before.lifetime.uses)
-  );
 }
 
 /** The statement with which a person keeps one shipped context preset in a written Policy. */
@@ -336,34 +296,18 @@ export async function preparePolicyConfiguration(input: {
   }
   const replacedIds = new Set([...prepared.diff.changed, ...prepared.diff.removed]);
   // E10's complete-diff ceiling includes the old constraint that a candidate removes or weakens.
-  const priorRestrictions = currentDocument.statements.filter(
-    (statement) =>
-      replacedIds.has(statement.id) &&
-      isActiveRestriction(statement) &&
-      !preservesRestriction(
-        statement,
-        prepared.document.statements.find((candidate) => candidate.id === statement.id),
-        currentDocument.groups,
-        prepared.document.groups
+  const priorRestrictions = weakenedRestrictions(currentDocument, prepared.document, replacedIds);
+  if (
+    priorRestrictions.some((previous) =>
+      liftsOwnRestriction(
+        previous,
+        prepared.diff.removed,
+        input.actor.userId,
+        currentDocument.groups
       )
-  );
-  for (const previous of priorRestrictions) {
-    // currentDocument is validator-admitted; only exact removal gets the recovery exception.
-    const removesExposureControl =
-      prepared.diff.removed.includes(previous.id) &&
-      previous.kind === 'permission' &&
-      previous.scope.resources.some(
-        (resource) =>
-          resource.kind === 'container' && resource.container.kind === 'route-group-switch'
-      );
-    if (
-      previous.scope.subjects.some((subject) =>
-        policySubjectMatchesPerson(subject, input.actor.userId, currentDocument.groups)
-      ) &&
-      !removesExposureControl
     )
-      throw new Error('Policy authors cannot widen their own authority.');
-  }
+  )
+    throw new Error('Policy authors cannot widen their own authority.');
   const planWarnings: { readonly code: string; readonly message: string }[] = [];
   const affected = [
     ...prepared.document.statements.filter(
