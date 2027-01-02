@@ -730,22 +730,6 @@ mod target_table {
             PublicationDecision::Accepted
         }
 
-        /// Verifies that `candidate` matches the full T04 admitted identity of `key` before
-        /// allowing any late physical evidence attachment (U4 / D05).
-        #[allow(dead_code)]
-        pub(super) fn matches_admitted_for_attempt(
-            &self,
-            key: &AttemptKey,
-            candidate: &SandboxFacts,
-        ) -> bool {
-            let Some((binding, owned)) = self.resolve_attempt_target(key) else {
-                return false;
-            };
-            binding.is_sandbox_owner
-                && binding.op == AttemptOp::StartObject
-                && candidate.matches_admitted_identity(&owned.facts)
-        }
-
         /// Exhaustively destructures one `OwnedSandboxState`, retiring every standing custody
         /// handle (bootstrap monitor, carrier, bridge, credential view custody). Adding any new
         /// field to `OwnedSandboxState` is a compile error here (R2-5 P2).
@@ -2274,26 +2258,6 @@ impl HostControl {
         self.matching_kernel_exec_id(key)
     }
 
-    /// Resolves a legacy `(object_id, kernel_exec_id)` pair to its current `AttemptKey`.
-    pub(super) fn attempt_key_for_kernel_exec(
-        &self,
-        object_id: &str,
-        kernel_exec_id: u64,
-    ) -> Option<AttemptKey> {
-        let meta = self.objects.get(object_id)?;
-        if meta.kernel_exec_id == Some(kernel_exec_id)
-            && let Some(attempt_id) = meta.active_attempt
-        {
-            return Some(AttemptKey::new(object_id, attempt_id));
-        }
-        if let Some((attempt_id, running_exec)) = meta.running_attempt
-            && running_exec == kernel_exec_id
-        {
-            return Some(AttemptKey::new(object_id, attempt_id));
-        }
-        None
-    }
-
     /// Returns the standing `AttemptKey` for a currently `Running` Sandbox, if any (D11 T16).
     pub fn running_attempt_key(&self, object_id: &str) -> Option<AttemptKey> {
         let (attempt_id, _) = self.objects.get(object_id)?.running_attempt?;
@@ -2314,11 +2278,6 @@ impl HostControl {
         }
         self.targets
             .attach_standing_bootstrap(key, sandbox_id, monitor)
-    }
-
-    /// Drains any standing custody IDs retired outside `step` (e.g. `attach_standing_bootstrap` replacement).
-    pub(super) fn drain_retired_standing_custody(&mut self) -> Vec<StandingCustodyId> {
-        self.targets.take_pending_retired_custody()
     }
 
     /// Pure non-blocking inspection returning `(object_id, incarnation_id)` for any live Sandbox
