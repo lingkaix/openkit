@@ -308,6 +308,47 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     expect(stillRemoved?.status).toBe('removed');
   });
 
+  // A-STO-57
+  it.each([
+    { record: 'its own', bound: true },
+    { record: 'another', bound: false },
+  ])(
+    'binds a person again to the personal Workspace whose record names $record Workspace: $bound',
+    async ({ bound }) => {
+      const { dataRoot, seedUser } = createTestRoot();
+      const userId = allocateEntityId('usr');
+      seedUser(userId, 'solo@example.invalid');
+      const workspaceId = await ensurePersonalWorkspace(dataRoot, userId);
+      await shutdownAllCoreStorageClients();
+      const core = new Database(coreDbPath(dataRoot));
+      try {
+        core.prepare('UPDATE users SET personal_workspace_id = NULL WHERE id = ?').run(userId); // write-time-exception: a lost binding has no owner operation
+      } finally {
+        core.close();
+      }
+      if (!bound) {
+        const workspace = new Database(
+          workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1)
+        );
+        try {
+          const { changes } = workspace
+            .prepare("UPDATE control_workspaces SET record_json = json_set(record_json, '$.id', ?)") // write-time-exception: damage
+            .run(allocateEntityId('ws'));
+          expect(changes).toBe(1);
+        } finally {
+          workspace.close();
+        }
+      }
+
+      const again = ensurePersonalWorkspace(dataRoot, userId);
+      if (bound) await expect(again).resolves.toBe(workspaceId);
+      else await expect(again).rejects.toMatchObject({ code: 'recovery_required' });
+      expect(
+        await readCoreWorkspaceRegistryOffMain(dataRoot, { kind: 'personal-workspace', userId })
+      ).toMatchObject({ workspaceId, bound });
+    }
+  );
+
   it('coordinates concurrent first sessions, propagates non-damage publication failures, and enforces membership checks under damaged settings on the session path', async () => {
     const { dataRoot, seedUser } = createTestRoot();
     const userId = allocateEntityId('usr');
