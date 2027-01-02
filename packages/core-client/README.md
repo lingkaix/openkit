@@ -32,7 +32,7 @@ The list and update operations for schedules return the views in [`automation.ts
 - A sign-in, sign-up or sign-out cancels every open request on the client, including streamed uploads. Cancellation cannot tell you whether the server applied an upload already sent. The client never repeats a streamed upload.
 - Before its first command, a client compares the protocol version of the server with its own and refuses to send when they differ.
 - A response that does not match its schema is a `ProtocolValidationError`. A refusal by the server is an `ApiCallError`. Only a validated Core error sets `ApiCallError.coreMessage`. Pass it to `projectOperationFailure` in `@openkit/app-api-schemas` to decide which reason a person can read.
-- The event stream checks each envelope, keeps the cursor and reconnects. After an invalid event it delivers what was already valid and then fails once (`src/events.ts`, `src/sse.ts`).
+- The event stream checks each envelope, keeps the cursor and reconnects. After an invalid event it delivers what was already valid and then fails once (`src/events.ts`).
 
 ## Commands
 

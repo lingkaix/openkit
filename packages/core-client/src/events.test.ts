@@ -1,7 +1,6 @@
 import { allocateEntityId, PROTOCOL_VERSION } from '@openkit/protocol';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  type EventSourceLike,
   type SseEventEnvelope,
   subscribeTurnEvents,
   subscribeWorkspaceTurnOutcomes,
@@ -64,31 +63,6 @@ function buildTurnEvent(sequence: number, terminal = false) {
 }
 
 describe('subscribeTurnEvents edge cases', () => {
-  it('throws when subscribeTurnEvents is called without fetch or EventSource', () => {
-    const originalFetch = globalThis.fetch;
-    try {
-      Object.defineProperty(globalThis, 'fetch', {
-        value: undefined,
-        configurable: true,
-        writable: true,
-      });
-      expect(() =>
-        subscribeTurnEvents({
-          baseUrl: 'https://core.test',
-          workspaceId,
-          threadId,
-          turnId,
-        })
-      ).toThrow('fetch or EventSource is required to subscribe to turn events');
-    } finally {
-      Object.defineProperty(globalThis, 'fetch', {
-        value: originalFetch,
-        configurable: true,
-        writable: true,
-      });
-    }
-  });
-
   it('aborts the active fetch request and stops without reconnecting when the iterator is closed early', async () => {
     let activeSignal: AbortSignal | null | undefined;
     const fetcher = vi.fn<typeof fetch>(async (_input, init) => {
@@ -176,66 +150,6 @@ describe('subscribeTurnEvents edge cases', () => {
     });
     await expect(iterator.next()).resolves.toEqual({ value: undefined, done: true });
     expect(calls).toBe(2);
-  });
-
-  it('does not reopen EventSource when an error event fires after a canonical terminal event', async () => {
-    const instances: Array<{
-      closed: boolean;
-      emit: (type: string, data?: string) => void;
-    }> = [];
-
-    class FakeEventSource implements EventSourceLike {
-      closed = false;
-      private readonly listeners = new Map<
-        string,
-        Array<(event: MessageEvent<string> | Event) => void>
-      >();
-
-      constructor(_url: string) {
-        instances.push({
-          closed: false,
-          emit: (type, data) => {
-            for (const listener of this.listeners.get(type) ?? []) {
-              listener(data === undefined ? new Event(type) : ({ data } as MessageEvent<string>));
-            }
-          },
-        });
-      }
-
-      addEventListener(
-        type: string,
-        listener: (event: MessageEvent<string> | Event) => void
-      ): void {
-        this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
-      }
-
-      close(): void {
-        this.closed = true;
-        const record = instances.at(-1);
-        if (record) record.closed = true;
-      }
-    }
-
-    const iterator = subscribeTurnEvents({
-      baseUrl: 'https://core.test',
-      eventSource: FakeEventSource,
-      workspaceId,
-      threadId,
-      turnId,
-    })[Symbol.asyncIterator]();
-
-    const source = instances[0]!;
-    const firstEventPromise = iterator.next();
-    source.emit('message', JSON.stringify(buildTurnEvent(1, true)));
-    await expect(firstEventPromise).resolves.toMatchObject({
-      done: false,
-      value: { sequence: 1, event: 'turn.completed' },
-    });
-
-    source.emit('error');
-    await expect(iterator.next()).resolves.toEqual({ value: undefined, done: true });
-    expect(instances).toHaveLength(1);
-    expect(source.closed).toBe(true);
   });
 });
 

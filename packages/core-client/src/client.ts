@@ -7,17 +7,7 @@ import { type ConversationFileClient, createConversationFileClient } from './con
 import type { CoreProjectionClient } from './core.js';
 import { createCoreProjectionClient } from './core.js';
 import { createOperationClient, type OperationClient } from './operations.js';
-import type { EventSourceConstructor } from './sse.js';
 import { type ClientTransportOptions, createClientTransport } from './transport.js';
-
-/** Options for creating the composed OpenKit client. */
-export interface CreateCoreClientOptions extends ClientTransportOptions {
-  /**
-   * Optional constructor that selects EventSource for turn SSE while HTTP keeps the configured
-   * fetch transport.
-   */
-  eventSource?: EventSourceConstructor;
-}
 
 /** Composed OpenKit client with protocol and App API surfaces separated by ownership. */
 export interface CoreClient {
@@ -39,9 +29,9 @@ export interface CoreClient {
 }
 
 /** Creates a composed OpenKit client from one shared HTTP/SSE transport. */
-export function createCoreClient(options: CreateCoreClientOptions): CoreClient {
+export function createCoreClient(options: ClientTransportOptions): CoreClient {
   const transport = createClientTransport(options);
-  const core = createCoreProjectionClient(transport, options.eventSource);
+  const core = createCoreProjectionClient(transport);
   const app = createAppApiClient(transport);
   const email = createEmailAuthClient(transport);
 

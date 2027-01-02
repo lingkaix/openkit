@@ -9,7 +9,6 @@ import { z } from 'zod';
 
 import { ProtocolValidationError } from './errors.js';
 import { parseJsonResponse } from './http.js';
-import type { EventSourceConstructor, EventSourceLike } from './sse.js';
 
 type FetchLike = typeof globalThis.fetch;
 
@@ -54,7 +53,6 @@ export interface SubscribeTurnEventsOptions {
   since?: number;
   baseUrl: string;
   fetch?: FetchLike;
-  eventSource?: EventSourceConstructor;
 }
 
 interface QueueState {
@@ -100,7 +98,7 @@ function classifyTurnEventDelivery(
     : 'withhold';
 }
 
-/** Subscribes to one Turn. Both transports deliver through the same cursor and queue. */
+/** Subscribes to one Turn over fetch, and ends when Core says that the stream is over (204) or its cursor is too old (410). */
 export function subscribeTurnEvents(
   options: SubscribeTurnEventsOptions
 ): AsyncIterable<SseEventEnvelope> {
@@ -109,7 +107,6 @@ export function subscribeTurnEvents(
   let lastSeen = options.since ?? 0;
   let stopped = false;
   let activeController: AbortController | null = null;
-  let source: EventSourceLike | null = null;
 
   const wake = () => {
     for (const resolve of queue.resolvers.splice(0)) resolve();
@@ -117,7 +114,6 @@ export function subscribeTurnEvents(
   const stop = () => {
     stopped = true;
     activeController?.abort();
-    source?.close();
     wake();
   };
   const fail = (error: unknown) => {
@@ -171,35 +167,7 @@ export function subscribeTurnEvents(
     }
   };
 
-  if (options.fetch !== undefined || options.eventSource === undefined) {
-    const fetcher = options.fetch ?? globalThis.fetch;
-    if (fetcher === undefined) {
-      throw new Error('fetch or EventSource is required to subscribe to turn events');
-    }
-    void runFetch(fetcher);
-  } else {
-    const EventSource = options.eventSource;
-    const open = () => {
-      // Invalidate callbacks before close, which may itself emit a final event.
-      const previous = source;
-      source = null;
-      previous?.close();
-      const current = new EventSource(buildTurnEventsUrl(baseUrl, options, lastSeen));
-      source = current;
-      current.addEventListener('message', (event) => {
-        if (!stopped && source === current) deliver((event as MessageEvent<string>).data);
-      });
-      current.addEventListener('error', () => {
-        if (stopped || source !== current) return;
-        try {
-          open();
-        } catch (error) {
-          fail(error);
-        }
-      });
-    };
-    open();
-  }
+  void runFetch(options.fetch ?? globalThis.fetch);
 
   return createIterator(queue, () => stopped, stop);
 }
@@ -209,7 +177,7 @@ export function subscribeTurnEvents(
  *
  * @param normalizedBaseUrl Base URL normalized once when the subscription starts.
  * @param options Subscription identifiers to encode at request time.
- * @param lastSeen Latest sequence observed by the selected transport.
+ * @param lastSeen Latest sequence observed by the subscription.
  * @returns Relative or absolute event URL with the exact subscription query.
  */
 function buildTurnEventsUrl(

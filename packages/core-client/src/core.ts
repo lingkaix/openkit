@@ -12,7 +12,6 @@ import {
   subscribeWorkspaceTurnOutcomes,
   type TurnOutcomeStreamEvent,
 } from './events.js';
-import type { EventSourceConstructor } from './sse.js';
 import type { ClientTransport } from './transport.js';
 
 /** Metadata response used for discovery and capability flags. */
@@ -49,10 +48,7 @@ export interface CoreProjectionClient {
 }
 
 /** Creates the Core metadata and Thread SSE projection client. */
-export function createCoreProjectionClient(
-  transport: ClientTransport,
-  eventSource?: EventSourceConstructor
-): CoreProjectionClient {
+export function createCoreProjectionClient(transport: ClientTransport): CoreProjectionClient {
   return {
     meta: () => transport.getJson('/api/meta', MetaResponseSchema),
     subscribeTurnEvents: (subscribeOptions) =>
@@ -60,7 +56,7 @@ export function createCoreProjectionClient(
         ...subscribeOptions,
         baseUrl: transport.baseUrl,
         ...(transport.headers === undefined ? {} : { headers: transport.headers }),
-        ...(eventSource === undefined ? { fetch: transport.fetch } : { eventSource }),
+        fetch: transport.fetch,
       }),
     subscribeWorkspaceTurnOutcomes: (subscribeOptions) =>
       subscribeWorkspaceTurnOutcomes({

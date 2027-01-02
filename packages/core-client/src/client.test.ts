@@ -1320,38 +1320,6 @@ const pseudoTerminalCases = [
   ],
 ] as const;
 
-/** Minimal EventSource test double for reconnect and delivery assertions. */
-class FakeEventSource {
-  static instances: FakeEventSource[] = [];
-
-  readonly listeners = new Map<string, Array<(event: MessageEvent<string>) => void>>();
-  readonly url: string;
-  closed = false;
-
-  /** Records one opened EventSource URL for deterministic assertions. */
-  constructor(url: string) {
-    this.url = url;
-    FakeEventSource.instances.push(this);
-  }
-
-  /** Registers a listener for one EventSource event type. */
-  addEventListener(type: string, listener: (event: MessageEvent<string>) => void): void {
-    this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
-  }
-
-  /** Marks this EventSource instance as closed. */
-  close(): void {
-    this.closed = true;
-  }
-
-  /** Delivers one JSON-encoded event payload to registered listeners. */
-  emit(type: string, data: unknown): void {
-    for (const listener of this.listeners.get(type) ?? []) {
-      listener({ data: JSON.stringify(data) } as MessageEvent<string>);
-    }
-  }
-}
-
 describe('createCoreClient', () => {
   it('streams portable Workspace archive downloads without JSON encoding', async () => {
     const archive = new Uint8Array([40, 181, 47, 253]);
@@ -4659,55 +4627,8 @@ describe('createCoreClient', () => {
     } satisfies Partial<ApiCallError>);
   });
 
-  it('uses explicit EventSource for composed turn SSE while HTTP keeps the supplied fetch', async () => {
-    FakeEventSource.instances = [];
-    const fetchCalls: string[] = [];
-    const client = createCoreClient({
-      baseUrl: 'https://nanocore.test',
-      eventSource: FakeEventSource,
-      fetch: async (input) => {
-        const url = String(input);
-        fetchCalls.push(url);
-
-        if (url.includes('/events?')) {
-          return sseResponse([turnEvent(1, 'turn.completed')]);
-        }
-
-        return jsonResponse({
-          protocolVersion: PROTOCOL_VERSION,
-          capabilities: [],
-          eventFamilies: [],
-        });
-      },
-    });
-
-    await client.core.meta();
-    const iterator = client.core
-      .subscribeTurnEvents({
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-      })
-      [Symbol.asyncIterator]();
-
-    expect(FakeEventSource.instances).toHaveLength(1);
-    expect(fetchCalls).toEqual(['https://nanocore.test/api/meta']);
-    const source = FakeEventSource.instances[0]!;
-    expect(source.url).toBe(
-      'https://nanocore.test/api/workspaces/ws_00000000-0000-7000-8000-000000000001/threads/th_00000000-0000-7000-8000-000000000001/events?turnId=tu_00000000-0000-77e3-bfde-66477d556f64&since=0'
-    );
-
-    source.emit('message', turnEvent(1, 'turn.completed'));
-    await expect(iterator.next()).resolves.toMatchObject({
-      done: false,
-      value: { event: 'turn.completed', sequence: 1 },
-    });
-    await expect(iterator.next()).resolves.toEqual({ value: undefined, done: true });
-    expect(fetchCalls).toEqual(['https://nanocore.test/api/meta']);
-  });
-
   it.each(['', 'https://nanocore.test/prefix/'])(
-    'encodes SSE path and query identifiers on both transports with base %j',
+    'encodes SSE path and query identifiers with base %j',
     async (baseUrl) => {
       const options = {
         baseUrl,
@@ -4729,17 +4650,6 @@ describe('createCoreClient', () => {
       })[Symbol.asyncIterator]();
       await expect(iterator.next()).resolves.toEqual({ value: undefined, done: true });
       expect(fetchUrls).toEqual([expected]);
-
-      FakeEventSource.instances = [];
-      const eventSourceIterator = subscribeTurnEvents({
-        ...options,
-        eventSource: FakeEventSource,
-      })[Symbol.asyncIterator]();
-      try {
-        expect(FakeEventSource.instances.map((source) => source.url)).toEqual([expected]);
-      } finally {
-        await eventSourceIterator.return?.();
-      }
     }
   );
 
@@ -4779,64 +4689,34 @@ describe('createCoreClient', () => {
     await expect(iterator.next()).resolves.toEqual({ value: undefined, done: true });
   });
 
-  it('preserves additive events and strips launch identity from embedded Turns over EventSource SSE', async () => {
-    FakeEventSource.instances = [];
-    const terminal = turnEvent(2, 'turn.completed');
-    const iterator = subscribeTurnEvents({
-      baseUrl: '',
-      eventSource: FakeEventSource,
-      threadId: 'th_00000000-0000-7000-8000-000000000001',
-      turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    })[Symbol.asyncIterator]();
-    const source = FakeEventSource.instances[0]!;
-
-    source.emit('message', additiveEvent(1));
-    source.emit('message', {
-      ...terminal,
-      data: {
-        ...terminal.data,
-        turn: {
-          ...turn(),
-          launchId: 'launch_00000000-0000-7860-9e37-d1a60b30c856',
-          status: 'completed',
-          completedAt: timestamp,
-        },
-      },
-    });
-    await expect(iterator.next()).resolves.toEqual({ done: false, value: additiveEvent(1) });
-    const result = await iterator.next();
-
-    expect(result).toMatchObject({
-      done: false,
-      value: { event: 'turn.completed', sequence: 2 },
-    });
-    expect(result.value).not.toHaveProperty('data.turn.launchId');
-    await expect(iterator.next()).resolves.toEqual({ value: undefined, done: true });
-    expect(source.closed).toBe(true);
-  });
-
   it.each([
     [
       'an invalid outer envelope',
       {
-        ...turnEvent(1, 'turn.completed'),
+        ...turnEvent(2, 'turn.completed'),
         sequence: 'not-a-number',
       },
     ],
     [
       'an unparseable known turn-completed payload',
       {
-        ...turnEvent(1, 'turn.completed'),
+        ...turnEvent(2, 'turn.completed'),
         data: {
-          ...turnEvent(1, 'turn.completed').data,
+          ...turnEvent(2, 'turn.completed').data,
           turn: { ...turn(), status: 'future-terminal' },
         },
       },
     ],
   ])('surfaces %s through the fetch iterator', async (_label, invalidEvent) => {
-    const fetcher: typeof fetch = async () => sseResponse([invalidEvent]);
-    const client = createCoreClient({ baseUrl: 'https://nanocore.test', fetch: fetcher });
+    const signals: (AbortSignal | null | undefined)[] = [];
+    const client = createCoreClient({
+      baseUrl: 'https://nanocore.test',
+      fetch: async (_input, init) => {
+        signals.push(init?.signal);
+        if (signals.length > 1) return new Response(null, { status: 204 });
+        return sseResponse([turnEvent(1), invalidEvent, turnEvent(3)]);
+      },
+    });
     const iterator = client.core
       .subscribeTurnEvents({
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
@@ -4845,7 +4725,11 @@ describe('createCoreClient', () => {
       })
       [Symbol.asyncIterator]();
 
+    await expect(iterator.next()).resolves.toMatchObject({ done: false, value: { sequence: 1 } });
     await expect(iterator.next()).rejects.toBeInstanceOf(ProtocolValidationError);
+    await expect(iterator.next()).resolves.toEqual({ value: undefined, done: true });
+    // The failure ends the subscription: no second request, and the first one is stopped.
+    expect(signals.map((signal) => signal?.aborted)).toEqual([true]);
   });
 
   it('terminates fetch without reconnecting when an outer SSE frame contains malformed JSON', async () => {
@@ -4936,7 +4820,10 @@ describe('createCoreClient', () => {
     ['failed', 'error'],
   ] as const)('stops fetch delivery on a canonical %s Turn', async (status, stopReason) => {
     const terminalEvent = turnEvent(2, 'turn.completed');
+    let fetchCalls = 0;
     const fetcher: typeof fetch = async (input, init) => {
+      fetchCalls += 1;
+      if (fetchCalls > 1) return new Response(null, { status: 204 });
       expect(String(input)).toBe(
         'https://nanocore.test/api/workspaces/ws_00000000-0000-7000-8000-000000000001/threads/th_00000000-0000-7000-8000-000000000001/events?turnId=tu_00000000-0000-77e3-bfde-66477d556f64&since=0'
       );
@@ -4952,6 +4839,7 @@ describe('createCoreClient', () => {
             turn: { ...turn(), status, completedAt: timestamp },
           },
         },
+        turnEvent(3, 'turn.completed'),
       ]);
     };
     const client = createCoreClient({ baseUrl: 'https://nanocore.test/', fetch: fetcher });
@@ -4972,6 +4860,7 @@ describe('createCoreClient', () => {
       value: { sequence: 2, event: 'turn.completed' },
     });
     await expect(iterator.next()).resolves.toEqual({ value: undefined, done: true });
+    expect(fetchCalls).toBe(1);
   });
 
   it.each(pseudoTerminalCases)(
@@ -5113,347 +5002,6 @@ describe('createCoreClient', () => {
         [Symbol.asyncIterator]()
         .next()
     ).rejects.toThrow('network failed');
-  });
-
-  it.each([
-    ['an invalid outer envelope', { ...turnEvent(2), sequence: 'bad' }],
-    [
-      'an unparseable known turn-completed payload',
-      {
-        ...turnEvent(2, 'turn.completed'),
-        data: {
-          ...turnEvent(2, 'turn.completed').data,
-          turn: { ...turn(), status: 'future-terminal' },
-        },
-      },
-    ],
-  ])('surfaces %s without advancing the EventSource cursor', async (_label, invalidEvent) => {
-    FakeEventSource.instances = [];
-    const stream = subscribeTurnEvents({
-      baseUrl: '',
-      eventSource: FakeEventSource,
-      threadId: 'th_00000000-0000-7000-8000-000000000001',
-      turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    });
-    const iterator = stream[Symbol.asyncIterator]();
-    const source = FakeEventSource.instances[0]!;
-
-    expect(source.url).toBe(
-      '/api/workspaces/ws_00000000-0000-7000-8000-000000000001/threads/th_00000000-0000-7000-8000-000000000001/events?turnId=tu_00000000-0000-77e3-bfde-66477d556f64&since=0'
-    );
-
-    source.emit('message', turnEvent(1));
-    source.emit('message', turnEvent(1));
-    await expect(iterator.next()).resolves.toMatchObject({
-      done: false,
-      value: { sequence: 1 },
-    });
-    source.emit('message', invalidEvent);
-    await expect(iterator.next()).rejects.toBeInstanceOf(ProtocolValidationError);
-    expect(source.closed).toBe(true);
-    source.emit('error', null);
-    expect(FakeEventSource.instances).toHaveLength(1);
-    await expect(iterator.next()).resolves.toEqual({ value: undefined, done: true });
-  });
-
-  it('terminates EventSource without reconnecting when an outer SSE frame contains malformed JSON', async () => {
-    FakeEventSource.instances = [];
-    const iterator = subscribeTurnEvents({
-      baseUrl: '',
-      eventSource: FakeEventSource,
-      since: 4,
-      threadId: 'th_00000000-0000-7000-8000-000000000001',
-      turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    })[Symbol.asyncIterator]();
-    const source = FakeEventSource.instances[0]!;
-
-    source.listeners.get('message')![0]!({ data: '{' } as MessageEvent<string>);
-    source.emit('error', null);
-    let delivered = false;
-    let failure: unknown;
-
-    try {
-      delivered = !(await iterator.next()).done;
-    } catch (error) {
-      failure = error;
-    }
-
-    expect({
-      closed: source.closed,
-      delivered,
-      failureIsProtocolValidationError: failure instanceof ProtocolValidationError,
-      instanceCount: FakeEventSource.instances.length,
-      next: await iterator.next(),
-      url: source.url,
-    }).toEqual({
-      closed: true,
-      delivered: false,
-      failureIsProtocolValidationError: true,
-      instanceCount: 1,
-      next: { value: undefined, done: true },
-      url: '/api/workspaces/ws_00000000-0000-7000-8000-000000000001/threads/th_00000000-0000-7000-8000-000000000001/events?turnId=tu_00000000-0000-77e3-bfde-66477d556f64&since=4',
-    });
-  });
-
-  it('drains queued EventSource events before reporting embedded Turn validation failure', async () => {
-    FakeEventSource.instances = [];
-    const iterator = subscribeTurnEvents({
-      baseUrl: '',
-      eventSource: FakeEventSource,
-      threadId: 'th_00000000-0000-7000-8000-000000000001',
-      turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    })[Symbol.asyncIterator]();
-    const source = FakeEventSource.instances[0]!;
-    const invalidEvent = turnEvent(3, 'turn.completed');
-
-    source.emit('message', turnEvent(1));
-    source.emit('message', turnEvent(2));
-    source.emit('message', {
-      ...invalidEvent,
-      data: {
-        ...invalidEvent.data,
-        turn: { ...turn(), status: 'future-terminal' },
-      },
-    });
-    const closedAfterValidation = source.closed;
-    source.emit('message', turnEvent(4));
-    source.emit('error', null);
-
-    expect(closedAfterValidation).toBe(true);
-    for (const sequence of [1, 2]) {
-      await expect(iterator.next()).resolves.toMatchObject({ done: false, value: { sequence } });
-    }
-    await expect(iterator.next()).rejects.toBeInstanceOf(ProtocolValidationError);
-    expect({
-      closedAfterValidation,
-      instanceCount: FakeEventSource.instances.length,
-      next: await iterator.next(),
-    }).toEqual({
-      closedAfterValidation: true,
-      instanceCount: 1,
-      next: { value: undefined, done: true },
-    });
-  });
-
-  it.each(pseudoTerminalCases)(
-    'withholds %s and reconnects EventSource with its sequence',
-    async (_label, pseudoTerminal) => {
-      FakeEventSource.instances = [];
-      const stream = subscribeTurnEvents({
-        baseUrl: 'https://nanocore.test',
-        eventSource: FakeEventSource,
-        since: 4,
-        threadId: 'th_00000000-0000-7000-8000-000000000001',
-        turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      });
-      const iterator = stream[Symbol.asyncIterator]();
-      const source = FakeEventSource.instances[0]!;
-      source.emit('message', pseudoTerminal);
-      source.emit('error', null);
-      const reopenedSource = FakeEventSource.instances[1]!;
-      expect(reopenedSource.url).toBe(
-        'https://nanocore.test/api/workspaces/ws_00000000-0000-7000-8000-000000000001/threads/th_00000000-0000-7000-8000-000000000001/events?turnId=tu_00000000-0000-77e3-bfde-66477d556f64&since=5'
-      );
-      reopenedSource.emit('message', turnEvent(6, 'turn.completed'));
-
-      await expect(iterator.next()).resolves.toMatchObject({
-        done: false,
-        value: { event: 'turn.completed', sequence: 6 },
-      });
-      await expect(iterator.next()).resolves.toEqual({ value: undefined, done: true });
-      expect(reopenedSource.closed).toBe(true);
-    }
-  );
-
-  it('drains queued EventSource events before reporting replacement construction failure', async () => {
-    const constructionError = new Error('replacement EventSource construction failed');
-    let constructionCount = 0;
-
-    /** EventSource fake whose replacement construction fails. */
-    class FailingReplacementEventSource extends FakeEventSource {
-      /** Opens the initial source and rejects its replacement. */
-      constructor(url: string) {
-        constructionCount += 1;
-
-        if (constructionCount > 1) {
-          expect(new URL(url).searchParams.get('since')).toBe('2');
-          throw constructionError;
-        }
-
-        super(url);
-      }
-    }
-
-    FakeEventSource.instances = [];
-    const iterator = subscribeTurnEvents({
-      baseUrl: 'https://nanocore.test',
-      eventSource: FailingReplacementEventSource,
-      threadId: 'th_00000000-0000-7000-8000-000000000001',
-      turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    })[Symbol.asyncIterator]();
-    const source = FakeEventSource.instances[0]!;
-
-    source.emit('message', turnEvent(1));
-    source.emit('message', turnEvent(2));
-    expect(() => source.emit('error', null)).not.toThrow();
-    source.emit('message', turnEvent(3));
-    source.emit('error', null);
-
-    expect(source.closed).toBe(true);
-    for (const sequence of [1, 2]) {
-      await expect(iterator.next()).resolves.toMatchObject({ done: false, value: { sequence } });
-    }
-    await expect(iterator.next()).rejects.toBe(constructionError);
-    await expect(iterator.next()).resolves.toEqual({ value: undefined, done: true });
-    expect({
-      constructionCount,
-      instances: FakeEventSource.instances,
-      sourceClosed: source.closed,
-    }).toEqual({
-      constructionCount: 2,
-      instances: [source],
-      sourceClosed: true,
-    });
-  });
-
-  it('ignores callbacks from a superseded EventSource transport', async () => {
-    FakeEventSource.instances = [];
-    const iterator = subscribeTurnEvents({
-      baseUrl: 'https://nanocore.test',
-      eventSource: FakeEventSource,
-      threadId: 'th_00000000-0000-7000-8000-000000000001',
-      turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    })[Symbol.asyncIterator]();
-    const supersededSource = FakeEventSource.instances[0]!;
-
-    supersededSource.emit('error', null);
-    const currentSource = FakeEventSource.instances[1]!;
-    supersededSource.emit('message', turnEvent(9));
-    supersededSource.emit('error', null);
-    currentSource.emit('error', null);
-    const canonicalSource = FakeEventSource.instances.at(-1)!;
-    canonicalSource.emit('message', turnEvent(1, 'turn.completed'));
-
-    const first = await iterator.next();
-    await iterator.return?.();
-    expect({
-      first,
-      instanceCount: FakeEventSource.instances.length,
-      url: canonicalSource.url,
-    }).toEqual({
-      first: {
-        done: false,
-        value: expect.objectContaining({ event: 'turn.completed', sequence: 1 }),
-      },
-      instanceCount: 3,
-      url: 'https://nanocore.test/api/workspaces/ws_00000000-0000-7000-8000-000000000001/threads/th_00000000-0000-7000-8000-000000000001/events?turnId=tu_00000000-0000-77e3-bfde-66477d556f64&since=0',
-    });
-  });
-
-  it('isolates synchronous callbacks while superseding an EventSource transport', async () => {
-    /** EventSource fake that emits one final callback pair synchronously from close. */
-    class SynchronousCloseEventSource extends FakeEventSource {
-      private emittedCloseCallbacks = false;
-
-      /** Closes the source and emits the transport's final synchronous callbacks once. */
-      override close(): void {
-        super.close();
-
-        if (this.emittedCloseCallbacks) {
-          return;
-        }
-
-        this.emittedCloseCallbacks = true;
-        this.emit('message', turnEvent(9));
-        this.emit('error', null);
-      }
-    }
-
-    FakeEventSource.instances = [];
-    const iterator = subscribeTurnEvents({
-      baseUrl: 'https://nanocore.test',
-      eventSource: SynchronousCloseEventSource,
-      threadId: 'th_00000000-0000-7000-8000-000000000001',
-      turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    })[Symbol.asyncIterator]();
-    const supersededSource = FakeEventSource.instances[0]!;
-
-    supersededSource.emit('error', null);
-    const stateBeforeReturn = FakeEventSource.instances.map(({ closed, url }) => ({ closed, url }));
-    await iterator.return?.();
-
-    expect(stateBeforeReturn).toEqual([
-      {
-        closed: true,
-        url: 'https://nanocore.test/api/workspaces/ws_00000000-0000-7000-8000-000000000001/threads/th_00000000-0000-7000-8000-000000000001/events?turnId=tu_00000000-0000-77e3-bfde-66477d556f64&since=0',
-      },
-      {
-        closed: false,
-        url: 'https://nanocore.test/api/workspaces/ws_00000000-0000-7000-8000-000000000001/threads/th_00000000-0000-7000-8000-000000000001/events?turnId=tu_00000000-0000-77e3-bfde-66477d556f64&since=0',
-      },
-    ]);
-  });
-
-  it.each([
-    ['completed', 'completed'],
-    ['interrupted', 'aborted'],
-    ['cancelled', 'aborted'],
-    ['failed', 'error'],
-  ] as const)('stops EventSource delivery on a canonical %s Turn', async (status, stopReason) => {
-    FakeEventSource.instances = [];
-    const terminalEvent = turnEvent(1, 'turn.completed');
-    const iterator = subscribeTurnEvents({
-      baseUrl: '',
-      eventSource: FakeEventSource,
-      threadId: 'th_00000000-0000-7000-8000-000000000001',
-      turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    })[Symbol.asyncIterator]();
-    const source = FakeEventSource.instances[0]!;
-    source.emit('message', {
-      ...terminalEvent,
-      data: {
-        ...terminalEvent.data,
-        stopReason,
-        turn: { ...turn(), status, completedAt: timestamp },
-      },
-    });
-
-    await expect(iterator.next()).resolves.toMatchObject({
-      done: false,
-      value: { data: { turn: { status } }, event: 'turn.completed', sequence: 1 },
-    });
-    await expect(iterator.next()).resolves.toEqual({ value: undefined, done: true });
-    expect(source.closed).toBe(true);
-  });
-
-  it('ignores a second EventSource terminal event received before iterator drain', async () => {
-    FakeEventSource.instances = [];
-    const iterator = subscribeTurnEvents({
-      baseUrl: '',
-      eventSource: FakeEventSource,
-      threadId: 'th_00000000-0000-7000-8000-000000000001',
-      turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-    })[Symbol.asyncIterator]();
-    const source = FakeEventSource.instances[0]!;
-
-    source.emit('message', turnEvent(1, 'turn.completed'));
-    source.emit('message', turnEvent(2, 'turn.completed'));
-
-    await expect(iterator.next()).resolves.toMatchObject({
-      done: false,
-      value: { event: 'turn.completed', sequence: 1 },
-    });
-    await expect(iterator.next()).resolves.toEqual({ value: undefined, done: true });
-    expect(source.closed).toBe(true);
   });
 });
 
