@@ -287,14 +287,18 @@ describe('Vault core-connection secrets port and program-holder endings', () => 
   it('wakes and stops running programs on replacement, withdrawal, vault lock, expiry, owner disable, and workspace closure', async () => {
     const { fixture, unlock, port } = await setup();
     const notices: ConnectionSecretEndingNotice[] = [];
-    let allowEndingReturn = true;
+    let endingGate: {
+      entered: PromiseWithResolvers<void>;
+      release: PromiseWithResolvers<void>;
+    } | null = null;
     const events: string[] = [];
 
     port.onEnding(async (notice) => {
       events.push(`listener-start:${notice.reason}`);
       notices.push(notice);
-      if (!allowEndingReturn) {
-        await new Promise((resolve) => setTimeout(resolve, 25));
+      if (endingGate) {
+        endingGate.entered.resolve();
+        await endingGate.release.promise;
       }
       events.push(`listener-done:${notice.reason}`);
     });
@@ -320,22 +324,43 @@ describe('Vault core-connection secrets port and program-holder endings', () => 
     });
     expect(c1).toMatchObject({ ok: true, value: 'bot-v1', expiresAt: '2099-01-01T00:00:00.000Z' });
 
-    allowEndingReturn = false;
-    const second = await port.storeConnectionSecret({
-      owner: serverOwner,
-      connectionId: 'conn_chat_1',
-      displayName: 'Server Chat Bot',
-      actor: ADMIN_ACTOR,
-      fields: [{ id: 'token', type: 'concealed', value: 'bot-v2' }],
-      destinationsByField: { token: 'https://chat.example.com' },
-      expiresAt: '2099-01-01T00:00:00.000Z',
-    });
-    events.push('store-returned');
-    allowEndingReturn = true;
+    endingGate = {
+      entered: Promise.withResolvers<void>(),
+      release: Promise.withResolvers<void>(),
+    };
+    let storeReturned = false;
+    const secondPromise = port
+      .storeConnectionSecret({
+        owner: serverOwner,
+        connectionId: 'conn_chat_1',
+        displayName: 'Server Chat Bot',
+        actor: ADMIN_ACTOR,
+        fields: [{ id: 'token', type: 'concealed', value: 'bot-v2' }],
+        destinationsByField: { token: 'https://chat.example.com' },
+        expiresAt: '2099-01-01T00:00:00.000Z',
+      })
+      .then((result) => {
+        storeReturned = true;
+        events.push('store-returned');
+        return result;
+      });
+    await endingGate.entered.promise;
+    // Drain storage-worker round-trips (including post-commit server secret refresh) while the ending listener is still blocked; replacement must not return before the listener finishes.
+    for (let i = 0; i < 3; i++) {
+      await listOpenConnectionProgramHoldersOffMain(fixture.dataRoot, { owner: serverOwner });
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(storeReturned).toBe(false);
+    endingGate.release.resolve();
+    const second = await secondPromise;
+    endingGate = null;
     expect(second.referenceId).toBe(first.referenceId);
     expect(second.version).toBe(2);
     // Ending listener MUST finish BEFORE the replacement returns to the caller!
-    expect(events.indexOf('listener-done:replaced')).toBeLessThan(events.indexOf('store-returned'));
+    const doneIndex = events.indexOf('listener-done:replaced');
+    const returnedIndex = events.indexOf('store-returned');
+    expect(doneIndex).toBeGreaterThanOrEqual(0);
+    expect(returnedIndex).toBeGreaterThan(doneIndex);
     expect(port.isSessionStopped('sess_v1')).toBe(true);
     expect(notices.at(-1)).toMatchObject({
       reason: 'replaced',
@@ -721,7 +746,7 @@ describe('Vault core-connection secrets port and program-holder endings', () => 
     ).toMatchObject({ ok: false, code: 'grant_ended' });
   });
 
-  it('tracks arrival only after the next valid call (not a second initialize), requires OS exit proof, and closes unarrived records on container restart but not same-place or restored starts', async () => {
+  it('marks arrival only when markConnectionSecretDelivered is called for that session, requires OS exit proof, and closes unarrived records on container restart but not same-place or restored starts', async () => {
     const { fixture, port, setPlace } = await setup(PLACE_A);
     const wsOwner = { ownerScope: 'workspace' as const, workspaceId: fixture.workspaceId };
 
@@ -740,7 +765,7 @@ describe('Vault core-connection secrets port and program-holder endings', () => 
       },
     });
 
-    // Session 1 claims both fields during initialize -> delivered_at stays null.
+    // Session 1 claims both fields during initialize -> delivered_at stays null, including after a repeated claim on the same session.
     port.registerSession({ sessionId: 'sess_init_1', connectionId: 'conn_imap_1', owner: wsOwner });
     const f1 = await port.claimConnectionField({
       owner: wsOwner,
@@ -756,8 +781,15 @@ describe('Vault core-connection secrets port and program-holder endings', () => 
       field: 'password',
       destination: 'imap.example.org:993',
     });
-    expect(f1.ok && f2.ok).toBe(true);
-    if (!f1.ok || !f2.ok) throw new Error('expected claims to succeed');
+    const f1Repeat = await port.claimConnectionField({
+      owner: wsOwner,
+      sessionId: 'sess_init_1',
+      connectionId: 'conn_imap_1',
+      field: 'username',
+      destination: 'imap.example.org:993',
+    });
+    expect(f1.ok && f2.ok && f1Repeat.ok).toBe(true);
+    if (!f1.ok || !f2.ok || !f1Repeat.ok) throw new Error('expected claims to succeed');
 
     // A second initialize on another session proves NO arrival for session 1.
     port.registerSession({ sessionId: 'sess_init_2', connectionId: 'conn_imap_1', owner: wsOwner });
@@ -772,10 +804,16 @@ describe('Vault core-connection secrets port and program-holder endings', () => 
 
     const u1Before = await getVaultUseRecordOffMain(fixture.dataRoot, wsOwner, f1.useId);
     const u2Before = await getVaultUseRecordOffMain(fixture.dataRoot, wsOwner, f2.useId);
+    const u1RepeatBefore = await getVaultUseRecordOffMain(
+      fixture.dataRoot,
+      wsOwner,
+      f1Repeat.useId
+    );
     expect(u1Before?.deliveredAt).toBeNull();
     expect(u2Before?.deliveredAt).toBeNull();
+    expect(u1RepeatBefore?.deliveredAt).toBeNull();
 
-    // Next valid call on sess_init_1 stamps delivered_at on both fields of sess_init_1 (not sess_init_2).
+    // Explicit markConnectionSecretDelivered on sess_init_1 stamps delivered_at on all use records of sess_init_1 (not sess_init_2).
     await port.markConnectionSecretDelivered({
       owner: wsOwner,
       sessionId: 'sess_init_1',
@@ -786,6 +824,9 @@ describe('Vault core-connection secrets port and program-holder endings', () => 
     ).not.toBeNull();
     expect(
       (await getVaultUseRecordOffMain(fixture.dataRoot, wsOwner, f2.useId))?.deliveredAt
+    ).not.toBeNull();
+    expect(
+      (await getVaultUseRecordOffMain(fixture.dataRoot, wsOwner, f1Repeat.useId))?.deliveredAt
     ).not.toBeNull();
     if (f3.ok) {
       expect(

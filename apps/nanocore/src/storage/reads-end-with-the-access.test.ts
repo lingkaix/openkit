@@ -1,7 +1,12 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
+import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Actor } from '../auth/identity.js';
+import {
+  insertOpenKitAccessTokenRecordInTx,
+  revokeOpenKitAccessTokenRecordInTx,
+} from '../auth/identity-tx.js';
 import { readSupplyPolicy } from '../catalog/connector-review.js';
 import { createMcpOffMain, updateMcpBindingOffMain } from '../catalog/supply-storage.js';
 import { createAppSearchOperation } from '../entry/app-search.js';
@@ -10,17 +15,20 @@ import { createActionOperations } from '../generative-kernel/action-operations.j
 import { createKernelOperations } from '../generative-kernel/commands.js';
 import type { OperationInvocationContext } from '../operation-contract.js';
 import { createOperationEngine } from '../operation-invocation.js';
-import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { readActiveServerPolicyOffMain } from '../policy/policy-storage.js';
 import { admitPolicy } from '../test-support/conversation-policy.js';
 import { supplyAdministrator } from '../test-support/supply-administrator.js';
+import { admitMember, removeMember } from '../test-support/workspace-fixture.js';
 import { ensurePersonalWorkspace } from '../workspace/workspace-provisioning.js';
 import { controlStoreFor } from './control-store.js';
 import { CORE_CALLER } from './storage-caller.js';
 import {
   createStorageFixture,
+  initializeFixturePolicy,
   readFixtureSupplySet,
   type StorageFixture,
+  seedFixtureSession,
+  seedFixtureUsers,
 } from './test-support/storage-fixture.js';
 
 /**
@@ -61,35 +69,55 @@ const TIME = '2026-12-22T00:00:00.000Z';
 let fixture: StorageFixture;
 let adminTokenId: string;
 
+function issueServerAdminToken(userId: string): string {
+  const tokenId = allocateEntityId('tok');
+  const db = new Database(fixture.core.name, { fileMustExist: true });
+  try {
+    controlStoreFor(db).write((tx) => {
+      insertOpenKitAccessTokenRecordInTx(tx, {
+        tokenId,
+        ownerUserId: userId,
+        tokenHash: randomBytes(32).toString('hex'),
+        scope: 'server-admin',
+        workspaceIds: [],
+        issuerRef: null,
+        issuedAt: TIME,
+        expiresAt: '2099-01-01T00:00:00.000Z',
+      });
+    });
+  } finally {
+    db.close();
+  }
+  return tokenId;
+}
+
+function revokeServerAdminToken(tokenId: string): void {
+  const db = new Database(fixture.core.name, { fileMustExist: true });
+  try {
+    controlStoreFor(db).write((tx) => {
+      revokeOpenKitAccessTokenRecordInTx(tx, tokenId, new Date(TIME));
+    });
+  } finally {
+    db.close();
+  }
+}
+
 beforeEach(() => {
   fixture = createStorageFixture([OWNER, MEMBER]);
-  const user = fixture.core.prepare('INSERT INTO users (id, display_name, email) VALUES (?, ?, ?)');
-  for (const id of [OWNER, MEMBER]) user.run(id, 'Person', `${id}@example.test`);
-  adminTokenId = allocateEntityId('tok');
-  fixture.core
-    .prepare(
-      `INSERT INTO openkit_access_tokens
-         (token_id, token_hash, owner_user_id, scope, status, issued_at, expires_at)
-       VALUES (?, 'hash', ?, 'server-admin', 'active', ?, '2099-01-01T00:00:00.000Z')`
-    )
-    .run(adminTokenId, MEMBER, TIME);
-  controlStoreFor(fixture.core).write((tx) =>
-    ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
-  );
-  controlStoreFor(fixture.workspace).write((tx) =>
-    ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId: fixture.workspaceId })
-  );
+  seedFixtureUsers(fixture, [OWNER, MEMBER]);
+  adminTokenId = issueServerAdminToken(MEMBER);
+  initializeFixturePolicy(fixture);
 });
 afterEach(() => fixture.close());
 
 const leave = () =>
-  fixture.workspace
-    .prepare("UPDATE workspace_members SET status = 'removed', removed_at = ? WHERE user_id = ?")
-    .run(TIME, MEMBER);
-const loseAdministration = () =>
-  fixture.core
-    .prepare("UPDATE openkit_access_tokens SET status = 'revoked', revoked_at = ?")
-    .run(TIME);
+  removeMember({
+    dataRoot: fixture.dataRoot,
+    workspaceId: fixture.workspaceId,
+    ownerId: OWNER,
+    memberId: MEMBER,
+  });
+const loseAdministration = (tokenId = adminTokenId) => revokeServerAdminToken(tokenId);
 
 /** Two reads whose data is collected in the moment in which `end` ends a right of the reader. */
 function readWhile(end: () => unknown) {
@@ -99,13 +127,13 @@ function readWhile(end: () => unknown) {
     {
       ...createAppSearchOperation([
         async () => {
-          end();
+          await end();
           found += 1;
           return { items: [{ kind: 'workspace', id: workspaceId, title: 'Written afterwards' }] };
         },
       ]),
-      'thread.list': () => {
-        end();
+      'thread.list': async () => {
+        await end();
         return { items: [] };
       },
     },
@@ -139,19 +167,25 @@ describe('a read during which the access of its reader ends', () => {
     // A-IDN-24, A-IDN-28
     const { search, list, found } = readWhile(leave);
     expect([await search(), found()]).toEqual([{ items: [] }, 1]);
-    fixture.workspace
-      .prepare("UPDATE workspace_members SET status = 'active', removed_at = NULL")
-      .run();
+    await admitMember({
+      dataRoot: fixture.dataRoot,
+      workspaceId: fixture.workspaceId,
+      ownerId: OWNER,
+      memberId: MEMBER,
+    });
     await expect(list()).rejects.toMatchObject({ code: 'workspace_access_denied' });
   });
 
   it('is asked for again when it read with the rights of an administrator that the person lost', async () => {
-    const { search, list } = readWhile(loseAdministration);
-    await expect(list({ adminTokenId })).rejects.toMatchObject({ code: 'access_changed' });
-    fixture.core
-      .prepare("UPDATE openkit_access_tokens SET status = 'active', revoked_at = NULL")
-      .run();
-    await expect(search({ adminTokenId })).rejects.toMatchObject({ code: 'access_changed' });
+    let activeTokenId = adminTokenId;
+    const { search, list } = readWhile(() => loseAdministration(activeTokenId));
+    await expect(list({ adminTokenId: activeTokenId })).rejects.toMatchObject({
+      code: 'access_changed',
+    });
+    activeTokenId = issueServerAdminToken(MEMBER);
+    await expect(search({ adminTokenId: activeTokenId })).rejects.toMatchObject({
+      code: 'access_changed',
+    });
   });
 });
 
@@ -159,22 +193,12 @@ describe('a read of Actions during which the right to call them ends', () => {
   /** A member reads the Actions of a Workspace whose owner publishes Apps. `prohibit` ends only the right to call. */
   async function arrange() {
     const { workspaceId, dataRoot } = fixture;
-    fixture.core
-      .prepare(
-        `INSERT INTO openkit_access_tokens
-         (token_id, token_hash, owner_user_id, scope, status, issued_at, expires_at)
-       VALUES (?, 'owner-hash', ?, 'server-admin', 'active', ?, '2099-01-01T00:00:00.000Z')`
-      )
-      .run(allocateEntityId('tok'), OWNER, TIME);
-    const sessionIds = { [OWNER]: allocateEntityId('auth'), [MEMBER]: allocateEntityId('auth') };
-    const now = Date.now();
-    const session = fixture.core.prepare(
-      `INSERT INTO session (id, user_id, token, expires_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    );
-    for (const [userId, sessionId] of Object.entries(sessionIds)) {
-      session.run(sessionId, userId, randomUUID(), now + 86_400_000, now, now);
-    }
+    const ownerSession = seedFixtureSession(dataRoot, OWNER, 'administrator');
+    const memberSession = seedFixtureSession(dataRoot, MEMBER, 'member');
+    const sessionIds = {
+      [OWNER]: ownerSession.actor.sessionId,
+      [MEMBER]: memberSession.actor.sessionId,
+    };
     await ensurePersonalWorkspace(dataRoot, OWNER);
     const initial = await readActiveServerPolicyOffMain(dataRoot, CORE_CALLER);
     expect(initial.document?.statements).toEqual([]);

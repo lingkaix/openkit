@@ -410,6 +410,8 @@ it('A-POL-105: the responsible person sees the prepared target and account only 
       });
       expect(approvalEffect.summary).not.toContain(f.connection.endpoint);
       expect(approvalEffect.summary).not.toContain(f.connection.accountId);
+      expect(approvalEffect.summary).not.toContain('orderId');
+      expect(approvalEffect.summary).not.toContain('42');
       expect(JSON.parse(approvalEffect.detail)).toMatchObject({
         toolName: 'action.call',
         effect: 'write',
@@ -431,6 +433,18 @@ it('A-POL-105: the responsible person sees the prepared target and account only 
           targets: { orderId: '42' },
         },
       });
+      // Another Workspace member who is not the responsible person must be refused the private approval Thread dashboard and receive none of its prepared target or account fields.
+      const otherView = await core.call(
+        'thread.dashboard',
+        { workspaceId: team.workspaceId, threadId },
+        team.owner.session
+      );
+      expect(otherView.status).toBe(404);
+      const otherText = JSON.stringify(otherView.body);
+      expect(otherText).not.toContain(f.connection.endpoint);
+      expect(otherText).not.toContain(f.connection.accountId);
+      expect(otherText).not.toContain('orderId');
+      expect(otherText).not.toContain('42');
       expect(f.calls).toEqual([]);
     } finally {
       await core.stop();

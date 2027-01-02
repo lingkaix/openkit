@@ -867,10 +867,10 @@ function pendingImage(obligations: Row['obligations'] = [duty('image-acquire', i
       resultDigest: imageDigest,
     },
     obligations,
-    lastStatus:
-      obligations.length === 0
-        ? absentStatus(imageId, 'image', { kind: 'operator_fence', attestationRef: 'operator/1' })
-        : null,
+    lastStatus: absentStatus(imageId, 'image', {
+      kind: 'operator_fence',
+      attestationRef: 'operator/1',
+    }),
   });
   return { ...target(subject), pendingOutbox: [pendingOutbox] };
 }
@@ -1448,24 +1448,52 @@ describe('per-kind admission and stored metadata', () => {
     }
   );
 
-  it('row decode of the closed null settlement object completes the pending handoff exactly', () => {
-    const representation = JSON.stringify({
+  it('row decode of the closed null settlement object and contacted settlement object completes pending handoff', () => {
+    const uncontacted = JSON.stringify({
       runSentRevision: null,
       absentSentRevision: null,
       forgetSentRevision: null,
       refusedEvidence: [],
     });
-    const decoded = parseStoredDesiredObjectRow(storedImageRow(representation));
-    expect(decoded.record.contactLevel).toBe(0);
-    expect(decoded.meta).toEqual(imageMeta());
-    expect(parseStoredSettlementMetaJson('image', imageSpec, representation, imageId)).toEqual(
-      decoded.meta
+    const decodedUncontacted = parseStoredDesiredObjectRow(storedImageRow(uncontacted));
+    expect(decodedUncontacted.record.contactLevel).toBe(0);
+    expect(decodedUncontacted.meta).toEqual(imageMeta());
+    expect(parseStoredSettlementMetaJson('image', imageSpec, uncontacted, imageId)).toEqual(
+      decodedUncontacted.meta
     );
+
     const base = pendingImage([]);
     const subject = base.subject;
-    if (subject === null) throw new Error('expected pending image');
-    const withMeta = { ...subject, meta: decoded.meta };
-    const state = { ...base, subject: withMeta, activeObjects: [withMeta] };
+    if (subject === null || subject.lastStatus === null) throw new Error('expected pending image');
+    const contacted = JSON.stringify({
+      runSentRevision: 17,
+      absentSentRevision: 17,
+      forgetSentRevision: null,
+      refusedEvidence: [],
+    });
+    const decodedContacted = parseStoredDesiredObjectRow({
+      ...storedImageRow(contacted),
+      everContacted: 2,
+      want: 'absent',
+      lastObservedEpoch: epoch,
+      lastObservedSeq: 1,
+      lastObservedAttempt: 1,
+      lastStatusJson: JSON.stringify(subject.lastStatus),
+    });
+    expect(decodedContacted.record.contactLevel).toBe(2);
+    expect(decodedContacted.meta).toEqual({
+      ...imageMeta(),
+      runSentRevision: 17,
+      absentSentRevision: 17,
+    });
+    const withDecoded = {
+      ...subject,
+      ...decodedContacted.record,
+      meta: decodedContacted.meta,
+      handoff: subject.handoff,
+      obligations: [],
+    };
+    const state = { ...base, subject: withDecoded, activeObjects: [withDecoded] };
     const finished = decide(state, complete('verified'));
     expect(finished.disposition).toBe('mutated');
     expect(finished.objectOps).toEqual([
@@ -1767,7 +1795,10 @@ describe('sandbox stop, epoch fence and keyed inspection', () => {
   });
 
   it('never_started at contact 2 keeps the idle duty and does not forget', () => {
-    const subject = deleting();
+    const subject = {
+      ...deleting(),
+      lastStatus: modelStatus('sandbox', 'queued', 'none'),
+    };
     const state = target(subject, sentRevision());
     const out = decide(
       state,
@@ -2182,75 +2213,101 @@ describe('contradictory finals stay locked', () => {
   });
 
   it('locks a transfer export that does not match staged bytes', () => {
-    const subject = row({
-      objectId: transferId,
-      kind: 'transfer',
-      meta: { ...transferMeta(), runSentRevision: 17 },
-      spec: transferExportSpec,
-      contactLevel: 1,
-      obligations: [dutyFor('transfer')],
-    });
-    const state = target(subject, sentRevision());
-    const failed = decide(
-      state,
-      syncOf(
+    const stagedExport = {
+      stagingPath: '/tmp/export',
+      byteLength: 4,
+      sha256: imageDigest,
+      relativePath: transferExportSpec.relativePath,
+      slot: transferExportSpec.slot,
+    };
+    const makeState = () =>
+      target(
+        row({
+          objectId: transferId,
+          kind: 'transfer',
+          meta: {
+            ...unsent,
+            metaKind: 'transfer',
+            runSentRevision: 17,
+            stagedExport,
+            stagedCollect: null,
+          },
+          spec: transferExportSpec,
+          contactLevel: 1,
+          obligations: [dutyFor('transfer')],
+        }),
+        sentRevision()
+      );
+    const otherValidDigest = 'b'.repeat(64);
+    for (const mismatch of [
+      { byteLength: 4, sha256: otherValidDigest },
+      { byteLength: 10, sha256: imageDigest },
+    ]) {
+      const state = makeState();
+      const failed = decide(
         state,
-        [
-          {
-            id: transferId,
-            kind: 'transfer',
-            phase: 'succeeded',
-            attempt: 1,
-            result: { state: 'exported', byteLength: 10, sha256: 'invalid' },
-          },
-        ],
-        17,
-        2
-      )
-    );
-    if (failed.reply?.kind !== 'apply-sync') throw new Error('expected apply-sync reply');
-    expect(failed.reply.perObjectRefusals).toEqual([
-      expect.objectContaining({
-        objectId: transferId,
-        disposition: 'contradictory-final',
-      }),
-    ]);
-    const locked = written(failed);
-    expect(locked.want).toBe('absent');
-    expect(locked.stepOutcome).toMatchObject({
-      state: 'failed',
-      owner: 'core',
-      failedCheck: 'transfer.stagedExport',
-    });
-    expect(failed.stepTransitions).toEqual([
-      expect.objectContaining({
-        obligationId: dutyFor('transfer').obligationId,
-        obligationKind: 'transfer-step',
-        outcome: expect.objectContaining({ state: 'failed', failedCheck: 'transfer.stagedExport' }),
-      }),
-    ]);
-    expect(failed.outboxOps).toEqual([]);
-    const committed = commit(state, failed);
-    const later = decide(
-      committed,
-      syncOf(
+        syncOf(
+          state,
+          [
+            {
+              id: transferId,
+              kind: 'transfer',
+              phase: 'succeeded',
+              attempt: 1,
+              result: { state: 'exported', ...mismatch },
+            },
+          ],
+          17,
+          2
+        )
+      );
+      if (failed.reply?.kind !== 'apply-sync') throw new Error('expected apply-sync reply');
+      expect(failed.reply.perObjectRefusals).toEqual([
+        expect.objectContaining({
+          objectId: transferId,
+          disposition: 'contradictory-final',
+        }),
+      ]);
+      const locked = written(failed);
+      expect(locked.want).toBe('absent');
+      expect(locked.stepOutcome).toMatchObject({
+        state: 'failed',
+        owner: 'core',
+        failedCheck: 'transfer.stagedExport',
+      });
+      expect(failed.stepTransitions).toEqual([
+        expect.objectContaining({
+          obligationId: dutyFor('transfer').obligationId,
+          obligationKind: 'transfer-step',
+          outcome: expect.objectContaining({
+            state: 'failed',
+            failedCheck: 'transfer.stagedExport',
+          }),
+        }),
+      ]);
+      expect(failed.outboxOps).toEqual([]);
+      const committed = commit(state, failed);
+      const later = decide(
         committed,
-        [
-          {
-            id: transferId,
-            kind: 'transfer',
-            phase: 'succeeded',
-            attempt: 1,
-            result: { state: 'exported', byteLength: 4, sha256: imageDigest },
-          },
-        ],
-        17,
-        3
-      )
-    );
-    expect(later.stepTransitions).toEqual([]);
-    expect(later.outboxOps).toEqual([]);
-    expect(recordOf(later, transferId, locked).stepOutcome).toEqual(locked.stepOutcome);
+        syncOf(
+          committed,
+          [
+            {
+              id: transferId,
+              kind: 'transfer',
+              phase: 'succeeded',
+              attempt: 1,
+              result: { state: 'exported', byteLength: 4, sha256: imageDigest },
+            },
+          ],
+          17,
+          3
+        )
+      );
+      expect(later.stepTransitions).toEqual([]);
+      expect(later.outboxOps).toEqual([]);
+      expect(recordOf(later, transferId, locked).stepOutcome).toEqual(locked.stepOutcome);
+    }
   });
 });
 

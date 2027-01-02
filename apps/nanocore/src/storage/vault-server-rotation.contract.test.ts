@@ -794,6 +794,10 @@ it('bounds a pinned private inventory before reading payloads or modifying the s
             if (!sql.includes('pragma_table_info')) inspected++;
             return raw.all<T>(sql, ...params);
           },
+          get: <T>(sql: string, ...params: unknown[]) => {
+            if (!sql.includes('coalesce(sum(2048+')) inspected++;
+            return raw.get<T>(sql, ...params);
+          },
         };
         const read = vi.fn(() => null);
         expect(() => readServerRotationSource(checked, nowMs, read)).toThrow(tooLarge);
