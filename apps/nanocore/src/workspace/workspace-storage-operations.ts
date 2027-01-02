@@ -206,7 +206,10 @@ import {
   type StorageCaller,
   type UserStorageCaller,
 } from '../storage/storage-caller.js';
-import { readWorkspaceIdentityInTx } from '../storage/workspace-identity-read.js';
+import {
+  readStoredWorkspaceRecordInTx,
+  readWorkspaceIdentityInTx,
+} from '../storage/workspace-identity-read.js';
 import { ControlCoreSharingActorSchema } from '../storage/workspace-sharing-codecs.js';
 import { coreTarget, workspaceTargetOperations } from '../storage/workspace-target.js';
 import { recordConfirmation, recordRestore } from '../vault/restore-history.js';
@@ -6138,20 +6141,11 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           const inspectedPersonal = inspectExistingWorkspaceGeneration(
             activeGenPath,
             (wsReadTx) => {
-              const wsRow = wsReadTx.get<{
-                readonly schemaVersion: unknown;
-                readonly record_json: string;
-              }>(
-                'SELECT schema_version AS schemaVersion, record_json FROM control_workspaces WHERE id = ?',
-                workspaceId
-              );
-              if (!wsRow) {
+              const record = readStoredWorkspaceRecordInTx(wsReadTx, workspaceId);
+              if (!record) {
                 throw new Error('Active personal Workspace is missing control_workspaces row.');
               }
-              const parsedWs = StoredWorkspaceV1Schema.parse(
-                readRetainedV1(wsRow, () => JSON.parse(wsRow.record_json))
-              );
-              activeKind = parsedWs.kind;
+              activeKind = record.kind;
             },
             { exclusive: false }
           );
@@ -6814,22 +6808,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       // Verify staged generation integrity, control_workspaces kind, and active owner membership (A3).
       let stagedKind: z.infer<typeof WorkspaceKindSchema> | undefined;
       const inspectedStaged = inspectExistingWorkspaceGeneration(genPath, (wsReadTx) => {
-        const wsRow = wsReadTx.get<{
-          readonly schemaVersion: unknown;
-          readonly record_json: string;
-        }>(
-          'SELECT schema_version AS schemaVersion, record_json FROM control_workspaces WHERE id = ?',
-          activate.workspaceId
-        );
-        if (!wsRow) {
-          throw new Error('Staged Workspace generation is missing control_workspaces row.');
-        }
-        const parsedWs = StoredWorkspaceV1Schema.parse(
-          readRetainedV1(wsRow, () => JSON.parse(wsRow.record_json))
-        );
-        if (parsedWs.id !== activate.workspaceId) {
-          throw new Error('Staged Workspace generation control_workspaces id mismatch.');
-        }
         const ownerMember = wsReadTx.get<{ readonly status: string }>(
           'SELECT status FROM workspace_members WHERE workspace_id = ? AND user_id = ?',
           activate.workspaceId,
@@ -6842,7 +6820,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         if (!identity) {
           throw new Error('Staged S2 Workspace generation is missing identity.');
         }
-        stagedKind = parsedWs.kind;
+        stagedKind = identity.record.kind;
       });
       if (inspectedStaged.status !== 'verified' || !stagedKind) {
         throw refusal('recovery_required', 'workspace-activate-staged-invalid', 'execute');

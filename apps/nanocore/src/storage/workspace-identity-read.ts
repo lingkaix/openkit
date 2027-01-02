@@ -45,25 +45,17 @@ function toConfigReadHandle(tx: StorageReadTx | ConfigSqlHandle): ConfigSqlHandl
 }
 
 /**
- * Single-owner Workspace identity reader inside the caller's SQLite transaction (`One Workspace name`,
- * `workspace-name-read-1228.md` d4b4506a38982330).
- *
- * Reads Workspace identity only from SQLite. Retired Workspace settings files stay inert and are
- * never a fallback. Absence of `config_heads`/`config_revisions` or a missing/blank
- * `control_workspaces.record_json.name` fails closed with `409 recovery_required`.
+ * Reads the one stored record of a Workspace and proves that it describes this Workspace.
+ * A missing row gives `null`. Another row, an unreadable record or a record that names another
+ * Workspace is refused with `409 recovery_required`.
  */
-export function readWorkspaceIdentityInTx(
-  tx: StorageReadTx | ConfigSqlHandle,
-  workspaceId: string,
-  _options?: {
-    readonly dataRoot?: string | undefined;
-    readonly workspaceRoot?: string | undefined;
-  }
-): WorkspaceIdentityFromStorage | null {
+export function readStoredWorkspaceRecordInTx(
+  tx: Pick<StorageReadTx, 'all'>,
+  workspaceId: string
+): z.output<typeof StoredWorkspaceV1Schema> | null {
   const validatedId = WorkspaceIdSchema.parse(workspaceId);
-  const readSql = toConfigReadHandle(tx);
 
-  const wsRows = readSql.all<{
+  const wsRows = tx.all<{
     readonly id: string;
     readonly schemaVersion: unknown;
     readonly record_json: string;
@@ -100,7 +92,30 @@ export function readWorkspaceIdentityInTx(
       409
     );
   }
-  const { schemaVersion: _schemaVersion, name: rowName, ...record } = parsedSystem;
+  return parsedSystem;
+}
+
+/**
+ * Single-owner Workspace identity reader inside the caller's SQLite transaction (`One Workspace name`,
+ * `workspace-name-read-1228.md` d4b4506a38982330).
+ *
+ * Reads Workspace identity only from SQLite. Retired Workspace settings files stay inert and are
+ * never a fallback. Absence of `config_heads`/`config_revisions` or a missing/blank
+ * `control_workspaces.record_json.name` fails closed with `409 recovery_required`.
+ */
+export function readWorkspaceIdentityInTx(
+  tx: StorageReadTx | ConfigSqlHandle,
+  workspaceId: string,
+  _options?: {
+    readonly dataRoot?: string | undefined;
+    readonly workspaceRoot?: string | undefined;
+  }
+): WorkspaceIdentityFromStorage | null {
+  const validatedId = WorkspaceIdSchema.parse(workspaceId);
+  const readSql = toConfigReadHandle(tx);
+  const stored = readStoredWorkspaceRecordInTx(readSql, validatedId);
+  if (!stored) return null;
+  const { schemaVersion: _schemaVersion, name: rowName, ...record } = stored;
 
   if (!hasConfigTables(readSql)) {
     throw new OperationError(
