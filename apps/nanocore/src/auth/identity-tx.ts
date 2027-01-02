@@ -22,14 +22,15 @@ import {
   evaluateWithClientAuthority,
   isCredentialUsable,
   isDeploymentAdministrator,
-  permitsEntry,
   readAccessTokenActor,
   readClientAuthorityInputs,
   readProductAuthInput,
   readTokenLineage,
+  refusedEntryClass,
   resolveSessionAdminToken,
 } from '../policy/authority-evaluator.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
+import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import { restoreRecord, storedRecord } from '../workspace/data-root-restore-record.js';
 import {
   AccessTokenScopeError,
@@ -949,22 +950,22 @@ export function setOperationsDelegationInTx(
 }
 
 /** Checks credential entry ceilings for one operation inside an off-Main Core transaction. */
-export function permitsNativeEntryInTx(
+export function refusedNativeEntryClassInTx(
   tx: StorageReadTx,
   actor: Actor,
   operation: ApiOperationId,
   input: Readonly<Record<string, unknown>> = {},
   ceremony?: { owner: boolean; bootstrap: boolean }
-): boolean {
+): string | null {
   const metadata = Object.hasOwn(OPERATION_METADATA, operation)
     ? (OPERATION_METADATA as Readonly<Record<string, OperationMetadata>>)[operation]
     : null;
-  if (!metadata || metadata.binding === 'native') return false;
+  if (!metadata || metadata.binding === 'native') return 'native';
   const source =
     actor.kind === 'token' && actor.tokenId
       ? getOpenKitAccessTokenRecordInTx(tx, actor.tokenId)
       : null;
-  return permitsEntry({
+  return refusedEntryClass({
     operationId: operation,
     policyOperation: metadata.policyOperation,
     input,
@@ -976,6 +977,17 @@ export function permitsNativeEntryInTx(
       source?.principalRef?.delegation === 'operations' && source.ownerUserId === actor.userId,
     ...(ceremony ? { ceremony } : {}),
   });
+}
+
+/** Checks credential entry ceilings for one operation inside an off-Main Core transaction. */
+export function permitsNativeEntryInTx(
+  tx: StorageReadTx,
+  actor: Actor,
+  operation: ApiOperationId,
+  input: Readonly<Record<string, unknown>> = {},
+  ceremony?: { owner: boolean; bootstrap: boolean }
+): boolean {
+  return refusedNativeEntryClassInTx(tx, actor, operation, input, ceremony) === null;
 }
 
 /** Evaluates current server- or user-scoped Policy Kernel authorization inside an off-Main Core tx. */
@@ -1089,15 +1101,28 @@ export function applyControlAccessTokenLifecycleInTx(
     delegation: 'token.set-delegation',
   } as const;
 
-  if (
-    !permitsNativeEntryInTx(
-      tx,
-      actor,
-      operation[input.kind],
-      input.kind === 'issue' ? { scope: input.scope, forMcpClient: input.forMcpClient } : {},
-      input.kind === 'delegation' ? readBootstrapAuthorityInTx(tx, actor) : undefined
-    )
-  ) {
+  const ceremony = input.kind === 'delegation' ? readBootstrapAuthorityInTx(tx, actor) : undefined;
+  const failedEntryClass = refusedNativeEntryClassInTx(
+    tx,
+    actor,
+    operation[input.kind],
+    input.kind === 'issue' ? { scope: input.scope, forMcpClient: input.forMcpClient } : {},
+    ceremony
+  );
+  if (failedEntryClass !== null) {
+    if (
+      input.kind === 'delegation' &&
+      failedEntryClass === 'server-owner' &&
+      ceremony?.owner &&
+      actor.kind === 'token' &&
+      !ceremony.bootstrap
+    ) {
+      throw new StorageOperationRefusalError('core.auth.scope_forbidden', {
+        owner: 'Identity',
+        check: 'delegation-owner-signin',
+        stage: 'authorize',
+      });
+    }
     return { kind: 'denied', code: 'core.auth.scope_forbidden' };
   }
 
@@ -1146,7 +1171,15 @@ export function applyControlAccessTokenLifecycleInTx(
   }
 
   if (input.kind === 'delegation') {
+    const target = getOpenKitAccessTokenRecordInTx(tx, input.tokenId);
     if (!setOperationsDelegationInTx(tx, actor, input.tokenId, input.enabled, now)) {
+      if (target && target.ownerUserId === actor.userId) {
+        throw new StorageOperationRefusalError('access_token_not_delegable', {
+          owner: 'Identity',
+          check: 'access-token-not-delegable',
+          stage: 'validate',
+        });
+      }
       return { kind: 'denied', code: 'core.auth.scope_forbidden' };
     }
     const auditActor =
@@ -1182,7 +1215,12 @@ export function applyControlAccessTokenLifecycleInTx(
     if (input.workspaceIds.length > 0) {
       const verified = new Set(options.verifiedOwnerWorkspaceIds ?? []);
       if (input.workspaceIds.some((id) => !verified.has(id))) {
-        return { kind: 'denied', code: 'core.auth.scope_forbidden' };
+        if (input.selfMcpOAuth) return { kind: 'denied', code: 'core.auth.scope_forbidden' };
+        throw new StorageOperationRefusalError('access_token_owner_unverified', {
+          owner: 'Identity',
+          check: 'access-token-owner-unverified',
+          stage: 'authorize',
+        });
       }
     }
     const record = insertOpenKitAccessTokenRecordInTx(tx, {
@@ -1219,7 +1257,21 @@ export function applyControlAccessTokenLifecycleInTx(
     successor: input.successor,
     now,
   });
-  if (rotated) {
+  if (!rotated) {
+    const predecessor = getOpenKitAccessTokenRecordInTx(tx, input.tokenId);
+    if (predecessor) {
+      const check = predecessor.principalRef?.channel
+        ? 'token-rotate-channel'
+        : predecessor.status === 'rotated'
+          ? 'token-rotate-already-rotated'
+          : 'token-rotate-ended';
+      throw new StorageOperationRefusalError('access_token_not_rotatable', {
+        owner: 'Identity',
+        check,
+        stage: 'validate',
+      });
+    }
+  } else {
     recordTokenLifecycleAuditInTx(tx, 'auth.token.rotate', rotated.record, actor, now);
   }
   return { kind: 'rotate', value: rotated };

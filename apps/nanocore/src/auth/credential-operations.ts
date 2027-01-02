@@ -37,7 +37,6 @@ import type { ControlAccessTokenLifecycleResult } from './access-token-lifecycle
 import type { OpenKitAccessTokenRecord } from './access-token-store.js';
 import { commitBetterAuthStage, registrationDigest } from './better-auth-adapter.js';
 import { consumeServerBootstrapToken } from './bootstrap-token.js';
-import type { Actor } from './identity.js';
 import {
   applyAccessTokenLifecycleOffMain,
   getOpenKitAccessTokenRecordOffMain,
@@ -48,6 +47,43 @@ import {
   setDefaultServerAdminTokenOffMain,
 } from './identity-storage.js';
 import { presentControlFacts } from './identity-tx.js';
+
+/** Maps storage check tokens from token lifecycle mutations to their concrete next-step messages. */
+function rethrowTokenLifecycleRefusal(error: unknown): never {
+  if (error instanceof OperationError) {
+    switch (error.storageCheck) {
+      case 'delegation-owner-signin':
+        throw new OperationError(
+          'core.auth.scope_forbidden',
+          'Sign in to OpenKit as the server owner to change this.',
+          403,
+          { cause: error }
+        );
+      case 'token-rotate-channel':
+        throw new OperationError(
+          'access_token_not_rotatable',
+          'A Channel Token cannot be rotated here. Use its Channel page.',
+          409,
+          { cause: error }
+        );
+      case 'token-rotate-already-rotated':
+        throw new OperationError(
+          'access_token_not_rotatable',
+          'This Token was already rotated. Use the new Token.',
+          409,
+          { cause: error }
+        );
+      case 'token-rotate-ended':
+        throw new OperationError(
+          'access_token_not_rotatable',
+          'This Token has ended. Create a new one.',
+          409,
+          { cause: error }
+        );
+    }
+  }
+  throw error;
+}
 
 /** Preserves the existing public refusal codes after native current-fact revalidation. */
 function requireTokenLifecycleResult(
@@ -546,8 +582,9 @@ export function createCredentialOperationImplementations(
     'token.set-delegation': async (input, context) => {
       const db = administratorStorage();
       const serverPolicy = readAdmittedServerPolicy(db);
-      const result = requireTokenLifecycleResult(
-        await applyAccessTokenLifecycleOffMain(
+      let raw: ControlAccessTokenLifecycleResult;
+      try {
+        raw = await applyAccessTokenLifecycleOffMain(
           db.dataRoot,
           {
             kind: 'delegation',
@@ -555,8 +592,11 @@ export function createCredentialOperationImplementations(
             ...input,
           },
           serverPolicy ? { serverPolicy } : undefined
-        )
-      );
+        );
+      } catch (error) {
+        rethrowTokenLifecycleRefusal(error);
+      }
+      const result = requireTokenLifecycleResult(raw);
       if (result.kind !== 'delegation') throw new Error('Unexpected delegation result.');
       return { tokenId: result.tokenId, enabled: result.enabled };
     },
@@ -566,8 +606,9 @@ export function createCredentialOperationImplementations(
       const actor = publicOperationActor(context);
       const serverPolicy = readAdmittedServerPolicy(db);
       const secret = createOpenKitAccessTokenSecret();
-      const mutation = requireTokenLifecycleResult(
-        await applyAccessTokenLifecycleOffMain(
+      let raw: ControlAccessTokenLifecycleResult;
+      try {
+        raw = await applyAccessTokenLifecycleOffMain(
           db.dataRoot,
           {
             kind: 'rotate',
@@ -580,8 +621,11 @@ export function createCredentialOperationImplementations(
             },
           },
           serverPolicy ? { serverPolicy } : undefined
-        )
-      );
+        );
+      } catch (error) {
+        rethrowTokenLifecycleRefusal(error);
+      }
+      const mutation = requireTokenLifecycleResult(raw);
       if (mutation.kind !== 'rotate') {
         throw new Error('Unexpected canonical token mutation result.');
       }

@@ -71,7 +71,7 @@ import {
   evaluateProductAuthorization,
   isCanonicalUserOperationAuthorized,
   isCurrentDeploymentAdministrator,
-  permitsEntry,
+  refusedEntryClass,
   type WorkspaceAuthority,
 } from './policy/operation-authorizer.js';
 import { isActionConditionRight } from './policy/statements.js';
@@ -947,15 +947,47 @@ function identify<Entry extends OwnedEntry>(
   };
 }
 
+/** Maps the failed entry-class limit name to its concrete refusal after scope authorization. */
+function entryClassRefusal(
+  id: OperationId | null,
+  input: Record<string, unknown>,
+  failedClass: string,
+  entry: OwnedEntry
+): OperationError {
+  switch (failedClass) {
+    case 'client-scope':
+      return new OperationError(
+        'token_scope_not_for_mcp',
+        'A server administrator Token cannot be used for MCP. Choose a Workspace scope.',
+        400
+      );
+    case 'cascade-confirmation':
+      return new OperationError(
+        'human_session_required',
+        'A signed-in person must confirm this in OpenKit.',
+        403
+      );
+    case 'identity':
+    case 'issuance':
+      return entry.kind === 'public' && entry.actor.kind === 'token'
+        ? (subscriptionRefusal(id, input) ?? humanSessionRequired(id))
+        : denied();
+    case 'supply':
+      return subscriptionRefusal(id, input) ?? denied();
+    default:
+      return denied();
+  }
+}
+
 /** Whether this way into Core may carry the operation at all, whatever the person may do. */
-async function permitsCaller(
+async function refusedEntryClassOf(
   owner: OperationAdmissionOwner,
   id: OperationId | null,
   definition: OperationDefinition,
   input: Record<string, unknown>,
   { entry, actorRef, token }: Caller
-): Promise<boolean> {
-  return permitsEntry({
+): Promise<string | null> {
+  return refusedEntryClass({
     operationId: id,
     policyOperation: definition.policyOperation,
     input: {
@@ -1004,8 +1036,8 @@ async function admit(
     }
     if (entry.actor.kind === 'token') throw humanSessionRequired(id);
   }
-  if (!(await permitsCaller(owner, id, definition, input, caller)))
-    throw subscriptionRefusal(id, input) ?? denied();
+  const failedClass = await refusedEntryClassOf(owner, id, definition, input, caller);
+  if (failedClass !== null) throw entryClassRefusal(id, input, failedClass, entry);
   if (conversation) await requireExposure(owner, { ...call, entry }, admission.scope);
 
   const changed = definition.mutationTarget
@@ -1268,8 +1300,9 @@ async function threadReader(
 async function admitScope(
   owner: OperationAdmissionOwner,
   call: AdmissionCall,
-  { memory, token }: Caller
+  callerFacts: Caller
 ): Promise<ScopeAdmission> {
+  const { memory, token } = callerFacts;
   const { definition, entry } = call;
   switch (definition.scope.kind) {
     case 'user': {
@@ -1409,7 +1442,7 @@ async function admitScope(
       return { scope: { kind: 'authorized-workspace-set', workspaceIds }, caller };
     }
     default:
-      return admitWorkspace(owner, call);
+      return admitWorkspace(owner, call, callerFacts);
   }
 }
 
@@ -1511,7 +1544,8 @@ function admissionPolicyOperation(
 
 async function admitWorkspace(
   owner: OperationAdmissionOwner,
-  call: AdmissionCall
+  call: AdmissionCall,
+  caller: Caller
 ): Promise<ScopeAdmission> {
   const { id, definition, input, entry } = call;
   const { dataRoot } = owner;
@@ -1555,7 +1589,52 @@ async function admitWorkspace(
     (entry.kind !== 'public' || registered?.ownerUserId !== entry.actor.userId)
   )
     throw denied();
-  if (!permission) throw denied();
+  if (!permission) {
+    // Only when the caller holds ordinary Workspace read authority now, the operation passes
+    // unconditionally with only the read-only write limit lifted (never via a provisional
+    // self-protective fallback), and no entry-class limit refuses does admission report
+    // write_access_required.
+    if (
+      !deletionAccess &&
+      definition.mutating &&
+      entry.kind === 'public' &&
+      entry.actor.kind === 'token' &&
+      entry.actor.tokenScope === 'workspace-readonly' &&
+      takesCredential(definition, entry) &&
+      authorizeWorkspace(owner, entry.actor, workspaceId, {
+        ...WORKSPACE_READ,
+        ...(registered?.generation != null
+          ? {
+              diagnoseOwnedScope: {
+                ownerUserId: registered.ownerUserId,
+                assertAdmitted: () => assertScopeAdmitted(owner.dataRoot, 'workspace', workspaceId),
+              },
+            }
+          : {}),
+      })
+    ) {
+      const withoutWriteLimit = await permitWorkspace(
+        owner,
+        definition,
+        entry,
+        workspaceId,
+        input,
+        { ignoreWriteLimit: true }
+      );
+      if (
+        withoutWriteLimit !== null &&
+        !withoutWriteLimit.selfProtectiveFallbackError &&
+        (await refusedEntryClassOf(owner, id, definition, input, caller)) === null
+      ) {
+        throw new OperationError(
+          'write_access_required',
+          'This connection can only read. Approve one with write access.',
+          403
+        );
+      }
+    }
+    throw denied();
+  }
   if (!terminal) {
     assertScopeAdmitted(dataRoot, 'workspace', workspaceId);
   }
@@ -1669,7 +1748,8 @@ async function permitWorkspace(
   definition: OperationDefinition,
   entry: OwnedEntry,
   workspaceId: string,
-  input?: Record<string, unknown>
+  input?: Record<string, unknown>,
+  options?: { readonly ignoreWriteLimit?: boolean }
 ): Promise<WorkspacePermission | null> {
   const registered = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces[workspaceId];
   const id = operationIdOf(definition);
@@ -1694,6 +1774,7 @@ async function permitWorkspace(
         : null;
     return authorizeWorkspace(owner, entry.actor, workspaceId, {
       ...definition,
+      ...(options?.ignoreWriteLimit ? { mutating: false } : {}),
       vaultCreatorId,
       policyOperation,
       ...(ignoreServerRestrictions ? { ignoreServerRestrictions: true } : {}),
@@ -1799,7 +1880,7 @@ async function mayAlsoCall(
   if (
     !takesCredential(definition, caller.entry) ||
     !isExposed(owner, definition) ||
-    !(await permitsCaller(owner, id, definition, {}, caller)) ||
+    (await refusedEntryClassOf(owner, id, definition, {}, caller)) !== null ||
     (needsActiveWorkspace(id, definition) && lifecycleState !== 'active')
   )
     return false;
@@ -2108,7 +2189,7 @@ export async function callableOperations(
       if (
         takesCredential(definition, caller.entry) &&
         !(isPaused && AGENT_WORK.has(id)) &&
-        (await permitsCaller(owner, id, definition, {}, caller)) &&
+        (await refusedEntryClassOf(owner, id, definition, {}, caller)) === null &&
         (await once(JSON.stringify(definition.exposure), async () =>
           isExposed(owner, definition)
         )) &&

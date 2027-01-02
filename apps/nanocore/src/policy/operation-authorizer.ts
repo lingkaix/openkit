@@ -49,6 +49,7 @@ import {
   readClientAuthorityInputs,
   readProductAuthInput,
   readTokenLineage,
+  refusedEntryClass,
   requireDeploymentAdmin,
 } from './authority-evaluator.js';
 import {
@@ -65,7 +66,12 @@ export type AuthorityDataRoot = Pick<CoreDb, 'dataRoot'>;
 /** Canonical target of the existing product-authorization entry, also used by credential adapters. */
 export { credentialLimits } from './default-policy.js';
 export type { ProductAccessTarget } from './workspace-access.js';
-export { type CurrentDeploymentAdminAuthority, DeploymentAdminRequiredError, permitsEntry };
+export {
+  type CurrentDeploymentAdminAuthority,
+  DeploymentAdminRequiredError,
+  permitsEntry,
+  refusedEntryClass,
+};
 
 /** Current eligibility cause; ownership remains a separate registry identity. */
 export type WorkspaceAuthority = 'member' | 'administrator';

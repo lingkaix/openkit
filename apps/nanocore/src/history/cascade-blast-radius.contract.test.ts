@@ -1844,4 +1844,52 @@ describe('storage-level cascade authority and transaction affected projection', 
       await shutdownAllCoreStorageClients();
     }
   }, 60_000);
+
+  it('tells an administrator Token that cascade confirmation needs a signed-in person while keeping a missing Workspace general', async () => {
+    const localTeam = await seedTeam();
+    const localCore = await startCore({ dataRoot: localTeam.dataRoot, mode: 'server' });
+    const { workspaceId, administrator } = localTeam;
+    const issued = ok(
+      await localCore.call(
+        'token.create',
+        {
+          scope: 'server-admin',
+          workspaceIds: [],
+          ownerUserId: administrator.userId,
+          expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        },
+        administrator.session
+      )
+    ) as { token: string };
+    const adminToken = { authorization: `Bearer ${issued.token}` };
+    const digest = `sha256:${'b'.repeat(64)}`;
+
+    const confirmedByToken = await localCore.call(
+      'workspace.archive',
+      { workspaceId, confirmCascadeDigest: digest },
+      adminToken
+    );
+    expect(confirmedByToken).toMatchObject({
+      status: 403,
+      body: {
+        code: 'human_session_required',
+        message: 'A signed-in person must confirm this in OpenKit.',
+      },
+    });
+    expect(
+      ok(await localCore.call('workspace.read', { workspaceId }, administrator.session))
+    ).toMatchObject({
+      status: 'active',
+    });
+
+    const missingWorkspace = await localCore.call(
+      'workspace.archive',
+      { workspaceId: 'ws_00000000-0000-7000-8000-00000000dead', confirmCascadeDigest: digest },
+      adminToken
+    );
+    expect(missingWorkspace).toMatchObject({
+      status: 403,
+      body: { code: 'workspace_access_denied' },
+    });
+  }, 60_000);
 });

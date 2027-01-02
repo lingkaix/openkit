@@ -214,4 +214,53 @@ describe('every Workspace', () => {
       expect(await ownerOf(secondId, administrator)).toBe(member.userId);
     }
   });
+
+  it('tells an administrator Token that ownership transfer requires a signed-in person, while keeping a missing Workspace general', async () => {
+    const { workspaceId, member, administrator } = team;
+    const issued = ok(
+      await core.call(
+        'token.create',
+        {
+          scope: 'server-admin',
+          workspaceIds: [],
+          ownerUserId: administrator.userId,
+          expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        },
+        administrator.session
+      )
+    ) as { token: string };
+    const adminToken = { authorization: `Bearer ${issued.token}` };
+    const currentOwner = await ownerOf(workspaceId, administrator);
+    const targetUserId = currentOwner === member.userId ? team.owner.userId : member.userId;
+    const revision = await registryRevision(workspaceId);
+
+    const onRealWorkspace = await core.call(
+      'workspace.ownership-transfer',
+      { workspaceId, targetUserId, expectedRegistryRevision: revision },
+      adminToken
+    );
+    expect(onRealWorkspace).toMatchObject({
+      status: 403,
+      body: {
+        code: 'human_session_required',
+        message:
+          'Only a signed-in person can do this. Sign in to OpenKit in the Web and do it there.',
+      },
+    });
+    expect(await ownerOf(workspaceId, administrator)).toBe(currentOwner);
+
+    const onMissingWorkspace = await core.call(
+      'workspace.ownership-transfer',
+      {
+        workspaceId: 'ws_00000000-0000-7000-8000-00000000dead',
+        targetUserId,
+        expectedRegistryRevision: revision,
+      },
+      adminToken
+    );
+    expect(onMissingWorkspace).toMatchObject({
+      status: 403,
+      body: { code: 'workspace_access_denied' },
+    });
+  });
 });

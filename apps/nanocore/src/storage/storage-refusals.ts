@@ -240,6 +240,19 @@ export const APPROVED_STORAGE_REFUSALS = {
     status: 403,
     message: 'Access token scope does not allow this request.',
   },
+  access_token_owner_unverified: {
+    status: 409,
+    message:
+      "The owner's membership in the chosen Workspaces could not be confirmed. No Token was made. Check the membership, then try again.",
+  },
+  access_token_not_delegable: {
+    status: 409,
+    message: 'Only a current administrator Token can get this. Create one.',
+  },
+  access_token_not_rotatable: {
+    status: 409,
+    message: 'This Token cannot be rotated. Create a new one.',
+  },
   access_token_not_found: { status: 404, message: 'Access token not found or not rotatable.' },
   access_token_default_invalid: {
     status: 400,

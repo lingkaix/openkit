@@ -1,11 +1,14 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { OPERATION_REGISTRY } from '@openkit/app-api-schemas';
+import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import {
   type Caller,
   type Core,
+  copyRoot,
   disposeCores,
   joinWorkspace,
   ok,
@@ -13,6 +16,11 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import {
+  configureModelProvider,
+  proposePolicy,
+  startModelProvider,
+} from '../test-support/model-provider-stub.js';
 import { PUBLISHED_OPERATIONS, publishedInput } from '../test-support/operation-inputs.js';
 
 const CATALOG = OPERATION_REGISTRY as unknown as Readonly<
@@ -127,6 +135,506 @@ describe('an access Token', () => {
     await core.passTime(60_000);
     expect(await status(first.caller)).toBe(401);
     expect(await status(next.caller)).toBe(200);
+  });
+
+  it('explains read-only write refusal, MCP scope/issuer limits, unverified membership, delegation targets/caller, and rotation causes without disclosing hidden resources', async () => {
+    const { workspaceId, owner, member, administrator } = team;
+    const future = () => new Date(Date.now() + 3_600_000).toISOString();
+
+    // Row 4: read-only Token gets write_access_required ONLY on a Workspace where it holds read
+    // authority and the write limit is the only reason; out-of-scope and missing Workspaces stay
+    // workspace_access_denied.
+    const readonlyIssued = ok(
+      await core.call(
+        'token.create',
+        {
+          scope: 'workspace-readonly',
+          workspaceIds: [workspaceId],
+          ownerUserId: member.userId,
+          expiresAt: future(),
+          forMcpClient: true,
+        },
+        administrator.session
+      )
+    );
+    const readonlyCaller = bearer(readonlyIssued.token);
+    expect((await core.call('thread.list', { workspaceId }, readonlyCaller)).status).toBe(200);
+    const readonlyWrite = await core.call(
+      'thread.create',
+      { workspaceId, name: 'Blocked by read-only' },
+      readonlyCaller
+    );
+    expect(readonlyWrite).toMatchObject({
+      status: 403,
+      body: {
+        code: 'write_access_required',
+        message: 'This connection can only read. Approve one with write access.',
+      },
+    });
+    const missingWsId = 'ws_00000000-0000-7000-8000-00000000dead';
+    const readonlyOutOfScope = await core.call(
+      'thread.create',
+      { workspaceId: otherId, name: 'Out of scope' },
+      readonlyCaller
+    );
+    const readonlyMissing = await core.call(
+      'thread.create',
+      { workspaceId: missingWsId, name: 'Missing' },
+      readonlyCaller
+    );
+    expect(readonlyOutOfScope).toMatchObject({
+      status: 403,
+      body: { code: 'workspace_access_denied' },
+    });
+    expect(readonlyMissing).toMatchObject({
+      status: 403,
+      body: { code: 'workspace_access_denied' },
+    });
+    expect(readonlyOutOfScope.body.message).toBe(readonlyMissing.body.message);
+    const readonlyHumanOnly = await core.call(
+      'workspace.ownership-transfer',
+      { workspaceId, targetUserId: member.userId, expectedRegistryRevision: 1 },
+      readonlyCaller
+    );
+    expect(readonlyHumanOnly).toMatchObject({
+      status: 403,
+      body: { code: 'workspace_access_denied' },
+    });
+
+    // Row 6: server-admin Token cannot be created for MCP (400 token_scope_not_for_mcp);
+    // a Token cannot issue a server-admin Token (403 human_session_required).
+    const mcpAdminScope = await core.call(
+      'token.create',
+      {
+        scope: 'server-admin',
+        workspaceIds: [],
+        ownerUserId: administrator.userId,
+        expiresAt: future(),
+        forMcpClient: true,
+      },
+      administrator.session
+    );
+    expect(mcpAdminScope).toMatchObject({
+      status: 400,
+      body: {
+        code: 'token_scope_not_for_mcp',
+        message: 'A server administrator Token cannot be used for MCP. Choose a Workspace scope.',
+      },
+    });
+
+    const plainAdmin = ok(
+      await core.call(
+        'token.create',
+        {
+          scope: 'server-admin',
+          workspaceIds: [],
+          ownerUserId: administrator.userId,
+          expiresAt: future(),
+        },
+        administrator.session
+      )
+    );
+    const plainAdminCaller = bearer(plainAdmin.token);
+    const delegatedAdmin = ok(
+      await core.call(
+        'token.create',
+        {
+          scope: 'server-admin',
+          workspaceIds: [],
+          ownerUserId: administrator.userId,
+          expiresAt: future(),
+        },
+        administrator.session
+      )
+    );
+    ok(
+      await core.call(
+        'token.set-delegation',
+        { tokenId: delegatedAdmin.record.tokenId, enabled: true },
+        administrator.session
+      )
+    );
+    const delegatedCaller = bearer(delegatedAdmin.token);
+
+    const tokenIssuesAdmin = await core.call(
+      'token.create',
+      {
+        scope: 'server-admin',
+        workspaceIds: [],
+        ownerUserId: administrator.userId,
+        expiresAt: future(),
+      },
+      delegatedCaller
+    );
+    expect(tokenIssuesAdmin).toMatchObject({
+      status: 403,
+      body: {
+        code: 'human_session_required',
+        message:
+          'Only a signed-in person can do this. Sign in to OpenKit in the Web and do it there.',
+      },
+    });
+
+    const undelegatedIssuesWorkspace = await core.call(
+      'token.create',
+      {
+        scope: 'workspace',
+        workspaceIds: [workspaceId],
+        ownerUserId: member.userId,
+        expiresAt: future(),
+      },
+      plainAdminCaller
+    );
+    expect(undelegatedIssuesWorkspace).toMatchObject({
+      status: 403,
+      body: {
+        code: 'human_session_required',
+        message:
+          'Only a signed-in person can do this. Sign in to OpenKit in the Web and do it there.',
+      },
+    });
+
+    // Row 7: non-member Workspace and missing Workspace give one identical 409 access_token_owner_unverified.
+    const ownerOnlyWs = ok(
+      await core.call('workspace.create', { name: 'Owner Only' }, owner.session)
+    ).id as string;
+    const notMember = await core.call(
+      'token.create',
+      {
+        scope: 'workspace',
+        workspaceIds: [ownerOnlyWs],
+        ownerUserId: member.userId,
+        expiresAt: future(),
+      },
+      administrator.session
+    );
+    const missingWsIssue = await core.call(
+      'token.create',
+      {
+        scope: 'workspace',
+        workspaceIds: [missingWsId],
+        ownerUserId: member.userId,
+        expiresAt: future(),
+      },
+      administrator.session
+    );
+    const expectedUnverified = {
+      status: 409,
+      body: {
+        code: 'access_token_owner_unverified',
+        message:
+          "The owner's membership in the chosen Workspaces could not be confirmed. No Token was made. Check the membership, then try again.",
+      },
+    };
+    expect(notMember).toMatchObject(expectedUnverified);
+    expect(missingWsIssue).toMatchObject(expectedUnverified);
+
+    // Row 8: target (own non-admin or revoked token -> 409 access_token_not_delegable; missing and
+    // foreign keep 403 core.auth.scope_forbidden) and caller (server owner with ordinary admin Token
+    // reads sign-in sentence).
+    const ownUserToken = ok(
+      await core.call(
+        'token.create',
+        {
+          scope: 'user',
+          workspaceIds: [],
+          ownerUserId: administrator.userId,
+          expiresAt: future(),
+        },
+        administrator.session
+      )
+    );
+    const revokedAdminToken = ok(
+      await core.call(
+        'token.create',
+        {
+          scope: 'server-admin',
+          workspaceIds: [],
+          ownerUserId: administrator.userId,
+          expiresAt: future(),
+        },
+        administrator.session
+      )
+    );
+    ok(
+      await core.call(
+        'credential.revoke',
+        { kind: 'access-token', id: revokedAdminToken.record.tokenId },
+        administrator.session
+      )
+    );
+    const expectedNotDelegable = {
+      status: 409,
+      body: {
+        code: 'access_token_not_delegable',
+        message: 'Only a current administrator Token can get this. Create one.',
+      },
+    };
+    expect(
+      await core.call(
+        'token.set-delegation',
+        { tokenId: ownUserToken.record.tokenId, enabled: true },
+        administrator.session
+      )
+    ).toMatchObject(expectedNotDelegable);
+    expect(
+      await core.call(
+        'token.set-delegation',
+        { tokenId: revokedAdminToken.record.tokenId, enabled: true },
+        administrator.session
+      )
+    ).toMatchObject(expectedNotDelegable);
+
+    const foreignToken = await issue();
+    const missingDelegation = await core.call(
+      'token.set-delegation',
+      { tokenId: 'tok_00000000-0000-7000-8000-00000000dead', enabled: true },
+      administrator.session
+    );
+    const foreignDelegation = await core.call(
+      'token.set-delegation',
+      { tokenId: foreignToken.tokenId, enabled: true },
+      administrator.session
+    );
+    expect(missingDelegation).toMatchObject({
+      status: 403,
+      body: { code: 'core.auth.scope_forbidden' },
+    });
+    expect(foreignDelegation).toMatchObject({
+      status: 403,
+      body: { code: 'core.auth.scope_forbidden' },
+    });
+    expect(foreignDelegation.body.message).toBe(missingDelegation.body.message);
+
+    const ownerWithAdminToken = await core.call(
+      'token.set-delegation',
+      { tokenId: plainAdmin.record.tokenId, enabled: true },
+      plainAdminCaller
+    );
+    expect(ownerWithAdminToken).toMatchObject({
+      status: 403,
+      body: {
+        code: 'core.auth.scope_forbidden',
+        message: 'Sign in to OpenKit as the server owner to change this.',
+      },
+    });
+
+    // Row 9: token.rotate distinguishes missing (404) from already rotated and ended (409 access_token_not_rotatable).
+    const toRotate = await issue();
+    await rotate(toRotate.tokenId, 0);
+    const rotateAgain = await core.call(
+      'token.rotate',
+      { tokenId: toRotate.tokenId, graceSeconds: 0 },
+      administrator.session
+    );
+    expect(rotateAgain).toMatchObject({
+      status: 409,
+      body: { code: 'access_token_not_rotatable' },
+    });
+    expect(String(rotateAgain.body.message)).toMatch(/already rotated/i);
+
+    const rotateRevoked = await core.call(
+      'token.rotate',
+      { tokenId: revokedAdminToken.record.tokenId, graceSeconds: 0 },
+      administrator.session
+    );
+    expect(rotateRevoked).toMatchObject({
+      status: 409,
+      body: { code: 'access_token_not_rotatable' },
+    });
+    expect(String(rotateRevoked.body.message)).toMatch(/ended/i);
+    expect(rotateRevoked.body.message).not.toBe(rotateAgain.body.message);
+
+    const shortLived = ok(
+      await core.call(
+        'token.create',
+        {
+          scope: 'workspace',
+          workspaceIds: [workspaceId],
+          ownerUserId: member.userId,
+          expiresAt: new Date(Date.now() + 30_000).toISOString(),
+        },
+        administrator.session
+      )
+    );
+    await core.passTime(60_000);
+    const rotateExpired = await core.call(
+      'token.rotate',
+      { tokenId: shortLived.record.tokenId, graceSeconds: 0 },
+      administrator.session
+    );
+    expect(rotateExpired).toMatchObject({
+      status: 409,
+      body: { code: 'access_token_not_rotatable' },
+    });
+    expect(String(rotateExpired.body.message)).toMatch(/ended/i);
+
+    const rotateMissing = await core.call(
+      'token.rotate',
+      { tokenId: 'tok_00000000-0000-7000-8000-00000000dead', graceSeconds: 0 },
+      administrator.session
+    );
+    expect(rotateMissing).toMatchObject({
+      status: 404,
+      body: { code: 'access_token_not_found' },
+    });
+  });
+
+  it('keeps read-only write refusals general when Workspace read is prohibited or interruption relies on self-protection fallback', async () => {
+    const { workspaceId, owner, member, administrator } = team;
+    const future = () => new Date(Date.now() + 3_600_000).toISOString();
+    const prohibit = (id: string, actions: readonly string[]) => ({
+      id,
+      kind: 'permission',
+      state: 'active',
+      effect: 'prohibit',
+      grant: { kind: 'ordinary' },
+      author: { kind: 'human', id: administrator.userId },
+      authority: { kind: 'human', userId: administrator.userId },
+      authoredAt: '2026-12-25T00:00:00.000Z',
+      scope: {
+        subjects: [{ kind: 'human', id: member.userId }],
+        actions: [...actions],
+        resources: [
+          {
+            kind: 'container',
+            container: { owner: { kind: 'server' }, kind: 'server', id: 'server' },
+          },
+        ],
+      },
+      lifetime: {
+        anchor: { owner: { kind: 'server' }, kind: 'server', id: 'server' },
+      },
+    });
+
+    const provider = await startModelProvider();
+    const isolated = await startCore({
+      dataRoot: await copyRoot(team.dataRoot),
+      mode: 'server',
+    });
+    try {
+      await configureModelProvider(isolated, administrator.session, provider);
+      const readonlyIssued = ok(
+        await isolated.call(
+          'token.create',
+          {
+            scope: 'workspace-readonly',
+            workspaceIds: [workspaceId],
+            ownerUserId: member.userId,
+            expiresAt: future(),
+            forMcpClient: true,
+          },
+          administrator.session
+        )
+      );
+      const readonlyCaller = bearer(readonlyIssued.token);
+      const threadId = ok(
+        await isolated.call('thread.create', { workspaceId, name: 'Policy probe' }, owner.session)
+      ).id as string;
+
+      // A1: When Server Policy prohibits workspace.read alone, thread.create must stay
+      // workspace_access_denied rather than claiming write access would suffice.
+      const readProhibitProposal = await proposePolicy(
+        isolated,
+        provider,
+        administrator,
+        (document) => ({
+          ...document,
+          statements: [
+            ...document.statements,
+            prohibit('prohibit-member-ws-read', ['workspace.read']),
+          ],
+        })
+      );
+      ok(
+        await isolated.call(
+          'administration.configuration-apply',
+          readProhibitProposal,
+          administrator.session
+        )
+      );
+      expect(await isolated.call('workspace.read', { workspaceId }, readonlyCaller)).toMatchObject({
+        status: 403,
+        body: { code: 'workspace_access_denied' },
+      });
+      expect(
+        await isolated.call(
+          'thread.create',
+          { workspaceId, name: 'Blocked while read prohibited' },
+          readonlyCaller
+        )
+      ).toMatchObject({
+        status: 403,
+        body: { code: 'workspace_access_denied' },
+      });
+
+      // A2: When Server Policy prohibits turn.run alone, workspace.read and workspace.write still
+      // hold (thread.create gives write_access_required), while turn.interrupt relies on the
+      // provisional self-protective fallback and must stay workspace_access_denied across Turns.
+      const turnProhibitProposal = await proposePolicy(
+        isolated,
+        provider,
+        administrator,
+        (document) => ({
+          ...document,
+          statements: [
+            ...document.statements.filter(
+              (statement: { id?: string }) => statement.id !== 'prohibit-member-ws-read'
+            ),
+            prohibit('prohibit-member-turn-run', ['turn.run']),
+          ],
+        })
+      );
+      ok(
+        await isolated.call(
+          'administration.configuration-apply',
+          turnProhibitProposal,
+          administrator.session
+        )
+      );
+      expect((await isolated.call('workspace.read', { workspaceId }, readonlyCaller)).status).toBe(
+        200
+      );
+      expect(
+        await isolated.call(
+          'thread.create',
+          { workspaceId, name: 'Blocked only by read-only' },
+          readonlyCaller
+        )
+      ).toMatchObject({
+        status: 403,
+        body: {
+          code: 'write_access_required',
+          message: 'This connection can only read. Approve one with write access.',
+        },
+      });
+      const interruptReqA = randomUUID();
+      const interruptA = await isolated.call(
+        'turn.interrupt',
+        { workspaceId, threadId, turnId: allocateEntityId('tu'), requestId: interruptReqA },
+        readonlyCaller,
+        interruptReqA
+      );
+      const interruptReqB = randomUUID();
+      const interruptB = await isolated.call(
+        'turn.interrupt',
+        { workspaceId, threadId, turnId: allocateEntityId('tu'), requestId: interruptReqB },
+        readonlyCaller,
+        interruptReqB
+      );
+      expect(interruptA).toMatchObject({
+        status: 403,
+        body: { code: 'workspace_access_denied' },
+      });
+      expect(interruptB).toMatchObject({
+        status: 403,
+        body: { code: 'workspace_access_denied' },
+      });
+      expect(interruptA.body.message).toBe(interruptB.body.message);
+    } finally {
+      await isolated.stop();
+      await provider.close();
+    }
   });
 
   it('is shown once, and never in a later reply, in the process output or in a stored file', async () => {

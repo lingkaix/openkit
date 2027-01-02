@@ -376,10 +376,15 @@ export function permitsCredentialCeilings(
   }
 }
 
+/** Returns the first failing named entry-class limit, or null when the caller passes. */
+export function refusedEntryClass(facts: EntryFacts): string | null {
+  const ceilings = entryClasses(facts);
+  if (!ceilings.length) return null;
+  if (permitsCredentialCeilings(facts.principal, facts.policyOperation, ceilings)) return null;
+  return ceilings.find(([, allowed]) => !allowed)?.[0] ?? 'policy';
+}
+
 /** An unclassified entry still requires its ordinary resource decision. */
 export function permitsEntry(facts: EntryFacts): boolean {
-  const ceilings = entryClasses(facts);
-  return (
-    !ceilings.length || permitsCredentialCeilings(facts.principal, facts.policyOperation, ceilings)
-  );
+  return refusedEntryClass(facts) === null;
 }

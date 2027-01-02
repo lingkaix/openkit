@@ -197,7 +197,13 @@ describe('a person manages the Channels to their own inbox', () => {
       { tokenId, graceSeconds: 0 },
       administrator.session
     );
-    expect(rotated.status, rotated.raw).toBe(404);
+    expect(rotated, rotated.raw).toMatchObject({
+      status: 409,
+      body: {
+        code: 'access_token_not_rotatable',
+        message: 'A Channel Token cannot be rotated here. Use its Channel page.',
+      },
+    });
     expect((await channelOf(core, member, id))?.state).toBe('open');
 
     ok(await core.call('credential.revoke', { kind: 'access-token', id: tokenId }, member.session));
