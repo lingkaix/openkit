@@ -1,5 +1,4 @@
-import type { ActorRef, ArtifactVersionRecord, Item } from '@openkit/protocol';
-import type { z } from 'zod';
+import type { ArtifactVersionRecord, Item } from '@openkit/protocol';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 import { artifactReferenceItemId } from './artifact-reference-id.js';
 import {
@@ -12,18 +11,10 @@ import {
 import {
   type ArtifactRequest,
   type ArtifactReviewRecord,
-  addReviewJudgement,
   artifactReference,
-  artifactRequestShape,
-  configurationOutcomeArtifactId,
   createArtifact,
-  createArtifactReview,
   type FirstArtifactVersion,
-  isReviewBackingArtifact,
-  listArtifactReviewRecords,
   mayReadArtifact,
-  parseArtifactInput,
-  readArtifactReview,
 } from './artifacts.js';
 
 /*
@@ -37,16 +28,6 @@ import {
 export type ArtifactRecord = ArtifactVersionRecord['artifact'];
 
 export type { ArtifactRequest, ArtifactReviewRecord, ArtifactStore, FirstArtifactVersion };
-
-/** Validates an in-transaction Artifact operation input against its closed schema. */
-export function parseArtifactInputInTx<T>(schema: z.ZodType<T>, payload: unknown): T {
-  return parseArtifactInput(schema, payload);
-}
-
-/** Shared Zod shape for Workspace Artifact request headers (`workspaceId`, `workspaceRoot`, `caller`). */
-export function artifactRequestShapeInTx() {
-  return artifactRequestShape;
-}
 
 /** Opens an `ArtifactStore` handle bound to the caller's SQLite transaction. */
 export function openArtifactStoreInTx<T extends StorageReadTx>(
@@ -95,23 +76,9 @@ export function mayReadArtifactInTx(
   return mayReadArtifact(tx, request, artifactId);
 }
 
-/** Whether an Artifact exists solely as the backing candidate of a Workspace review. */
-export function isReviewBackingArtifactInTx(tx: StorageReadTx, artifactId: string): boolean {
-  return isReviewBackingArtifact(tx, artifactId);
-}
-
 /** Derives the deterministic Item id for presenting an Artifact in a Turn. */
 export function artifactReferenceItemIdInTx(artifactId: string, turnId: string): string {
   return artifactReferenceItemId(artifactId, turnId);
-}
-
-/** Derives the deterministic Artifact id for a configuration outcome. */
-export function configurationOutcomeArtifactIdInTx(input: {
-  readonly actor: ActorRef;
-  readonly workspaceId: string;
-  readonly requestId: string;
-}): string {
-  return configurationOutcomeArtifactId(input);
 }
 
 /** Builds the `artifact-reference` protocol Item linking an accepted Artifact version to a Turn. */
@@ -130,35 +97,4 @@ export function createArtifactInTx(
   at: string
 ): ArtifactRecord {
   return createArtifact(tx, request, input, at);
-}
-
-/** Lists all Artifact review records in the Workspace inside the caller's read transaction. */
-export function listArtifactReviewRecordsInTx(tx: StorageReadTx): ArtifactReviewRecord[] {
-  return listArtifactReviewRecords(tx);
-}
-
-/** Reads the Review of one exact Artifact version inside the caller's read transaction. */
-export function readArtifactReviewInTx(
-  tx: StorageReadTx,
-  artifactId: string,
-  artifactVersion: number
-): ArtifactReviewRecord | null {
-  return readArtifactReview(tx, artifactId, artifactVersion);
-}
-
-/** Opens the Review of an accepted Artifact version inside the caller's write transaction. */
-export function createArtifactReviewInTx(
-  tx: StorageWriteTx,
-  request: ArtifactRequest,
-  input: Parameters<typeof createArtifactReview>[2]
-): void {
-  createArtifactReview(tx, request, input);
-}
-
-/** Appends one immutable human judgement to an Artifact review inside the caller's transaction. */
-export function addReviewJudgementInTx(
-  tx: StorageWriteTx,
-  judgement: Parameters<typeof addReviewJudgement>[1]
-): void {
-  addReviewJudgement(tx, judgement);
 }

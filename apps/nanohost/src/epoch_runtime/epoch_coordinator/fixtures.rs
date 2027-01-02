@@ -485,18 +485,6 @@ impl EpochCoordinator {
         );
     }
 
-    /// Transfers a real monitored child and live `InspectionState` directly to the shipping Epoch
-    /// monitor without dropping an older monitor holding the same `InspectionState`.
-    #[allow(dead_code)]
-    pub(crate) fn fixture_invalidation_reports_with_inspection(
-        &mut self,
-        marker: PathBuf,
-        child: Child,
-        inspection: Arc<crate::observe::InspectionState>,
-    ) {
-        self.monitor =
-            EpochMemberMonitor::start_with_namespaces(vec![child], None, marker, Some(inspection));
-    }
 
     /// Injects a fault through the real monitor's report-before-fence path.
     pub(crate) fn fixture_invalidation_requester(&self) -> mpsc::SyncSender<Option<EpochFault>> {

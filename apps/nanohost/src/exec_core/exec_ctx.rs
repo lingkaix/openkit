@@ -565,12 +565,6 @@ impl EpochOwner {
         self.inner.first_cause.get().cloned()
     }
 
-    /// Returns the cloneable read/cancel token view sharing this owner's state.
-    pub(super) fn cancel_token(&self) -> EpochCancelToken {
-        EpochCancelToken {
-            inner: Arc::clone(&self.inner),
-        }
-    }
 
     /// Returns the lock-free Epoch material revocation atomic flag (U7).
     pub(super) fn material_revoked_flag(&self) -> Arc<AtomicBool> {
@@ -1250,14 +1244,6 @@ impl ExecCtx {
             .unwrap_or_else(|| Arc::new(AtomicBool::new(false)))
     }
 
-    /// Builds a lock-free `MaterialRevocationScope` bound to this attempt and its Epoch (U7).
-    pub(super) fn material_revocation_scope(&self) -> super::staging::MaterialRevocationScope {
-        super::staging::MaterialRevocationScope::from_flags(
-            self.epoch_material_revoked_flag(),
-            self.attempt_material_revoked_flag(),
-            Arc::new(AtomicBool::new(false)),
-        )
-    }
 
     /// Returns true iff any registered child PIDs/PGIDs remain unproved/unreaped (R4 / A15).
     pub(super) fn has_remaining_children(&self) -> bool {

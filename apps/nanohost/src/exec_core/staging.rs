@@ -95,10 +95,6 @@ impl MaterialRevocationScope {
         self.epoch_revoked.load(Ordering::SeqCst) || self.object_revoked.load(Ordering::SeqCst)
     }
 
-    /// Marks the attempt flag revoked lock-free.
-    pub(super) fn revoke_attempt(&self) {
-        self.attempt_revoked.store(true, Ordering::SeqCst);
-    }
 
     /// Marks the object flag revoked lock-free.
     pub(super) fn revoke_object(&self) {
@@ -1311,13 +1307,6 @@ impl StagedTempDir {
         })
     }
 
-    /// Wraps an already-created staging directory path for tracked cleanup.
-    pub(super) fn from_existing(path: PathBuf) -> Self {
-        Self {
-            path,
-            cleaned: Arc::new(AtomicBool::new(false)),
-        }
-    }
 
     /// Returns the root path of the staging directory.
     pub fn path(&self) -> &Path {

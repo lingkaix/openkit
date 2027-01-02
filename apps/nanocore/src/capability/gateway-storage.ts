@@ -5680,21 +5680,6 @@ export async function readCapabilityAdmissionProofOffMain(
   );
 }
 
-/** Off-Main reader listing every capability call's admission proof in deterministic start order (S3 §§4.4, 5.2). */
-export async function listCapabilityAdmissionProofsOffMain(
-  owner: CapabilityLedgerOwner
-): Promise<readonly CapabilityAdmissionProofRead[]> {
-  const target = await resolveOwnerTarget(owner, 'read');
-  return getCoreStorageClient(owner.dataRoot).read(
-    target,
-    gatewayOps.capabilityAdmissionProofList,
-    {
-      scope: owner.scope,
-      ...(owner.scope === 'workspace' ? { workspaceId: owner.workspaceId } : {}),
-    }
-  );
-}
-
 /**
  * Off-Main wrapper for starting one capability call.
  *

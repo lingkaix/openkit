@@ -11,36 +11,14 @@ import type {
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
-import {
-  conversationHandoffItemId,
-  conversationMessageId,
-  goalWakeItemId,
-  isCoordinatorTurn,
-  SERVER_STOPPED,
-} from './core-run-turns.js';
-import {
-  closeOutRequests,
-  closeoutEffects,
-  closeoutTurnId,
-  hasExecutingRequest,
-  requestsToCloseOut,
-} from './gate-closeout.js';
-import {
-  decidedGateEffect,
-  isUnfinished,
-  type OutcomeForAgent,
-  outcomeForAgent,
-  outcomeItems,
-  type ShownOutcome,
-  unshownParts,
-} from './gate-outcomes.js';
+import { conversationMessageId, SERVER_STOPPED } from './core-run-turns.js';
+import type { OutcomeForAgent, ShownOutcome } from './gate-outcomes.js';
 import { endPendingGate, SELECT_GATE_COLUMNS, selectGateRow } from './gate-records.js';
 import {
   decodeStoredItem,
   type HistoryReader,
   type HistoryWriter,
   readStoredItem,
-  refuseHistoryConflict,
   type StoredItemColumns,
 } from './history-events.js';
 import {
@@ -61,12 +39,7 @@ import {
 import {
   type FileBackedEntry,
   type ItemPage,
-  listThreadTurnRows,
-  listTurnItems,
-  listTurnRows,
-  listUnfinishedTurnRows,
   readActiveTurnRow,
-  readItemDigest,
   readItemEntry,
   readThreadRow,
   readTurnRow,
@@ -76,24 +49,17 @@ import {
   type TurnRow,
 } from './history-records.js';
 import {
-  cancelTurn,
-  cancelTurnEffects,
   createThread,
   createTurn,
   endTurn,
   endTurnEffects,
-  isEndedTurn,
   itemEffects,
-  startTurn,
   type TurnEnding,
 } from './history-turns.js';
 import { THREAD_REQUIRED_FEATURES } from './retained-work-events-v1.js';
 import { retainedItemState } from './retained-work-items-v1.js';
 import {
   GIVEN_TURN_FILES_FEATURE,
-  MAX_DEFERRED_RUNNING_TURNS,
-  MAX_PENDING_TELL_SOURCES,
-  MAX_SKIPPED_TURNS_PER_RUN,
   projectTurnStatus,
   type StoredCaptureCoverageV1Schema,
   type StoredKnowledgeMaintenance,
@@ -118,7 +84,7 @@ import {
   type WorkerTurnFacts,
   workerInputId,
 } from './turn-command-operations.js';
-import { decodeStoredTurnRow, decodeTurnRow, type StoredTurnColumns } from './turn-record.js';
+import type { StoredTurnColumns } from './turn-record.js';
 
 /*
  * Public in-transaction entry for History (`A-STO-10`, `A-STO-42`).
@@ -169,13 +135,6 @@ export { GIVEN_TURN_FILES_FEATURE, THREAD_REQUIRED_FEATURES };
 
 /** Error code for a Core-run Turn interrupted solely because NanoCore stopped. */
 export const SERVER_STOPPED_ERROR = SERVER_STOPPED;
-
-/** Shared Knowledge maintenance bounds owned by History Turn metadata. */
-export const TURN_KNOWLEDGE_LIMITS = Object.freeze({
-  maxPendingTellSources: MAX_PENDING_TELL_SOURCES,
-  maxDeferredRunningTurns: MAX_DEFERRED_RUNNING_TURNS,
-  maxSkippedTurnsPerRun: MAX_SKIPPED_TURNS_PER_RUN,
-});
 
 /** Filter for listing pending Gates inside a Workspace transaction without raw SQL. */
 export interface PendingGateFilter {
@@ -231,11 +190,6 @@ export function requireHistoryTextInTx(payload: unknown, field: string): string 
 /** Throws a History refusal error (`invalid_request`, `forbidden`, `not_found`, etc.). */
 export function refuseHistoryInTx(code: Parameters<typeof refuse>[0], check: string): never {
   return refuse(code, check);
-}
-
-/** Throws a History conflict error that rolls back the caller's transaction. */
-export function refuseHistoryConflictInTx(check: string): never {
-  return refuseHistoryConflict(check);
 }
 
 /** Builds a `HistoryReader` bound to the caller's read transaction and optional content root. */
@@ -323,41 +277,6 @@ export function readActiveTurnInTx(
   return readActiveTurnRow(tx, owner, threadId);
 }
 
-/** Lists every non-terminal Turn in the owner's database in admission order. */
-export function listUnfinishedTurnsInTx(tx: StorageReadTx, owner: ContentOwner): TurnRow[] {
-  return listUnfinishedTurnRows(tx, owner);
-}
-
-/** Lists every Turn of one Thread in admission order. */
-export function listThreadTurnsInTx(
-  tx: StorageReadTx,
-  owner: ContentOwner,
-  threadId: string
-): ThreadTurnRow[] {
-  return listThreadTurnRows(tx, owner, threadId);
-}
-
-/** Lists one page of a Thread's Turns after `afterAdmissionOrder`, in admission order. */
-export function listTurnRowsInTx(
-  tx: StorageReadTx,
-  owner: ContentOwner,
-  threadId: string,
-  afterAdmissionOrder: number,
-  limit: number
-): TurnRow[] {
-  return listTurnRows(tx, owner, threadId, afterAdmissionOrder, limit);
-}
-
-/** Lists one page of the current revisions of a Turn's Items in creation order. */
-export function listTurnItemsInTx(
-  tx: StorageReadTx,
-  owner: ContentOwner,
-  turnId: string,
-  after = 0
-): ItemPage {
-  return listTurnItems(tx, owner, turnId, after);
-}
-
 /** Reads the current revision entry of one Item (inline value or file-backed locator). */
 export function readItemEntryInTx(
   tx: StorageReadTx,
@@ -365,14 +284,6 @@ export function readItemEntryInTx(
   itemId: string
 ): ReturnType<typeof readItemEntry> {
   return readItemEntry(tx, owner, itemId);
-}
-
-/** Reads the content digest and Thread id of one Item's current revision, or null if absent. */
-export function readItemDigestInTx(
-  tx: StorageReadTx,
-  itemId: string
-): { readonly digest: string; readonly threadId: string } | null {
-  return readItemDigest(tx, itemId);
 }
 
 /** Checks whether a caller may disclose material from `source` Thread to a destination audience. */
@@ -384,29 +295,9 @@ export function mayUseThreadForDestinationInTx(
   return mayUseThreadForDestination(source, caller, destination);
 }
 
-/** Whether a Turn was admitted as a Goal Coordinator wake Turn. */
-export function isCoordinatorTurnInTx(tx: StorageReadTx, turnId: string): boolean {
-  return isCoordinatorTurn(tx, turnId);
-}
-
 /** Deterministic Item id for a conversation Turn's initiating user message. */
 export function conversationMessageItemId(turnId: string): string {
   return conversationMessageId(turnId);
-}
-
-/** Deterministic Item id for a Goal Coordinator wake Item. */
-export function goalWakeItemIdInTx(turnId: string): string {
-  return goalWakeItemId(turnId);
-}
-
-/** Deterministic Item id pointing from a conversation message to its receiving Task Turn. */
-export function handoffItemIdInTx(originTurnId: string): string {
-  return conversationHandoffItemId(originTurnId);
-}
-
-/** Decodes raw Turn row columns under strict retained-record verification. */
-export function decodeTurnColumnsInTx(row: StoredTurnColumns, owner?: ContentOwner): TurnRow {
-  return owner ? decodeTurnRow(owner, row) : decodeStoredTurnRow(row);
 }
 
 /** Projects a durable lifecycle Turn state to its public protocol status (`A-PRT-22`). */
@@ -416,11 +307,6 @@ export function projectTurnStatusInTx(
 ): Turn['status'] {
   const parsedState = TurnStateSchema.parse(state);
   return projectTurnStatus(parsedState, terminalReason);
-}
-
-/** Whether a durable Turn state is terminal (`Completed`, `Failed`, `Cancelled`). */
-export function isEndedTurnInTx(state: TurnState): boolean {
-  return isEndedTurn(state);
 }
 
 /** Maps a protocol Item status to its durable lifecycle state (`Open`, `Complete`, `Incomplete`). */
@@ -466,11 +352,6 @@ export function createTurnInTx(
   return createTurn(writer, thread, input);
 }
 
-/** Moves a Queued Turn to Running (`T1`) inside the caller's write transaction. */
-export function startTurnInTx(writer: HistoryWriter, turnId: string): void {
-  startTurn(writer, turnId);
-}
-
 /** Records one or more Items (creating, advancing, or sealing) in the caller's transaction. */
 export function recordTurnItemsInTx(
   writer: HistoryWriter,
@@ -490,15 +371,6 @@ export function addItemEvidenceInTx(writer: HistoryWriter, item: Item): void {
   addItemEvidence(writer, item);
 }
 
-/** Requests cancellation or interruption of a Turn inside the caller's write transaction. */
-export function cancelTurnInTx(
-  writer: HistoryWriter,
-  turnId: string,
-  input: { readonly outcome: 'cancelled' | 'interrupted'; readonly abortDeadlineAt: string }
-): void {
-  cancelTurn(writer, turnId, input);
-}
-
 /** Ends a Turn with its final Items, Gate endings, Agent release, and terminal event in tx. */
 export function endTurnInTx(
   writer: HistoryWriter,
@@ -512,15 +384,6 @@ export function endTurnInTx(
 /** Declares lifecycle effects for recording Items in a caller's `effects()` hook. */
 export function turnItemEffectsInTx(tx: StorageReadTx, items: readonly Item[]): LifecycleEffect[] {
   return itemEffects(tx, items);
-}
-
-/** Declares lifecycle effects for cancelling a Turn in a caller's `effects()` hook. */
-export function cancelTurnEffectsInTx(
-  reader: HistoryReader,
-  turnId: string,
-  outcome: 'cancelled' | 'interrupted'
-): LifecycleEffect[] {
-  return cancelTurnEffects(reader, turnId, outcome);
 }
 
 /** Declares lifecycle effects for ending a Turn in a caller's `effects()` hook. */
@@ -598,81 +461,4 @@ export function endPendingGateInTx(
       ? { publicationTurnId: ending.publicationTurnId }
       : {}),
   });
-}
-
-/** Declares the lifecycle effect of a fact write on an already decided Gate. */
-export function gateDecisionEffectInTx(gate: StoredGateRow): LifecycleEffect {
-  return decidedGateEffect(gate);
-}
-
-/** Whether a granted Gate's captured call is still executing without a recorded disposition. */
-export function isGateUnfinishedInTx(gate: StoredGateRow): boolean {
-  return isUnfinished(gate);
-}
-
-/** Computes the unshown outcome/result parts of a Gate in the caller's transaction. */
-export function unshownGatePartsInTx(
-  tx: StorageReadTx,
-  gate: StoredGateRow
-): Pick<ShownOutcome, 'outcome' | 'result'> {
-  return unshownParts(tx, gate);
-}
-
-/** Projects one decided or ended Gate into the payload delivered to its requesting agent. */
-export function gateOutcomeForAgentInTx(
-  gate: StoredGateRow,
-  prompt: string | null
-): OutcomeForAgent {
-  return outcomeForAgent(gate, prompt);
-}
-
-/** Builds the protocol Items representing one Gate's outcome for a delivering Turn. */
-export function gateOutcomeItemsInTx(
-  writer: Pick<HistoryWriter, 'owner' | 'now'>,
-  turn: { readonly id: string; readonly actor: ActorRef },
-  shown: ShownOutcome
-): Item[] {
-  return outcomeItems(writer, turn, shown);
-}
-
-/** Deterministic Turn id for a Thread archive/closeout Turn. */
-export function closeoutTurnIdInTx(input: {
-  readonly workspaceId: string;
-  readonly threadId: string;
-  readonly requestId: string;
-}): string {
-  return closeoutTurnId(input);
-}
-
-/** Whether any approved call on the Thread is still executing or confirmed handoff awaits start. */
-export function hasExecutingGateInTx(tx: StorageReadTx, threadId: string): boolean {
-  return hasExecutingRequest(tx, threadId);
-}
-
-/** Lists requests of a Thread that must be closed out when the Thread or its parent stops. */
-export function planGateCloseoutInTx(
-  tx: StorageReadTx,
-  threadId: string,
-  reason: NonNullable<ShownOutcome['endsBy']> = 'thread-archived'
-): ReturnType<typeof requestsToCloseOut> {
-  return requestsToCloseOut(tx, threadId, reason);
-}
-
-/** Declares lifecycle effects for closing out requests on a Thread. */
-export function gateCloseoutEffectsInTx(
-  reader: Pick<HistoryReader, 'tx' | 'owner'>,
-  closed: ReturnType<typeof requestsToCloseOut>,
-  turnId: string
-): LifecycleEffect[] {
-  return closeoutEffects(reader, closed, turnId);
-}
-
-/** Closes out pending and undelivered requests of a Thread inside the caller's transaction. */
-export function closeOutGatesInTx(
-  writer: HistoryWriter,
-  thread: ThreadRow,
-  closed: ReturnType<typeof requestsToCloseOut>,
-  input: { readonly turnId: string; readonly actor: ActorRef }
-): void {
-  closeOutRequests(writer, thread, closed, input);
 }

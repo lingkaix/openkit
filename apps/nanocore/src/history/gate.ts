@@ -3639,15 +3639,6 @@ export async function getGate(
   });
 }
 
-/** Checks the original decision receipt without reading any answer content onto Main. */
-export function gateDecisionRecorded(
-  dataRoot: string,
-  target: StorageDbTarget<'workspace'>,
-  input: GateSettlementInput
-): Promise<boolean> {
-  return getCoreStorageClient(dataRoot).read(target, gateStorageOps.settlement, input);
-}
-
 /** Lists caller-authorized Gate projections for a Workspace (optionally only of some Threads) off the Main loop (A2). */
 export async function listGates(
   dataRoot: string,

@@ -20,7 +20,6 @@ import { StoredEventV1Schema, StoredThreadSnapshotV1Schema } from './retained-wo
 import { StoredItemPayloadV1Schema } from './retained-work-items-v1.js';
 import {
   type DamagedTurn,
-  decodeStoredTurnRow,
   decodeTurnRow,
   historyIntegrityError,
   readEachTurn,
@@ -235,15 +234,6 @@ export function readTurnRow(
 ): TurnRow | null {
   const row = tx.get<StoredTurnColumns>(`${SELECT_TURN} WHERE id = ?`, turnId);
   return row ? decodeTurnRow(owner, row) : null;
-}
-
-/**
- * Reads one Turn and takes its owner from the record. A damaged record is `recovery_required`.
- * Callers that already know the owner use `readTurnRow`.
- */
-export function readStoredTurnRow(tx: StorageReadTx, turnId: string): TurnRow | null {
-  const row = tx.get<StoredTurnColumns>(`${SELECT_TURN} WHERE id = ?`, turnId);
-  return row ? decodeStoredTurnRow(row) : null;
 }
 
 /** Reads every Turn of a Thread in admission order. */

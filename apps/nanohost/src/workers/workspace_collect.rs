@@ -636,11 +636,6 @@ pub fn pinned_git() -> Result<PathBuf, ()> {
     }
 }
 
-/// Admits the profile-owned Git capability bounded by `ExecCtx` (D5).
-#[allow(dead_code)]
-pub fn verify_host_git_with_ctx(ctx: &ExecCtx) -> Result<(), &'static str> {
-    verify_git_capability_with_deadline(Path::new(HOST_GIT), Some(ctx.as_deadline()))
-}
 
 /// Admits the profile-owned Git capability before the service accepts work.
 ///

@@ -939,17 +939,6 @@ pub(crate) fn grant_stop(
     (grant, loans)
 }
 
-pub(crate) fn start_stop(session: &mut SessionControlLoop, action: Dispatch) -> DispatchedAttempt {
-    let (grant, loans) = grant_stop(session, action);
-    let observed = DispatchedAttempt::from(&grant);
-    let spawn = ControlAction::SpawnAttempt { grant, loans };
-    assert!(
-        session
-            .apply_control_actions(vec![spawn], None, None)
-            .is_ok()
-    );
-    observed
-}
 
 pub(crate) fn withdraw(
     session: &mut SessionControlLoop,

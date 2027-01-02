@@ -695,15 +695,6 @@ impl NanoHostOpenShellClient {
         Ok(())
     }
 
-    /// Connects the stock SDK through the epoch-local generated CA bounded by `ExecCtx` (D5).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`EpochFault::PartialStart`] when the CA, channel, or `ExecCtx` fails.
-    #[allow(dead_code)]
-    pub(super) async fn connect_with_ctx(&mut self, ctx: &ExecCtx) -> Result<(), EpochFault> {
-        self.connect_with_deadline(Some(ctx.as_deadline())).await
-    }
 
     /// Connects the stock SDK through the epoch-local generated CA.
     ///
@@ -1119,17 +1110,6 @@ impl NanoHostOpenShellClient {
         })
     }
 
-    /// Gets one sandbox and verifies the returned name, bounded by `ExecCtx` (D5).
-    #[allow(dead_code)]
-    pub(super) async fn get_sandbox_with_ctx(
-        &self,
-        ctx: &ExecCtx,
-        name: &str,
-    ) -> Result<SandboxRef, EpochFault> {
-        ctx.run_cancellable(self.get_sandbox_inner(name))
-            .await
-            .map_err(|_| EpochFault::MemberExited(None))?
-    }
 
     /// Gets one sandbox and verifies the returned name.
     ///
@@ -1149,17 +1129,6 @@ impl NanoHostOpenShellClient {
         Ok(sandbox)
     }
 
-    /// Lists sandboxes through the typed SDK bounded by `ExecCtx` (D5).
-    #[allow(dead_code)]
-    pub(super) async fn list_sandboxes_with_ctx(
-        &self,
-        ctx: &ExecCtx,
-        options: ListOptions,
-    ) -> Result<Vec<SandboxRef>, EpochFault> {
-        ctx.run_cancellable(self.list_sandboxes(options))
-            .await
-            .map_err(|_| EpochFault::MemberExited(None))?
-    }
 
     /// Lists sandboxes through the typed SDK and validates returned identities.
     ///
@@ -1847,18 +1816,6 @@ where
 // Static provider activation reaches import and create. Stock refresh configuration
 // has no production caller. Never log SDK payloads.
 
-/// Imports an already-projected non-secret profile bounded by `ExecCtx` (D5).
-#[allow(dead_code)]
-pub(super) async fn dormant_provider_import_with_ctx(
-    ctx: &ExecCtx,
-    client: &OpenShellClient,
-    deployment: &str,
-    profile: openshell_sdk::raw::proto::ProviderProfile,
-) -> Result<(), crate::contract::ProviderRefusal> {
-    ctx.run_cancellable(dormant_provider_import_inner(client, deployment, profile))
-        .await
-        .map_err(|_| crate::contract::ProviderRefusal::NativeUnproved)?
-}
 
 pub(super) async fn dormant_provider_import_inner(
     client: &OpenShellClient,
@@ -1899,18 +1856,6 @@ pub(super) async fn dormant_provider_import_inner(
     Ok(())
 }
 
-/// Supplies transient credential material directly to native instance creation under `ExecCtx` (D5).
-#[allow(dead_code)]
-pub(super) async fn dormant_provider_create_with_ctx(
-    ctx: &ExecCtx,
-    client: &OpenShellClient,
-    deployment: &str,
-    provider: openshell_sdk::raw::proto::Provider,
-) -> Result<serde_json::Value, crate::contract::ProviderRefusal> {
-    ctx.run_cancellable(dormant_provider_create_inner(client, deployment, provider))
-        .await
-        .map_err(|_| crate::contract::ProviderRefusal::NativeUnproved)?
-}
 
 pub(super) async fn dormant_provider_create_inner(
     client: &OpenShellClient,
@@ -2056,33 +2001,6 @@ impl NanoHostOpenShellClient {
         Ok(Some(observed))
     }
 
-    /// Submits the already-authorized original create once under `ExecCtx` (D5).
-    pub(super) async fn create_incarnation_with_ctx(
-        &self,
-        ctx: &ExecCtx,
-        bound: &BoundAddress<'_, '_>,
-        original_intent: &str,
-        spec: SandboxSpec,
-        policy: SandboxPolicy,
-        mounts: &[StorageMount],
-    ) -> Result<SandboxRef, AddressError> {
-        match self
-            .create_projected_incarnation_with_ctx(
-                ctx,
-                bound,
-                original_intent,
-                spec,
-                policy,
-                (mounts, None),
-            )
-            .await
-        {
-            Ok(IncarnationCreate::Ready(sandbox)) => Ok(sandbox),
-            Err(IncarnationCreateFailure::Unproved(error)) => Err(error),
-            Ok(IncarnationCreate::Rejected(_))
-            | Err(IncarnationCreateFailure::ObservationUnproved(_)) => Err(AddressError::Unknown),
-        }
-    }
 
     /// Submits the already-authorized original create once. Recovery calls inspect.
     /// Sends the original Create with only the Epoch-owned daemon projections under `ExecCtx` (D5).
@@ -2275,18 +2193,6 @@ impl NanoHostOpenShellClient {
         Ok(Some(sandbox))
     }
 
-    /// Validates complete stock inventory against the admitted incarnation map under `ExecCtx` (D5).
-    pub(super) async fn inventory_incarnations_with_ctx(
-        &self,
-        ctx: &ExecCtx,
-        scope: ProviderScope<'_>,
-        rows: &[IncarnationRow<'_>],
-        page_size: i32,
-    ) -> Result<ProviderInventory<SandboxRef>, AddressError> {
-        ctx.run_cancellable(self.inventory_incarnations_inner(scope, rows, page_size))
-            .await
-            .map_err(|_| AddressError::Unknown)?
-    }
 
     /// Validates complete stock inventory against the admitted incarnation map.
     async fn inventory_incarnations_inner(
