@@ -59,6 +59,7 @@ import {
 } from '../policy/operation-authorizer.js';
 import { isPersonActionGrantEligible } from '../runtime/team-tool-credentials.js';
 import { checkWorkerConnectors } from '../runtime/worker-supply.js';
+import { isStorageFullError } from '../storage/control-store-errors.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { isActiveWorkspaceGeneration } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
@@ -763,6 +764,7 @@ function fail(error: unknown): never {
     }
     throw error;
   }
+  if (isStorageFullError(error)) throw error;
   if (error instanceof ControlStoreWorkerError && error.code === 'commit-unknown') {
     throw new OperationError(
       'recovery_required',

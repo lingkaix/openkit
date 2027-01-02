@@ -23,6 +23,7 @@ import {
 import Database from 'better-sqlite3';
 import { z } from 'zod';
 import { changeTables, configureOwnedSqlite } from '../storage/control-store.js';
+import { unknownCommitCode } from '../storage/control-store-errors.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import {
   StorageOperationRefusalError,
@@ -114,14 +115,12 @@ export function publishNewApp<T>(
   } catch (error) {
     if (committed)
       throw new ControlStoreWorkerError(
-        'commit-unknown',
+        unknownCommitCode(error),
         'unknown',
         undefined,
         undefined,
-        undefined,
-        {
-          cause: error,
-        }
+        null,
+        { cause: error }
       );
     rmSync(stage, { recursive: true });
     throw error;

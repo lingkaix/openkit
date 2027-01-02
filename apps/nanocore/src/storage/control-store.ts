@@ -16,6 +16,7 @@ import {
   controlStoreBusyMessage,
   controlStoreDriverFailure,
 } from './control-store-config.js';
+import { isNoSpaceFailure, unknownCommitCode } from './control-store-errors.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
   type AbsoluteMonotonicDeadline,
@@ -868,15 +869,6 @@ function hasFailed(view: StorageReadTx | undefined): boolean {
   return readInternalTxState(view)?.aborted === true;
 }
 
-/** Recognizes only actual filesystem or SQLite capacity failures, without causal inference. */
-function isNoSpace(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    'code' in error &&
-    (error.code === 'ENOSPC' || error.code === 'SQLITE_FULL')
-  );
-}
-
 const fileWriters = new Map<string, ControlStore>();
 const memoryWriters = new WeakMap<Database.Database, ControlStore>();
 
@@ -1138,12 +1130,17 @@ export class ControlStore {
 
       if (!rollbackProved) {
         this.retireUncertainHandle();
-        throw new ControlStoreWorkerError('commit-unknown', 'unknown', undefined, undefined, null, {
-          cause: error,
-        });
+        throw new ControlStoreWorkerError(
+          unknownCommitCode(error),
+          'unknown',
+          undefined,
+          undefined,
+          null,
+          { cause: error }
+        );
       }
 
-      if (isNoSpace(error)) {
+      if (isNoSpaceFailure(error)) {
         throw new ControlStoreNoSpaceError(error, { cause: error });
       }
       const driverCode = controlStoreDriverFailure(error);

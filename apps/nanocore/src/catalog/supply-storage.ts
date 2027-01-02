@@ -69,6 +69,7 @@ import {
 import type { SupplyPublicationOperation } from '../policy/config-scope-authority.js';
 import { readPolicyHeadIdInTx } from '../policy/policy-head-read.js';
 import { type StoragePolicyActor, StoragePolicyActorSchema } from '../policy/policy-storage.js';
+import { unknownCommitCode } from '../storage/control-store-errors.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
@@ -7113,11 +7114,11 @@ async function executeAdmittedServerSupplyWrite<TInput, TResult>(
       throw error;
     }
     throw new ControlStoreWorkerError(
-      'commit-unknown',
+      unknownCommitCode(error),
       'unknown',
       undefined,
       undefined,
-      undefined,
+      null,
       { cause: error }
     );
   }
@@ -7138,18 +7139,18 @@ async function executeAdmittedServerSupplyWrite<TInput, TResult>(
       { signal: options.signal }
     );
   } catch (error) {
-    if (error instanceof ControlStoreWorkerError && error.code === 'commit-unknown') {
+    if (error instanceof ControlStoreWorkerError && error.commit === 'unknown') {
       throw error;
     }
     if (error instanceof IdempotencyKeyConflictError || error instanceof OperationError) {
       throw error;
     }
     throw new ControlStoreWorkerError(
-      'commit-unknown',
+      unknownCommitCode(error),
       'unknown',
       undefined,
       undefined,
-      undefined,
+      null,
       { cause: error }
     );
   }
@@ -8036,11 +8037,11 @@ async function executeAdmittedSupplyWrite<TInput, TResult>(
       throw error;
     }
     throw new ControlStoreWorkerError(
-      'commit-unknown',
+      unknownCommitCode(error),
       'unknown',
       undefined,
       undefined,
-      undefined,
+      null,
       { cause: error }
     );
   }
@@ -8061,7 +8062,7 @@ async function executeAdmittedSupplyWrite<TInput, TResult>(
       { signal: options.signal }
     );
   } catch (error) {
-    if (error instanceof ControlStoreWorkerError && error.code === 'commit-unknown') {
+    if (error instanceof ControlStoreWorkerError && error.commit === 'unknown') {
       throw error;
     }
     if (error instanceof IdempotencyKeyConflictError || error instanceof OperationError) {
@@ -8070,11 +8071,11 @@ async function executeAdmittedSupplyWrite<TInput, TResult>(
     // Commit 1 durably admitted this command; any unexpected failure in Commit 2 leaves file
     // publication and completion evidence uncertain and must surface recovery_required.
     throw new ControlStoreWorkerError(
-      'commit-unknown',
+      unknownCommitCode(error),
       'unknown',
       undefined,
       undefined,
-      undefined,
+      null,
       { cause: error }
     );
   }

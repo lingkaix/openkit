@@ -178,7 +178,7 @@ files/filesystem-workspace-sync.ts 3f6362ea11935c2a 438c66c58846ac72 324622c9f04
 runtime/scheduler-admission-operations.ts 9028baf0ba1b4419 | Turn admission translates validation and capacity failures to client status codes. Defer changing those response paths to the Turn owner.
 files/workspace-sync-operations.ts 03eaaaefd8f8b197 03eaaaefd8f8b197 bad50285a51d2010 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 03eaaaefd8f8b197 16e869f7fe2e2094 03eaaaefd8f8b197 03eaaaefd8f8b197 | The command owner classifies the original error using an operation-specific fallback.
 files/zip-snapshot.ts 7b9b2da7d84f7179 | Artifact cleanup passes the failure list through its own constructor.
-storage/migrate.ts 200ce508a7a2c6a1 | Control storage maps native failures to existing admission, precondition and revision codes at the worker boundary.
+storage/migrate.ts a1256e9f427960a6 | A full disk keeps the first failure as its cause. The caught error can be the later ROLLBACK failure, which does not say that there was no room.
 hosts/nanohost-desired-objects-codecs.ts a434639688f0bedf 7eac8c7773312b4f | The desired object codec creates a typed decoding fault with its own options.
 vault/codex-login-refresh.ts 795b2342d500fc35 | Raw provider and decoder failures may contain authentication JSON. Only a sanitized classification may escape.
 vault/codex-login-refresh.ts fbb50e034db84164 | Login refresh sanitizes the provider failure to keep credential bytes private.

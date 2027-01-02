@@ -857,4 +857,48 @@ describe('a restored Thread continues in its earlier directory', () => {
     expect(afterLoss.status).toBe('changed');
     expect(afterLoss.turnAttribution).toBe('unavailable_prior_turn');
   }, 120_000);
+
+  it('refuses sync.review-decide with 503 recovery_required while leaving the review unchanged when the Host store is lost', async () => {
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    const first = await runAndLeave(core, host, hostPatch('first'));
+    expect(first.end.status).toBe('completed');
+    const beforeLoss = await readTurnChanges(core, first.task);
+    const reviewId = (beforeLoss.review as { reviewId: string } | null)?.reviewId;
+    expect(reviewId).toBeTruthy();
+    const reviewBefore = ok(
+      await core.call('sync.review-read', { workspaceId, reviewId }, owner.session)
+    ).review;
+
+    const dataRoot = core.dataRoot;
+    await host.disconnect();
+    await core.stop();
+
+    // Lose the NanoHost store on disk (A-STO-25).
+    const nhPath = serverStoragePath(dataRoot, 'nanohost');
+    for (const suffix of ['', '-wal', '-shm']) {
+      await rm(`${nhPath}${suffix}`, { force: true });
+    }
+
+    const restarted = await startCore({ dataRoot, mode: 'server', identified: true });
+    const afterLoss = await readTurnChanges(restarted, first.task);
+    const acceptRequestId = randomUUID();
+    const decided = await restarted.call(
+      'sync.review-decide',
+      {
+        workspaceId,
+        reviewId,
+        decision: 'accepted',
+        requestId: acceptRequestId,
+      },
+      owner.session,
+      acceptRequestId
+    );
+    expect([decided.status, decided.body?.code]).toEqual([503, 'recovery_required']);
+    const reviewAfter = ok(
+      await restarted.call('sync.review-read', { workspaceId, reviewId }, owner.session)
+    ).review;
+    expect(reviewAfter).toEqual(reviewBefore);
+    expect((await readTurnChanges(restarted, first.task)).review).toEqual(afterLoss.review);
+  }, 120_000);
 });

@@ -40,7 +40,7 @@ import {
   type SyncValue,
 } from './control-store.js';
 import { configureOwnedSqlite } from './control-store-config.js';
-import { isTemporaryStorageRefusal } from './control-store-errors.js';
+import { ControlStoreNoSpaceError, isTemporaryStorageRefusal } from './control-store-errors.js';
 import type { CoreDb, UserDb, WorkspaceDb } from './db.js';
 import { StorageOperationRefusalError } from './storage-operation-refusal.js';
 import type { StorageOwner, StorageUnavailable } from './storage-owner.js';
@@ -616,6 +616,7 @@ export function applyNativeScopeMigrations(
   migrationsFolder = findMigrationsFolder(scope)
 ): void {
   let failure: string | undefined;
+  let firstError: unknown;
   let rollbackCode: string | undefined;
   try {
     if (hasSqliteTable(sqlite, 'schema_migrations')) {
@@ -663,6 +664,7 @@ export function applyNativeScopeMigrations(
         return result;
       } catch (error) {
         if (failure === undefined) {
+          firstError = error;
           const tag = statement?.tag;
           const migration =
             tag && /^[0-9]{4}_[a-z0-9_]{1,96}$/.test(tag) ? `${scope}_${tag}` : 'unavailable';
@@ -675,8 +677,13 @@ export function applyNativeScopeMigrations(
     };
     dialect.migrate(migrations, session, config);
   } catch (error) {
-    if (scope.includes('/') && migrationSqliteCode(error) === 'SQLITE_FULL')
-      throw new ServerOwnerAdmissionError('full');
+    // The start of Core stops with the migration named; every other scope says that it had no room.
+    // SQLite ends the transaction itself then, so the error of the later ROLLBACK does not show it.
+    const first = firstError ?? error;
+    if (scope !== 'core' && migrationSqliteCode(first) === 'SQLITE_FULL')
+      throw scope.includes('/')
+        ? new ServerOwnerAdmissionError('full', undefined, { cause: first })
+        : new ControlStoreNoSpaceError(first);
     if (error instanceof BootConfigError && error.code === `migration_unsupported_${scope}`)
       throw error;
     // A lock with nothing left behind says that the database is in use, not that the migration failed.

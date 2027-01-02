@@ -10,6 +10,7 @@ import {
 } from '../operation-contract.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
 import { toStoragePolicyActor } from '../policy/policy-storage.js';
+import { unknownCommitCode } from '../storage/control-store-errors.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { StorageWriteOperationToken } from '../storage/core-write-operation-table.js';
@@ -81,14 +82,12 @@ export function createDefinitionOperations(dataRoot: string) {
       }
       if (sameConfigReadSet(current?.readSet, input.expectedReadSet)) throw error;
       throw new ControlStoreWorkerError(
-        'commit-unknown',
+        unknownCommitCode(error),
         'unknown',
         undefined,
         undefined,
-        undefined,
-        {
-          cause: error,
-        }
+        null,
+        { cause: error }
       );
     }
   }

@@ -10,8 +10,8 @@ export {
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { PiAiFailure } from './llm/pi-ai-failure.js';
 import {
-  ControlStoreNoSpaceError,
   isControlStoreUnavailableError,
+  isStorageFullError,
 } from './storage/control-store-errors.js';
 import {
   ControlStoreWorkerError,
@@ -27,6 +27,13 @@ export const WORKSPACE_ACCESS_DENIED = {
   status: 403,
 } as const;
 
+/** What to do about a database file that is not there, or is another one. Nothing was written (`A-STO-25`). */
+const UNUSABLE_DATABASE: Partial<Record<ControlStoreWorkerError['code'], string>> = {
+  'not-open':
+    'A database file that this request needs is missing or cannot be opened. Put it back, or restore a backup.',
+  replaced: 'A database file is not the one that Core opened. Put the original file back.',
+};
+
 /** Whitelists shared HTTP/MCP failure fields; only known native error classes can establish storage contention, never arbitrary thrown objects. */
 export function projectOperationError(error: unknown) {
   // A refusal from the storage worker carries only a code, message and status from a fixed catalog.
@@ -41,19 +48,16 @@ export function projectOperationError(error: unknown) {
   )
     return { code: 'workspace_frozen', ...APPROVED_STORAGE_REFUSALS.workspace_frozen };
   const storageBusy = isControlStoreUnavailableError(error) || isSqliteLockError(error);
-  const noSpace =
-    error instanceof ControlStoreNoSpaceError ||
-    (error instanceof ControlStoreWorkerError &&
-      error.code === 'no-space' &&
-      error.commit === 'not-committed');
-  const isReplaced = error instanceof ControlStoreWorkerError && error.code === 'replaced';
+  const noSpace = isStorageFullError(error);
+  const unusable =
+    error instanceof ControlStoreWorkerError ? UNUSABLE_DATABASE[error.code] : undefined;
   // A lock refusal does not establish rollback across COMMIT or the worker reply gap.
   // The projection below keeps the fixed sentence and drops the Error object, so the chain is logged first.
-  if (noSpace || storageBusy || isReplaced) {
+  if (noSpace || storageBusy || unusable) {
     try {
       logRedactedErrorCause(
-        isReplaced
-          ? 'operation.storage_file_replaced'
+        unusable
+          ? 'operation.storage_file_unusable'
           : noSpace
             ? 'operation.storage_no_space'
             : 'operation.storage_unavailable',
@@ -63,17 +67,14 @@ export function projectOperationError(error: unknown) {
       // Optional diagnostics cannot replace the storage projection.
     }
   }
-  const failure = isReplaced
-    ? new OperationError(
-        'recovery_required',
-        'A database file is not the one that Core opened. Put the original file back.',
-        503,
-        { cause: error }
-      )
+  const failure = unusable
+    ? new OperationError('recovery_required', unusable, 503, { cause: error })
     : noSpace
       ? new OperationError(
           'operation_storage_no_space',
-          'Storage capacity is unavailable. Free storage space before submitting new work.',
+          error instanceof ControlStoreWorkerError && error.commit === 'unknown'
+            ? 'Storage capacity is unavailable, and it is not known whether this request was stored. Free storage space, then inspect the original request outcome before retrying.'
+            : 'Storage capacity is unavailable. Free storage space before submitting new work.',
           507,
           { cause: error }
         )

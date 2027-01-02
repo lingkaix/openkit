@@ -78,6 +78,31 @@ export class ControlStoreNoSpaceError extends Error {
   }
 }
 
+/** True for the failure that the file system or SQLite itself reports when there is no room. */
+export function isNoSpaceFailure(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    'code' in error &&
+    (error.code === 'ENOSPC' || error.code === 'SQLITE_FULL')
+  );
+}
+
+/** True when storage says that it had no room, also when nobody knows whether the write was stored. */
+export function isStorageFullError(error: unknown): boolean {
+  return (
+    error instanceof ControlStoreNoSpaceError ||
+    (error instanceof ControlStoreWorkerError && error.code === 'no-space')
+  );
+}
+
+/**
+ * The code for a write when nobody knows whether it was stored. That storage had no room is a second
+ * fact, and a person can act on it, so the code keeps it.
+ */
+export function unknownCommitCode(cause: unknown): 'no-space' | 'commit-unknown' {
+  return isStorageFullError(cause) || isNoSpaceFailure(cause) ? 'no-space' : 'commit-unknown';
+}
+
 /** True when `error` is a typed off-Main or control-store busy or unavailable refusal, without loading a native SQLite driver. */
 export function isControlStoreUnavailableError(
   error: unknown
@@ -116,8 +141,7 @@ export function storageGaveNoAnswer(error: unknown): boolean {
     if (
       isControlStoreUnavailableError(cause) ||
       isSqliteLockError(cause) ||
-      cause instanceof ControlStoreNoSpaceError ||
-      (cause instanceof ControlStoreWorkerError && cause.code === 'no-space')
+      isStorageFullError(cause)
     )
       return true;
     seen.add(cause);
