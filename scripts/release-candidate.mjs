@@ -5,14 +5,28 @@ import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
-import { findReusableJob } from './release-ci-reuse.mjs';
 import { parseReleaseNotesInput } from './release-notes.mjs';
+import {
+  githubJson,
+  observeGoldenBuildRun,
+  parsePositiveIntegerOption,
+  reconfirmRunAttempt,
+} from './release-observe.mjs';
 import {
   isDirectStableTag,
   isFreshInstallCandidateTag,
   parseVersionTag,
 } from './release-preflight.mjs';
 import { publicationInputsAt } from './release-publication-check.mjs';
+import { isCandidateAlreadyAdmitted, readNamedCandidate } from './release-registry-evidence.mjs';
+import {
+  workerImageOf as safetyWorkerImageOf,
+  validateCandidate,
+  validateCandidatePlatform,
+  verifyIndex,
+} from './release-safety.mjs';
+
+export { validateCandidate, verifyIndex };
 
 /** Preserve historical identity checks for previous 0.x releases and admit direct stable candidates. */
 function candidateTag(tag) {
@@ -30,102 +44,15 @@ function requireFact(value, message) {
   if (!value) throw Error(`Candidate refused: ${message}`);
 }
 
-/** Check the complete source, provenance, metadata and exact-digest smoke binding. */
-export function validateCandidate(record, { repository, sha, tag, inputs, proof, image }) {
-  const coordinate = `ghcr.io/${repository.split('/')[0].toLowerCase()}/${image.repository}`;
-  requireFact(record?.schemaVersion === 1 && record.repository === repository, 'repository');
-  requireFact(/^[a-f0-9]{40}$/.test(sha) && record.sha === sha, 'exact P');
-  requireFact(candidateTag(tag) && record.tag === tag, 'intended release tag');
-  requireFact(/^[a-f0-9]{64}$/.test(inputs) && record.inputs === inputs, 'proved inputs');
-  requireFact(
-    proof &&
-      Number.isSafeInteger(proof.jobId) &&
-      proof.jobId > 0 &&
-      Number.isSafeInteger(proof.runId) &&
-      proof.runId > 0 &&
-      Number.isSafeInteger(proof.attempt) &&
-      proof.attempt > 0 &&
-      record.provenance?.runId === proof.runId &&
-      record.provenance.attempt === proof.attempt,
-    'run/latest-attempt provenance'
-  );
-  requireFact(
-    record.id === image.id &&
-      record.image === coordinate &&
-      digestPattern.test(record.digest ?? ''),
-    'image identity'
-  );
-  validatePlatforms(record, { repository, sha, tag, image });
-  return record;
-}
-
-/** Index promotion and App builds both require every catalog platform's exact smoke result. */
-function validatePlatforms(record, { repository, sha, tag, image }) {
-  requireFact(
-    Array.isArray(record.platforms) &&
-      record.platforms.length === image.platforms.length &&
-      new Set(image.platforms).size === image.platforms.length,
-    'complete platform set'
-  );
-  for (const platform of image.platforms) {
-    const matches = record.platforms.filter((p) => p.platform === platform);
-    requireFact(matches.length === 1, 'unique platform');
-    const entry = matches[0];
-    validatePlatform(entry, { repository, sha, tag, image });
-  }
-}
-
 /** Name the Worker image that an App carries, from the index record of the same source and run attempt. */
-export function workerImageOf(record, { repository, sha, tag, runId, attempt }) {
-  requireFact(
-    record?.id === 'worker-runtimes' &&
-      record.repository === repository &&
-      record.sha === sha &&
-      record.tag === tag &&
-      record.provenance?.runId === runId &&
-      record.provenance.attempt === attempt,
-    'Worker index of this attempt'
-  );
-  requireFact(
-    digestPattern.test(record.digest ?? '') &&
-      Array.isArray(record.platforms) &&
-      record.platforms.length > 0 &&
-      record.platforms.every((p) => digestPattern.test(p.digest ?? '')),
-    'Worker index digests'
-  );
-  const image = catalog().find((entry) => entry.id === record.id);
-  requireFact(
-    image &&
-      record.image === `ghcr.io/${repository.split('/')[0].toLowerCase()}/${image.repository}`,
-    'Worker index repository'
-  );
-  validatePlatforms(record, { repository, sha, tag, image });
-  return {
-    reference: `${record.image}@${record.digest}`,
-    platforms: record.platforms.map(({ platform, digest }) => ({ platform, digest })),
-  };
-}
-
-/** Apply the same immutable platform identity rules before index construction and before promotion. */
-function validatePlatform(entry, { repository, sha, tag, image }) {
-  requireFact(digestPattern.test(entry.digest ?? ''), 'platform digest');
-  requireFact(
-    entry.labels?.['org.opencontainers.image.source'] === `https://github.com/${repository}` &&
-      entry.labels['org.opencontainers.image.revision'] === sha &&
-      entry.labels['org.opencontainers.image.version'] === tag.slice(1),
-    'OCI source/revision/version'
-  );
-  requireFact(
-    entry.smoke?.sha === sha &&
-      entry.smoke.digest === entry.digest &&
-      entry.smoke.conclusion === 'success',
-    'exact-P digest smoke'
-  );
-  if (image.kind === 'app')
-    requireFact(
-      entry.appIdentity?.releaseTag === tag && entry.appIdentity.sourceCommit === sha,
-      'App identity'
-    );
+export function workerImageOf(record, opts) {
+  return safetyWorkerImageOf(record, {
+    ...opts,
+    image:
+      opts.image?.id === 'worker-runtimes'
+        ? opts.image
+        : catalog().find((entry) => entry.id === 'worker-runtimes'),
+  });
 }
 
 /** Map a child failure to a closed status token; never copy command output. */
@@ -204,13 +131,15 @@ function catalog() {
   return JSON.parse(readFileSync('containers/images.json', 'utf8')).images.filter((i) => i.release);
 }
 
-/** Require the checked-out immutable source and return its publication input closure. */
-function source() {
+/** Require the checked-out immutable source and optionally compute its publication input closure. */
+function source({ includeInputs = true } = {}) {
   const repository = process.env.GITHUB_REPOSITORY;
   const sha = process.env.GITHUB_SHA;
   requireFact(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository ?? ''), 'source repository');
   requireFact(run('git', ['rev-parse', 'HEAD']) === sha, 'checkout differs from P');
-  return { repository, sha, inputs: publicationInputsAt(process.cwd(), sha).sha256 };
+  return includeInputs
+    ? { repository, sha, inputs: publicationInputsAt(process.cwd(), sha).sha256 }
+    : { repository, sha };
 }
 
 /** Emit bounded Actions outputs without evaluating the supplied values as shell text. */
@@ -291,22 +220,6 @@ export function imageIdentity({ repository, sha, tag, created, image, workerImag
   };
 }
 
-/** Registry observations bind the candidate index to precisely the recorded platform manifests. */
-export function verifyIndex(record, index) {
-  requireFact(
-    Array.isArray(index?.manifests) && index.manifests.length === record.platforms.length,
-    'index platform set'
-  );
-  for (const p of record.platforms)
-    requireFact(
-      index.manifests.filter(
-        (m) =>
-          `${m.platform?.os}/${m.platform?.architecture}` === p.platform && m.digest === p.digest
-      ).length === 1,
-      'index/platform digest equality'
-    );
-}
-
 /** Keep pre-tag registry references outside every public release identity namespace. */
 export function candidateReference({ image, sha, runId, attempt }) {
   requireFact(
@@ -367,77 +280,89 @@ function smokePlatform({ image, digest, platform, definition, workerImage }) {
   return result;
 }
 
-/** Read only GitHub's fixed API origin with the existing job-scoped token. */
-function request(url) {
+/** Materialize one image record strictly from the named, verified candidate run and build-mode Golden pair; never searches and never downloads per-image artifacts. */
+export function fetchCandidate(
+  {
+    identity,
+    tag,
+    image,
+    directory,
+    runId,
+    attempt,
+    goldenRunId,
+    goldenAttempt,
+    repoRoot = process.cwd(),
+  },
+  deps = {}
+) {
+  requireFact(Number.isSafeInteger(runId) && runId >= 1, 'explicit granted runId');
+  requireFact(Number.isSafeInteger(attempt) && attempt >= 1, 'explicit granted attempt');
   requireFact(
-    new URL(url).origin === 'https://api.github.com' && process.env.GITHUB_TOKEN,
-    'API authority'
+    Number.isSafeInteger(goldenRunId) && goldenRunId >= 1,
+    'explicit granted goldenRunId'
   );
-  return fetch(url, {
-    headers: {
-      Accept: 'application/vnd.github+json',
-      Authorization: `Bearer ${process.env.GITHUB_TOKEN}`,
-      'X-GitHub-Api-Version': '2026-03-10',
-    },
-    redirect: 'error',
-    signal: AbortSignal.timeout(30000),
-  });
-}
-
-/** Fetch one successful exact-P index artifact and recheck the current completed run attempt. */
-async function fetchCandidate({ identity, tag, image, directory }) {
-  const proof = await findReusableJob(
+  requireFact(
+    Number.isSafeInteger(goldenAttempt) && goldenAttempt >= 1,
+    'explicit granted goldenAttempt'
+  );
+  const read = deps.read ?? githubJson;
+  const observeGolden = deps.observeGolden ?? observeGoldenBuildRun;
+  const verified = readNamedCandidate(
     {
       repository: identity.repository,
-      workflow: 'ci.yml',
+      tag,
       sha: identity.sha,
-      jobName: `Candidate index (${image.id})`,
+      runId,
+      attempt,
+      repoRoot,
     },
-    request
+    { ...deps, read }
   );
-  requireFact(proof, 'successful candidate index job unavailable');
-  const runUrl = `https://api.github.com/repos/${identity.repository}/actions/runs/${proof.runId}`;
-  const inspectRun = async () => {
-    const response = await request(runUrl);
-    requireFact(response.ok, 'candidate run observation');
-    const run = await response.json();
-    requireFact(
-      run.head_sha === identity.sha &&
-        run.run_attempt === proof.attempt &&
-        run.status === 'completed' &&
-        run.conclusion === 'success',
-      'successful current candidate run'
-    );
+  const golden = observeGolden(
+    {
+      repository: identity.repository,
+      sha: identity.sha,
+      runId: goldenRunId,
+      expectedAttempt: goldenAttempt,
+    },
+    { read }
+  );
+  reconfirmRunAttempt(
+    {
+      repository: identity.repository,
+      sha: identity.sha,
+      runId: verified.runId,
+      attempt: verified.attempt,
+      workflowPath: '.github/workflows/ci.yml',
+    },
+    { read }
+  );
+  reconfirmRunAttempt(
+    {
+      repository: identity.repository,
+      sha: identity.sha,
+      runId: golden.runId,
+      attempt: golden.attempt,
+      workflowPath: '.github/workflows/golden-path.yml',
+    },
+    { read }
+  );
+  const entry = verified.images.find((r) => r.candidate?.id === image.id);
+  requireFact(entry, 'verified registry image entry');
+  if (identity.inputs !== undefined)
+    requireFact(entry.candidate.inputs === identity.inputs, 'candidate inputs match checkout');
+  const indexJob = verified.jobs.find((j) => j.name === `Candidate index (${image.id})`);
+  requireFact(indexJob && Number.isSafeInteger(indexJob.id) && indexJob.id > 0, 'index job proof');
+  const proof = {
+    runId: verified.runId,
+    attempt: verified.attempt,
+    jobId: indexJob.id,
+    goldenRunId: golden.runId,
+    goldenAttempt: golden.attempt,
   };
-  await inspectRun();
   mkdirSync(directory, { recursive: true });
-  run('gh', [
-    'run',
-    'download',
-    String(proof.runId),
-    '--repo',
-    identity.repository,
-    '--name',
-    `candidate-${image.id}-${proof.attempt}`,
-    '--dir',
-    directory,
-  ]);
-  const record = JSON.parse(readFileSync(join(directory, `${image.id}.json`), 'utf8'));
-  validateCandidate(record, { ...identity, tag, proof, image });
-  verifyIndex(
-    record,
-    JSON.parse(
-      run('docker', [
-        'buildx',
-        'imagetools',
-        'inspect',
-        '--raw',
-        `${record.image}@${record.digest}`,
-      ])
-    )
-  );
-  await inspectRun();
-  return { record, proof };
+  writeFileSync(join(directory, `${image.id}.json`), JSON.stringify(entry.candidate));
+  return { record: entry.candidate, proof };
 }
 
 /** Operate only candidate build evidence; release-tag mutation stays in the existing promotion step. */
@@ -451,6 +376,10 @@ async function main() {
       digest: { type: 'string' },
       directory: { type: 'string' },
       'worker-record': { type: 'string' },
+      'run-id': { type: 'string' },
+      attempt: { type: 'string' },
+      'golden-run-id': { type: 'string' },
+      'golden-attempt': { type: 'string' },
     },
   });
   const action = positionals[0];
@@ -465,16 +394,34 @@ async function main() {
       tags: run('git', ['tag', '--list']).split('\n'),
     });
     if (tag) parseReleaseNotesInput(readFileSync(`release-notes/${tag}.md`, 'utf8'), tag);
+    const direct = isDirectStableTag(tag);
+    let alreadyAdmitted = false;
+    if (
+      tag &&
+      !direct &&
+      process.env.GITHUB_EVENT_NAME === 'push' &&
+      process.env.GITHUB_REF === 'refs/heads/main' &&
+      process.env.GITHUB_REPOSITORY &&
+      /^[a-f0-9]{40}$/u.test(process.env.GITHUB_SHA ?? '')
+    ) {
+      alreadyAdmitted = isCandidateAlreadyAdmitted({
+        repository: process.env.GITHUB_REPOSITORY,
+        tag,
+        sha: process.env.GITHUB_SHA,
+        repoRoot: process.cwd(),
+      }).admitted;
+    }
     output({
       enabled: String(Boolean(tag)),
-      direct: String(isDirectStableTag(tag)),
+      direct: String(direct),
       tag,
+      already_admitted: String(alreadyAdmitted),
       'worker-matrix': candidateMatrix(images.filter((i) => i.kind === 'worker')),
       'app-matrix': candidateMatrix(images.filter((i) => i.kind === 'app')),
     });
     return;
   }
-  const identity = source();
+  const identity = source({ includeInputs: action !== 'fetch' });
   const image = images.find((i) => i.id === values.id);
   requireFact(image && values.tag, 'catalog image and intended tag');
   /** Read the Worker image for an App build or smoke; a Worker carries none. */
@@ -541,7 +488,7 @@ async function main() {
     const platforms = image.platforms.map((platform) => {
       const matches = records.filter((r) => r.platform === platform);
       requireFact(matches.length === 1, 'unique catalog platform');
-      validatePlatform(matches[0], { ...identity, tag: values.tag, image });
+      validateCandidatePlatform(matches[0], { ...identity, tag: values.tag, image });
       const { digest, labels, smoke, appIdentity } = matches[0];
       return { platform, digest, labels, smoke, ...(appIdentity ? { appIdentity } : {}) };
     });
@@ -588,13 +535,31 @@ async function main() {
     );
     writeFileSync(join(values.directory, `${image.id}.json`), JSON.stringify(record));
   } else if (action === 'fetch') {
-    const { record, proof } = await fetchCandidate({
+    const { record, proof } = fetchCandidate({
       identity,
       tag: values.tag,
       image,
       directory: values.directory,
+      runId: parsePositiveIntegerOption(values['run-id'], 'candidate runId', { required: true }),
+      attempt: parsePositiveIntegerOption(values.attempt, 'candidate attempt', { required: true }),
+      goldenRunId: parsePositiveIntegerOption(values['golden-run-id'], 'build-mode goldenRunId', {
+        required: true,
+      }),
+      goldenAttempt: parsePositiveIntegerOption(
+        values['golden-attempt'],
+        'build-mode goldenAttempt',
+        { required: true }
+      ),
     });
-    output({ digest: record.digest, proof, record: join(values.directory, `${image.id}.json`) });
+    output({
+      digest: record.digest,
+      run_id: String(proof.runId),
+      attempt: String(proof.attempt),
+      golden_run_id: String(proof.goldenRunId),
+      golden_attempt: String(proof.goldenAttempt),
+      proof,
+      record: join(values.directory, `${image.id}.json`),
+    });
   } else
     throw Error(
       'Usage: release-candidate.mjs select|identity|platform|index|fetch with explicit inputs'

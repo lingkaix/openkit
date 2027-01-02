@@ -1,8 +1,29 @@
 /** Read current Git and GitHub release facts without collecting credentials or creating effects. */
 import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { parseVersionTag } from './release-preflight.mjs';
 import { candidateJobs, publicationJobs } from './release-publication-check.mjs';
 import { canonical, redact, sha } from './release-safety.mjs';
+
+const NON_RETRYABLE_SUBPROCESS =
+  /\b(?:(?:HTTP|status(?:\s+code)?|returned\s+error)[:/\s12.]*(?:40[0-8]|409|41\d|42[0-8]|4[3-9]\d)|unauthorized|forbidden|authentication\s+(?:required|failed)|permission\s+denied|not\s+found|manifest\s+unknown|name\s+unknown|no\s+such\s+manifest|repository\s+not\s+found|could\s+not\s+read\s+username|unknown\s+flag|invalid\s+argument)\b/iu;
+const RETRYABLE_SUBPROCESS =
+  /\b(?:(?:HTTP|status(?:\s+code)?|returned\s+error)[:/\s12.]*(?:429|50[0234])|rate\s+limit|TLS\s+handshake\s+timeout|connection\s+reset|connection\s+refused|i\/o\s+timeout|timed\s+out|temporary\s+failure|no\s+such\s+host|could\s+not\s+resolve\s+host|could\s+not\s+read\s+from\s+remote\s+repository|unexpected\s+EOF|early\s+EOF|EOF|ECONNRESET|ECONNREFUSED|EAI_AGAIN|ENOTFOUND|broken\s+pipe|bad\s+gateway|service\s+unavailable|gateway\s+timeout)\b/iu;
+
+function classifySubprocessFailure(r) {
+  const isTimeout = r?.error?.code === 'ETIMEDOUT';
+  const isExternalSignal = Boolean(r?.signal) && !isTimeout;
+  const diag = `${r?.stderr ?? ''}\n${r?.stdout ?? ''}`;
+  const isRateLimit =
+    /\b(?:secondary\s+rate\s+limit|rate\s+limit\s+exceeded|too\s+many\s+requests)\b/iu.test(diag);
+  const isNonRetryable =
+    isExternalSignal || (!isTimeout && !isRateLimit && NON_RETRYABLE_SUBPROCESS.test(diag));
+  const isRetryable =
+    !isNonRetryable && (isTimeout || isRateLimit || RETRYABLE_SUBPROCESS.test(diag));
+  return { isTimeout, isExternalSignal, isNonRetryable, isRetryable };
+}
 
 function spawnBounded(
   executable,
@@ -31,8 +52,9 @@ function spawnBounded(
       maxBuffer,
     });
     if (!r.error && !r.signal && r.status === 0) return r;
-    if (!r.error && !r.signal && r.status !== 0 && /HTTP 404/.test(r.stderr ?? '')) return r;
-    if (i < attempts && pauseMs > 0) Atomics.wait(wait, 0, 0, pauseMs);
+    const { isRetryable } = classifySubprocessFailure(r);
+    if (!isRetryable || i >= attempts) return r;
+    if (pauseMs > 0) Atomics.wait(wait, 0, 0, pauseMs);
   }
   return r;
 }
@@ -51,15 +73,63 @@ export function command(
   } = {}
 ) {
   const r = spawnBounded(executable, args, { cwd, input, env, timeout, attempts, pauseMs });
-  if (r.error || r.signal || r.status !== 0)
-    throw Error(`Release observation failed: ${executable}`);
+  if (r.error || r.signal || r.status !== 0) {
+    const err = new Error(`Release observation failed: ${executable}`);
+    const { isRetryable } = classifySubprocessFailure(r);
+    if (!isRetryable) err.nonRetryable = true;
+    throw err;
+  }
   return r.stdout.trim();
+}
+
+/** Download one Actions artifact into a fresh isolated directory per retry attempt and consume only validated bytes. */
+export function downloadArtifactIsolated({
+  repository,
+  runId,
+  artifactName,
+  readResult,
+  run = command,
+  attempts = 3,
+  pauseMs = 2000,
+}) {
+  if (!Number.isSafeInteger(attempts) || attempts < 1)
+    throw Error('Invalid download attempt count');
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  let lastError;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    const dir = mkdtempSync(join(tmpdir(), 'openkit-artifact-'));
+    try {
+      run(
+        'gh',
+        [
+          'run',
+          'download',
+          String(runId),
+          '--repo',
+          repository,
+          '--name',
+          artifactName,
+          '--dir',
+          dir,
+        ],
+        { attempts: 1, timeout: 120000 }
+      );
+      return readResult(dir);
+    } catch (error) {
+      lastError = error;
+      if (error?.nonRetryable || attempt >= attempts) throw error;
+      if (pauseMs > 0) Atomics.wait(wait, 0, 0, pauseMs);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+  throw lastError ?? Error('Artifact download failed');
 }
 
 /** Fixed GitHub API reads retain complete pagination; only an observed HTTP 404 can mean absence. */
 export function githubJson(
   endpoint,
-  { paginate = false, allowMissing = false, attempts = 1, pauseMs = 2000 } = {}
+  { paginate = false, allowMissing = false, attempts = 3, pauseMs = 2000 } = {}
 ) {
   if (!/^repos\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\//.test(endpoint))
     throw Error('Invalid GitHub observation endpoint');
@@ -84,6 +154,22 @@ export function requireRepository(repository) {
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository ?? ''))
     throw Error('Explicit owner/repository required');
   return repository;
+}
+
+/** Parse an explicit decimal positive integer option; never coerce empty, zero, fractional, or malformed values. */
+export function parsePositiveIntegerOption(value, label, { required = false } = {}) {
+  if (value === undefined) {
+    if (required) throw Error(`Explicit ${label} required`);
+    return undefined;
+  }
+  if (typeof value === 'number') {
+    if (!Number.isSafeInteger(value) || value < 1) throw Error(`Invalid ${label}`);
+    return value;
+  }
+  if (typeof value !== 'string' || !/^[1-9]\d*$/u.test(value)) throw Error(`Invalid ${label}`);
+  const parsed = Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 1) throw Error(`Invalid ${label}`);
+  return parsed;
 }
 
 /** Resolve only a real commit object; never accept a well-shaped but nonexistent SHA or branch name. */
@@ -414,4 +500,118 @@ export function observePublication(
       sha: j.head_sha,
     })),
   };
+}
+
+export const goldenBuildJobs = [
+  'Fresh install, Turn, restart, Turn (amd64)',
+  'Fresh install, Turn, restart, Turn (arm64)',
+];
+
+export const goldenBuildSteps = [
+  'Build the App and real Worker image',
+  'Build the native NanoHost',
+];
+
+/** Require affirmative build-mode execution on both architectures in the exact Golden attempt. */
+export function validateGoldenBuildRun(run, jobs, { repository, sha: source } = {}) {
+  if (
+    run?.repository?.full_name !== repository ||
+    run.head_sha !== source ||
+    run.status !== 'completed' ||
+    run.conclusion !== 'success' ||
+    !Number.isSafeInteger(run.id) ||
+    run.id < 1 ||
+    !Number.isSafeInteger(run.run_attempt) ||
+    run.run_attempt < 1 ||
+    !/^\.github\/workflows\/golden-path\.yml(?:@.*)?$/.test(run.path ?? '') ||
+    !Array.isArray(jobs)
+  )
+    throw Error('Successful exact-SHA build-mode Golden observation required');
+  for (const jobName of goldenBuildJobs) {
+    const matches = jobs.filter((j) => j.name === jobName);
+    if (
+      matches.length !== 1 ||
+      matches[0].status !== 'completed' ||
+      matches[0].conclusion !== 'success' ||
+      matches[0].run_attempt !== run.run_attempt ||
+      !Array.isArray(matches[0].steps)
+    )
+      throw Error(`Required Golden job unavailable: ${jobName}`);
+    for (const stepName of goldenBuildSteps) {
+      const steps = matches[0].steps.filter((s) => s.name === stepName);
+      if (
+        steps.length !== 1 ||
+        steps[0].status !== 'completed' ||
+        steps[0].conclusion !== 'success'
+      )
+        throw Error(`Build-mode Golden step required (${jobName} -> ${stepName})`);
+    }
+  }
+  return {
+    sha: source,
+    runId: run.id,
+    attempt: run.run_attempt,
+    conclusion: 'success',
+    workflow: run.path,
+  };
+}
+
+/** Observe a completed build-mode Golden attempt twice so reruns or published-mode runs cannot qualify a wave. */
+export function observeGoldenBuildRun(
+  { repository, sha: source, runId, expectedAttempt },
+  { read = githubJson } = {}
+) {
+  requireRepository(repository);
+  if (!Number.isSafeInteger(runId) || runId < 1)
+    throw Error('Explicit build-mode Golden runId required');
+  if (
+    expectedAttempt !== undefined &&
+    (!Number.isSafeInteger(expectedAttempt) || expectedAttempt < 1)
+  )
+    throw Error('Explicit build-mode Golden attempt required');
+  const endpoint = `repos/${repository}/actions/runs/${runId}`;
+  const run = read(endpoint);
+  if (run?.id !== runId) throw Error('Golden run identity differs from request');
+  if (expectedAttempt !== undefined && run.run_attempt !== expectedAttempt)
+    throw Error('Golden attempt differs from named grant');
+  const pages = read(`${endpoint}/attempts/${run.run_attempt}/jobs?per_page=100`, {
+    paginate: true,
+  });
+  if (!Array.isArray(pages) || pages.some((p) => !Array.isArray(p.jobs)))
+    throw Error('Incomplete Golden job pagination');
+  const jobs = pages.flatMap((p) => p.jobs);
+  if (pages.some((p) => p.total_count !== jobs.length))
+    throw Error('Incomplete current-attempt Golden jobs');
+  const result = validateGoldenBuildRun(run, jobs, { repository, sha: source });
+  const current = read(endpoint);
+  if (
+    current?.id !== run.id ||
+    current.run_attempt !== run.run_attempt ||
+    (expectedAttempt !== undefined && current.run_attempt !== expectedAttempt) ||
+    current.head_sha !== source ||
+    current.status !== 'completed' ||
+    current.conclusion !== 'success'
+  )
+    throw Error('Golden attempt changed during observation');
+  return result;
+}
+
+/** Re-read one workflow run and refuse any attempt advance, branch drift, or non-success conclusion. */
+export function reconfirmRunAttempt(
+  { repository, sha: source, runId, attempt, branch, workflowPath },
+  { read = githubJson } = {}
+) {
+  const current = read(`repos/${repository}/actions/runs/${runId}`);
+  if (
+    current?.id !== runId ||
+    current.run_attempt !== attempt ||
+    current.repository?.full_name !== repository ||
+    current.head_sha !== source ||
+    current.status !== 'completed' ||
+    current.conclusion !== 'success' ||
+    (branch && current.head_branch !== branch) ||
+    (workflowPath && current.path !== workflowPath)
+  )
+    throw Error('Workflow attempt changed during observation');
+  return current;
 }

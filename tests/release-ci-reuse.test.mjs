@@ -26,6 +26,7 @@ const job = {
   name: options.jobName,
   status: 'completed',
   conclusion: 'success',
+  steps: [{ name: 'Run NanoCore black-box e2e', status: 'completed', conclusion: 'success' }],
 };
 
 /** Serves only named fixture responses, so a changed endpoint cannot silently make a network request. */
@@ -341,4 +342,405 @@ test('successful selected job remains reusable when an unrelated job failed the 
     attempt: 2,
     jobId: 20,
   });
+});
+
+test('notes-only prerelease ancestor reuses test execution on push and first dispatch attempt while preserving original provenance', async () => {
+  const shaA = '1'.repeat(40);
+  const shaB = '2'.repeat(40);
+  const rootTreeA = '3'.repeat(40);
+  const rootTreeB = '4'.repeat(40);
+  const notesTreeA = '5'.repeat(40);
+  const notesTreeB = '6'.repeat(40);
+  const api = 'https://api.github.com/repos/example/openkit';
+
+  const makeRoutes = ({
+    rootEntriesA = [
+      { path: 'scripts', mode: '040000', type: 'tree', sha: '7'.repeat(40) },
+      { path: 'release-notes', mode: '040000', type: 'tree', sha: notesTreeA },
+    ],
+    rootEntriesB = [
+      { path: 'scripts', mode: '040000', type: 'tree', sha: '7'.repeat(40) },
+      { path: 'release-notes', mode: '040000', type: 'tree', sha: notesTreeB },
+    ],
+    notesEntriesA = [
+      { path: 'README.md', mode: '100644', type: 'blob', sha: '8'.repeat(40) },
+      { path: 'v0.1.0-rc.11.md', mode: '100644', type: 'blob', sha: '9'.repeat(40) },
+      { path: 'v0.2.0-breaking-list.txt', mode: '100644', type: 'blob', sha: 'a'.repeat(40) },
+      { path: 'v0.2.0-rc.13.manifest.json', mode: '100644', type: 'blob', sha: 'b'.repeat(40) },
+      { path: 'v0.2.0-rc.13.md', mode: '100644', type: 'blob', sha: 'c'.repeat(40) },
+    ],
+    notesEntriesB = [
+      { path: 'README.md', mode: '100644', type: 'blob', sha: '8'.repeat(40) },
+      { path: 'v0.1.0-rc.11.md', mode: '100644', type: 'blob', sha: '9'.repeat(40) },
+      { path: 'v0.2.0-breaking-list.txt', mode: '100644', type: 'blob', sha: 'a'.repeat(40) },
+      { path: 'v0.2.0-rc.13.manifest.json', mode: '100644', type: 'blob', sha: 'b'.repeat(40) },
+      { path: 'v0.2.0-rc.13.md', mode: '100644', type: 'blob', sha: 'd'.repeat(40) },
+    ],
+    runsOnB = [],
+    jobsOnRun11 = [],
+  } = {}) => {
+    const run10 = {
+      id: 10,
+      run_attempt: 2,
+      event: 'workflow_dispatch',
+      status: 'completed',
+      conclusion: 'success',
+      head_sha: shaA,
+    };
+    const job20 = {
+      id: 20,
+      run_attempt: 2,
+      name: 'L3 NanoCore e2e',
+      status: 'completed',
+      conclusion: 'success',
+      steps: [
+        { name: 'Checkout', status: 'completed', conclusion: 'success' },
+        { name: 'Reuse exact-commit candidate job', status: 'completed', conclusion: 'skipped' },
+        { name: 'Run NanoCore black-box e2e', status: 'completed', conclusion: 'success' },
+      ],
+    };
+    const routes = {
+      [`${api}/actions/workflows/ci.yml/runs?head_sha=${shaB}&per_page=100&page=1`]: {
+        body: { total_count: runsOnB.length, workflow_runs: runsOnB },
+      },
+      [`${api}/actions/workflows/ci.yml/runs?head_sha=${shaA}&per_page=100&page=1`]: {
+        body: { total_count: 1, workflow_runs: [run10] },
+      },
+      [`${api}/actions/runs/10`]: { body: run10 },
+      [`${api}/actions/runs/10/attempts/2/jobs?per_page=100&page=1`]: {
+        body: { total_count: 1, jobs: [job20] },
+      },
+      [`${api}/git/commits/${shaB}`]: {
+        body: { sha: shaB, tree: { sha: rootTreeB }, parents: [{ sha: shaA }] },
+      },
+      [`${api}/git/commits/${shaA}`]: {
+        body: { sha: shaA, tree: { sha: rootTreeA }, parents: [] },
+      },
+      [`${api}/git/trees/${rootTreeB}`]: { body: { truncated: false, tree: rootEntriesB } },
+      [`${api}/git/trees/${rootTreeA}`]: { body: { truncated: false, tree: rootEntriesA } },
+      [`${api}/git/trees/${notesTreeB}`]: { body: { truncated: false, tree: notesEntriesB } },
+      [`${api}/git/trees/${notesTreeA}`]: { body: { truncated: false, tree: notesEntriesA } },
+    };
+    if (runsOnB.some((r) => r.id === 11)) {
+      routes[`${api}/actions/runs/11`] = { body: runsOnB.find((r) => r.id === 11) };
+      routes[`${api}/actions/runs/11/attempts/1/jobs?per_page=100&page=1`] = {
+        body: { total_count: jobsOnRun11.length, jobs: jobsOnRun11 },
+      };
+    }
+    return http(routes);
+  };
+
+  // First workflow_dispatch attempt 1 on shaB reuses original execution at shaA.
+  const firstDispatch = await findReusableJob(
+    {
+      repository: 'example/openkit',
+      workflow: 'ci.yml',
+      sha: shaB,
+      jobName: 'L3 NanoCore e2e',
+      eventName: 'workflow_dispatch',
+      runAttempt: 1,
+      currentRunId: 11,
+      selectedTag: 'v0.2.0-rc.13',
+    },
+    makeRoutes({
+      runsOnB: [
+        {
+          id: 11,
+          run_attempt: 1,
+          event: 'workflow_dispatch',
+          status: 'in_progress',
+          head_sha: shaB,
+        },
+      ],
+    })
+  );
+  assert.deepEqual(firstDispatch, {
+    sourceSha: shaA,
+    runId: 10,
+    attempt: 2,
+    jobId: 20,
+  });
+
+  // Main push and tag push at shaB skip reuse-only hop run 11 (even with runner housekeeping steps) and retain original provenance from shaA run 10.
+  const reusedHopRun11 = {
+    id: 11,
+    run_attempt: 1,
+    event: 'workflow_dispatch',
+    status: 'completed',
+    conclusion: 'success',
+    head_sha: shaB,
+  };
+  const reusedHopJob30 = {
+    id: 30,
+    run_attempt: 1,
+    name: 'L3 NanoCore e2e',
+    status: 'completed',
+    conclusion: 'success',
+    steps: [
+      { name: 'Set up job', status: 'completed', conclusion: 'success' },
+      { name: 'Initialize containers', status: 'completed', conclusion: 'success' },
+      { name: 'Checkout', status: 'completed', conclusion: 'success' },
+      { name: 'Reuse exact-commit candidate job', status: 'completed', conclusion: 'success' },
+      { name: 'Run NanoCore black-box e2e', status: 'completed', conclusion: 'skipped' },
+      { name: 'Post Checkout', status: 'completed', conclusion: 'success' },
+      { name: 'Stop containers', status: 'completed', conclusion: 'success' },
+      { name: 'Complete job', status: 'completed', conclusion: 'success' },
+    ],
+  };
+  const onPush = await findReusableJob(
+    {
+      repository: 'example/openkit',
+      workflow: 'ci.yml',
+      sha: shaB,
+      jobName: 'L3 NanoCore e2e',
+      eventName: 'push',
+      runAttempt: 1,
+      selectedTag: 'v0.2.0-rc.13',
+    },
+    makeRoutes({ runsOnB: [reusedHopRun11], jobsOnRun11: [reusedHopJob30] })
+  );
+  assert.deepEqual(onPush, {
+    sourceSha: shaA,
+    runId: 10,
+    attempt: 2,
+    jobId: 20,
+  });
+
+  // Realistic runner housekeeping on a reuse-only latency job (measurement skipped) or missing steps never credits execution; a reuse lookup that fell back to actual measurement IS credited.
+  const latencyJob = (steps) => ({
+    id: 31,
+    run_attempt: 1,
+    name: 'L0-L2 NanoCore latency',
+    status: 'completed',
+    conclusion: 'success',
+    ...(steps !== undefined ? { steps } : {}),
+  });
+  const latencyRoutes = (steps) =>
+    http({
+      [`${api}/actions/workflows/ci.yml/runs?head_sha=${shaB}&per_page=100&page=1`]: {
+        body: { total_count: 1, workflow_runs: [reusedHopRun11] },
+      },
+      [`${api}/actions/runs/11`]: { body: reusedHopRun11 },
+      [`${api}/actions/runs/11/attempts/1/jobs?per_page=100&page=1`]: {
+        body: { total_count: 1, jobs: [latencyJob(steps)] },
+      },
+    });
+  assert.equal(
+    await findReusableJob(
+      {
+        repository: 'example/openkit',
+        workflow: 'ci.yml',
+        sha: shaB,
+        jobName: 'L0-L2 NanoCore latency',
+        eventName: 'push',
+      },
+      latencyRoutes([
+        { name: 'Set up job', status: 'completed', conclusion: 'success' },
+        { name: 'Checkout', status: 'completed', conclusion: 'success' },
+        {
+          name: 'Reuse exact-commit or notes-only candidate latency',
+          status: 'completed',
+          conclusion: 'success',
+        },
+        {
+          name: 'Restore exact-commit execution evidence',
+          status: 'completed',
+          conclusion: 'success',
+        },
+        {
+          name: 'Measure the nanoCoreLatencyFiles serially',
+          status: 'completed',
+          conclusion: 'skipped',
+        },
+        { name: 'Retain latency trend observation', status: 'completed', conclusion: 'success' },
+        { name: 'Complete job', status: 'completed', conclusion: 'success' },
+      ])
+    ),
+    null
+  );
+  assert.equal(
+    await findReusableJob(
+      {
+        repository: 'example/openkit',
+        workflow: 'ci.yml',
+        sha: shaB,
+        jobName: 'L0-L2 NanoCore latency',
+        eventName: 'push',
+      },
+      latencyRoutes(undefined)
+    ),
+    null
+  );
+  assert.deepEqual(
+    await findReusableJob(
+      {
+        repository: 'example/openkit',
+        workflow: 'ci.yml',
+        sha: shaB,
+        jobName: 'L0-L2 NanoCore latency',
+        eventName: 'push',
+      },
+      latencyRoutes([
+        { name: 'Set up job', status: 'completed', conclusion: 'success' },
+        { name: 'Checkout', status: 'completed', conclusion: 'success' },
+        {
+          name: 'Reuse exact-commit or notes-only candidate latency',
+          status: 'completed',
+          conclusion: 'success',
+        },
+        {
+          name: 'Restore exact-commit execution evidence',
+          status: 'completed',
+          conclusion: 'skipped',
+        },
+        {
+          name: 'Measure the nanoCoreLatencyFiles serially',
+          status: 'completed',
+          conclusion: 'success',
+        },
+        { name: 'Retain latency trend observation', status: 'completed', conclusion: 'success' },
+        { name: 'Complete job', status: 'completed', conclusion: 'success' },
+      ])
+    ),
+    { runId: 11, attempt: 1, jobId: 31 }
+  );
+
+  // Refusals: Direct Stable tag, static shard across commits, second dispatch on shaB, rerun attempt > 1, same-SHA dispatch.
+  assert.equal(
+    await findReusableJob(
+      {
+        repository: 'example/openkit',
+        workflow: 'ci.yml',
+        sha: shaB,
+        jobName: 'L3 NanoCore e2e',
+        eventName: 'push',
+        selectedTag: 'v0.2.0',
+      },
+      makeRoutes()
+    ),
+    null
+  );
+  assert.equal(
+    await findReusableJob(
+      {
+        repository: 'example/openkit',
+        workflow: 'ci.yml',
+        sha: shaB,
+        jobName: 'L0-L2 shard (static)',
+        shardId: 'static',
+        eventName: 'push',
+        selectedTag: 'v0.2.0-rc.13',
+      },
+      makeRoutes()
+    ),
+    null
+  );
+  assert.equal(
+    await findReusableJob(
+      {
+        repository: 'example/openkit',
+        workflow: 'ci.yml',
+        sha: shaB,
+        jobName: 'L3 NanoCore e2e',
+        eventName: 'workflow_dispatch',
+        runAttempt: 1,
+        currentRunId: 14,
+        selectedTag: 'v0.2.0-rc.13',
+      },
+      makeRoutes({ runsOnB: [reusedHopRun11], jobsOnRun11: [reusedHopJob30] })
+    ),
+    null
+  );
+  assert.equal(
+    await findReusableJob(
+      {
+        repository: 'example/openkit',
+        workflow: 'ci.yml',
+        sha: shaB,
+        jobName: 'L3 NanoCore e2e',
+        eventName: 'workflow_dispatch',
+        runAttempt: 2,
+        currentRunId: 11,
+        selectedTag: 'v0.2.0-rc.13',
+      },
+      makeRoutes()
+    ),
+    null
+  );
+  assert.equal(
+    await findReusableJob(
+      {
+        repository: 'example/openkit',
+        workflow: 'ci.yml',
+        sha: shaA,
+        jobName: 'L3 NanoCore e2e',
+        eventName: 'workflow_dispatch',
+        runAttempt: 1,
+        currentRunId: 15,
+        selectedTag: 'v0.2.0-rc.13',
+      },
+      makeRoutes()
+    ),
+    null
+  );
+
+  // Refusals on tree changes: historical v0.1.0-rc.11.md, manifest, breaking list, newly added target notes, or root tree change.
+  for (const badTrees of [
+    {
+      notesEntriesB: [
+        { path: 'README.md', mode: '100644', type: 'blob', sha: '8'.repeat(40) },
+        { path: 'v0.1.0-rc.11.md', mode: '100644', type: 'blob', sha: 'e'.repeat(40) },
+        { path: 'v0.2.0-breaking-list.txt', mode: '100644', type: 'blob', sha: 'a'.repeat(40) },
+        { path: 'v0.2.0-rc.13.manifest.json', mode: '100644', type: 'blob', sha: 'b'.repeat(40) },
+        { path: 'v0.2.0-rc.13.md', mode: '100644', type: 'blob', sha: 'd'.repeat(40) },
+      ],
+    },
+    {
+      notesEntriesB: [
+        { path: 'README.md', mode: '100644', type: 'blob', sha: '8'.repeat(40) },
+        { path: 'v0.1.0-rc.11.md', mode: '100644', type: 'blob', sha: '9'.repeat(40) },
+        { path: 'v0.2.0-breaking-list.txt', mode: '100644', type: 'blob', sha: 'a'.repeat(40) },
+        { path: 'v0.2.0-rc.13.manifest.json', mode: '100644', type: 'blob', sha: 'e'.repeat(40) },
+        { path: 'v0.2.0-rc.13.md', mode: '100644', type: 'blob', sha: 'd'.repeat(40) },
+      ],
+    },
+    {
+      notesEntriesB: [
+        { path: 'README.md', mode: '100644', type: 'blob', sha: '8'.repeat(40) },
+        { path: 'v0.1.0-rc.11.md', mode: '100644', type: 'blob', sha: '9'.repeat(40) },
+        { path: 'v0.2.0-breaking-list.txt', mode: '100644', type: 'blob', sha: 'e'.repeat(40) },
+        { path: 'v0.2.0-rc.13.manifest.json', mode: '100644', type: 'blob', sha: 'b'.repeat(40) },
+        { path: 'v0.2.0-rc.13.md', mode: '100644', type: 'blob', sha: 'd'.repeat(40) },
+      ],
+    },
+    {
+      notesEntriesA: [
+        { path: 'README.md', mode: '100644', type: 'blob', sha: '8'.repeat(40) },
+        { path: 'v0.1.0-rc.11.md', mode: '100644', type: 'blob', sha: '9'.repeat(40) },
+        { path: 'v0.2.0-breaking-list.txt', mode: '100644', type: 'blob', sha: 'a'.repeat(40) },
+        { path: 'v0.2.0-rc.13.manifest.json', mode: '100644', type: 'blob', sha: 'b'.repeat(40) },
+      ],
+    },
+    {
+      rootEntriesB: [
+        { path: 'scripts', mode: '040000', type: 'tree', sha: 'e'.repeat(40) },
+        { path: 'release-notes', mode: '040000', type: 'tree', sha: notesTreeB },
+      ],
+    },
+  ]) {
+    assert.equal(
+      await findReusableJob(
+        {
+          repository: 'example/openkit',
+          workflow: 'ci.yml',
+          sha: shaB,
+          jobName: 'L3 NanoCore e2e',
+          eventName: 'push',
+          selectedTag: 'v0.2.0-rc.13',
+        },
+        makeRoutes(badTrees)
+      ),
+      null
+    );
+  }
 });

@@ -240,3 +240,227 @@ test('missing configuration blocks every branch and missing history never passes
     outcome: 'Private additions check could not read the change',
   });
 });
+
+test('named candidate clearance shares one KEV fetch, reconfirms both attempts after scans, and prints the exact grant through pnpm release:clear', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'release-standing-clearance-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const bootstrap = `
+    import assert from 'node:assert/strict';
+    import { execFileSync, spawnSync } from 'node:child_process';
+    import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+    import { delimiter, join } from 'node:path';
+    import { pathToFileURL } from 'node:url';
+
+    const root = process.env.REPO_ROOT;
+    const dir = process.env.FIXTURE;
+    const bin = join(dir, 'bin');
+    mkdirSync(bin, { recursive: true });
+    const repoDir = join(dir, 'repo');
+    mkdirSync(join(repoDir, '.github/workflows'), { recursive: true });
+    mkdirSync(join(repoDir, 'scripts'), { recursive: true });
+    mkdirSync(join(repoDir, 'containers'), { recursive: true });
+    writeFileSync(join(repoDir, 'package-lock.json'), JSON.stringify({ name: 'fixture', lockfileVersion: 3, packages: {} }));
+    writeFileSync(join(repoDir, '.github/workflows/ci.yml'), 'jobs:\\n  publish-container-images:\\n    run: scripts/pub.mjs\\n  github-release:\\n    run: scripts/pub.mjs\\n  verify-release:\\n    run: scripts/pub.mjs\\n');
+    writeFileSync(join(repoDir, 'scripts/pub.mjs'), 'export const pub = true;\\n');
+    const catalogImages = [
+      { id: 'app', repository: 'openkit-app', kind: 'app', release: true, platforms: ['linux/amd64', 'linux/arm64'] },
+      { id: 'worker-common', repository: 'openkit-worker-common', kind: 'worker', release: true, platforms: ['linux/amd64', 'linux/arm64'] },
+      { id: 'worker-runtimes', repository: 'openkit-worker-runtimes', kind: 'worker', release: true, platforms: ['linux/amd64', 'linux/arm64'] },
+    ];
+    writeFileSync(join(repoDir, 'containers/images.json'), JSON.stringify({ images: catalogImages }));
+    const gitEnv = { ...process.env, GIT_AUTHOR_NAME: 'Fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid', GIT_COMMITTER_NAME: 'Fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid' };
+    const git = (...args) => execFileSync('git', ['-C', repoDir, ...args], { encoding: 'utf8', env: gitEnv }).trim();
+    git('init', '-q', '--initial-branch=dev');
+    git('add', '.');
+    git('commit', '-q', '-m', 'chore: fixture release commit');
+    const sha = git('rev-parse', 'HEAD');
+    const { candidateJobs, publicationInputsAt } = await import(pathToFileURL(join(root, 'scripts/release-publication-check.mjs')).href);
+    const realInputs = publicationInputsAt(repoDir, sha).sha256;
+
+    const pins = JSON.parse(readFileSync(join(root, 'scripts/security-tools.json'), 'utf8'));
+    const writeStub = (name, body) => {
+      const p = join(bin, name);
+      writeFileSync(p, '#!/usr/bin/env node\\n' + body);
+      chmodSync(p, 0o755);
+    };
+    writeStub('osv-scanner', \`
+      const args = process.argv.slice(2);
+      if (args.includes('--version')) { console.log('osv-scanner version: ' + \${JSON.stringify(pins['osv-scanner'].version)}); process.exit(0); }
+      const locks = [];
+      for (let i = 0; i < args.length; i++) if (args[i] === '-L') locks.push(args[i + 1]);
+      if (locks.length) console.log(JSON.stringify({ results: locks.map((p) => ({ source: { path: p, type: 'lockfile' }, packages: [] })) }));
+      else console.log(JSON.stringify({ results: [{ source: { path: '/etc/os-release', type: 'os' }, packages: [{ package: { name: 'base-files', version: '13', purl: 'pkg:deb/debian/base-files@13' }, groups: [], vulnerabilities: [] }] }] }));
+    \`);
+    for (const tool of ['actionlint', 'zizmor']) {
+      const ver = tool === 'zizmor' ? 'zizmor ' + pins[tool].version : pins[tool].version;
+      const out = tool === 'zizmor' ? "console.log('[]');" : '';
+      writeStub(tool, \`if (process.argv.includes('--version')) { console.log(\${JSON.stringify(ver)}); process.exit(0); } \${out} process.exit(0);\`);
+    }
+    process.env.PATH = bin + delimiter + process.env.PATH;
+
+    const kevCountFile = join(dir, 'cli-kev-count');
+    const preloadPath = join(dir, 'kev-preload.mjs');
+    writeFileSync(
+      preloadPath,
+      \`import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+const origFetch = globalThis.fetch;
+globalThis.fetch = async (url, init) => {
+  if (String(url).includes('known_exploited_vulnerabilities.json')) {
+    const n = Number(existsSync(\${JSON.stringify(kevCountFile)}) ? readFileSync(\${JSON.stringify(kevCountFile)}, 'utf8') : '0') + 1;
+    writeFileSync(\${JSON.stringify(kevCountFile)}, String(n));
+    return new Response(JSON.stringify({ catalogVersion: '2027.01.02', vulnerabilities: [{ cveID: 'CVE-2024-0001' }] }), { status: 200 });
+  }
+  return origFetch(url, init);
+};
+\`
+    );
+    const cliRequired = [...candidateJobs, 'Prerelease registry admission', ...catalogImages.map((i) => 'Candidate index (' + i.id + ')')];
+    const workerRuntimesIdx = 'sha256:' + '3'.repeat(64);
+    const workerRuntimesAmd = 'sha256:' + 'a'.repeat(64);
+    const workerRuntimesArm = 'sha256:' + 'b'.repeat(64);
+    const workerImage = {
+      reference: 'ghcr.io/example/openkit-worker-runtimes@' + workerRuntimesIdx,
+      platforms: [
+        { platform: 'linux/amd64', digest: workerRuntimesAmd },
+        { platform: 'linux/arm64', digest: workerRuntimesArm },
+      ],
+    };
+    const cliRegistry = {
+      schemaVersion: 1,
+      repository: 'example/openkit',
+      sha,
+      tag: 'v0.2.0-rc.13',
+      inputs: realInputs,
+      provenance: { runId: 701, attempt: 1 },
+      candidate: { runId: 701, attempt: 1 },
+      inspectionStartedAt: '2027-01-02T10:00:00Z',
+      checkedAt: '2027-01-02T10:01:00Z',
+      images: catalogImages.map((img, i) => {
+        const idx = img.id === 'worker-runtimes' ? workerRuntimesIdx : 'sha256:' + String(i + 1).repeat(64);
+        const amd = img.id === 'worker-runtimes' ? workerRuntimesAmd : 'sha256:' + String(i + 4).repeat(64);
+        const arm = img.id === 'worker-runtimes' ? workerRuntimesArm : 'sha256:' + String(i + 7).repeat(64);
+        return {
+          candidate: {
+            schemaVersion: 1,
+            repository: 'example/openkit',
+            sha,
+            tag: 'v0.2.0-rc.13',
+            inputs: realInputs,
+            provenance: { runId: 701, attempt: 1 },
+            id: img.id,
+            image: 'ghcr.io/example/' + img.repository,
+            digest: idx,
+            platforms: [
+              {
+                platform: 'linux/amd64',
+                digest: amd,
+                labels: { 'org.opencontainers.image.source': 'https://github.com/example/openkit', 'org.opencontainers.image.revision': sha, 'org.opencontainers.image.version': '0.2.0-rc.13' },
+                ...(img.kind === 'app' ? { appIdentity: { releaseTag: 'v0.2.0-rc.13', sourceCommit: sha, workerImage } } : {}),
+                smoke: { sha, digest: amd, conclusion: 'success' },
+              },
+              {
+                platform: 'linux/arm64',
+                digest: arm,
+                labels: { 'org.opencontainers.image.source': 'https://github.com/example/openkit', 'org.opencontainers.image.revision': sha, 'org.opencontainers.image.version': '0.2.0-rc.13' },
+                ...(img.kind === 'app' ? { appIdentity: { releaseTag: 'v0.2.0-rc.13', sourceCommit: sha, workerImage } } : {}),
+                smoke: { sha, digest: arm, conclusion: 'success' },
+              },
+            ],
+          },
+          inspectedDigest: idx,
+          index: { manifests: [{ digest: amd, platform: { os: 'linux', architecture: 'amd64' } }, { digest: arm, platform: { os: 'linux', architecture: 'arm64' } }] },
+          state: { present: false, digest: '', latestBefore: '' },
+        };
+      }),
+    };
+    const cliDataFile = join(dir, 'cli-fixture.json');
+    const ghStateFile = join(dir, 'gh-state.json');
+    writeFileSync(cliDataFile, JSON.stringify({ sha, cliRequired, cliRegistry }));
+    writeFileSync(ghStateFile, JSON.stringify({ goldenReads: 0, bumpGoldenAfter: 99 }));
+    writeStub(
+      'gh',
+      \`const fs = require('node:fs');
+const path = require('node:path');
+const { sha, cliRequired, cliRegistry } = JSON.parse(fs.readFileSync(\${JSON.stringify(cliDataFile)}, 'utf8'));
+const state = JSON.parse(fs.readFileSync(\${JSON.stringify(ghStateFile)}, 'utf8'));
+const args = process.argv.slice(2);
+if (args[0] === 'api') {
+  const ep = args[1];
+  if (ep.includes('/workflows/') && ep.includes('/runs')) { console.error('Forbidden run listing: ' + ep); process.exit(2); }
+  const ciRun = { id: 701, run_attempt: 1, repository: { full_name: 'example/openkit' }, head_sha: sha, head_branch: 'dev', event: 'workflow_dispatch', status: 'completed', conclusion: 'success', path: '.github/workflows/ci.yml' };
+  const goldenRun = { id: 801, run_attempt: 1, repository: { full_name: 'example/openkit' }, head_sha: sha, head_branch: 'dev', event: 'workflow_dispatch', status: 'completed', conclusion: 'success', path: '.github/workflows/golden-path.yml' };
+  if (ep === 'repos/example/openkit/actions/runs/701') { console.log(JSON.stringify(ciRun)); process.exit(0); }
+  if (ep.includes('/actions/runs/701/attempts/1/jobs')) {
+    const jobs = cliRequired.map((name, i) => ({ id: i + 1, name, run_attempt: 1, status: 'completed', conclusion: 'success' }));
+    console.log(JSON.stringify([{ total_count: jobs.length, jobs }]));
+    process.exit(0);
+  }
+  if (ep.includes('/actions/runs/701/artifacts')) {
+    console.log(JSON.stringify([{ total_count: 1, artifacts: [{ id: 9701, name: 'registry-admission-1', expired: false, workflow_run: { id: 701, head_sha: sha } }] }]));
+    process.exit(0);
+  }
+  if (ep === 'repos/example/openkit/actions/runs/801') {
+    state.goldenReads += 1;
+    fs.writeFileSync(\${JSON.stringify(ghStateFile)}, JSON.stringify(state));
+    const att = state.goldenReads > state.bumpGoldenAfter ? 2 : 1;
+    console.log(JSON.stringify({ ...goldenRun, run_attempt: att }));
+    process.exit(0);
+  }
+  if (ep.includes('/actions/runs/801/attempts/1/jobs')) {
+    const gJob = (arch, id) => ({
+      id, name: 'Fresh install, Turn, restart, Turn (' + arch + ')', run_attempt: 1, status: 'completed', conclusion: 'success',
+      steps: [
+        { name: 'Build the App and real Worker image', status: 'completed', conclusion: 'success' },
+        { name: 'Build the native NanoHost', status: 'completed', conclusion: 'success' },
+      ],
+    });
+    console.log(JSON.stringify([{ total_count: 2, jobs: [gJob('amd64', 101), gJob('arm64', 102)] }]));
+    process.exit(0);
+  }
+  process.exit(1);
+}
+if (args[0] === 'run' && args[1] === 'download') {
+  const dest = args[args.indexOf('--dir') + 1];
+  fs.writeFileSync(path.join(dest, 'registry-admission.json'), JSON.stringify(cliRegistry));
+  process.exit(0);
+}
+process.exit(1);\`
+    );
+    writeStub(
+      'docker',
+      \`const fs = require('node:fs');
+const { cliRegistry } = JSON.parse(fs.readFileSync(\${JSON.stringify(cliDataFile)}, 'utf8'));
+const ref = process.argv[process.argv.length - 1];
+const entry = cliRegistry.images.find((e) => e.candidate.image + '@' + e.candidate.digest === ref);
+if (!entry) process.exit(1);
+console.log(JSON.stringify(entry.index));\`
+    );
+    const cliOut = join(dir, 'clearance-cli.json');
+    const runClear = (out) =>
+      spawnSync(
+        'pnpm',
+        ['release:clear', '--', '--repository', 'example/openkit', '--tag', 'v0.2.0-rc.13', '--sha', sha, '--run-id', '701', '--golden-run-id', '801', '--repo-root', repoDir, '--output', out],
+        { cwd: root, encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '--import=' + pathToFileURL(preloadPath).href } }
+      );
+    const cliRes = runClear(cliOut);
+    assert.equal(cliRes.status, 0, cliRes.stderr || cliRes.stdout);
+    assert.equal(readFileSync(kevCountFile, 'utf8'), '1');
+    const expectedGrant = 'v0.2.0-rc.13@' + sha + ':701:1:golden:801:1';
+    const cliWritten = JSON.parse(readFileSync(cliOut, 'utf8'));
+    assert.equal(cliWritten.grant, expectedGrant);
+    assert.equal(cliWritten.imagesScanned, 6);
+    assert.equal(JSON.parse(cliRes.stdout.trim().split('\\n').at(-1)).grant, expectedGrant);
+
+    // If Golden attempt advances to 2 after scans finish, clearance refuses and writes no output file.
+    writeFileSync(ghStateFile, JSON.stringify({ goldenReads: 0, bumpGoldenAfter: 3 }));
+    const racedOut = join(dir, 'clearance-raced.json');
+    const racedRes = runClear(racedOut);
+    assert.notEqual(racedRes.status, 0);
+  `;
+  const r = spawnSync(
+    process.execPath,
+    ['--no-warnings', '--input-type=module', '--eval', bootstrap],
+    { encoding: 'utf8', env: { ...process.env, REPO_ROOT: root, FIXTURE: dir } }
+  );
+  assert.equal(r.status, 0, r.stderr);
+});

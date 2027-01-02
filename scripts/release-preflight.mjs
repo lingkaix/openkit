@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { checkWorkflows } from './check-workflows.mjs';
@@ -19,7 +19,7 @@ import {
   parseVersionTag,
 } from './lib/release-version.mjs';
 import { readReleaseNotesInput } from './release-notes.mjs';
-import { canonical, sha as digestHex, noSecrets } from './release-safety.mjs';
+import { canonical, sha as digestHex, fetchWithRetry, noSecrets } from './release-safety.mjs';
 
 export { isDirectStableTag, isFreshInstallCandidateTag, parseVersionTag };
 
@@ -96,6 +96,11 @@ export function validateReleasePreflight(input, { predecessor = readPublishedPre
     return { version, releaseImages: [] };
   }
 
+  let candidateGrant;
+  if (input.requireCandidateGrant) {
+    candidateGrant = parseReleaseGrant(input.tag, input.sha, input.candidateGrant);
+  }
+
   if (input.requireReleaseManifestAssessment) {
     const sourceTag = input.promotionSourceTag ?? input.tag;
     const facts = readReleaseAssessment(repoRoot, sourceTag);
@@ -121,6 +126,7 @@ export function validateReleasePreflight(input, { predecessor = readPublishedPre
   return {
     version,
     releaseImages,
+    ...(candidateGrant ? { candidateGrant } : {}),
     ...(input.promotionSourceTag ? { promotionSourceTag: input.promotionSourceTag } : {}),
   };
 }
@@ -150,19 +156,39 @@ export function validateStablePromotionIdentity({
     );
 }
 
+/** Parse one exact release grant string for either direct stable or prerelease publication. */
+export function parseReleaseGrant(tag, source, authorization) {
+  if (!/^[a-f0-9]{40}$/u.test(source ?? '') || typeof authorization !== 'string')
+    throw Error('Exact stable tag, source and candidate attempt grant required');
+  const prefix = `${tag}@${source}:`;
+  if (!authorization.startsWith(prefix))
+    throw Error('Exact stable tag, source and candidate attempt grant required');
+  const tail = authorization.slice(prefix.length);
+  if (isDirectStableTag(tag)) {
+    const match = /^([1-9]\d*):([1-9]\d*)$/u.exec(tail);
+    if (!match) throw Error('Exact stable tag, source and candidate attempt grant required');
+    const [runId, attempt] = [Number(match[1]), Number(match[2])];
+    if (![runId, attempt].every(Number.isSafeInteger)) throw Error('Invalid candidate attempt');
+    return { kind: 'direct-stable', runId, attempt };
+  }
+  const version = parseVersionTag(tag);
+  if (!version.includes('-')) throw Error('Exact tag, source and candidate attempt grant required');
+  const match = /^([1-9]\d*):([1-9]\d*):golden:([1-9]\d*):([1-9]\d*)$/u.exec(tail);
+  if (!match)
+    throw Error(
+      'Exact prerelease tag, source, candidate attempt and Golden attempt grant required'
+    );
+  const [runId, attempt, goldenRunId, goldenAttempt] = match.slice(1).map(Number);
+  if (![runId, attempt, goldenRunId, goldenAttempt].every(Number.isSafeInteger))
+    throw Error('Invalid candidate or Golden attempt');
+  return { kind: 'prerelease', runId, attempt, goldenRunId, goldenAttempt };
+}
+
 /** The grant selects one source, stable tag and reviewed Actions attempt. */
 export function directStableGrant(tag, source, authorization) {
-  const prefix = `${tag}@${source}:`;
-  const match = /^[1-9]\d*:[1-9]\d*$/u.exec(authorization?.slice(prefix.length) ?? '');
-  if (
-    !isDirectStableTag(tag) ||
-    !/^[a-f0-9]{40}$/u.test(source) ||
-    !authorization?.startsWith(prefix) ||
-    !match
-  )
+  if (!isDirectStableTag(tag))
     throw Error('Exact stable tag, source and candidate attempt grant required');
-  const [runId, attempt] = match[0].split(':').map(Number);
-  if (![runId, attempt].every(Number.isSafeInteger)) throw Error('Invalid candidate attempt');
+  const { runId, attempt } = parseReleaseGrant(tag, source, authorization);
   return { runId, attempt };
 }
 
@@ -285,8 +311,18 @@ export async function observePublishedPredecessor(repository, sourceTag, request
     hostedToken ?? (repository === 'lingkaix/openkit' ? process.env.GH_TOKEN : undefined);
   const githubHeaders = apiToken ? { Authorization: `Bearer ${apiToken}` } : {};
   const read = async (url, headers = {}, redirect = 'error') => {
-    const response = await request(url, { headers, redirect, signal: AbortSignal.timeout(15000) });
-    if (!response.ok) throw Error('Published release evidence unavailable');
+    let response;
+    try {
+      response = await fetchWithRetry(url, {
+        headers,
+        redirect,
+        timeoutMs: 15000,
+        baseDelayMs: request === fetch ? 250 : 1,
+        fetchImpl: request,
+      });
+    } catch {
+      throw Error('Published release evidence unavailable');
+    }
     return Buffer.from(await response.arrayBuffer());
   };
   const api = `https://api.github.com/repos/${repository}`;
@@ -408,7 +444,7 @@ catch { process.exitCode = 1; }`,
       repository,
       sourceTag,
     ],
-    { encoding: 'utf8', timeout: 120000 }
+    { encoding: 'utf8', timeout: 120000, killSignal: 'SIGKILL' }
   );
   if (result.status !== 0)
     throw Error('Release Management: published predecessor observation unavailable');
@@ -1202,7 +1238,9 @@ function parseArgs(argv) {
       throw new Error(`Unexpected argument: ${arg}`);
     }
     const key = arg.slice(2);
-    if (['require-main', 'candidate', 'tag-identity-only'].includes(key)) {
+    if (
+      ['require-main', 'candidate', 'tag-identity-only', 'require-candidate-grant'].includes(key)
+    ) {
       args[key] = true;
     } else {
       const value = argv[++index];
@@ -1237,6 +1275,8 @@ function main() {
     requireMain: Boolean(args['require-main']),
     requirePrerelease: true,
     tagIdentityOnly: Boolean(args['tag-identity-only']),
+    requireCandidateGrant: Boolean(args['require-candidate-grant']),
+    candidateGrant: process.env.OPENKIT_STABLE_RELEASE,
     requireReleaseManifestAssessment: true,
     requireReleaseImageDigests: true,
     sha: args.sha
@@ -1260,6 +1300,14 @@ function main() {
 
   if (!args['tag-identity-only'])
     checkWorkflows({ repoRoot: String(args['repo-root'] ?? process.cwd()), all: true });
+  if (result.candidateGrant && args['grant-output']) {
+    const g = result.candidateGrant;
+    const lines = [`candidate_run_id=${g.runId}`, `candidate_attempt=${g.attempt}`];
+    if (g.goldenRunId !== undefined && g.goldenAttempt !== undefined) {
+      lines.push(`golden_run_id=${g.goldenRunId}`, `golden_attempt=${g.goldenAttempt}`);
+    }
+    appendFileSync(String(args['grant-output']), `${lines.join('\n')}\n`);
+  }
   console.log(`Release preflight passed for ${result.version}.`);
   if (result.promotionSourceTag) console.log(`Promotion source: ${result.promotionSourceTag}`);
   console.log(`Release images: ${result.releaseImages.join(', ')}`);

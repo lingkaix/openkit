@@ -227,13 +227,30 @@ jobs:
         runner: [ubuntu-24.04, ubuntu-26.04]
     permissions:
       contents: read
+      actions: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Reuse exact-commit or notes-only candidate installer gate
+        id: reuse
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && contains(fromJSON('["release-gate","full"]'), inputs.gate))
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUNNER_NAME: ${{ matrix.runner }}
+          SELECTED_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.candidate_tag }}
+        run: |
+          if proof="$(node scripts/release-ci-reuse.mjs --repository "${GITHUB_REPOSITORY}" --workflow ci.yml --sha "${GITHUB_SHA}" --job "NanoHost installer fixed-path gate (${RUNNER_NAME})" --event "${GITHUB_EVENT_NAME:-}" --attempt "${GITHUB_RUN_ATTEMPT:-}" --run-id "${GITHUB_RUN_ID:-}" --selected-tag "${SELECTED_TAG:-}")"; then
+            echo "reused=true" >> "${GITHUB_OUTPUT}"
+            printf '%s\n' "${proof}" >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "reused=false" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Install Bubblewrap prerequisites
+        if: steps.reuse.outputs.reused != 'true'
         run: |
           sudo apt-get update -o Acquire::Retries=5
           sudo apt-get install -y -o Acquire::Retries=5 bubblewrap slirp4netns
@@ -241,6 +258,7 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Run the isolated fixed-path installer gate
+        if: steps.reuse.outputs.reused != 'true'
         run: bash tests/support/nanohost-release-installer-live.sh
 
   release-preflight:
@@ -248,10 +266,11 @@ jobs:
     if: >-
       !cancelled() && needs.test-image.result == 'success' &&
       ((github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) ||
-      (github.repository == 'lingkaix/openkit' && github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' &&
-      contains(fromJSON('["release-gate","full"]'), inputs.gate))) &&
-      needs.candidate-plan.result == 'success' && needs.candidate-plan.outputs.enabled == 'true'))
+      (github.repository == 'lingkaix/openkit' &&
+      ((github.ref == 'refs/heads/main' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["release-gate","full"]'), inputs.gate)))) ||
+      (github.ref == 'refs/heads/dev' && github.event_name == 'workflow_dispatch' && contains(fromJSON('["release-gate","full"]'), inputs.gate))) &&
+      needs.candidate-plan.result == 'success' && needs.candidate-plan.outputs.enabled == 'true' &&
+      !(github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.candidate-plan.outputs.direct != 'true' && needs.candidate-plan.outputs.already_admitted == 'true')))
     needs: [test-image, candidate-plan]
     runs-on: ubuntu-24.04
     permissions:
@@ -272,6 +291,10 @@ jobs:
     outputs:
       tag: ${{ steps.identity.outputs.tag }}
       direct: ${{ steps.identity.outputs.direct }}
+      candidate_run_id: ${{ steps.identity.outputs.candidate_run_id }}
+      candidate_attempt: ${{ steps.identity.outputs.candidate_attempt }}
+      golden_run_id: ${{ steps.identity.outputs.golden_run_id }}
+      golden_attempt: ${{ steps.identity.outputs.golden_attempt }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -280,7 +303,24 @@ jobs:
           fetch-depth: 0
 
       - name: Fetch main ref
-        run: git fetch --no-tags origin main:refs/remotes/origin/main
+        run: |
+          err_file="$(mktemp)"
+          trap 'rm -f "${err_file}"' EXIT
+          for attempt in 1 2 3; do
+            rc=0
+            timeout 60s git fetch --no-tags origin main:refs/remotes/origin/main 2>"${err_file}" || rc=$?
+            if [ "${rc}" -eq 0 ]; then exit 0; fi
+            cat "${err_file}" >&2
+            if [ "${rc}" -gt 128 ]; then exit "${rc}"; fi
+            if [ "${rc}" -ne 124 ] && ! grep -Eiq 'secondary rate limit|rate limit exceeded|too many requests' "${err_file}" && grep -Eiq '(HTTP|status( code)?|returned error)[:/ 12.]*(40[0-8]|409|41[0-9]|42[0-8]|4[3-9][0-9])|unauthorized|forbidden|authentication (required|failed)|not found|permission denied' "${err_file}"; then
+              exit "${rc}"
+            fi
+            if [ "${rc}" -ne 124 ] && ! grep -Eiq '(HTTP|status( code)?|returned error)[:/ 12.]*(429|50[0234])|rate limit|TLS handshake timeout|connection reset|connection refused|i/o timeout|timed out|temporary failure|no such host|Could not resolve host|unexpected EOF|early EOF|bad gateway|service unavailable|gateway timeout' "${err_file}"; then
+              exit "${rc}"
+            fi
+            [ "${attempt}" -lt 3 ] && sleep $((attempt * 2))
+          done
+          exit "${rc}"
 
       - name: Build the administrator CLI for portable asset preflight
         if: env.TAG_PUSH == 'false' || contains(env.RELEASE_TAG, '-')
@@ -312,9 +352,16 @@ jobs:
             phase+=(--candidate)
           elif [[ "${RELEASE_TAG}" != *-* ]]; then
             phase+=(--tag-identity-only)
+          else
+            phase+=(--require-candidate-grant --grant-output "${GITHUB_OUTPUT}")
+          fi
+          main_gate=(--require-main)
+          if [ "${TAG_PUSH}" = false ] && [ "${GITHUB_REF}" = "refs/heads/dev" ]; then
+            git merge-base --is-ancestor origin/main "${GITHUB_SHA}"
+            main_gate=()
           fi
           node scripts/release-preflight.mjs --tag "${RELEASE_TAG}" --repo-root . \
-            --sha "${GITHUB_SHA}" --main-ref origin/main --require-main "${phase[@]}"
+            --sha "${GITHUB_SHA}" --main-ref origin/main "${main_gate[@]}" "${phase[@]}"
 
       - name: Check release notes input
         if: env.TAG_PUSH == 'false' || steps.identity.outputs.direct == 'false'
@@ -480,6 +527,7 @@ jobs:
     permissions:
       contents: read
       packages: read
+      actions: read
     container:
       image: ${{ needs.test-image.outputs.image }} # zizmor: ignore[unpinned-images] test-image emits a verified repository@sha256 digest.
       options: --init
@@ -491,7 +539,36 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Reuse exact-commit or notes-only candidate latency
+        id: reuse
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && contains(fromJSON('["release-gate","full"]'), inputs.gate))
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SELECTED_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.candidate_tag }}
+        run: |
+          if proof="$(node scripts/release-ci-reuse.mjs --repository "${GITHUB_REPOSITORY}" --workflow ci.yml --sha "${GITHUB_SHA}" --job "L0-L2 NanoCore latency" --event "${GITHUB_EVENT_NAME:-}" --attempt "${GITHUB_RUN_ATTEMPT:-}" --run-id "${GITHUB_RUN_ID:-}" --selected-tag "${SELECTED_TAG:-}")"; then
+            identity="$(printf '%s\n' "${proof}" | sed -n 's/^Reused run \([1-9][0-9]*\) attempt \([1-9][0-9]*\) job \([1-9][0-9]*\)\( sha \([a-f0-9]\{40\}\)\)\{0,1\}$/\1 \2 \3 \5/p')"
+            [ -n "${identity}" ] || { echo 'Invalid exact-job reuse proof.' >&2; exit 1; }
+            set -- ${identity}
+            expected="Reused run $1 attempt $2 job $3${4:+ sha $4}"
+            [ "${proof}" = "${expected}" ] || { echo 'Invalid exact-job reuse proof.' >&2; exit 1; }
+            echo "reused=true" >> "${GITHUB_OUTPUT}"
+            echo "run_id=$1" >> "${GITHUB_OUTPUT}"
+            echo "attempt=$2" >> "${GITHUB_OUTPUT}"
+            printf '%s\n' "${proof}" >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "reused=false" >> "${GITHUB_OUTPUT}"
+          fi
+      - name: Restore exact-commit execution evidence
+        if: steps.reuse.outputs.reused == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ steps.reuse.outputs.run_id }}
+          name: quality-latency-attempt-${{ steps.reuse.outputs.attempt }}
+          path: temp/ci-latency
       - name: Cache pnpm store
+        if: steps.reuse.outputs.reused != 'true'
         # zizmor: ignore[cache-poisoning] PR jobs do not write this cache; only reviewed main/tag jobs share it.
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -499,8 +576,10 @@ jobs:
           key: pnpm-store-${{ hashFiles('pnpm-lock.yaml') }}
           restore-keys: pnpm-store-
       - name: Install dependencies
+        if: steps.reuse.outputs.reused != 'true'
         run: pnpm install --frozen-lockfile
       - name: Measure the nanoCoreLatencyFiles serially
+        if: steps.reuse.outputs.reused != 'true'
         shell: bash
         run: |
           set -o pipefail
@@ -552,16 +631,18 @@ jobs:
           fetch-depth: ${{ matrix.id == 'static' && '0' || '1' }}
       - name: Reuse exact-commit candidate shard
         id: reuse
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && contains(fromJSON('["release-gate","full"]'), inputs.gate) && matrix.id != 'static')
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SHARD_ID: ${{ matrix.id }}
+          SELECTED_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.candidate_tag }}
         run: |
-          if proof="$(node scripts/release-ci-reuse.mjs --repository "${GITHUB_REPOSITORY}" --workflow ci.yml --sha "${GITHUB_SHA}" --job "L0-L2 shard (${SHARD_ID})")"; then
-            identity="$(printf '%s\n' "${proof}" | sed -n 's/^Reused run \([1-9][0-9]*\) attempt \([1-9][0-9]*\) job \([1-9][0-9]*\)$/\1 \2 \3/p')"
+          if proof="$(node scripts/release-ci-reuse.mjs --repository "${GITHUB_REPOSITORY}" --workflow ci.yml --sha "${GITHUB_SHA}" --job "L0-L2 shard (${SHARD_ID})" --event "${GITHUB_EVENT_NAME:-}" --attempt "${GITHUB_RUN_ATTEMPT:-}" --run-id "${GITHUB_RUN_ID:-}" --selected-tag "${SELECTED_TAG:-}" --shard "${SHARD_ID}")"; then
+            identity="$(printf '%s\n' "${proof}" | sed -n 's/^Reused run \([1-9][0-9]*\) attempt \([1-9][0-9]*\) job \([1-9][0-9]*\)\( sha \([a-f0-9]\{40\}\)\)\{0,1\}$/\1 \2 \3 \5/p')"
             [ -n "${identity}" ] || { echo 'Invalid exact-job reuse proof.' >&2; exit 1; }
             set -- ${identity}
-            [ "${proof}" = "Reused run $1 attempt $2 job $3" ] || { echo 'Invalid exact-job reuse proof.' >&2; exit 1; }
+            expected="Reused run $1 attempt $2 job $3${4:+ sha $4}"
+            [ "${proof}" = "${expected}" ] || { echo 'Invalid exact-job reuse proof.' >&2; exit 1; }
             echo "reused=true" >> "${GITHUB_OUTPUT}"
             echo "run_id=$1" >> "${GITHUB_OUTPUT}"
             echo "attempt=$2" >> "${GITHUB_OUTPUT}"
@@ -696,16 +777,18 @@ jobs:
           persist-credentials: false
       - name: Reuse exact-commit candidate coverage
         id: reuse
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && contains(fromJSON('["release-gate","full"]'), inputs.gate))
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SHARD_ID: ${{ matrix.id }}
+          SELECTED_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.candidate_tag }}
         run: |
-          if proof="$(node scripts/release-ci-reuse.mjs --repository "${GITHUB_REPOSITORY}" --workflow ci.yml --sha "${GITHUB_SHA}" --job "L0-L2 coverage (${SHARD_ID})")"; then
-            identity="$(printf '%s\n' "${proof}" | sed -n 's/^Reused run \([1-9][0-9]*\) attempt \([1-9][0-9]*\) job \([1-9][0-9]*\)$/\1 \2 \3/p')"
+          if proof="$(node scripts/release-ci-reuse.mjs --repository "${GITHUB_REPOSITORY}" --workflow ci.yml --sha "${GITHUB_SHA}" --job "L0-L2 coverage (${SHARD_ID})" --event "${GITHUB_EVENT_NAME:-}" --attempt "${GITHUB_RUN_ATTEMPT:-}" --run-id "${GITHUB_RUN_ID:-}" --selected-tag "${SELECTED_TAG:-}")"; then
+            identity="$(printf '%s\n' "${proof}" | sed -n 's/^Reused run \([1-9][0-9]*\) attempt \([1-9][0-9]*\) job \([1-9][0-9]*\)\( sha \([a-f0-9]\{40\}\)\)\{0,1\}$/\1 \2 \3 \5/p')"
             [ -n "${identity}" ] || { echo 'Invalid exact-job reuse proof.' >&2; exit 1; }
             set -- ${identity}
-            [ "${proof}" = "Reused run $1 attempt $2 job $3" ] || { echo 'Invalid exact-job reuse proof.' >&2; exit 1; }
+            expected="Reused run $1 attempt $2 job $3${4:+ sha $4}"
+            [ "${proof}" = "${expected}" ] || { echo 'Invalid exact-job reuse proof.' >&2; exit 1; }
             echo "reused=true" >> "${GITHUB_OUTPUT}"
             echo "run_id=$1" >> "${GITHUB_OUTPUT}"
             echo "attempt=$2" >> "${GITHUB_OUTPUT}"
@@ -852,16 +935,21 @@ jobs:
 
       - name: Reuse exact-commit candidate job
         id: reuse
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && contains(fromJSON('["release-gate","full"]'), inputs.gate))
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REUSE_JOB_NAME: L3 NanoCore e2e
+          SELECTED_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.candidate_tag }}
         run: |
           if proof="$(node scripts/release-ci-reuse.mjs \
             --repository "${GITHUB_REPOSITORY}" \
             --workflow ci.yml \
             --sha "${GITHUB_SHA}" \
-            --job "${REUSE_JOB_NAME}")"; then
+            --job "${REUSE_JOB_NAME}" \
+            --event "${GITHUB_EVENT_NAME:-}" \
+            --attempt "${GITHUB_RUN_ATTEMPT:-}" \
+            --run-id "${GITHUB_RUN_ID:-}" \
+            --selected-tag "${SELECTED_TAG:-}")"; then
             echo "reused=true" >> "${GITHUB_OUTPUT}"
             printf '%s\n' "${proof}" >> "${GITHUB_STEP_SUMMARY}"
           else
@@ -907,6 +995,7 @@ jobs:
     permissions:
       contents: read
       packages: read
+      actions: read
     container:
       image: ${{ needs.test-image.outputs.image }} # zizmor: ignore[unpinned-images] test-image emits a verified repository@sha256 digest.
       options: --init
@@ -919,7 +1008,23 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Reuse exact-commit or notes-only candidate Web shard
+        id: reuse
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && contains(fromJSON('["release-gate","full"]'), inputs.gate))
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHARD: ${{ matrix.shard }}
+          SELECTED_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.candidate_tag }}
+        run: |
+          if proof="$(node scripts/release-ci-reuse.mjs --repository "${GITHUB_REPOSITORY}" --workflow ci.yml --sha "${GITHUB_SHA}" --job "L4 Web shard (${SHARD})" --event "${GITHUB_EVENT_NAME:-}" --attempt "${GITHUB_RUN_ATTEMPT:-}" --run-id "${GITHUB_RUN_ID:-}" --selected-tag "${SELECTED_TAG:-}")"; then
+            echo "reused=true" >> "${GITHUB_OUTPUT}"
+            printf '%s\n' "${proof}" >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "reused=false" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Cache pnpm store
+        if: steps.reuse.outputs.reused != 'true'
         # zizmor: ignore[cache-poisoning] PR jobs do not write this cache; only reviewed main/tag jobs share it.
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -928,6 +1033,7 @@ jobs:
           restore-keys: pnpm-store-
 
       - name: Run Web browser e2e
+        if: steps.reuse.outputs.reused != 'true'
         # Leave time for diagnostics before the runner's hard deadline.
         timeout-minutes: 33
         shell: bash
@@ -973,6 +1079,7 @@ jobs:
     permissions:
       contents: read
       packages: read
+      actions: read
     container:
       image: ${{ needs.test-image.outputs.image }} # zizmor: ignore[unpinned-images] test-image emits a verified repository@sha256 digest.
       options: --init
@@ -985,7 +1092,22 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Reuse exact-commit or notes-only candidate smoke
+        id: reuse
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && contains(fromJSON('["release-gate","full"]'), inputs.gate))
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SELECTED_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.candidate_tag }}
+        run: |
+          if proof="$(node scripts/release-ci-reuse.mjs --repository "${GITHUB_REPOSITORY}" --workflow ci.yml --sha "${GITHUB_SHA}" --job "L5 smoke" --event "${GITHUB_EVENT_NAME:-}" --attempt "${GITHUB_RUN_ATTEMPT:-}" --run-id "${GITHUB_RUN_ID:-}" --selected-tag "${SELECTED_TAG:-}")"; then
+            echo "reused=true" >> "${GITHUB_OUTPUT}"
+            printf '%s\n' "${proof}" >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "reused=false" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Cache pnpm store
+        if: steps.reuse.outputs.reused != 'true'
         # zizmor: ignore[cache-poisoning] PR jobs do not write this cache; only reviewed main/tag jobs share it.
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -994,9 +1116,11 @@ jobs:
           restore-keys: pnpm-store-
 
       - name: Install dependencies
+        if: steps.reuse.outputs.reused != 'true'
         run: pnpm install --frozen-lockfile
 
       - name: Run built-artifact smoke tests
+        if: steps.reuse.outputs.reused != 'true'
         run: pnpm -w test:smoke
 
       - name: Upload smoke failure evidence
@@ -1013,22 +1137,40 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      actions: read
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Reuse exact-commit or notes-only candidate recovery smoke
+        id: reuse
+        if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && contains(fromJSON('["release-gate","full"]'), inputs.gate))
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SELECTED_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.candidate_tag }}
+        run: |
+          if proof="$(node scripts/release-ci-reuse.mjs --repository "${GITHUB_REPOSITORY}" --workflow ci.yml --sha "${GITHUB_SHA}" --job "L5 app-image stopped-server recovery" --event "${GITHUB_EVENT_NAME:-}" --attempt "${GITHUB_RUN_ATTEMPT:-}" --run-id "${GITHUB_RUN_ID:-}" --selected-tag "${SELECTED_TAG:-}")"; then
+            echo "reused=true" >> "${GITHUB_OUTPUT}"
+            printf '%s\n' "${proof}" >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "reused=false" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Set up the pinned root Node toolchain
+        if: steps.reuse.outputs.reused != 'true'
         uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: false
           install_args: node
 
       - name: Build the disposable app image
+        if: steps.reuse.outputs.reused != 'true'
         run: scripts/docker/build-image.sh app
 
       - name: Run the stopped-server recovery image smoke
+        if: steps.reuse.outputs.reused != 'true'
         env:
           OPENKIT_TEST_APP_IMAGE_RECOVERY: "1"
         run: bash scripts/test-env.sh host node --test scripts/docker/app-admin-recovery-smoke.test.mjs
@@ -1212,11 +1354,9 @@ jobs:
           OPENSHELL_TAG: ${{ steps.openshell.outputs.tag }}
         run: |
           mkdir -p nanohost-input
-          # Use the image's built-in Node downloader; no extra tool installation is needed.
+          # Use the image's built-in Node downloader with bounded retries and isolated temp files.
           node --input-type=module <<'NODE'
-          import { createWriteStream } from 'node:fs';
-          import { Readable } from 'node:stream';
-          import { pipeline } from 'node:stream/promises';
+          import { downloadFileWithRetry } from './scripts/release-safety.mjs';
 
           const { OPENSHELL_TAG, OPENSHELL_COMMIT, OPENSHELL_AMD64_ARCHIVE, OPENSHELL_ARCHIVE } = process.env;
           const inputs = [
@@ -1238,9 +1378,7 @@ jobs:
             ],
           ];
           for (const [name, url] of inputs) {
-            const response = await fetch(url);
-            if (!response.ok) throw new Error(`Release input download failed: ${response.status} ${url}`);
-            await pipeline(Readable.fromWeb(response.body), createWriteStream(`nanohost-input/${name}`));
+            await downloadFileWithRetry(url, `nanohost-input/${name}`);
           }
           NODE
           node scripts/package-release-assets.mjs \
@@ -1532,10 +1670,15 @@ jobs:
     name: Release candidate inputs
     if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["release-gate","full"]'), inputs.gate))
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+      actions: read
     outputs:
       enabled: ${{ steps.plan.outputs.enabled }}
       direct: ${{ steps.plan.outputs.direct }}
       tag: ${{ steps.plan.outputs.tag }}
+      already_admitted: ${{ steps.plan.outputs.already_admitted }}
       worker-matrix: ${{ steps.plan.outputs.worker-matrix }}
       app-matrix: ${{ steps.plan.outputs.app-matrix }}
     steps:
@@ -1548,11 +1691,12 @@ jobs:
         id: plan
         env:
           CANDIDATE_TAG: ${{ inputs.candidate_tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node scripts/release-candidate.mjs select --tag "${CANDIDATE_TAG}" >> "${GITHUB_OUTPUT}"
 
   candidate-worker-images:
     name: ${{ matrix.jobName }}
-    if: needs.candidate-plan.outputs.enabled == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["release-gate","full"]'), inputs.gate)))
+    if: needs.candidate-plan.outputs.enabled == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main' && !(needs.candidate-plan.outputs.direct != 'true' && needs.candidate-plan.outputs.already_admitted == 'true')) || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["release-gate","full"]'), inputs.gate)))
     needs: candidate-plan
     runs-on: ${{ matrix.runner }}
     permissions:
@@ -1626,7 +1770,7 @@ jobs:
 
   candidate-worker-index:
     name: Candidate index (${{ matrix.id }})
-    if: needs.candidate-plan.outputs.enabled == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["release-gate","full"]'), inputs.gate)))
+    if: needs.candidate-plan.outputs.enabled == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main' && !(needs.candidate-plan.outputs.direct != 'true' && needs.candidate-plan.outputs.already_admitted == 'true')) || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["release-gate","full"]'), inputs.gate)))
     needs: [candidate-plan, candidate-worker-images, container-image-matrix]
     runs-on: ubuntu-24.04
     permissions:
@@ -1698,7 +1842,7 @@ jobs:
 
   candidate-app-images:
     name: ${{ matrix.jobName }}
-    if: needs.candidate-plan.outputs.enabled == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["release-gate","full"]'), inputs.gate)))
+    if: needs.candidate-plan.outputs.enabled == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main' && !(needs.candidate-plan.outputs.direct != 'true' && needs.candidate-plan.outputs.already_admitted == 'true')) || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["release-gate","full"]'), inputs.gate)))
     needs: [candidate-plan, candidate-worker-index]
     runs-on: ${{ matrix.runner }}
     permissions:
@@ -1711,7 +1855,7 @@ jobs:
 
   candidate-app-index:
     name: Candidate index (${{ matrix.id }})
-    if: needs.candidate-plan.outputs.enabled == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["release-gate","full"]'), inputs.gate)))
+    if: needs.candidate-plan.outputs.enabled == 'true' && ((github.event_name == 'push' && github.ref == 'refs/heads/main' && !(needs.candidate-plan.outputs.direct != 'true' && needs.candidate-plan.outputs.already_admitted == 'true')) || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["release-gate","full"]'), inputs.gate)))
     needs: [candidate-plan, candidate-app-images, container-image-matrix]
     runs-on: ubuntu-24.04
     permissions:
@@ -1725,11 +1869,12 @@ jobs:
   candidate-registry:
     name: Prerelease registry admission
     if: >-
-      always() && needs.candidate-plan.outputs.enabled == 'true' && needs.candidate-app-index.result == 'success' &&
+      always() && needs.candidate-plan.outputs.enabled == 'true' &&
+      !(github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.candidate-plan.outputs.direct != 'true' && needs.candidate-plan.outputs.already_admitted == 'true') &&
+      needs.candidate-app-index.result == 'success' &&
       needs.l0-l2.result == 'success' && needs.nano-core-e2e.result == 'success' && needs.web-e2e.result == 'success' &&
       needs.smoke.result == 'success' && needs.app-image-admin-recovery.result == 'success' &&
-      needs.nanohost-installer.result == 'success' &&
-      (github.ref != 'refs/heads/main' || needs.qualify-nanohost.result == 'success')
+      needs.nanohost-installer.result == 'success' && needs.qualify-nanohost.result == 'success'
     needs: [candidate-plan, candidate-app-index, l0-l2, nano-core-e2e, web-e2e, smoke, app-image-admin-recovery, nanohost-installer, qualify-nanohost]
     runs-on: ubuntu-24.04
     permissions:
@@ -1743,13 +1888,13 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Set up the pinned SBOM runtime
-        if: github.ref == 'refs/heads/main' && needs.candidate-plan.outputs.direct != 'true'
+        if: (github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev')) && needs.candidate-plan.outputs.direct != 'true'
         uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
           cache: false
           install_args: node
       - name: Install checksum-bound inventory and workflow tools
-        if: github.ref == 'refs/heads/main' && needs.candidate-plan.outputs.direct != 'true'
+        if: (github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev')) && needs.candidate-plan.outputs.direct != 'true'
         run: |
           node scripts/install-security-tools.mjs --all --directory "${RUNNER_TEMP}/security-tools"
           echo "${RUNNER_TEMP}/security-tools" >> "${GITHUB_PATH}"
@@ -1767,13 +1912,13 @@ jobs:
           CANDIDATE_TAG: ${{ needs.candidate-plan.outputs.tag }}
         run: node scripts/release-registry-evidence.mjs --tag "${CANDIDATE_TAG}" --directory temp/registry-admission
       - name: Download the qualified prerelease archives for inventory
-        if: github.ref == 'refs/heads/main' && needs.candidate-plan.outputs.direct != 'true'
+        if: (github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev')) && needs.candidate-plan.outputs.direct != 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: release-portable-assets-${{ github.run_attempt }}
           path: qualified-assets
       - name: Generate every prerelease candidate SBOM before admission
-        if: github.ref == 'refs/heads/main' && needs.candidate-plan.outputs.direct != 'true'
+        if: (github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev')) && needs.candidate-plan.outputs.direct != 'true'
         env:
           CANDIDATE_TAG: ${{ needs.candidate-plan.outputs.tag }}
         run: |
@@ -2033,6 +2178,10 @@ jobs:
         id: candidate
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CANDIDATE_RUN_ID: ${{ needs.release-preflight.outputs.candidate_run_id }}
+          CANDIDATE_ATTEMPT: ${{ needs.release-preflight.outputs.candidate_attempt }}
+          GOLDEN_RUN_ID: ${{ needs.release-preflight.outputs.golden_run_id }}
+          GOLDEN_ATTEMPT: ${{ needs.release-preflight.outputs.golden_attempt }}
         run: |
           if [ "${DIRECT}" = true ]; then
             node --input-type=module <<'NODE' >> "${GITHUB_OUTPUT}"
@@ -2045,6 +2194,8 @@ jobs:
           NODE
           else
             node scripts/release-candidate.mjs fetch --id app --tag "${RELEASE_TAG}" \
+              --run-id "${CANDIDATE_RUN_ID}" --attempt "${CANDIDATE_ATTEMPT}" \
+              --golden-run-id "${GOLDEN_RUN_ID}" --golden-attempt "${GOLDEN_ATTEMPT}" \
               --directory "${RUNNER_TEMP}/app-prebuilt" >> "${GITHUB_OUTPUT}"
           fi
 
@@ -2141,7 +2292,7 @@ jobs:
 
   image-security-diagnostic:
     name: Diagnose current candidate platform digests (${{ matrix.id }})
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.candidate-plan.outputs.enabled == 'true' && needs.candidate-plan.outputs.direct != 'true'
+    if: ((github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.candidate-plan.outputs.already_admitted != 'true') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' && contains(fromJSON('["release-gate","full"]'), inputs.gate))) && needs.candidate-plan.outputs.enabled == 'true' && needs.candidate-plan.outputs.direct != 'true'
     needs: [candidate-plan, candidate-app-index, container-image-matrix]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -2278,14 +2429,30 @@ jobs:
           PRESENT: ${{ steps.existing.outputs.present }}
           EXISTING_DIGEST: ${{ steps.existing.outputs.digest }}
           LATEST_BEFORE: ${{ steps.existing.outputs.latest_before }}
+          CANDIDATE_RUN_ID: ${{ needs.release-preflight.outputs.candidate_run_id }}
+          CANDIDATE_ATTEMPT: ${{ needs.release-preflight.outputs.candidate_attempt }}
+          GOLDEN_RUN_ID: ${{ needs.release-preflight.outputs.golden_run_id }}
+          GOLDEN_ATTEMPT: ${{ needs.release-preflight.outputs.golden_attempt }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [ "${IMAGE_ID}" = app ]; then
             node scripts/release-app-native.mjs join app-evidence/app-candidate.json app-evidence >> "${GITHUB_OUTPUT}"
-          elif [ "${PRESENT}" = true ]; then
-            echo "digest=${EXISTING_DIGEST}" >> "${GITHUB_OUTPUT}"
           else
-            node scripts/release-candidate.mjs fetch --id "${IMAGE_ID}" --tag "${GITHUB_REF_NAME}" --directory "temp/security-${IMAGE_ID}" >> "${GITHUB_OUTPUT}"
+            fetched_out="$(node scripts/release-candidate.mjs fetch --id "${IMAGE_ID}" --tag "${GITHUB_REF_NAME}" --run-id "${CANDIDATE_RUN_ID}" --attempt "${CANDIDATE_ATTEMPT}" --golden-run-id "${GOLDEN_RUN_ID}" --golden-attempt "${GOLDEN_ATTEMPT}" --directory "temp/security-${IMAGE_ID}")"
+            fetched_digest="$(printf '%s\n' "${fetched_out}" | sed -n 's/^digest=//p' | head -n 1)"
+            case "${fetched_digest}" in
+              sha256:*) ;;
+              *) echo "Proved candidate did not resolve to an OCI digest." >&2; exit 1 ;;
+            esac
+            if [ "${PRESENT}" = true ]; then
+              if [ "${fetched_digest}" != "${EXISTING_DIGEST}" ]; then
+                echo "Immutable Worker identity differs from the proved candidate." >&2
+                exit 1
+              fi
+              echo "digest=${EXISTING_DIGEST}" >> "${GITHUB_OUTPUT}"
+            else
+              printf '%s\n' "${fetched_out}" >> "${GITHUB_OUTPUT}"
+            fi
           fi
       - name: Admit every platform digest before publication
         if: env.DIRECT == 'false'
@@ -3140,13 +3307,57 @@ jobs:
           REPOSITORY_PRIVATE: ${{ github.event.repository.private }}
           TEST_IMAGE: ${{ needs.test-image.outputs.image }}
         run: |
-          release_json="$(gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --json tagName,isDraft,isPrerelease,assets,body)"
+          err_file="$(mktemp)"
+          trap 'rm -f "${err_file}"' EXIT
+          is_retryable_failure() {
+            local rc="$1" file="$2"
+            [ "${rc}" -gt 128 ] && return 1
+            if [ "${rc}" -eq 124 ]; then return 0; fi
+            if grep -Eiq 'secondary rate limit|rate limit exceeded|too many requests' "${file}"; then
+              return 0
+            fi
+            if grep -Eiq '(HTTP|status( code)?|returned error)[:/ 12.]*(40[0-8]|409|41[0-9]|42[0-8]|4[3-9][0-9])|unauthorized|forbidden|authentication (required|failed)|not found|permission denied' "${file}"; then
+              return 1
+            fi
+            grep -Eiq '(HTTP|status( code)?|returned error)[:/ 12.]*(429|50[0234])|rate limit|TLS handshake timeout|connection reset|connection refused|i/o timeout|timed out|temporary failure|no such host|Could not resolve host|unexpected EOF|early EOF|bad gateway|service unavailable|gateway timeout' "${file}"
+          }
+          retry_read() {
+            local attempt out rc
+            for attempt in 1 2 3; do
+              rc=0
+              out="$(timeout 120s "$@" 2>"${err_file}")" || rc=$?
+              if [ "${rc}" -eq 0 ]; then
+                printf '%s\n' "${out}"
+                return 0
+              fi
+              cat "${err_file}" >&2
+              if ! is_retryable_failure "${rc}" "${err_file}"; then return "${rc}"; fi
+              [ "${attempt}" -lt 3 ] && sleep $((attempt * 2))
+            done
+            return "${rc}"
+          }
+          release_json="$(retry_read gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --json tagName,isDraft,isPrerelease,assets,body)"
           if [[ "${GITHUB_REF_NAME}" != *-* ]]; then
-            [ "$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)" = "${GITHUB_REF_NAME}" ] ||
+            [ "$(retry_read gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)" = "${GITHUB_REF_NAME}" ] ||
               { echo 'GitHub Latest differs from the stable tag.' >&2; exit 1; }
           fi
-          mkdir release-download
-          gh release download "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --dir release-download
+          download_ok=0
+          for attempt in 1 2 3; do
+            rm -rf "release-download-attempt-${attempt}"
+            mkdir "release-download-attempt-${attempt}"
+            rc=0
+            timeout 120s gh release download "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --dir "release-download-attempt-${attempt}" 2>"${err_file}" || rc=$?
+            if [ "${rc}" -eq 0 ]; then
+              mv "release-download-attempt-${attempt}" release-download
+              download_ok=1
+              break
+            fi
+            cat "${err_file}" >&2
+            rm -rf "release-download-attempt-${attempt}"
+            if ! is_retryable_failure "${rc}" "${err_file}"; then exit "${rc}"; fi
+            [ "${attempt}" -lt 3 ] && sleep $((attempt * 2))
+          done
+          [ "${download_ok}" = 1 ] || { echo 'GitHub Release asset download failed after 3 attempts.' >&2; exit 1; }
           checksum="$(sha256sum release-download/SHA256SUMS | cut -d ' ' -f1)"
           visibility=public
           if [ "${REPOSITORY_PRIVATE}" = "true" ]; then visibility=private; fi

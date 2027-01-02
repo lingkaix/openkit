@@ -1,9 +1,353 @@
 /** Shared release evidence: credential-safe retention, canonical identities and single-shot effects. */
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { constants, promises as fs } from 'node:fs';
+import { constants, promises as fs, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { CREDENTIAL_PATTERN } from './credential-patterns.mjs';
+import { isDirectStableTag, parseVersionTag } from './lib/release-version.mjs';
+
+const RETRYABLE_NET_CODES = new Set([
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ECONNABORTED',
+  'ETIMEDOUT',
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'EPIPE',
+  'ERR_STREAM_PREMATURE_CLOSE',
+]);
+
+const CANDIDATE_DIGEST = /^sha256:[a-f0-9]{64}$/;
+
+function candidateTag(tag) {
+  if (isDirectStableTag(tag)) return true;
+  try {
+    return parseVersionTag(tag).includes('-');
+  } catch {
+    return false;
+  }
+}
+
+function requireCandidateFact(value, message) {
+  if (!value) throw Error(`Candidate refused: ${message}`);
+}
+
+/** Apply immutable platform identity rules before index construction and before promotion. */
+export function validateCandidatePlatform(entry, { repository, sha: source, tag, image }) {
+  requireCandidateFact(CANDIDATE_DIGEST.test(entry.digest ?? ''), 'platform digest');
+  requireCandidateFact(
+    entry.labels?.['org.opencontainers.image.source'] === `https://github.com/${repository}` &&
+      entry.labels['org.opencontainers.image.revision'] === source &&
+      entry.labels['org.opencontainers.image.version'] === tag.slice(1),
+    'OCI source/revision/version'
+  );
+  requireCandidateFact(
+    entry.smoke?.sha === source &&
+      entry.smoke.digest === entry.digest &&
+      entry.smoke.conclusion === 'success',
+    'exact-P digest smoke'
+  );
+  if (image.kind === 'app')
+    requireCandidateFact(
+      entry.appIdentity?.releaseTag === tag && entry.appIdentity.sourceCommit === source,
+      'App identity'
+    );
+}
+
+/** Index promotion and App builds both require every catalog platform's exact smoke result. */
+export function validateCandidatePlatforms(record, { repository, sha: source, tag, image }) {
+  requireCandidateFact(
+    Array.isArray(record.platforms) &&
+      record.platforms.length === image.platforms.length &&
+      new Set(image.platforms).size === image.platforms.length,
+    'complete platform set'
+  );
+  for (const platform of image.platforms) {
+    const matches = record.platforms.filter((p) => p.platform === platform);
+    requireCandidateFact(matches.length === 1, 'unique platform');
+    validateCandidatePlatform(matches[0], { repository, sha: source, tag, image });
+  }
+}
+
+/** Check the complete source, provenance, metadata and exact-digest smoke binding. */
+export function validateCandidate(record, { repository, sha: source, tag, inputs, proof, image }) {
+  const coordinate = `ghcr.io/${repository.split('/')[0].toLowerCase()}/${image.repository}`;
+  requireCandidateFact(
+    record?.schemaVersion === 1 && record.repository === repository,
+    'repository'
+  );
+  requireCandidateFact(/^[a-f0-9]{40}$/.test(source) && record.sha === source, 'exact P');
+  requireCandidateFact(candidateTag(tag) && record.tag === tag, 'intended release tag');
+  requireCandidateFact(/^[a-f0-9]{64}$/.test(inputs) && record.inputs === inputs, 'proved inputs');
+  requireCandidateFact(
+    proof &&
+      Number.isSafeInteger(proof.jobId) &&
+      proof.jobId > 0 &&
+      Number.isSafeInteger(proof.runId) &&
+      proof.runId > 0 &&
+      Number.isSafeInteger(proof.attempt) &&
+      proof.attempt > 0 &&
+      record.provenance?.runId === proof.runId &&
+      record.provenance.attempt === proof.attempt,
+    'run/latest-attempt provenance'
+  );
+  requireCandidateFact(
+    record.id === image.id &&
+      record.image === coordinate &&
+      CANDIDATE_DIGEST.test(record.digest ?? ''),
+    'image identity'
+  );
+  validateCandidatePlatforms(record, { repository, sha: source, tag, image });
+  return record;
+}
+
+/** Registry observations bind the candidate index to precisely the recorded platform manifests. */
+export function verifyIndex(record, index) {
+  requireCandidateFact(
+    Array.isArray(index?.manifests) && index.manifests.length === record.platforms.length,
+    'index platform set'
+  );
+  for (const p of record.platforms)
+    requireCandidateFact(
+      index.manifests.filter(
+        (m) =>
+          `${m.platform?.os}/${m.platform?.architecture}` === p.platform && m.digest === p.digest
+      ).length === 1,
+      'index/platform digest equality'
+    );
+}
+
+/** Name the Worker image that an App carries, from the index record of the same source, run attempt, and catalog definition. */
+export function workerImageOf(record, { repository, sha: source, tag, runId, attempt, image }) {
+  requireCandidateFact(
+    record?.id === 'worker-runtimes' &&
+      record.repository === repository &&
+      record.sha === source &&
+      record.tag === tag &&
+      record.provenance?.runId === runId &&
+      record.provenance.attempt === attempt,
+    'Worker index of this attempt'
+  );
+  requireCandidateFact(
+    CANDIDATE_DIGEST.test(record.digest ?? '') &&
+      Array.isArray(record.platforms) &&
+      record.platforms.length > 0 &&
+      record.platforms.every((p) => CANDIDATE_DIGEST.test(p.digest ?? '')),
+    'Worker index digests'
+  );
+  requireCandidateFact(
+    image &&
+      image.id === 'worker-runtimes' &&
+      record.image === `ghcr.io/${repository.split('/')[0].toLowerCase()}/${image.repository}`,
+    'Worker index repository'
+  );
+  validateCandidatePlatforms(record, { repository, sha: source, tag, image });
+  return {
+    reference: `${record.image}@${record.digest}`,
+    platforms: record.platforms.map(({ platform, digest }) => ({ platform, digest })),
+  };
+}
+
+/** HTTP 429 is the sole retryable 4xx exception alongside transient 502/503/504 gateway faults. */
+export function isRetryableHttpStatus(status) {
+  return status === 429 || status === 502 || status === 503 || status === 504;
+}
+
+function sleepAsync(delayMs) {
+  return delayMs > 0 ? new Promise((resolve) => setTimeout(resolve, delayMs)) : Promise.resolve();
+}
+
+function isRetryableFetchError(error) {
+  if (!error || error.nonRetryable) return false;
+  if (error.name === 'AbortError' || error.name === 'TimeoutError' || error.name === 'TypeError') {
+    return true;
+  }
+  const code = error.code ?? error.cause?.code;
+  if (
+    code &&
+    (RETRYABLE_NET_CODES.has(code) ||
+      String(code).startsWith('UND_ERR_CONNECT') ||
+      String(code).startsWith('UND_ERR_HEADERS_TIMEOUT') ||
+      String(code).startsWith('UND_ERR_BODY_TIMEOUT') ||
+      String(code).startsWith('UND_ERR_SOCKET'))
+  ) {
+    return true;
+  }
+  return Boolean(
+    error instanceof Error &&
+      /HTTP request timeout|Download timeout|premature close|terminated|socket hang up|body timeout/iu.test(
+        error.message
+      )
+  );
+}
+
+function abortRace(signal, timeoutMessage) {
+  let cleanup = () => {};
+  const promise = new Promise((_, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error(timeoutMessage));
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+    cleanup = () => signal.removeEventListener('abort', onAbort);
+  });
+  // Avoid unhandled rejections if the main promise settles before abort fires.
+  promise.catch(() => {});
+  return { promise, cleanup };
+}
+
+/** Execute a read-only HTTP request with bounded retries, full-body deadline and immediate 4xx fail-closed. */
+export async function fetchWithRetry(
+  url,
+  {
+    headers,
+    redirect = 'error',
+    timeoutMs = 30000,
+    maxBytes,
+    attempts = 3,
+    baseDelayMs = 250,
+    fetchImpl = fetch,
+  } = {}
+) {
+  if (!Number.isSafeInteger(attempts) || attempts < 1)
+    throw Error('Bounded retry count must be a positive integer');
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error('HTTP request timeout')), timeoutMs);
+    const race = abortRace(controller.signal, 'HTTP request timeout');
+    let response;
+    try {
+      response = await Promise.race([
+        fetchImpl(url, {
+          headers,
+          redirect,
+          signal: controller.signal,
+        }),
+        race.promise,
+      ]);
+      if (!response.ok) {
+        await response.body?.cancel?.().catch(() => {});
+        if (!isRetryableHttpStatus(response.status) || attempt + 1 >= attempts) {
+          const nonRetryable = new Error(`HTTP request failed with status ${response.status}`);
+          nonRetryable.nonRetryable = !isRetryableHttpStatus(response.status);
+          throw nonRetryable;
+        }
+        throw new Error(`HTTP request failed with status ${response.status}`);
+      }
+      const rawBuf =
+        typeof response.arrayBuffer === 'function'
+          ? await Promise.race([response.arrayBuffer(), race.promise])
+          : Buffer.from(await Promise.race([response.text(), race.promise]), 'utf8');
+      const bytes = Buffer.from(rawBuf);
+      if (maxBytes !== undefined && bytes.length > maxBytes) {
+        const oversize = new Error('HTTP response exceeds maximum size');
+        oversize.nonRetryable = true;
+        throw oversize;
+      }
+      const status = response.status ?? 200;
+      return new Response(status === 204 || status === 304 ? null : bytes, {
+        status,
+        statusText: response.statusText ?? '',
+        headers: response.headers,
+      });
+    } catch (error) {
+      await response?.body?.cancel?.().catch(() => {});
+      if (
+        error?.nonRetryable ||
+        (!isRetryableFetchError(error) &&
+          !(error instanceof Error && /status (?:429|502|503|504)\b/u.test(error.message))) ||
+        attempt + 1 >= attempts
+      ) {
+        throw error;
+      }
+    } finally {
+      clearTimeout(timer);
+      race.cleanup();
+    }
+    await sleepAsync(baseDelayMs * 2 ** attempt);
+  }
+  throw Error('HTTP request retries exhausted');
+}
+
+/** Download a file through an isolated temporary path, verifying full body completion and optional checksum before atomic install. */
+export async function downloadFileWithRetry(
+  url,
+  destinationPath,
+  {
+    headers,
+    redirect = 'follow',
+    timeoutMs = 60000,
+    maxBytes = 256 * 1024 * 1024,
+    attempts = 3,
+    baseDelayMs = 250,
+    verifyBytes,
+    fetchImpl = fetch,
+  } = {}
+) {
+  if (!Number.isSafeInteger(attempts) || attempts < 1)
+    throw Error('Bounded retry count must be a positive integer');
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error('Download timeout')), timeoutMs);
+    const race = abortRace(controller.signal, 'Download timeout');
+    const tempPath = `${destinationPath}.part-${process.pid}-${attempt}-${randomUUID()}`;
+    let response;
+    try {
+      response = await Promise.race([
+        fetchImpl(url, {
+          headers,
+          redirect,
+          signal: controller.signal,
+        }),
+        race.promise,
+      ]);
+      if (!response.ok) {
+        await response.body?.cancel?.().catch(() => {});
+        if (!isRetryableHttpStatus(response.status) || attempt + 1 >= attempts) {
+          const err = new Error(`Download failed with status ${response.status}`);
+          err.nonRetryable = !isRetryableHttpStatus(response.status);
+          throw err;
+        }
+        throw new Error(`Download failed with status ${response.status}`);
+      }
+      const bytes = Buffer.from(await Promise.race([response.arrayBuffer(), race.promise]));
+      if (bytes.length > maxBytes) {
+        const oversize = new Error('Downloaded payload exceeds maximum size');
+        oversize.nonRetryable = true;
+        throw oversize;
+      }
+      if (verifyBytes) {
+        try {
+          verifyBytes(bytes);
+        } catch (verifyError) {
+          verifyError.nonRetryable = true;
+          throw verifyError;
+        }
+      }
+      writeFileSync(tempPath, bytes, { flag: 'wx', mode: 0o600 });
+      renameSync(tempPath, destinationPath);
+      return bytes;
+    } catch (error) {
+      await response?.body?.cancel?.().catch(() => {});
+      rmSync(tempPath, { force: true });
+      if (
+        error?.nonRetryable ||
+        (!isRetryableFetchError(error) &&
+          !(error instanceof Error && /status (?:429|502|503|504)\b/u.test(error.message))) ||
+        attempt + 1 >= attempts
+      ) {
+        throw error;
+      }
+    } finally {
+      clearTimeout(timer);
+      race.cleanup();
+      rmSync(tempPath, { force: true });
+    }
+    await sleepAsync(baseDelayMs * 2 ** attempt);
+  }
+  throw Error('Download retries exhausted');
+}
 
 /** Hex SHA-256 identity for retained bytes and manifests. */
 export const sha = (bytes) => createHash('sha256').update(bytes).digest('hex');

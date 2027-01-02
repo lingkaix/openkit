@@ -9,6 +9,7 @@ import { parseArgs } from 'node:util';
 import { gitCommit, gitNames, readGit, scanSecrets, secretDiagnostic } from './check-secrets.mjs';
 import { changedFiles, checkWorkflows } from './check-workflows.mjs';
 import { CREDENTIAL_PATTERN } from './credential-patterns.mjs';
+import { fetchWithRetry } from './release-safety.mjs';
 import { assertReleaseFindingGate, releaseFindingRecord } from './security-findings.mjs';
 import { readSecurityFindingRegister } from './security-register.mjs';
 import {
@@ -63,13 +64,17 @@ function snapshot(repoRoot, root, selection, staged) {
   return locks;
 }
 
-/** Read a current structured exploitation source without accepting advisory prose as evidence. */
-async function currentKev() {
-  const response = await fetch(
-    'https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json',
-    { signal: AbortSignal.timeout(30000) }
-  );
-  if (!response.ok) throw Error('Structured exploitation source unavailable');
+/** Read a current structured exploitation source with bounded retries without accepting advisory prose as evidence. */
+export async function currentKev({ fetchImpl = fetch } = {}) {
+  let response;
+  try {
+    response = await fetchWithRetry(
+      'https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json',
+      { timeoutMs: 30000, baseDelayMs: fetchImpl === fetch ? 250 : 1, fetchImpl }
+    );
+  } catch {
+    throw Error('Structured exploitation source unavailable');
+  }
   const bytes = Buffer.from(await response.arrayBuffer());
   if (bytes.length > 16 * 1024 * 1024) throw Error('Structured exploitation source too large');
   return kevIds(JSON.parse(bytes.toString('utf8')));
@@ -144,6 +149,8 @@ export async function checkSecurity({
   release = false,
   register,
   now = Date.now(),
+  knownCves: providedKnownCves,
+  fetchImpl = fetch,
 } = {}) {
   if (staged && release) throw Error('A staged index is not a release commit');
   if (release && base !== undefined)
@@ -180,7 +187,9 @@ export async function checkSecurity({
           gitCommit(repoRoot, staged ? 'HEAD' : (base ?? 'HEAD^')),
           false
         );
-    const knownCves = previous.length || after.length ? await currentKev() : new Set();
+    const knownCves =
+      providedKnownCves ??
+      (previous.length || after.length ? await currentKev({ fetchImpl }) : new Set());
     const findings = scanLocks(temporary, previous, after, knownCves);
     findings.after.forEach(reportFinding);
     if (release) assertReleaseFindingGate({ findings: findings.after, register, now });
@@ -193,14 +202,21 @@ export async function checkSecurity({
 }
 
 /** Read-only candidate/daily image checks. Only the candidate form admits a release. */
-export async function checkImages({ images, release = false, register, now = Date.now() }) {
+export async function checkImages({
+  images,
+  release = false,
+  register,
+  now = Date.now(),
+  knownCves: providedKnownCves,
+  fetchImpl = fetch,
+}) {
   if (!Array.isArray(images) || !images.length)
     throw Error('Image scan requires exact platform manifests');
   const temporary = mkdtempSync(join(tmpdir(), 'openkit-image-security-'));
   try {
     const config = join(temporary, 'scanner.toml');
     writeFileSync(config, '', { flag: 'wx' });
-    const knownCves = await currentKev();
+    const knownCves = providedKnownCves ?? (await currentKev({ fetchImpl }));
     const env = {
       PATH: process.env.PATH,
       TMPDIR: process.env.TMPDIR,

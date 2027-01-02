@@ -25,17 +25,89 @@ export function verifyToolDownload(bytes, sha256) {
     throw Error('Security tool checksum mismatch');
 }
 
+const RETRYABLE_TOOL_HTTP = new Set([429, 502, 503, 504]);
+
+function toolAbortRace(signal) {
+  let cleanup = () => {};
+  const promise = new Promise((_, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error('Security tool download timeout'));
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+    cleanup = () => signal.removeEventListener('abort', onAbort);
+  });
+  promise.catch(() => {});
+  return { promise, cleanup };
+}
+
+/** Download tool bytes with bounded retries and per-attempt timeout using Node built-ins only for isolated Docker stages. */
+export async function downloadVerifiedToolBytes(
+  url,
+  sha256,
+  { attempts = 3, timeoutMs = 60000, baseDelayMs = 250, fetchImpl = fetch } = {}
+) {
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(new Error('Security tool download timeout')),
+      timeoutMs
+    );
+    const race = toolAbortRace(controller.signal);
+    let response;
+    try {
+      response = await Promise.race([fetchImpl(url, { signal: controller.signal }), race.promise]);
+      if (!response.ok) {
+        await response.body?.cancel?.().catch(() => {});
+        const failure = new Error(`Security tool download failed (${response.status})`);
+        failure.retryable = RETRYABLE_TOOL_HTTP.has(response.status);
+        throw failure;
+      }
+      const bytes = Buffer.from(await Promise.race([response.arrayBuffer(), race.promise]));
+      try {
+        verifyToolDownload(bytes, sha256);
+      } catch (checksumError) {
+        checksumError.retryable = false;
+        throw checksumError;
+      }
+      return bytes;
+    } catch (error) {
+      await response?.body?.cancel?.().catch(() => {});
+      const retryable =
+        error?.retryable === true ||
+        (error?.retryable !== false &&
+          (error?.name === 'AbortError' ||
+            error?.name === 'TimeoutError' ||
+            error?.name === 'TypeError' ||
+            /download timeout|premature close|terminated|socket hang up/iu.test(
+              error?.message ?? ''
+            )));
+      if (!retryable || attempt + 1 >= attempts) throw error;
+    } finally {
+      clearTimeout(timer);
+      race.cleanup();
+    }
+    if (baseDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, baseDelayMs * 2 ** attempt));
+    }
+  }
+  throw Error('Security tool download failed');
+}
+
 /** Install a named tool from its fixed release; platform selection never changes its version. */
-export async function installSecurityTool({ tool, directory, architecture = process.arch }) {
+export async function installSecurityTool({
+  tool,
+  directory,
+  architecture = process.arch,
+  fetchImpl = fetch,
+}) {
   const pins = JSON.parse(readFileSync(new URL('./security-tools.json', import.meta.url), 'utf8'));
   const pin = pins[tool];
   const platform = { x64: 'amd64', arm64: 'arm64' }[architecture];
   const asset = pin?.platforms?.[platform];
   if (process.platform !== 'linux' || !asset) throw Error('Unsupported security tool or platform');
-  const response = await fetch(asset.url, { signal: AbortSignal.timeout(60000) });
-  if (!response.ok) throw Error(`Security tool download failed (${response.status})`);
-  const bytes = Buffer.from(await response.arrayBuffer());
-  verifyToolDownload(bytes, asset.sha256);
+  const bytes = await downloadVerifiedToolBytes(asset.url, asset.sha256, { fetchImpl });
   const temporary = mkdtempSync(join(tmpdir(), 'openkit-security-tools-'));
   try {
     const archive = join(temporary, 'download');

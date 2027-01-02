@@ -9,6 +9,14 @@ import { parseVersionTag } from './lib/release-version.mjs';
 const DIGEST = /^sha256:[a-f0-9]{64}$/u;
 const NOT_FOUND =
   /(?:manifest unknown|name unknown|no such manifest|^error:\s+\S+:\s+not found$)/imu;
+const NON_RETRYABLE_REGISTRY =
+  /\b(?:unauthorized|authentication required|denied|forbidden|(?:HTTP|status(?:\s+code)?)[:/\s12.]*(?:40[0-8]|409|41\d|42[0-8]|4[3-9]\d))\b/iu;
+const RETRYABLE_REGISTRY =
+  /\b(?:(?:429|502|503|504)\b|TLS handshake timeout|connection reset|i\/o timeout|temporary failure|no such host|Could not resolve host|EOF)/iu;
+
+function sleepSync(delayMs) {
+  if (delayMs > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delayMs);
+}
 
 /**
  * Inspects one release image identity without treating registry failures as absence.
@@ -48,21 +56,39 @@ export function inspectReleaseImageState(input) {
  * @param {(reference: string) => import('node:child_process').SpawnSyncReturns<string>} [inspect] Registry command adapter used by tests.
  * @returns {string} OCI digest or an empty string when the reference does not exist.
  */
-export function resolveImageDigest(reference, inspect = inspectWithDocker) {
-  const result = inspect(reference);
-  if (result.error) {
-    throw new Error(`Unable to inspect ${reference}: ${result.error.message}`);
-  }
-  const output = `${result.stdout ?? ''}${result.stderr ?? ''}`.trim();
-  if (result.status === 0) {
-    const digest = String(result.stdout ?? '').trim();
-    if (!DIGEST.test(digest)) {
-      throw new Error(`Registry returned an invalid digest for ${reference}: ${digest}`);
+export function resolveImageDigest(
+  reference,
+  inspect = inspectWithDocker,
+  { attempts = 3, baseDelayMs = 500 } = {}
+) {
+  if (!Number.isSafeInteger(attempts) || attempts < 1)
+    throw new Error('Bounded registry retry count must be a positive integer');
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const result = inspect(reference);
+    const output = `${result.stdout ?? ''}${result.stderr ?? ''}`.trim();
+    if (!result.error && !result.signal && result.status === 0) {
+      const digest = String(result.stdout ?? '').trim();
+      if (!DIGEST.test(digest)) {
+        throw new Error(`Registry returned an invalid digest for ${reference}: ${digest}`);
+      }
+      return digest;
     }
-    return digest;
+    if (!result.error && !result.signal && result.status === 1 && NOT_FOUND.test(output)) {
+      return '';
+    }
+    const isTimeout = result.error?.code === 'ETIMEDOUT';
+    const isExternalSignal = Boolean(result.signal) && !isTimeout;
+    const nonRetryable = isExternalSignal || (!isTimeout && NON_RETRYABLE_REGISTRY.test(output));
+    const retryable = !nonRetryable && (isTimeout || RETRYABLE_REGISTRY.test(output));
+    if (!retryable || attempt + 1 >= attempts) {
+      if (result.error) {
+        throw new Error(`Unable to inspect ${reference}: ${result.error.message}`);
+      }
+      throw new Error(`Unable to inspect ${reference}: ${output || `exit ${result.status}`}`);
+    }
+    sleepSync(baseDelayMs * 2 ** attempt);
   }
-  if (result.status === 1 && NOT_FOUND.test(output)) return '';
-  throw new Error(`Unable to inspect ${reference}: ${output || `exit ${result.status}`}`);
+  throw new Error(`Unable to inspect ${reference}: retries exhausted`);
 }
 
 /** Resolves a public reference without discarding credentials needed by later checks. */
@@ -82,7 +108,7 @@ function inspectWithDocker(reference, env) {
   return spawnSync(
     'docker',
     ['buildx', 'imagetools', 'inspect', reference, '--format', '{{.Manifest.Digest}}'],
-    { encoding: 'utf8', env }
+    { encoding: 'utf8', env, timeout: 60000, killSignal: 'SIGKILL' }
   );
 }
 
@@ -156,7 +182,7 @@ function main() {
         tag,
         sha: process.env.GITHUB_SHA,
       }),
-      { stdio: 'inherit', timeout: 180000 }
+      { stdio: 'inherit', timeout: 180000, killSignal: 'SIGKILL' }
     );
     if (result.error || result.status !== 0) throw Error('Immutable image publication failed');
     return;

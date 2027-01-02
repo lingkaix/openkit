@@ -6,10 +6,18 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import * as securityMod from './check-security.mjs';
 import { checkImages, checkSecurity } from './check-security.mjs';
 import { imageIdentity, verifyIndex } from './release-candidate.mjs';
-import { isDirectStableTag, parseVersionTag } from './release-preflight.mjs';
+import {
+  githubJson,
+  observeGoldenBuildRun,
+  parsePositiveIntegerOption,
+  reconfirmRunAttempt,
+} from './release-observe.mjs';
+import { isDirectStableTag, parseReleaseGrant, parseVersionTag } from './release-preflight.mjs';
 import { readPublishedManifest } from './release-record.mjs';
+import { readNamedCandidate } from './release-registry-evidence.mjs';
 import { releaseFindingRecord } from './security-findings.mjs';
 import { readSecurityFindingRegister } from './security-register.mjs';
 
@@ -223,11 +231,137 @@ export async function scanPublishedImages({
   return findings;
 }
 
+/** Clear one explicitly named candidate run and build-mode Golden pair, reconfirming both attempts after scans and emitting the exact grant string. */
+export async function clearReleaseCandidate(
+  {
+    repository,
+    tag,
+    sha: source,
+    runId,
+    attempt,
+    goldenRunId,
+    goldenAttempt,
+    repoRoot = process.cwd(),
+    register,
+    output,
+    publicRecord,
+    fetchImpl = fetch,
+  },
+  deps = {}
+) {
+  if (!Number.isSafeInteger(runId) || runId < 1)
+    throw Error('Explicit candidate runId required for candidate security clearance');
+  if (!Number.isSafeInteger(goldenRunId) || goldenRunId < 1)
+    throw Error('Explicit build-mode goldenRunId required for candidate security clearance');
+  const read = deps.read ?? githubJson;
+  const observeGolden = deps.observeGolden ?? observeGoldenBuildRun;
+  const resolveAttempt = (id, explicit) => {
+    if (explicit !== undefined) return explicit;
+    const meta = read(`repos/${repository}/actions/runs/${id}`);
+    if (meta?.id !== id || !Number.isSafeInteger(meta.run_attempt) || meta.run_attempt < 1)
+      throw Error(`Unable to resolve current attempt for run ${id}`);
+    return meta.run_attempt;
+  };
+  const resolvedAttempt = resolveAttempt(runId, attempt);
+  const resolvedGoldenAttempt = resolveAttempt(goldenRunId, goldenAttempt);
+  const verified = (deps.readCandidate ?? readNamedCandidate)(
+    {
+      repository,
+      tag,
+      sha: source,
+      runId,
+      attempt: resolvedAttempt,
+      repoRoot,
+    },
+    { ...deps, read }
+  );
+  const golden = observeGolden(
+    { repository, sha: source, runId: goldenRunId, expectedAttempt: resolvedGoldenAttempt },
+    { read }
+  );
+  const platformTargets = verified.catalog.flatMap((def) => {
+    const entry = verified.images.find((r) => r.candidate?.id === def.id);
+    if (!entry || entry.candidate.platforms.length !== def.platforms.length)
+      throw Error(`Missing candidate platforms for ${def.id}`);
+    return entry.candidate.platforms.map((p) => ({
+      platform: p.platform,
+      image: `${entry.candidate.image}@${p.digest}`,
+    }));
+  });
+  const knownCves = await securityMod.currentKev({ fetchImpl });
+  const sourceFindings =
+    (await checkSecurity({
+      repoRoot,
+      release: true,
+      head: source,
+      register,
+      knownCves,
+      fetchImpl,
+    })) ?? [];
+  const imageFindings = await checkImages({
+    images: platformTargets,
+    release: true,
+    register,
+    knownCves,
+    fetchImpl,
+  });
+  reconfirmRunAttempt(
+    {
+      repository,
+      sha: source,
+      runId: verified.runId,
+      attempt: verified.attempt,
+      workflowPath: '.github/workflows/ci.yml',
+    },
+    { read }
+  );
+  reconfirmRunAttempt(
+    {
+      repository,
+      sha: source,
+      runId: golden.runId,
+      attempt: golden.attempt,
+      workflowPath: '.github/workflows/golden-path.yml',
+    },
+    { read }
+  );
+  const grant = `${tag}@${source}:${verified.runId}:${verified.attempt}:golden:${golden.runId}:${golden.attempt}`;
+  parseReleaseGrant(tag, source, grant);
+  const summary = {
+    repository,
+    tag,
+    sha: source,
+    runId: verified.runId,
+    attempt: verified.attempt,
+    goldenRunId: golden.runId,
+    goldenAttempt: golden.attempt,
+    grant,
+    imagesScanned: platformTargets.length,
+  };
+  if (output) writeFileSync(output, `${JSON.stringify(summary, null, 2)}\n`, { flag: 'wx' });
+  publicFindingRecord(publicRecord, [...sourceFindings, ...imageFindings], register);
+  return { ...summary, findings: [...sourceFindings, ...imageFindings] };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   let temporary;
   try {
+    const rawArgs = process.argv.slice(2);
+    const cliArgs =
+      rawArgs[0] === '--'
+        ? rawArgs.slice(1)
+        : rawArgs[0] === '--clear' && rawArgs[1] === '--'
+          ? ['--clear', ...rawArgs.slice(2)]
+          : rawArgs;
     const { values } = parseArgs({
+      args: cliArgs,
       options: {
+        clear: { type: 'boolean' },
+        tag: { type: 'string' },
+        'run-id': { type: 'string' },
+        attempt: { type: 'string' },
+        'golden-run-id': { type: 'string' },
+        'golden-attempt': { type: 'string' },
         image: { type: 'string' },
         digest: { type: 'string' },
         platforms: { type: 'string' },
@@ -268,7 +402,46 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       mkdirSync(directory);
       run('gh', ['release', 'download', tag, '--repo', values.repository, '--dir', directory]);
     }
-    if (values.candidate)
+    if (values.clear) {
+      if (
+        values.diagnostic ||
+        values.latest ||
+        values.directory ||
+        values.image ||
+        values.candidate
+      )
+        throw Error('Candidate clearance runs alone');
+      const cleared = await clearReleaseCandidate({
+        repository: values.repository ?? 'lingkaix/openkit',
+        tag: values.tag,
+        sha: values.sha,
+        runId: parsePositiveIntegerOption(values['run-id'], 'candidate runId', { required: true }),
+        attempt: parsePositiveIntegerOption(values.attempt, 'candidate attempt'),
+        goldenRunId: parsePositiveIntegerOption(values['golden-run-id'], 'build-mode goldenRunId', {
+          required: true,
+        }),
+        goldenAttempt: parsePositiveIntegerOption(
+          values['golden-attempt'],
+          'build-mode goldenAttempt'
+        ),
+        repoRoot: resolve(values['repo-root'] ?? '.'),
+        register,
+        output: values.output,
+        publicRecord: values['public-record'],
+      });
+      console.log(
+        JSON.stringify({
+          tag: cleared.tag,
+          sha: cleared.sha,
+          runId: cleared.runId,
+          attempt: cleared.attempt,
+          goldenRunId: cleared.goldenRunId,
+          goldenAttempt: cleared.goldenAttempt,
+          grant: cleared.grant,
+          imagesScanned: cleared.imagesScanned,
+        })
+      );
+    } else if (values.candidate)
       await scanCandidateRecord(values.candidate, resolve(values['repo-root'] ?? '.'));
     else if (directory)
       await scanPublishedImages({

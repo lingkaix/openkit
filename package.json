@@ -52,6 +52,7 @@
     "verify": "pnpm run verify:l0-l2",
     "verify:release": "pnpm run verify:l0-l2 && pnpm run test:e2e:nano && pnpm run test:smoke",
     "verify:full": "pnpm run verify:l0-l2 && pnpm run test:e2e:nano && pnpm run test:e2e:web && pnpm run test:smoke",
+    "release:clear": "node scripts/release-security.mjs --clear",
     "release:prepare": "node scripts/release-prepare.mjs",
     "release:preflight": "node scripts/release-preflight.mjs --repo-root .",
     "release:package": "node scripts/package-release-assets.mjs --repo-root . --ref HEAD --output-dir dist/release",

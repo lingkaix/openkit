@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
@@ -15,9 +15,9 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
-import { premerge, validateMergeSnapshot } from '../scripts/ci-premerge.mjs';
+import { parsePremergeArgs, premerge, validateMergeSnapshot } from '../scripts/ci-premerge.mjs';
 import {
   admissionIdentities,
   collectAdmission,
@@ -832,7 +832,7 @@ test('release preparation refuses existing target files, partial manifests, dang
       'bash',
       [
         '-c',
-        `( exec 3>"${fifo}"; ${writeExternal}; exec 3>&- ) & wp=$!; "${process.execPath}" "${PREPARE_SCRIPT}" --tag v0.2.0-rc.13 --previous-tag v0.2.0-rc.12 --plan "${fifo}"; rc=$?; wait "$wp"; exit "$rc"`,
+        `( exec 3>"${fifo}"; ${writeExternal}; exec 3>&- ) & wp=$!; "${process.execPath}" "${PREPARE_SCRIPT}" --tag v0.2.0-rc.13 --previous-tag v0.2.0-rc.12 --plan "${fifo}"; rc=$?; kill "$wp" 2>/dev/null || true; wait "$wp" 2>/dev/null || true; exit "$rc"`,
       ],
       { cwd: repo, env: GIT_ENV, encoding: 'utf8' }
     );
@@ -928,7 +928,7 @@ test('release preparation and commitAt resolve full tag refs, annotated tags, sh
   const raceStub = join(root, 'race-ssh.sh');
   writeFileSync(
     raceStub,
-    `#!/usr/bin/env bash\nif [ "$1" = "-G" ]; then exit 255; fi\ngit -C "${repo}" tag -f v0.2.0-rc.12 refs/tags/v0.1.0-rc.8\nexec sh -c "\${@: -1}"\n`
+    `#!/usr/bin/env bash\nif [ "$1" = "-G" ]; then exit 255; fi\ngit -C "${repo}" tag -f v0.2.0-rc.12 refs/tags/v0.1.0-rc.8 >/dev/null 2>&1\nexec sh -c "\${@: -1}"\n`
   );
   chmodSync(raceStub, 0o755);
   git('remote', 'set-url', 'origin', `ssh://stub${origin}`);
@@ -1057,4 +1057,1033 @@ test('release preparation retries transient origin reads up to three attempts an
   );
   assert.equal(hashRun.status, 0, hashRun.stderr);
   assert.match(hashRun.stdout.trim(), /^[a-f0-9]{64}$/);
+});
+
+test('named candidate verification binds exact grant, SHA-derived inputs and catalog, App-to-Worker identity, build-mode Golden attempt, and never lists runs on publication paths', async (t) => {
+  const preflightMod = await import('../scripts/release-preflight.mjs');
+  const evidenceMod = await import('../scripts/release-registry-evidence.mjs');
+  const observeMod = await import('../scripts/release-observe.mjs');
+  const candidateMod = await import('../scripts/release-candidate.mjs');
+  const pubCheckMod = await import('../scripts/release-publication-check.mjs');
+
+  const repository = 'example/openkit';
+  const tag = 'v0.2.0-rc.13';
+  const repoDir = mkdtempSync(join(tmpdir(), 'openkit-named-candidate-repo-'));
+  t.after(() => rmSync(repoDir, { recursive: true, force: true }));
+  mkdirSync(join(repoDir, '.github/workflows'), { recursive: true });
+  mkdirSync(join(repoDir, 'scripts'), { recursive: true });
+  mkdirSync(join(repoDir, 'containers'), { recursive: true });
+  writeFileSync(
+    join(repoDir, '.github/workflows/ci.yml'),
+    'jobs:\n  publish-container-images:\n    run: scripts/pub.mjs\n  github-release:\n    run: scripts/pub.mjs\n  verify-release:\n    run: scripts/pub.mjs\n'
+  );
+  writeFileSync(join(repoDir, 'scripts/pub.mjs'), 'export const pub = true;\n');
+  const fixtureCatalog = [
+    {
+      id: 'app',
+      repository: 'openkit-app',
+      kind: 'app',
+      release: true,
+      platforms: ['linux/amd64', 'linux/arm64'],
+    },
+    {
+      id: 'worker-common',
+      repository: 'openkit-worker-common',
+      kind: 'worker',
+      release: true,
+      platforms: ['linux/amd64', 'linux/arm64'],
+    },
+    {
+      id: 'worker-runtimes',
+      repository: 'openkit-worker-runtimes',
+      kind: 'worker',
+      release: true,
+      platforms: ['linux/amd64', 'linux/arm64'],
+    },
+  ];
+  writeFileSync(
+    join(repoDir, 'containers/images.json'),
+    JSON.stringify({ images: fixtureCatalog })
+  );
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Fixture',
+    GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+    GIT_COMMITTER_NAME: 'Fixture',
+    GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+  };
+  const git = (...args) =>
+    execFileSync('git', ['-C', repoDir, ...args], { encoding: 'utf8', env: gitEnv }).trim();
+  git('init', '-q', '--initial-branch=dev');
+  git('add', '.');
+  git('commit', '-q', '-m', 'chore: fixture release commit');
+  const sha = git('rev-parse', 'HEAD');
+  // Corrupt the working-tree catalog after committing to prove readNamedCandidate reads strictly from sha, never cwd.
+  writeFileSync(join(repoDir, 'containers/images.json'), '{"images":[]}');
+  const realInputs = pubCheckMod.publicationInputsAt(repoDir, sha).sha256;
+  const realCatalog = fixtureCatalog;
+
+  // 1. Grant parser covers both direct stable and prerelease formats and refuses mismatches.
+  assert.deepEqual(preflightMod.parseReleaseGrant('v0.2.0', sha, `v0.2.0@${sha}:41:2`), {
+    kind: 'direct-stable',
+    runId: 41,
+    attempt: 2,
+  });
+  assert.deepEqual(preflightMod.parseReleaseGrant(tag, sha, `${tag}@${sha}:401:1:golden:501:1`), {
+    kind: 'prerelease',
+    runId: 401,
+    attempt: 1,
+    goldenRunId: 501,
+    goldenAttempt: 1,
+  });
+  for (const bad of [
+    '',
+    undefined,
+    `${tag}@${sha}:401:1`,
+    `v0.2.0-rc.12@${sha}:401:1:golden:501:1`,
+    `${tag}@${'0'.repeat(40)}:401:1:golden:501:1`,
+    `${tag}@${sha}:0:1:golden:501:1`,
+    `${tag}@${sha}:401:1:golden:501:0`,
+  ]) {
+    assert.throws(() => preflightMod.parseReleaseGrant(tag, sha, bad));
+  }
+  assert.throws(() =>
+    preflightMod.parseReleaseGrant('v0.2.0', sha, `v0.2.0@${sha}:41:1:golden:501:1`)
+  );
+
+  // 2. Build fixture records matching the real SHA-derived catalog and inputs (including App-to-Worker binding).
+  const requiredNames = [
+    ...candidateJobs,
+    'Prerelease registry admission',
+    ...realCatalog.map((i) => `Candidate index (${i.id})`),
+  ];
+  const makeCiRun = (id = 401, override = {}) => ({
+    id,
+    run_attempt: 1,
+    repository: { full_name: repository },
+    head_sha: sha,
+    head_branch: 'dev',
+    event: 'workflow_dispatch',
+    status: 'completed',
+    conclusion: 'success',
+    path: '.github/workflows/ci.yml',
+    ...override,
+  });
+  const makeCiJobs = (attempt = 1) =>
+    requiredNames.map((name, idx) => ({
+      id: idx + 1,
+      name,
+      run_attempt: attempt,
+      status: 'completed',
+      conclusion: 'success',
+    }));
+  const makeGoldenRun = (id = 501, override = {}) => ({
+    id,
+    run_attempt: 1,
+    repository: { full_name: repository },
+    head_sha: sha,
+    head_branch: 'dev',
+    event: 'workflow_dispatch',
+    status: 'completed',
+    conclusion: 'success',
+    path: '.github/workflows/golden-path.yml',
+    ...override,
+  });
+  const makeGoldenJobs = (attempt = 1, amdConclusion = 'success', armConclusion = 'success') => [
+    {
+      id: 101,
+      name: 'Fresh install, Turn, restart, Turn (amd64)',
+      run_attempt: attempt,
+      status: 'completed',
+      conclusion: 'success',
+      steps: [
+        {
+          name: 'Build the App and real Worker image',
+          status: 'completed',
+          conclusion: amdConclusion,
+        },
+        { name: 'Build the native NanoHost', status: 'completed', conclusion: amdConclusion },
+      ],
+    },
+    {
+      id: 102,
+      name: 'Fresh install, Turn, restart, Turn (arm64)',
+      run_attempt: attempt,
+      status: 'completed',
+      conclusion: 'success',
+      steps: [
+        {
+          name: 'Build the App and real Worker image',
+          status: 'completed',
+          conclusion: armConclusion,
+        },
+        { name: 'Build the native NanoHost', status: 'completed', conclusion: armConclusion },
+      ],
+    },
+  ];
+  const makeRegistryRecord = ({
+    runId = 401,
+    attempt = 1,
+    recordTag = tag,
+    recordRepo = repository,
+    inputs = realInputs,
+    wrongWorkerRef = false,
+  } = {}) => {
+    const workerRuntimesIndex = `sha256:${'3'.repeat(64)}`;
+    const workerRuntimesAmd = `sha256:${'a'.repeat(64)}`;
+    const workerRuntimesArm = `sha256:${'b'.repeat(64)}`;
+    const expectedWorkerImage = {
+      reference: `ghcr.io/${recordRepo.split('/')[0]}/openkit-worker-runtimes@${wrongWorkerRef ? `sha256:${'9'.repeat(64)}` : workerRuntimesIndex}`,
+      platforms: [
+        { platform: 'linux/amd64', digest: workerRuntimesAmd },
+        { platform: 'linux/arm64', digest: workerRuntimesArm },
+      ],
+    };
+    const images = realCatalog.map((def, idx) => {
+      const idxDigest =
+        def.id === 'worker-runtimes' ? workerRuntimesIndex : `sha256:${String(idx + 1).repeat(64)}`;
+      const amdDigest =
+        def.id === 'worker-runtimes' ? workerRuntimesAmd : `sha256:${String(idx + 4).repeat(64)}`;
+      const armDigest =
+        def.id === 'worker-runtimes' ? workerRuntimesArm : `sha256:${String(idx + 7).repeat(64)}`;
+      const coord = `ghcr.io/${recordRepo.split('/')[0]}/${def.repository}`;
+      const mkPlatform = (platform, digest) => ({
+        platform,
+        digest,
+        labels: {
+          'org.opencontainers.image.source': `https://github.com/${recordRepo}`,
+          'org.opencontainers.image.revision': sha,
+          'org.opencontainers.image.version': recordTag.slice(1),
+        },
+        ...(def.kind === 'app'
+          ? {
+              appIdentity: {
+                releaseTag: recordTag,
+                sourceCommit: sha,
+                workerImage: expectedWorkerImage,
+              },
+            }
+          : {}),
+        smoke: { sha, digest, conclusion: 'success' },
+      });
+      return {
+        candidate: {
+          schemaVersion: 1,
+          repository: recordRepo,
+          sha,
+          tag: recordTag,
+          inputs,
+          provenance: { runId, attempt },
+          id: def.id,
+          image: coord,
+          digest: idxDigest,
+          platforms: [mkPlatform('linux/amd64', amdDigest), mkPlatform('linux/arm64', armDigest)],
+        },
+        inspectedDigest: idxDigest,
+        index: {
+          manifests: [
+            { digest: amdDigest, platform: { os: 'linux', architecture: 'amd64' } },
+            { digest: armDigest, platform: { os: 'linux', architecture: 'arm64' } },
+          ],
+        },
+        state: { present: false, digest: '', latestBefore: '' },
+      };
+    });
+    return {
+      schemaVersion: 1,
+      repository: recordRepo,
+      sha,
+      tag: recordTag,
+      inputs,
+      provenance: { runId, attempt },
+      candidate: { runId, attempt },
+      inspectionStartedAt: '2027-01-02T10:00:00Z',
+      checkedAt: '2027-01-02T10:01:00Z',
+      images,
+    };
+  };
+
+  // Optional window in validateRegistryEvidence: omitted passes; partial or malformed refuses.
+  const baseRec = makeRegistryRecord();
+  const baseCtx = {
+    repository,
+    source: sha,
+    tag,
+    inputs: realInputs,
+    candidate: { runId: 401, attempt: 1, jobs: makeCiJobs(1) },
+    registry: { runId: 401, attempt: 1 },
+    images: realCatalog,
+  };
+  assert.equal(evidenceMod.validateRegistryEvidence(baseRec, baseCtx), baseRec);
+  for (const badWindow of [
+    { notBefore: '2027-01-02T09:00:00Z' },
+    { validUntil: '2027-01-02T12:00:00Z' },
+    { notBefore: 'bad', validUntil: '2027-01-02T12:00:00Z' },
+    { notBefore: '2027-01-02T09:00:00Z', validUntil: 'bad' },
+  ]) {
+    assert.throws(() =>
+      evidenceMod.validateRegistryEvidence(baseRec, { ...baseCtx, ...badWindow })
+    );
+  }
+
+  // 3. Harness where any /workflows/*/runs listing throws on publication paths.
+  const makeDeps = ({
+    allowList = false,
+    ciRuns = [makeCiRun(401), makeCiRun(402)],
+    goldenRuns = [makeGoldenRun(501), makeGoldenRun(502), makeGoldenRun(503), makeGoldenRun(504)],
+    goldenJobsById = {
+      501: makeGoldenJobs(1, 'success', 'success'),
+      502: makeGoldenJobs(1, 'skipped', 'skipped'),
+      503: makeGoldenJobs(1, 'success', 'skipped'),
+      504: makeGoldenJobs(1, 'skipped', 'success'),
+    },
+    registryByRun = {},
+    artifactOverride = {},
+    failReadRunIds = new Set(),
+    onLiveInspect,
+    liveOverride,
+  } = {}) => {
+    const ciMap = new Map(ciRuns.map((r) => [r.id, r]));
+    const goldenMap = new Map(goldenRuns.map((r) => [r.id, r]));
+    const downloadedArtifacts = [];
+    const read = (endpoint) => {
+      if (/\/workflows\/[^/]+\/runs\b/.test(endpoint)) {
+        if (!allowList) throw Error(`Publication path must never list runs: ${endpoint}`);
+        if (endpoint.includes('/workflows/ci.yml/runs'))
+          return [{ total_count: ciMap.size, workflow_runs: [...ciMap.values()] }];
+        if (endpoint.includes('/workflows/golden-path.yml/runs'))
+          return [{ total_count: goldenMap.size, workflow_runs: [...goldenMap.values()] }];
+      }
+      const runMatch = endpoint.match(new RegExp(`^repos/${repository}/actions/runs/(\\d+)$`));
+      if (runMatch) {
+        const id = Number(runMatch[1]);
+        if (failReadRunIds.has(id)) throw Error(`API read failed for run ${id}`);
+        if (ciMap.has(id)) return ciMap.get(id);
+        if (goldenMap.has(id)) return goldenMap.get(id);
+      }
+      const jobsMatch = endpoint.match(
+        new RegExp(`^repos/${repository}/actions/runs/(\\d+)/attempts/(\\d+)/jobs\\?`)
+      );
+      if (jobsMatch) {
+        const id = Number(jobsMatch[1]);
+        const att = Number(jobsMatch[2]);
+        if (goldenMap.has(id)) {
+          const jobs = goldenJobsById[id] ?? makeGoldenJobs(att);
+          return [{ total_count: jobs.length, jobs }];
+        }
+        const jobs = makeCiJobs(att);
+        return [{ total_count: jobs.length, jobs }];
+      }
+      const artMatch = endpoint.match(
+        new RegExp(`^repos/${repository}/actions/runs/(\\d+)/artifacts\\?`)
+      );
+      if (artMatch) {
+        const id = Number(artMatch[1]);
+        if (artifactOverride[id] === null) return [{ total_count: 0, artifacts: [] }];
+        const r = ciMap.get(id);
+        return [
+          {
+            total_count: 1,
+            artifacts: [
+              {
+                id: 9000 + id,
+                name: `registry-admission-${r?.run_attempt ?? 1}`,
+                expired: false,
+                workflow_run: { id, head_sha: sha },
+                ...(artifactOverride[id] ?? {}),
+              },
+            ],
+          },
+        ];
+      }
+      throw Error(`Unexpected endpoint: ${endpoint}`);
+    };
+    const run = (exe, args, opts) => {
+      if (exe === 'git') return observeMod.command(exe, args, opts);
+      if (exe === 'gh' && args[0] === 'run' && args[1] === 'download') {
+        const id = Number(args[2]);
+        const name = args[args.indexOf('--name') + 1];
+        const dir = args[args.indexOf('--dir') + 1];
+        downloadedArtifacts.push(name);
+        const rec =
+          registryByRun[id] ??
+          makeRegistryRecord({ runId: id, attempt: ciMap.get(id)?.run_attempt ?? 1 });
+        writeFileSync(join(dir, 'registry-admission.json'), JSON.stringify(rec));
+        return '';
+      }
+      throw Error(`Unexpected command: ${exe} ${args.join(' ')}`);
+    };
+    const inspectLiveIndex = (img, digest) => {
+      onLiveInspect?.({ ciMap, goldenMap });
+      if (liveOverride) return liveOverride(img, digest);
+      const rec = makeRegistryRecord();
+      const entry = rec.images.find(
+        (e) => e.candidate.image === img && e.candidate.digest === digest
+      );
+      if (!entry) throw Error(`Missing live index for ${img}@${digest}`);
+      return entry.index;
+    };
+    return { read, run, inspectLiveIndex, pauseMs: 0, downloadedArtifacts, ciMap, goldenMap };
+  };
+
+  // Named 401:1 passes even when newer 402 exists and working-tree containers/images.json is corrupted; never calls /workflows/*/runs.
+  const named = evidenceMod.readNamedCandidate(
+    { repository, tag, sha, runId: 401, attempt: 1, branch: 'dev', repoRoot: repoDir },
+    makeDeps()
+  );
+  assert.equal(named.runId, 401);
+  assert.equal(named.attempt, 1);
+  assert.equal(named.inputs, realInputs);
+
+  // Named 402 failing (API fault, missing/expired artifact, wrong inputs, wrong App-to-Worker binding, changed attempt) refuses and never falls back to 401.
+  assert.throws(() =>
+    evidenceMod.readNamedCandidate(
+      { repository, tag, sha, runId: 402, attempt: 1, repoRoot: repoDir },
+      makeDeps({ failReadRunIds: new Set([402]) })
+    )
+  );
+  assert.throws(() =>
+    evidenceMod.readNamedCandidate(
+      { repository, tag, sha, runId: 402, attempt: 1, repoRoot: repoDir },
+      makeDeps({ artifactOverride: { 402: null } })
+    )
+  );
+  assert.throws(() =>
+    evidenceMod.readNamedCandidate(
+      { repository, tag, sha, runId: 402, attempt: 1, repoRoot: repoDir },
+      makeDeps({ artifactOverride: { 402: { expired: true } } })
+    )
+  );
+  assert.throws(
+    () =>
+      evidenceMod.readNamedCandidate(
+        { repository, tag, sha, runId: 401, attempt: 1, repoRoot: repoDir },
+        makeDeps({
+          registryByRun: { 401: makeRegistryRecord({ runId: 401, inputs: 'f'.repeat(64) }) },
+        })
+      ),
+    /registry evidence|proved inputs/i
+  );
+  assert.throws(
+    () =>
+      evidenceMod.readNamedCandidate(
+        { repository, tag, sha, runId: 401, attempt: 1, repoRoot: repoDir },
+        makeDeps({
+          registryByRun: { 401: makeRegistryRecord({ runId: 401, wrongWorkerRef: true }) },
+        })
+      ),
+    /Worker image binding mismatch/i
+  );
+  // Newer green CI attempt 2 or Golden attempt 2 refuses a grant pinned to attempt 1.
+  assert.throws(
+    () =>
+      evidenceMod.readNamedCandidate(
+        { repository, tag, sha, runId: 401, attempt: 1, repoRoot: repoDir },
+        makeDeps({ ciRuns: [makeCiRun(401, { run_attempt: 2 })] })
+      ),
+    /attempt/i
+  );
+  assert.throws(
+    () =>
+      observeMod.observeGoldenBuildRun(
+        { repository, sha, runId: 501, expectedAttempt: 1 },
+        makeDeps({ goldenRuns: [makeGoldenRun(501, { run_attempt: 2 })] })
+      ),
+    /attempt/i
+  );
+  assert.throws(
+    () =>
+      observeMod.observeGoldenBuildRun(
+        { repository, sha, runId: 502, expectedAttempt: 1 },
+        makeDeps()
+      ),
+    /Build-mode|Golden/i
+  );
+  // Both Golden architectures must build: amd64-built + arm64-skipped (and the reverse) are refused independently.
+  for (const mixedId of [503, 504]) {
+    assert.throws(
+      () =>
+        observeMod.observeGoldenBuildRun(
+          { repository, sha, runId: mixedId, expectedAttempt: 1 },
+          makeDeps()
+        ),
+      /Build-mode|Golden/i
+    );
+  }
+  // Attempt advancing during live GHCR inspect refuses.
+  assert.throws(
+    () =>
+      evidenceMod.readNamedCandidate(
+        { repository, tag, sha, runId: 401, attempt: 1, repoRoot: repoDir },
+        makeDeps({
+          onLiveInspect: ({ ciMap }) => {
+            ciMap.set(
+              401,
+              makeCiRun(401, { run_attempt: 2, status: 'in_progress', conclusion: null })
+            );
+          },
+        })
+      ),
+    /attempt|changed/i
+  );
+
+  // fetchCandidate writes app.json directly from registry record (zero per-image artifact download) and refuses missing pins.
+  const fetchDir = mkdtempSync(join(tmpdir(), 'openkit-named-fetch-'));
+  try {
+    const fetchDeps = makeDeps();
+    const fetched = candidateMod.fetchCandidate(
+      {
+        identity: { repository, sha, inputs: realInputs },
+        tag,
+        image: realCatalog.find((i) => i.id === 'app'),
+        directory: fetchDir,
+        runId: 401,
+        attempt: 1,
+        goldenRunId: 501,
+        goldenAttempt: 1,
+        repoRoot: repoDir,
+      },
+      fetchDeps
+    );
+    assert.equal(fetched.proof.runId, 401);
+    assert.equal(fetched.proof.goldenRunId, 501);
+    assert.deepEqual(fetchDeps.downloadedArtifacts, ['registry-admission-1']);
+    assert.equal(
+      JSON.parse(readFileSync(join(fetchDir, 'app.json'), 'utf8')).digest,
+      fetched.record.digest
+    );
+    for (const omitted of [
+      { runId: undefined, attempt: 1, goldenRunId: 501, goldenAttempt: 1 },
+      { runId: 401, attempt: undefined, goldenRunId: 501, goldenAttempt: 1 },
+      { runId: 401, attempt: 1, goldenRunId: undefined, goldenAttempt: 1 },
+      { runId: 401, attempt: 1, goldenRunId: 501, goldenAttempt: undefined },
+    ]) {
+      assert.throws(() =>
+        candidateMod.fetchCandidate(
+          {
+            identity: { repository, sha, inputs: realInputs },
+            tag,
+            image: realCatalog.find((i) => i.id === 'app'),
+            directory: fetchDir,
+            repoRoot: repoDir,
+            ...omitted,
+          },
+          makeDeps()
+        )
+      );
+    }
+  } finally {
+    rmSync(fetchDir, { recursive: true, force: true });
+  }
+
+  // Main-push skip (isCandidateAlreadyAdmitted) is the sole search consumer.
+  assert.equal(
+    evidenceMod.isCandidateAlreadyAdmitted(
+      { repository, tag, sha, repoRoot: repoDir },
+      makeDeps({ allowList: true })
+    ).admitted,
+    true
+  );
+  for (const badDeps of [
+    makeDeps({ allowList: true, ciRuns: [makeCiRun(401, { conclusion: 'failure' })] }),
+    makeDeps({ allowList: true, goldenRuns: [makeGoldenRun(502)] }),
+    makeDeps({ allowList: true, artifactOverride: { 401: { expired: true }, 402: null } }),
+    makeDeps({
+      allowList: true,
+      registryByRun: {
+        401: makeRegistryRecord({ runId: 401, recordTag: 'v0.2.0-rc.12' }),
+        402: makeRegistryRecord({ runId: 402, recordRepo: 'foreign/openkit' }),
+      },
+    }),
+    {
+      ...makeDeps({ allowList: true }),
+      read: () => {
+        throw Error('API down');
+      },
+    },
+  ]) {
+    assert.equal(
+      evidenceMod.isCandidateAlreadyAdmitted({ repository, tag, sha, repoRoot: repoDir }, badDeps)
+        .admitted,
+      false
+    );
+  }
+
+  // Tagged premerge uses the named candidate + Golden attempt and reconfirms both without listing runs.
+  const mainSha = 'c'.repeat(40);
+  const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const makePremergeDeps = ({ bumpGoldenOnReconfirm = false } = {}) => {
+    let goldenReads = 0;
+    return {
+      run: (exe, args) => {
+        if (exe === 'git' && args[0] === 'remote') return `https://github.com/${repository}.git`;
+        if (exe === 'git' && args[0] === 'check-ref-format') return '';
+        if (exe === 'git' && args[0] === 'status') return '';
+        if (exe === 'git' && args[0] === 'ls-remote') return `${headSha}\trefs/heads/dev`;
+        if (exe === 'git' && args[0] === 'fetch') return '';
+        if (exe === 'git' && args[0] === 'merge-base') return '';
+        throw Error(`Unexpected premerge command: ${exe} ${args.join(' ')}`);
+      },
+      read: (endpoint) => {
+        if (/\/workflows\/[^/]+\/runs\b/.test(endpoint))
+          throw Error(`Premerge must never list runs: ${endpoint}`);
+        if (endpoint === `repos/${repository}/git/ref/heads/main`)
+          return { object: { sha: mainSha } };
+        if (endpoint === `repos/${repository}/actions/runs/401`)
+          return makeCiRun(401, { head_sha: headSha });
+        if (endpoint === `repos/${repository}/actions/runs/501`) {
+          goldenReads += 1;
+          const att = bumpGoldenOnReconfirm && goldenReads > 3 ? 2 : 1;
+          return makeGoldenRun(501, { head_sha: headSha, run_attempt: att });
+        }
+        if (endpoint === `repos/${repository}/actions/runs/501/attempts/1/jobs?per_page=100`)
+          return [{ total_count: 2, jobs: makeGoldenJobs(1) }];
+        throw Error(`Unexpected premerge endpoint: ${endpoint}`);
+      },
+      readCandidate: ({ runId, attempt }) => ({ runId, attempt, jobs: makeCiJobs(attempt) }),
+    };
+  };
+  const pmOk = premerge(
+    parsePremergeArgs([
+      '--repository',
+      repository,
+      '--branch',
+      'dev',
+      '--tag',
+      tag,
+      '--run',
+      '401',
+      '--golden-run',
+      '501',
+    ]),
+    makePremergeDeps()
+  );
+  assert.equal(pmOk.candidate.runId, 401);
+  // Malformed decimal run/attempt pins throw in argument parsing and premerge without dispatching or pushing.
+  for (const badRun of ['0', 'bad', '', '401.0000000000000001', '-1']) {
+    const runArg = badRun.startsWith('-') ? [`--run=${badRun}`] : ['--run', badRun];
+    assert.throws(
+      () =>
+        parsePremergeArgs([
+          '--repository',
+          repository,
+          '--branch',
+          'dev',
+          '--tag',
+          tag,
+          ...runArg,
+          '--golden-run',
+          '501',
+          '--merge',
+        ]),
+      /Invalid candidate runId/
+    );
+    assert.throws(
+      () => observeMod.parsePositiveIntegerOption(badRun, 'candidate runId', { required: true }),
+      /Invalid candidate runId/
+    );
+  }
+  for (const badPin of [0, Number.NaN, '', 'bad', 401.5]) {
+    let dispatchedOrPushed = false;
+    const baseDeps = makePremergeDeps();
+    assert.throws(
+      () =>
+        premerge(
+          { repository, branch: 'dev', tag, runId: badPin, goldenRunId: 501, merge: true },
+          {
+            ...baseDeps,
+            run: (exe, args) => {
+              if ((exe === 'gh' && args[0] === 'workflow') || (exe === 'git' && args[0] === 'push'))
+                dispatchedOrPushed = true;
+              return baseDeps.run(exe, args);
+            },
+          }
+        ),
+      /Invalid candidate runId/
+    );
+    assert.equal(dispatchedOrPushed, false);
+  }
+  // Omitting --run preserves ordinary workflow dispatch when genuinely absent.
+  assert.equal(
+    parsePremergeArgs([
+      '--repository',
+      repository,
+      '--branch',
+      'dev',
+      '--tag',
+      tag,
+      '--golden-run',
+      '501',
+    ]).runId,
+    undefined
+  );
+  assert.throws(
+    () =>
+      premerge(
+        { repository, branch: 'dev', tag, runId: 401, goldenRunId: 501, merge: false },
+        makePremergeDeps({ bumpGoldenOnReconfirm: true })
+      ),
+    /attempt|changed/i
+  );
+
+  // 4. Static + transitive repo guard: publication paths and their imported helpers never list workflow runs outside the exact body of isCandidateAlreadyAdmitted (and test reuse stays confined to release-ci-reuse.mjs).
+  const visited = new Set();
+  const queue = [
+    'scripts/release-security.mjs',
+    'scripts/ci-premerge.mjs',
+    'scripts/release-candidate.mjs',
+    'scripts/release-registry-evidence.mjs',
+  ];
+  while (queue.length) {
+    const file = queue.pop();
+    if (visited.has(file)) continue;
+    visited.add(file);
+    const src = readFileSync(file, 'utf8');
+    for (const match of src.matchAll(/import\s+([^;]*?)\s+from\s+['"](\.\.?\/[^'"]+)['"]/g)) {
+      const target = join(dirname(file), match[2]).replace(/\\/g, '/');
+      if (!target.startsWith('scripts/')) continue;
+      if (target === 'scripts/release-ci-reuse.mjs') {
+        // Only ci-l0-l2.mjs may import non-listing artifact helpers from release-ci-reuse.mjs; publication modules never import it.
+        assert.equal(
+          file,
+          'scripts/ci-l0-l2.mjs',
+          `Publication module imports test reuse: ${file}`
+        );
+        assert.match(match[1], /^\{\s*actionsRequest\s*,\s*findRunArtifactIds\s*\}$/);
+        continue;
+      }
+      if (file === 'scripts/ci-premerge.mjs' && target === 'scripts/ci-l0-l2.mjs') {
+        assert.match(match[1], /^\{\s*shardPlan\s*\}$/);
+      }
+      if (!visited.has(target)) queue.push(target);
+    }
+    if (file === 'scripts/release-registry-evidence.mjs') {
+      const fnStart = src.indexOf('export function isCandidateAlreadyAdmitted');
+      assert.ok(fnStart > 0);
+      const bodyStart = src.indexOf(') {', fnStart);
+      assert.ok(bodyStart > fnStart);
+      let depth = 0;
+      let fnEnd = -1;
+      for (let i = bodyStart + 2; i < src.length; i += 1) {
+        if (src[i] === '{') depth += 1;
+        else if (src[i] === '}') {
+          depth -= 1;
+          if (depth === 0) {
+            fnEnd = i + 1;
+            break;
+          }
+        }
+      }
+      assert.ok(fnEnd > bodyStart, 'isCandidateAlreadyAdmitted body must be bounded');
+      assert.doesNotMatch(src.slice(0, fnStart) + src.slice(fnEnd), /workflows\/[^\n]*\/runs/);
+    } else {
+      assert.doesNotMatch(
+        src,
+        /workflows\/[^\n]*\/runs/,
+        `Publication dependency lists runs: ${file}`
+      );
+    }
+  }
+});
+
+test('HTTP and registry read retries bound timeouts, isolate truncated downloads, retry 429 and 503, and stop immediately on 4xx and missing tags', async () => {
+  const safetyMod = await import('../scripts/release-safety.mjs');
+  const imageStateMod = await import('../scripts/release-image-state.mjs');
+
+  let calls429 = 0;
+  const okAfter429 = await safetyMod.fetchWithRetry('https://example.invalid/kev', {
+    baseDelayMs: 1,
+    fetchImpl: async () => {
+      calls429 += 1;
+      return calls429 < 3
+        ? new Response('rate limited', { status: 429 })
+        : new Response('ok', { status: 200 });
+    },
+  });
+  assert.equal(okAfter429.status, 200);
+  assert.equal(calls429, 3);
+
+  let calls403 = 0;
+  await assert.rejects(
+    safetyMod.fetchWithRetry('https://example.invalid/forbidden', {
+      baseDelayMs: 1,
+      fetchImpl: async () => {
+        calls403 += 1;
+        return new Response('forbidden', { status: 403 });
+      },
+    }),
+    /403/
+  );
+  assert.equal(calls403, 1);
+
+  let hungCalls = 0;
+  await assert.rejects(
+    safetyMod.fetchWithRetry('https://example.invalid/hung', {
+      timeoutMs: 30,
+      baseDelayMs: 1,
+      fetchImpl: (_url, init) =>
+        new Promise((_resolve, reject) => {
+          hungCalls += 1;
+          init.signal.addEventListener('abort', () => reject(init.signal.reason));
+        }),
+    })
+  );
+  assert.equal(hungCalls, 3);
+
+  // Delayed HTTP 200 body stays inside the attempt deadline, and mid-body transport failure retries while invalid JSON stays terminal.
+  let stalledBodyCalls = 0;
+  await assert.rejects(
+    safetyMod.fetchWithRetry('https://example.invalid/slow-body', {
+      timeoutMs: 40,
+      baseDelayMs: 1,
+      fetchImpl: async () => {
+        stalledBodyCalls += 1;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          arrayBuffer: () =>
+            new Promise((resolve) => setTimeout(() => resolve(new ArrayBuffer(2)), 500)),
+        };
+      },
+    }),
+    /timeout/i
+  );
+  assert.equal(stalledBodyCalls, 3);
+
+  let bodyResetCalls = 0;
+  const recoveredBody = await safetyMod.fetchWithRetry('https://example.invalid/body-reset', {
+    timeoutMs: 200,
+    baseDelayMs: 1,
+    fetchImpl: async () => {
+      bodyResetCalls += 1;
+      if (bodyResetCalls === 1) {
+        const broken = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new Uint8Array([123]));
+            controller.error(new TypeError('terminated'));
+          },
+        });
+        return new Response(broken, { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    },
+  });
+  assert.equal(bodyResetCalls, 2);
+  assert.deepEqual(await recoveredBody.json(), { ok: true });
+
+  const securityMod = await import('../scripts/check-security.mjs');
+  let badJsonKevCalls = 0;
+  await assert.rejects(
+    securityMod.currentKev({
+      fetchImpl: async () => {
+        badJsonKevCalls += 1;
+        return new Response('not-json', { status: 200 });
+      },
+    })
+  );
+  assert.equal(badJsonKevCalls, 1);
+
+  const dlDir = mkdtempSync(join(tmpdir(), 'openkit-download-retry-'));
+  try {
+    const dest = join(dlDir, 'tool.bin');
+    let streamCalls = 0;
+    await assert.rejects(
+      safetyMod.downloadFileWithRetry('https://example.invalid/tool.bin', dest, {
+        baseDelayMs: 1,
+        timeoutMs: 200,
+        fetchImpl: async () => {
+          streamCalls += 1;
+          const broken = new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array([1, 2, 3]));
+              controller.error(new TypeError('terminated mid-stream'));
+            },
+          });
+          return new Response(broken, { status: 200 });
+        },
+      })
+    );
+    assert.equal(streamCalls, 3);
+    assert.deepEqual(readdirSync(dlDir), []);
+
+    let checksumCalls = 0;
+    await assert.rejects(
+      safetyMod.downloadFileWithRetry('https://example.invalid/tool.bin', dest, {
+        baseDelayMs: 1,
+        verifyBytes: () => {
+          throw Error('SHA-256 mismatch');
+        },
+        fetchImpl: async () => {
+          checksumCalls += 1;
+          return new Response(Buffer.from('corrupt-bytes'), { status: 200 });
+        },
+      }),
+      /SHA-256 mismatch/
+    );
+    assert.equal(checksumCalls, 1);
+    assert.deepEqual(readdirSync(dlDir), []);
+  } finally {
+    rmSync(dlDir, { recursive: true, force: true });
+  }
+
+  const goodDigest = `sha256:${'f'.repeat(64)}`;
+  let ghcrReads = 0;
+  const recovered = imageStateMod.resolveImageDigest(
+    'ghcr.io/example/openkit-app:v0.2.0-rc.13',
+    () => {
+      ghcrReads += 1;
+      if (ghcrReads === 1)
+        return {
+          status: 1,
+          stdout: '',
+          stderr: 'unexpected status from HEAD request: 503 Service Unavailable',
+        };
+      return { status: 0, stdout: `${goodDigest}\n`, stderr: '' };
+    },
+    { baseDelayMs: 1 }
+  );
+  assert.equal(recovered, goodDigest);
+  assert.equal(ghcrReads, 2);
+
+  // Real spawnSync timeout result (ETIMEDOUT + SIGKILL) retries, whereas external SIGTERM stops in one attempt.
+  let timeoutReads = 0;
+  const recoveredFromRealTimeout = imageStateMod.resolveImageDigest(
+    'ghcr.io/example/openkit-app:v0.2.0-rc.13',
+    () => {
+      timeoutReads += 1;
+      if (timeoutReads === 1) {
+        return spawnSync(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], {
+          encoding: 'utf8',
+          timeout: 40,
+          killSignal: 'SIGKILL',
+        });
+      }
+      return { status: 0, stdout: `${goodDigest}\n`, stderr: '' };
+    },
+    { baseDelayMs: 1 }
+  );
+  assert.equal(recoveredFromRealTimeout, goodDigest);
+  assert.equal(timeoutReads, 2);
+
+  let termReads = 0;
+  assert.throws(() =>
+    imageStateMod.resolveImageDigest(
+      'ghcr.io/example/openkit-app:v0.2.0-rc.13',
+      () => {
+        termReads += 1;
+        return { status: null, signal: 'SIGTERM', stdout: '', stderr: '' };
+      },
+      { baseDelayMs: 1 }
+    )
+  );
+  assert.equal(termReads, 1);
+
+  // Subprocess retry helper stops immediately on HTTP 403 and external SIGTERM, and retries transient HTTP 503 and timeout.
+  const observeMod = await import('../scripts/release-observe.mjs');
+  const subDir = mkdtempSync(join(tmpdir(), 'openkit-sub-retry-'));
+  try {
+    const countFile = join(subDir, 'count');
+    const stub = join(subDir, 'fake-cli');
+    writeFileSync(
+      stub,
+      `#!${process.execPath}
+const fs = require('node:fs');
+const n = Number(fs.existsSync(${JSON.stringify(countFile)}) ? fs.readFileSync(${JSON.stringify(countFile)}, 'utf8') : '0') + 1;
+fs.writeFileSync(${JSON.stringify(countFile)}, String(n));
+const mode = process.env.STUB_MODE;
+if (mode === '403') { console.error('gh: Forbidden (HTTP 403)'); process.exit(1); }
+if (mode === '503' && n === 1) { console.error('gh: Service Unavailable (HTTP 503)'); process.exit(1); }
+if (mode === 'timeout' && n === 1) { setTimeout(() => {}, 5000); return; }
+console.log('ok');
+`,
+      { mode: 0o755 }
+    );
+    assert.throws(() =>
+      observeMod.command(stub, [], {
+        attempts: 3,
+        pauseMs: 1,
+        env: { ...process.env, STUB_MODE: '403' },
+      })
+    );
+    assert.equal(readFileSync(countFile, 'utf8'), '1');
+
+    rmSync(countFile, { force: true });
+    assert.equal(
+      observeMod.command(stub, [], {
+        attempts: 3,
+        pauseMs: 1,
+        env: { ...process.env, STUB_MODE: '503' },
+      }),
+      'ok'
+    );
+    assert.equal(readFileSync(countFile, 'utf8'), '2');
+
+    rmSync(countFile, { force: true });
+    assert.equal(
+      observeMod.command(stub, [], {
+        attempts: 3,
+        timeout: 150,
+        pauseMs: 1,
+        env: { ...process.env, STUB_MODE: 'timeout' },
+      }),
+      'ok'
+    );
+    assert.equal(readFileSync(countFile, 'utf8'), '2');
+
+    // Exercise the workflow Fetch main ref CLI retry wrapper against HTTP 403 (1 attempt) and HTTP 503 (recovers on attempt 2).
+    const { parse: parseYaml } = await import('yaml');
+    const ciDoc = parseYaml(readFileSync(join(process.cwd(), '.github/workflows/ci.yml'), 'utf8'));
+    const fetchStep = ciDoc.jobs['release-preflight'].steps.find(
+      (s) => s.name === 'Fetch main ref'
+    );
+    const gitBin = join(subDir, 'git-bin');
+    mkdirSync(gitBin);
+    const gitCount = join(subDir, 'git-count');
+    writeFileSync(
+      join(gitBin, 'git'),
+      `#!${process.execPath}
+const fs = require('node:fs');
+const n = Number(fs.existsSync(${JSON.stringify(gitCount)}) ? fs.readFileSync(${JSON.stringify(gitCount)}, 'utf8') : '0') + 1;
+fs.writeFileSync(${JSON.stringify(gitCount)}, String(n));
+if (process.env.GIT_MODE === '403') { console.error('fatal: unable to access repo: The requested URL returned error: 403'); process.exit(128); }
+if (process.env.GIT_MODE === '503' && n === 1) { console.error('fatal: unable to access repo: The requested URL returned error: 503'); process.exit(128); }
+process.exit(0);
+`,
+      { mode: 0o755 }
+    );
+    const fastFetchScript = fetchStep.run.replace(/sleep \$\(\(attempt \* 2\)\)/g, 'true');
+    const fetch403 = spawnSync('bash', ['-c', fastFetchScript], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${gitBin}:${process.env.PATH}`, GIT_MODE: '403' },
+    });
+    assert.notEqual(fetch403.status, 0);
+    assert.equal(readFileSync(gitCount, 'utf8'), '1');
+
+    rmSync(gitCount, { force: true });
+    const fetch503 = spawnSync('bash', ['-c', fastFetchScript], {
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${gitBin}:${process.env.PATH}`, GIT_MODE: '503' },
+    });
+    assert.equal(fetch503.status, 0, fetch503.stderr);
+    assert.equal(readFileSync(gitCount, 'utf8'), '2');
+  } finally {
+    rmSync(subDir, { recursive: true, force: true });
+  }
+
+  let missingReads = 0;
+  const absent = imageStateMod.resolveImageDigest(
+    'ghcr.io/example/openkit-app:v0.2.0-rc.99',
+    () => {
+      missingReads += 1;
+      return {
+        status: 1,
+        stdout: '',
+        stderr: 'ERROR: ghcr.io/example/openkit-app:v0.2.0-rc.99: not found',
+      };
+    },
+    { baseDelayMs: 1 }
+  );
+  assert.equal(absent, '');
+  assert.equal(missingReads, 1);
 });

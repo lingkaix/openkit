@@ -782,32 +782,42 @@ test('the complete job graph stays enumerated and no checkout persists credentia
   }
 });
 
-test('only complete L0-L2 shards, whole-owner coverage and NanoCore e2e read exact-job reuse evidence', () => {
-  const selected = ['l0-l2-shards', 'l0-l2-coverage', 'nano-core-e2e'];
+test('only the eight closed test jobs read reuse evidence while non-reusing jobs retain bounded permissions', () => {
+  const selected = [
+    'l0-l2-shards',
+    'l0-l2-coverage',
+    'l0-l2-latency',
+    'nano-core-e2e',
+    'web-e2e-shards',
+    'smoke',
+    'app-image-admin-recovery',
+    'nanohost-installer',
+  ];
+  const nonReusingActionsRead = [
+    'l0-l2',
+    'candidate-plan',
+    'publish-container-images',
+    'build-app-candidate',
+    'candidate-registry',
+    'release-security',
+    'direct-release-admission',
+    'image-security-diagnostic',
+  ];
   for (const [name, job] of Object.entries(workflow.jobs)) {
     if (!selected.includes(name)) {
       assert.equal(
         job.permissions?.actions,
-        [
-          'l0-l2',
-          'publish-container-images',
-          'build-app-candidate',
-          'candidate-registry',
-          'release-security',
-          'direct-release-admission',
-          'image-security-diagnostic',
-        ].includes(name)
-          ? 'read'
-          : undefined,
+        nonReusingActionsRead.includes(name) ? 'read' : undefined,
         name
       );
       assert.ok(!job.steps?.some((entry) => entry.id === 'reuse'), name);
-      if (['release-security', 'image-security-diagnostic'].includes(name)) {
+      assert.ok(!job.steps?.some((entry) => /release-ci-reuse\.mjs/u.test(entry.run ?? '')), name);
+      if (['candidate-plan', 'release-security', 'image-security-diagnostic'].includes(name)) {
         assert.deepEqual(job.permissions, { contents: 'read', packages: 'read', actions: 'read' });
-        assert.ok(!job.steps.some((entry) => /release-ci-reuse\.mjs/u.test(entry.run ?? '')), name);
       }
       if (name === 'image-security-diagnostic') {
-        assert.match(job.if, /github\.ref == 'refs\/heads\/main'/u);
+        assert.match(job.if, /refs\/heads\/main/u);
+        assert.match(job.if, /refs\/heads\/dev/u);
         const download = step(job, "Download this attempt's immutable candidate record");
         assert.equal(
           download.with.name,
@@ -824,61 +834,45 @@ test('only complete L0-L2 shards, whole-owner coverage and NanoCore e2e read exa
       }
       continue;
     }
-    const l0l2 = name !== 'nano-core-e2e';
-    assert.deepEqual(job.permissions, { contents: 'read', packages: 'read', actions: 'read' });
+    const hostJob = ['app-image-admin-recovery', 'nanohost-installer'].includes(name);
     assert.deepEqual(
-      job.needs,
-      name === 'l0-l2-shards'
-        ? ['test-image', 'l0-l2-plan', 'l0-l2-build']
-        : name === 'l0-l2-coverage'
-          ? ['test-image', 'l0-l2-plan', 'l0-l2-shards']
-          : 'test-image'
+      job.permissions,
+      hostJob
+        ? { contents: 'read', actions: 'read' }
+        : { contents: 'read', packages: 'read', actions: 'read' },
+      name
     );
-    assert.equal(job.container.image, actionExpression('needs.test-image.outputs.image'));
-    assert.equal(job.steps[0].name, 'Checkout');
+    assert.equal(job.steps[0].name, 'Checkout', name);
     const reuse = job.steps[1];
-    assert.equal(reuse.id, 'reuse');
+    assert.equal(reuse.id, 'reuse', name);
     assert.equal(
       reuse.if,
-      l0l2
-        ? "github.event_name == 'push'"
-        : "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')"
+      name === 'l0-l2-shards'
+        ? "github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && contains(fromJSON('[\"release-gate\",\"full\"]'), inputs.gate) && matrix.id != 'static')"
+        : "github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.run_attempt == '1' && contains(fromJSON('[\"release-gate\",\"full\"]'), inputs.gate))",
+      name
     );
-    assert.deepEqual(
-      reuse.env,
-      l0l2
-        ? {
-            GITHUB_TOKEN: actionExpression('secrets.GITHUB_TOKEN'),
-            SHARD_ID: actionExpression('matrix.id'),
-          }
-        : { GITHUB_TOKEN: actionExpression('secrets.GITHUB_TOKEN'), REUSE_JOB_NAME: job.name }
-    );
+    assert.equal(reuse.env.GITHUB_TOKEN, actionExpression('secrets.GITHUB_TOKEN'), name);
     assert.match(reuse.run, /node scripts\/release-ci-reuse\.mjs/u);
     assert.match(reuse.run, /--repository "\$\{GITHUB_REPOSITORY\}"/u);
     assert.match(reuse.run, /--workflow ci\.yml/u);
     assert.match(reuse.run, /--sha "\$\{GITHUB_SHA\}"/u);
-    assert.match(
-      reuse.run,
-      name === 'l0-l2-shards'
-        ? /--job "L0-L2 shard \(\$\{SHARD_ID\}\)"/u
-        : name === 'l0-l2-coverage'
-          ? /--job "L0-L2 coverage \(\$\{SHARD_ID\}\)"/u
-          : /--job "\$\{REUSE_JOB_NAME\}"/u
-    );
+    assert.match(reuse.run, /--event "\$\{GITHUB_EVENT_NAME:-\}"/u);
+    assert.match(reuse.run, /--attempt "\$\{GITHUB_RUN_ATTEMPT:-\}"/u);
+    assert.match(reuse.run, /--run-id "\$\{GITHUB_RUN_ID:-\}"/u);
+    assert.match(reuse.run, /--selected-tag "\$\{SELECTED_TAG:-\}"/u);
     for (const later of job.steps.slice(2)) {
-      if (later.uses?.startsWith('actions/upload-artifact@')) {
-        const failureEvidence =
-          name === 'nano-core-e2e' && later.name === 'Upload NanoCore e2e failure evidence';
-        assert.equal(
-          later.if,
-          name === 'l0-l2-shards' ? 'always()' : failureEvidence ? 'failure()' : undefined
-        );
-        assert.equal(later.with['if-no-files-found'], failureEvidence ? 'ignore' : 'error');
-        if (failureEvidence) {
-          assert.equal(later.with.path, 'apps/nanocore/test-results/nanocore-e2e/');
+      if (later.name === 'Restore exact-commit execution evidence') {
+        assert.equal(later.if, "steps.reuse.outputs.reused == 'true'", `${name}: ${later.name}`);
+      } else if (later.uses?.startsWith('actions/upload-artifact@')) {
+        if (['l0-l2-shards', 'l0-l2-latency'].includes(name)) {
+          assert.equal(later.if, 'always()', `${name}: ${later.name}`);
+        } else if (name === 'l0-l2-coverage') {
+          assert.equal(later.if, undefined, `${name}: ${later.name}`);
+        } else {
+          assert.match(String(later.if), /failure\(\)/u, `${name}: ${later.name}`);
+          assert.equal(later.with['if-no-files-found'], 'ignore', `${name}: ${later.name}`);
         }
-      } else if (later.name === 'Restore exact-commit execution evidence') {
-        assert.equal(later.if, "steps.reuse.outputs.reused == 'true'");
       } else if (later.name === 'Inspect runner CPU and memory') {
         assert.equal(name, 'l0-l2-shards');
         assert.equal(later.if, "steps.reuse.outputs.reused != 'true' && matrix.id == 'nanocore-1'");
@@ -886,7 +880,9 @@ test('only complete L0-L2 shards, whole-owner coverage and NanoCore e2e read exa
         assert.equal(name, 'l0-l2-coverage');
         assert.equal(later.if, "failure() && steps.download.outcome == 'failure'");
         assert.match(later.run, /Use Re-run all jobs/u);
-      } else assert.equal(later.if, "steps.reuse.outputs.reused != 'true'", later.name);
+      } else {
+        assert.equal(later.if, "steps.reuse.outputs.reused != 'true'", `${name}: ${later.name}`);
+      }
     }
   }
 });
@@ -899,44 +895,58 @@ test('reuse shell succeeds for proof and falls back on either unavailable or err
       '#!/bin/sh\nprintf "%s\\n" "$REUSE_RESULT"\nexit "$REUSE_STATUS"\n',
       { mode: 0o755 }
     );
-    for (const name of ['l0-l2-shards', 'l0-l2-coverage', 'nano-core-e2e']) {
-      const reuse = step(
-        workflow.jobs[name],
-        name === 'l0-l2-shards'
-          ? 'Reuse exact-commit candidate shard'
-          : name === 'l0-l2-coverage'
-            ? 'Reuse exact-commit candidate coverage'
-            : 'Reuse exact-commit candidate job'
-      );
-      for (const status of [0, 1, 2]) {
-        const output = join(directory, 'output');
-        const summary = join(directory, 'summary');
-        writeFileSync(output, '');
-        writeFileSync(summary, '');
-        const proof = 'Reused run 10 attempt 2 job 20';
-        const result = spawnSync('sh', ['-e', '-c', reuse.run], {
-          env: {
-            ...process.env,
-            PATH: `${directory}:${process.env.PATH}`,
-            GITHUB_OUTPUT: output,
-            GITHUB_STEP_SUMMARY: summary,
-            GITHUB_REPOSITORY: 'example/openkit',
-            GITHUB_SHA: 'a'.repeat(40),
-            REUSE_JOB_NAME: workflow.jobs[name].name,
-            SHARD_ID: 'protocol',
-            REUSE_RESULT: proof,
-            REUSE_STATUS: String(status),
-          },
-          encoding: 'utf8',
-        });
-        assert.equal(result.status, 0, result.stderr);
-        assert.equal(
-          readFileSync(output, 'utf8'),
-          status === 0 && name !== 'nano-core-e2e'
-            ? 'reused=true\nrun_id=10\nattempt=2\n'
-            : `reused=${status === 0}\n`
-        );
-        assert.equal(readFileSync(summary, 'utf8'), status === 0 ? `${proof}\n` : '');
+    const reusingJobs = [
+      'l0-l2-shards',
+      'l0-l2-coverage',
+      'l0-l2-latency',
+      'nano-core-e2e',
+      'web-e2e-shards',
+      'smoke',
+      'app-image-admin-recovery',
+      'nanohost-installer',
+    ];
+    const artifactRestorers = new Set(['l0-l2-shards', 'l0-l2-coverage', 'l0-l2-latency']);
+    for (const name of reusingJobs) {
+      const reuse = workflow.jobs[name].steps.find((entry) => entry.id === 'reuse');
+      assert.ok(reuse, name);
+      for (const proof of [
+        'Reused run 10 attempt 2 job 20',
+        `Reused run 10 attempt 2 job 20 sha ${'b'.repeat(40)}`,
+      ]) {
+        for (const status of [0, 1, 2]) {
+          const output = join(directory, 'output');
+          const summary = join(directory, 'summary');
+          writeFileSync(output, '');
+          writeFileSync(summary, '');
+          const result = spawnSync('sh', ['-e', '-c', reuse.run], {
+            env: {
+              ...process.env,
+              PATH: `${directory}:${process.env.PATH}`,
+              GITHUB_OUTPUT: output,
+              GITHUB_STEP_SUMMARY: summary,
+              GITHUB_REPOSITORY: 'example/openkit',
+              GITHUB_SHA: 'a'.repeat(40),
+              GITHUB_EVENT_NAME: 'push',
+              GITHUB_RUN_ATTEMPT: '1',
+              GITHUB_RUN_ID: '99',
+              SELECTED_TAG: 'v0.2.0-rc.13',
+              REUSE_JOB_NAME: 'fixture-job',
+              SHARD_ID: 'protocol',
+              REUSE_RESULT: proof,
+              REUSE_STATUS: String(status),
+            },
+            encoding: 'utf8',
+          });
+          assert.equal(result.status, 0, `${name}: ${result.stderr}`);
+          assert.equal(
+            readFileSync(output, 'utf8'),
+            status === 0 && artifactRestorers.has(name)
+              ? 'reused=true\nrun_id=10\nattempt=2\n'
+              : `reused=${status === 0}\n`,
+            name
+          );
+          assert.equal(readFileSync(summary, 'utf8'), status === 0 ? `${proof}\n` : '', name);
+        }
       }
     }
   } finally {
@@ -1785,7 +1795,8 @@ test('registry admission runs only after the complete gates, with read-only pack
   for (const [event, ref] of [
     ['push', 'refs/heads/main'],
     ['workflow_dispatch', 'refs/heads/main'],
-    ['workflow_dispatch', 'refs/heads/release/v0.2.0-rc.9'],
+    ['workflow_dispatch', 'refs/heads/dev'],
+    ['workflow_dispatch', 'refs/heads/topic'],
   ]) {
     const runs = (overrides) =>
       jobRuns('candidate-registry', event, ref, event === 'push' ? '' : 'full', {
@@ -1796,15 +1807,40 @@ test('registry admission runs only after the complete gates, with read-only pack
     assert.equal(runs({ 'candidate-plan': { outputs: { enabled: 'false' } } }), false);
     for (const id of job.needs.filter((name) => name !== 'candidate-plan')) {
       for (const result of ['failure', 'skipped', 'cancelled']) {
-        const qualificationNotRequired = ref !== 'refs/heads/main' && id === 'qualify-nanohost';
-        assert.equal(
-          runs({ [id]: { result } }),
-          qualificationNotRequired,
-          `${ref} ${id} ${result}`
-        );
+        assert.equal(runs({ [id]: { result } }), false, `${ref} ${id} ${result}`);
       }
     }
   }
+  const devCandidate = {
+    'test-image': { result: 'success' },
+    'nanohost-installer': { result: 'success' },
+    'l0-l2': { result: 'success' },
+    'nano-core-e2e': { result: 'success' },
+    smoke: { result: 'success' },
+    'build-nanohost-amd64': { result: 'success' },
+    'build-nanohost-arm64': { result: 'success' },
+    'candidate-plan': { result: 'success', outputs: { enabled: 'true', direct: 'false' } },
+    'release-preflight': { result: 'success', outputs: { direct: 'false' } },
+    'package-release-assets': { result: 'success' },
+  };
+  assert.equal(
+    jobRuns('release-preflight', 'workflow_dispatch', 'refs/heads/dev', 'full', devCandidate),
+    true
+  );
+  assert.equal(
+    jobRuns('qualify-nanohost', 'workflow_dispatch', 'refs/heads/dev', 'full', devCandidate),
+    true
+  );
+  assert.equal(
+    jobRuns('release-preflight', 'push', 'refs/heads/main', '', {
+      ...devCandidate,
+      'candidate-plan': {
+        result: 'success',
+        outputs: { enabled: 'true', direct: 'false', already_admitted: 'true' },
+      },
+    }),
+    false
+  );
   const inspect = step(job, 'Inspect retained candidate indexes and immutable release identities');
   assert.match(inspect.run, /release-registry-evidence.mjs/);
   assert.equal(inspect.env.GITHUB_TOKEN, actionExpression('secrets.GITHUB_TOKEN'));
@@ -1814,7 +1850,7 @@ test('registry admission runs only after the complete gates, with read-only pack
   assert.ok(!job.steps.some((s) => s.uses?.startsWith('docker/build-push-action@')));
 });
 
-test('main prerelease admission requires SBOM generation from the inspected indexes and qualified assets', () => {
+test('prerelease admission requires SBOM generation from the inspected indexes and qualified assets', () => {
   const job = workflow.jobs['candidate-registry'];
   const generate = job.steps.find((s) => s.run?.includes('scripts/release-sbom.mjs'));
   assert.ok(generate, 'The registry gate must exercise the release SBOM CLI');
@@ -1855,10 +1891,10 @@ test('main prerelease admission requires SBOM generation from the inspected inde
   }
   for (const entry of [...inputs, generate]) {
     assert.equal(
-      jobRuns(entry, 'workflow_dispatch', 'refs/heads/release/v0.2.0-rc.9', 'full', {
+      jobRuns(entry, 'workflow_dispatch', 'refs/heads/dev', 'full', {
         'candidate-plan': { outputs: { enabled: 'true', direct: 'false' } },
       }),
-      false,
+      true,
       entry.name
     );
     assert.ok(!entry['continue-on-error']);
@@ -2154,9 +2190,22 @@ test('partitioned coverage merges complete same-run reports without a product bu
 });
 
 test('exact-job reuse restores attempt-bound reports instead of manufacturing success', () => {
-  for (const [id, artifact] of [
-    ['l0-l2-shards', ''],
-    ['l0-l2-coverage', '-coverage'],
+  for (const [id, artifactName, destPath] of [
+    [
+      'l0-l2-shards',
+      `l0-l2-${actionExpression('matrix.id')}-attempt-${actionExpression('steps.reuse.outputs.attempt')}`,
+      'temp/ci-shards',
+    ],
+    [
+      'l0-l2-coverage',
+      `l0-l2-${actionExpression('matrix.id')}-coverage-attempt-${actionExpression('steps.reuse.outputs.attempt')}`,
+      'temp/ci-shards',
+    ],
+    [
+      'l0-l2-latency',
+      `quality-latency-attempt-${actionExpression('steps.reuse.outputs.attempt')}`,
+      'temp/ci-latency',
+    ],
   ]) {
     const job = workflow.jobs[id];
     assert.ok(job);
@@ -2168,11 +2217,8 @@ test('exact-job reuse restores attempt-bound reports instead of manufacturing su
     assert.equal(restored.if, "steps.reuse.outputs.reused == 'true'");
     assert.equal(restored.with['run-id'], actionExpression('steps.reuse.outputs.run_id'));
     assert.equal(restored.with['github-token'], actionExpression('secrets.GITHUB_TOKEN'));
-    assert.equal(
-      restored.with.name,
-      `l0-l2-${actionExpression('matrix.id')}${artifact}-attempt-${actionExpression('steps.reuse.outputs.attempt')}`
-    );
-    assert.equal(restored.with.path, 'temp/ci-shards');
+    assert.equal(restored.with.name, artifactName);
+    assert.equal(restored.with.path, destPath);
   }
   const cache = step(workflow.jobs['l0-l2-shards'], 'Cache locked build inputs and outputs');
   assert.match(cache.uses, /^actions\/cache\/restore@[a-f0-9]{40}$/u);
@@ -2275,4 +2321,88 @@ test('direct stable proof holds the real secret until exact qualification and ga
     'smoke-app-native',
   ])
     assert.equal(jobRuns(job, 'push', stable, '', tag), false, job);
+});
+
+test('prerelease tag preflight requires the named candidate grant and Worker admission refuses immutable disagreement', () => {
+  const preflight = workflow.jobs['release-preflight'];
+  assert.deepEqual(preflight.permissions, { contents: 'read', packages: 'read' });
+  for (const key of ['candidate_run_id', 'candidate_attempt', 'golden_run_id', 'golden_attempt']) {
+    assert.equal(preflight.outputs[key], actionExpression(`steps.identity.outputs.${key}`), key);
+  }
+  const identity = step(preflight, 'Validate release identity and assets');
+  assert.match(identity.run, /--require-candidate-grant --grant-output/u);
+
+  const appFetch = step(workflow.jobs['build-app-candidate'], 'Fetch proved App candidate');
+  assert.match(
+    appFetch.run,
+    /--run-id "\$\{CANDIDATE_RUN_ID\}" --attempt "\$\{CANDIDATE_ATTEMPT\}"/u
+  );
+  assert.match(
+    appFetch.run,
+    /--golden-run-id "\$\{GOLDEN_RUN_ID\}" --golden-attempt "\$\{GOLDEN_ATTEMPT\}"/u
+  );
+
+  const root = mkdtempSync(join(tmpdir(), 'openkit-worker-candidate-selection-'));
+  const bin = join(root, 'bin');
+  mkdirSync(bin, { recursive: true });
+  const candidate = `sha256:${'a'.repeat(64)}`;
+  const other = `sha256:${'b'.repeat(64)}`;
+  const stubNode = join(bin, 'node');
+  writeFileSync(
+    stubNode,
+    `#!/usr/bin/env bash
+if [ "$1" = "scripts/release-candidate.mjs" ] && [ "$2" = "fetch" ]; then
+  printf '%s\\n' "$*" > "\${FETCH_ARGS_FILE}"
+  if [ "\${STUB_FETCH_FAIL:-0}" = "1" ]; then exit 1; fi
+  printf 'digest=%s\\n' "\${STUB_FETCH_DIGEST}"
+  exit 0
+fi
+exit 99
+`,
+    { mode: 0o755 }
+  );
+  const selectedStep = step(
+    workflow.jobs['release-security'],
+    'Select the already-proved immutable candidate'
+  );
+  try {
+    for (const [name, present, fetched, existing, failFetch, success] of [
+      ['new-worker', 'false', candidate, '', '0', true],
+      ['present-equal', 'true', candidate, candidate, '0', true],
+      ['present-different', 'true', candidate, other, '0', false],
+      ['present-fetch-fails', 'true', candidate, candidate, '1', false],
+    ]) {
+      const output = join(root, `${name}.out`);
+      const argsFile = join(root, `${name}.args`);
+      const res = spawnSync('bash', ['-c', selectedStep.run], {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH}`,
+          IMAGE_ID: 'worker-runtimes',
+          GITHUB_REF_NAME: 'v0.2.0-rc.13',
+          PRESENT: present,
+          EXISTING_DIGEST: existing,
+          CANDIDATE_RUN_ID: '401',
+          CANDIDATE_ATTEMPT: '1',
+          GOLDEN_RUN_ID: '501',
+          GOLDEN_ATTEMPT: '1',
+          GITHUB_OUTPUT: output,
+          FETCH_ARGS_FILE: argsFile,
+          STUB_FETCH_DIGEST: fetched,
+          STUB_FETCH_FAIL: failFetch,
+        },
+      });
+      assert.equal(res.status === 0, success, `${name}: ${res.stderr}`);
+      const capturedArgs = readFileSync(argsFile, 'utf8');
+      assert.match(capturedArgs, /--run-id 401 --attempt 1 --golden-run-id 501 --golden-attempt 1/);
+      if (success) {
+        assert.equal(readFileSync(output, 'utf8'), `digest=${candidate}\n`);
+      } else {
+        assert.throws(() => readFileSync(output), { code: 'ENOENT' }, name);
+      }
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
