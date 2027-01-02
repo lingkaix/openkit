@@ -7,7 +7,6 @@ import {
 } from '@openkit/protocol';
 import {
   AuthorizedWorkspaceSummarySchema,
-  NonPendingWorkspaceInvitationSchema,
   WorkspaceAccessRecoveryStateSchema,
   WorkspaceAccessRelationSchema,
   WorkspaceBackupIdSchema,
@@ -158,43 +157,18 @@ export const WorkspaceDeletionResponseSchema = z
   .object({ deletion: WorkspaceDeletionStateSchema })
   .strict();
 
-/** Safe current record returned by one Workspace sharing revision conflict. */
-export const WorkspaceRevisionConflictDetailsSchema = z.discriminatedUnion('resource', [
-  z
-    .object({ resource: z.literal('workspace'), current: AuthorizedWorkspaceSummarySchema })
-    .strict(),
-  z.object({ resource: z.literal('membership'), current: WorkspaceMemberSchema }).strict(),
-  z.object({ resource: z.literal('invitation'), current: WorkspaceInvitationSchema }).strict(),
-  z
-    .object({
-      resource: z.literal('workspace_recovery'),
-      current: WorkspaceAccessRecoveryStateSchema,
-    })
-    .strict(),
-]);
-
 /** Workspace sharing failure that intentionally exposes no record details. */
 const WorkspaceSharingErrorWithoutDetailsSchema = ApiErrorSchema.extend({
   code: z.enum([
     'workspace_access_denied',
     'invitee_unavailable',
+    'invitation_not_pending',
+    'revision_conflict',
     'quick_chat_not_shareable',
     'owner_transfer_required',
     'personal_workspace_not_deletable',
   ]),
   details: z.never().optional(),
-}).strict();
-
-/** Failure returned when an invitation no longer permits a terminal transition. */
-const WorkspaceInvitationNotPendingErrorSchema = ApiErrorSchema.extend({
-  code: z.literal('invitation_not_pending'),
-  details: z.object({ current: NonPendingWorkspaceInvitationSchema }).strict(),
-}).strict();
-
-/** Failure returned when a Workspace sharing compare-and-set predicate is stale. */
-const WorkspaceRevisionConflictErrorSchema = ApiErrorSchema.extend({
-  code: z.literal('revision_conflict'),
-  details: WorkspaceRevisionConflictDetailsSchema,
 }).strict();
 
 /** Failure returned when retention policy blocks Workspace deletion. */
@@ -223,8 +197,6 @@ const WorkspaceDeletionInProgressErrorSchema = ApiErrorSchema.extend({
 /** Closed typed error family for Workspace sharing operations. */
 export const WorkspaceSharingErrorSchema = z.union([
   WorkspaceSharingErrorWithoutDetailsSchema,
-  WorkspaceInvitationNotPendingErrorSchema,
-  WorkspaceRevisionConflictErrorSchema,
   WorkspaceDeletionBlockedErrorSchema,
   WorkspaceDamagedErrorSchema,
   WorkspaceDeletionInProgressErrorSchema,
@@ -260,9 +232,5 @@ export type WorkspaceOwnershipMutationResponse = z.infer<
 export type WorkspaceAccessRecoveryResponse = z.infer<typeof WorkspaceAccessRecoveryResponseSchema>;
 /** Response returned while or after one Workspace deletion advances. */
 export type WorkspaceDeletionResponse = z.infer<typeof WorkspaceDeletionResponseSchema>;
-/** Safe current record returned by one Workspace sharing revision conflict. */
-export type WorkspaceRevisionConflictDetails = z.infer<
-  typeof WorkspaceRevisionConflictDetailsSchema
->;
 /** Closed typed error family for Workspace sharing operations. */
 export type WorkspaceSharingError = z.infer<typeof WorkspaceSharingErrorSchema>;

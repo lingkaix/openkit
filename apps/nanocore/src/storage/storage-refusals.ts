@@ -179,15 +179,16 @@ export const APPROVED_STORAGE_REFUSALS = {
   },
   workspace_invitation_not_pending: {
     status: 409,
-    message: 'Workspace invitation is no longer pending.',
+    message: 'This invitation ended. Ask for a new one.',
   },
   workspace_invitee_unavailable: {
     status: 409,
-    message: 'The invited user is unavailable.',
+    message:
+      'This person cannot be invited now. Look at the members and the open invitations. If they are in neither, ask the administrator.',
   },
   revision_conflict: {
     status: 409,
-    message: 'Workspace revision conflict.',
+    message: 'This record changed. Reload it and try again.',
   },
   workspace_deletion_in_progress: {
     status: 409,

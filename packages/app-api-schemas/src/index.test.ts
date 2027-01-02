@@ -5362,8 +5362,7 @@ describe('WP5 Workspace sharing schemas', () => {
       appApiSchemas.WorkspaceSharingErrorSchema.safeParse({
         protocolVersion: '0.4.0',
         code: 'revision_conflict',
-        message: 'The Workspace registry revision changed.',
-        details: { resource: 'workspace', current: authorizedWorkspace },
+        message: 'This record changed. Reload it and try again.',
         requestId,
       }).success
     ).toBe(true);
@@ -5371,18 +5370,24 @@ describe('WP5 Workspace sharing schemas', () => {
       appApiSchemas.WorkspaceSharingErrorSchema.safeParse({
         protocolVersion: '0.4.0',
         code: 'invitation_not_pending',
-        message: 'The invitation is no longer pending.',
-        details: {
-          current: { ...pendingInvitation, effectiveStatus: 'expired' },
-        },
+        message: 'This invitation ended. Ask for a new one.',
       }).success
     ).toBe(true);
     expect(
       appApiSchemas.WorkspaceSharingErrorSchema.safeParse({
         protocolVersion: '0.4.0',
         code: 'invitation_not_pending',
-        message: 'The invitation is still pending.',
-        details: { current: pendingInvitation },
+        message: 'This invitation ended. Ask for a new one.',
+        details: { current: { ...pendingInvitation, effectiveStatus: 'expired' } },
+      }).success
+    ).toBe(false);
+    expect(
+      appApiSchemas.WorkspaceSharingErrorSchema.safeParse({
+        protocolVersion: '0.4.0',
+        code: 'revision_conflict',
+        message: 'This record changed. Reload it and try again.',
+        details: { resource: 'workspace', current: authorizedWorkspace },
+        requestId,
       }).success
     ).toBe(false);
     expect(
@@ -5391,35 +5396,6 @@ describe('WP5 Workspace sharing schemas', () => {
         code: 'workspace_access_denied',
         message: 'Workspace access is denied.',
         details: { current: authorizedWorkspace },
-      }).success
-    ).toBe(false);
-    expect(
-      appApiSchemas.WorkspaceSharingErrorSchema.safeParse({
-        protocolVersion: '0.4.0',
-        code: 'revision_conflict',
-        message: 'The membership revision changed.',
-        details: { resource: 'membership', current: pendingInvitation },
-      }).success
-    ).toBe(false);
-    expect(
-      appApiSchemas.WorkspaceSharingErrorSchema.safeParse({
-        protocolVersion: '0.4.0',
-        code: 'revision_conflict',
-        message: 'The Workspace recovery revision changed.',
-        details: { resource: 'workspace_recovery', current: accessRecovery },
-        requestId,
-      }).success
-    ).toBe(true);
-    expect(
-      appApiSchemas.WorkspaceSharingErrorSchema.safeParse({
-        protocolVersion: '0.4.0',
-        code: 'revision_conflict',
-        message: 'The Workspace recovery revision changed.',
-        details: {
-          resource: 'workspace_recovery',
-          current: { ...accessRecovery, workspace },
-        },
-        requestId,
       }).success
     ).toBe(false);
     expect(

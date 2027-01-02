@@ -2588,20 +2588,24 @@ describe('createCoreClient', () => {
     expect(requests.map(({ body }) => body)).toEqual(cases.map((testCase) => testCase.body));
   });
 
-  it('narrows only schema-valid Workspace sharing revision conflicts', () => {
-    const validConflict = new ApiCallError(409, 'Workspace membership revision changed.', {
+  it('narrows only schema-valid Workspace sharing revision conflicts and ended invitations without record details', () => {
+    const validConflict = new ApiCallError(409, 'This record changed. Reload it and try again.', {
       code: 'revision_conflict',
-      details: { current: workspaceMember(), resource: 'membership' },
       requestId,
     });
-    const malformedConflict = new ApiCallError(409, 'Workspace membership revision changed.', {
-      code: 'revision_conflict',
-      details: {
-        current: { ...workspaceMember(), revision: 0 },
-        resource: 'membership',
-      },
+    const endedInvitation = new ApiCallError(409, 'This invitation ended. Ask for a new one.', {
+      code: 'invitation_not_pending',
       requestId,
     });
+    const conflictWithDetails = new ApiCallError(
+      409,
+      'This record changed. Reload it and try again.',
+      {
+        code: 'revision_conflict',
+        details: { current: workspaceMember(), resource: 'membership' },
+        requestId,
+      }
+    );
     const genericRecovery = new ApiCallError(409, 'Recovery is required.', {
       code: 'recovery_required',
       requestId,
@@ -2609,12 +2613,17 @@ describe('createCoreClient', () => {
 
     expect(parseWorkspaceSharingError(validConflict)).toEqual({
       code: 'revision_conflict',
-      details: { current: workspaceMember(), resource: 'membership' },
-      message: 'Workspace membership revision changed.',
+      message: 'This record changed. Reload it and try again.',
       protocolVersion: PROTOCOL_VERSION,
       requestId,
     });
-    expect(parseWorkspaceSharingError(malformedConflict)).toBeNull();
+    expect(parseWorkspaceSharingError(endedInvitation)).toEqual({
+      code: 'invitation_not_pending',
+      message: 'This invitation ended. Ask for a new one.',
+      protocolVersion: PROTOCOL_VERSION,
+      requestId,
+    });
+    expect(parseWorkspaceSharingError(conflictWithDetails)).toBeNull();
     expect(parseWorkspaceSharingError(genericRecovery)).toBeNull();
   });
 

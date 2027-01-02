@@ -1,5 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { WorkspaceSharingErrorSchema } from '@openkit/app-api-schemas';
 import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import {
   type Core,
@@ -381,4 +382,125 @@ it('shows authorized Workspace and member names on invitations and member lists 
       }),
     ])
   );
+});
+
+it('gives one identical unavailable answer for every address that cannot be invited', async () => {
+  const host = await signUpPerson('invite-refusal-host', 'Host');
+  const existingMember = await signUpPerson('invite-refusal-member', 'Existing Member');
+  const alreadyInvited = await signUpPerson('invite-refusal-pending', 'Already Invited');
+  const disabledPerson = await signUpPerson('invite-refusal-disabled', 'Disabled Person');
+
+  const workspaceId = ok(await core.call('workspace.create', { name: 'Row Two' }, host.session))
+    .id as string;
+
+  const memberInv = ok(
+    await core.call(
+      'workspace.invitation-create',
+      { workspaceId, inviteeEmail: existingMember.email },
+      host.session
+    )
+  ).invitation as { invitationId: string; revision: number };
+  ok(
+    await core.call(
+      'workspace.my-invitation-accept',
+      { invitationId: memberInv.invitationId, expectedRevision: memberInv.revision },
+      existingMember.session
+    )
+  );
+  ok(
+    await core.call(
+      'workspace.invitation-create',
+      { workspaceId, inviteeEmail: alreadyInvited.email },
+      host.session
+    )
+  );
+  ok(
+    await core.call(
+      'user.disable',
+      { targetUserId: disabledPerson.userId },
+      team.administrator.session
+    )
+  );
+
+  const expectedMessage =
+    'This person cannot be invited now. Look at the members and the open invitations. If they are in neither, ask the administrator.';
+  const states = [
+    existingMember.email,
+    alreadyInvited.email,
+    disabledPerson.email,
+    'never-registered-invitee@example.invalid',
+  ];
+  const answers = [];
+  for (const inviteeEmail of states) {
+    const response = await core.call(
+      'workspace.invitation-create',
+      { workspaceId, inviteeEmail },
+      host.session
+    );
+    expect(response.status, response.raw).toBe(409);
+    expect(response.body.code).toBe('invitee_unavailable');
+    expect(response.body.message).toBe(expectedMessage);
+    expect(response.body.details).toBeUndefined();
+    expect(WorkspaceSharingErrorSchema.safeParse(response.body).success).toBe(true);
+    answers.push(
+      JSON.stringify({
+        status: response.status,
+        code: response.body.code,
+        message: response.body.message,
+        details: response.body.details,
+      })
+    );
+  }
+  expect(new Set(answers).size).toBe(1);
+});
+
+it('tells the caller to reload on revision conflict and ask for a new invitation when ended, without details', async () => {
+  const host = await signUpPerson('invite-answer-host', 'Answer Host');
+  const invitee = await signUpPerson('invite-answer-guest', 'Answer Guest');
+  const workspaceId = ok(await core.call('workspace.create', { name: 'Row Three' }, host.session))
+    .id as string;
+
+  const created = ok(
+    await core.call(
+      'workspace.invitation-create',
+      { workspaceId, inviteeEmail: invitee.email },
+      host.session
+    )
+  ).invitation as { invitationId: string; revision: number };
+
+  const stale = await core.call(
+    'workspace.my-invitation-accept',
+    { invitationId: created.invitationId, expectedRevision: created.revision + 5 },
+    invitee.session
+  );
+  expect(stale.status, stale.raw).toBe(409);
+  expect(stale.body.code).toBe('revision_conflict');
+  expect(stale.body.message).toBe('This record changed. Reload it and try again.');
+  expect(stale.body.details).toBeUndefined();
+  expect(WorkspaceSharingErrorSchema.safeParse(stale.body).success).toBe(true);
+
+  const revoked = ok(
+    await core.call(
+      'workspace.invitation-revoke',
+      {
+        workspaceId,
+        invitationId: created.invitationId,
+        expectedRevision: created.revision,
+      },
+      host.session
+    )
+  ).invitation as { invitationId: string; revision: number };
+
+  const ended = await core.call(
+    'workspace.my-invitation-accept',
+    { invitationId: created.invitationId, expectedRevision: revoked.revision },
+    invitee.session
+  );
+  expect(ended.status, ended.raw).toBe(409);
+  expect(ended.body.code).toBe('invitation_not_pending');
+  expect(ended.body.message).toBe('This invitation ended. Ask for a new one.');
+  expect(ended.body.details).toBeUndefined();
+  expect(WorkspaceSharingErrorSchema.safeParse(ended.body).success).toBe(true);
+  expect(stale.body.code).not.toBe(ended.body.code);
+  expect(stale.body.message).not.toBe(ended.body.message);
 });

@@ -84,6 +84,7 @@ import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { fileWorkerListNotebookPageOrigins } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { CORE_CALLER, type UserStorageCaller } from '../storage/storage-caller.js';
+import { APPROVED_STORAGE_REFUSALS } from '../storage/storage-refusals.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { removeWorkspaceBackup } from './backup-removal.js';
 import { getChannelRefusalShutdownFence } from './channel-refusal.js';
@@ -1300,10 +1301,15 @@ export function createWorkspaceOperations(
             inviteeActive = lookup.kind === 'email-lookup' ? lookup.active : false;
           }
           if (!inviteeUserId) {
+            await context.recheckAdmission?.();
+            await workspaceTarget(dataRoot, workspaceId, {
+              access: 'write',
+              signal: context.signal,
+            });
             throw new OperationError(
               'invitee_unavailable',
-              'The invited user is unavailable.',
-              409
+              APPROVED_STORAGE_REFUSALS.workspace_invitee_unavailable.message,
+              APPROVED_STORAGE_REFUSALS.workspace_invitee_unavailable.status
             );
           }
         }
