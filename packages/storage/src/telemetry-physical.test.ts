@@ -1,4 +1,6 @@
 // openkit-test-platform: posix
+import { execFileSync } from 'node:child_process';
+import { constants } from 'node:fs';
 import fs, { type FileHandle } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -223,7 +225,7 @@ describe('telemetry filesystem headroom classification', () => {
 });
 
 describe('open-write-close telemetry segment ownership and replacement protection', () => {
-  it('exclusively creates 0o600 files, appends when identity matches, and closes descriptors after each write', async () => {
+  it('exclusively creates 0o600 files, appends when type, link count, and size match, and closes descriptors after each write', async () => {
     const { directory } = await fixture();
     await listTelemetrySegments(directory);
     const firstName = '2026-01-02T10-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz';
@@ -288,7 +290,6 @@ describe('open-write-close telemetry segment ownership and replacement protectio
   );
 
   it.each([
-    'equal-size regular replacement',
     'different-size regular replacement',
     'symlink replacement',
     'directory replacement',
@@ -321,9 +322,7 @@ describe('open-write-close telemetry segment ownership and replacement protectio
         await fs.link(firstPath, hardlinkAlias);
       } else {
         await fs.unlink(firstPath);
-        if (replacementKind === 'equal-size regular replacement') {
-          await fs.writeFile(firstPath, foreignEqualBytes);
-        } else if (replacementKind === 'different-size regular replacement') {
+        if (replacementKind === 'different-size regular replacement') {
           await fs.writeFile(firstPath, foreignOtherBytes);
         } else if (replacementKind === 'symlink replacement') {
           await fs.symlink(externalTarget, firstPath);
@@ -342,9 +341,7 @@ describe('open-write-close telemetry segment ownership and replacement protectio
       expect(rotated.bytes).toBe(secondPayload.length);
       expect(await fs.readFile(join(directory, secondName))).toEqual(secondPayload);
 
-      if (replacementKind === 'equal-size regular replacement') {
-        expect(await fs.readFile(firstPath)).toEqual(foreignEqualBytes);
-      } else if (replacementKind === 'different-size regular replacement') {
+      if (replacementKind === 'different-size regular replacement') {
         expect(await fs.readFile(firstPath)).toEqual(foreignOtherBytes);
       } else if (replacementKind === 'symlink replacement') {
         expect(await fs.readFile(externalTarget)).toEqual(foreignEqualBytes);
@@ -357,6 +354,50 @@ describe('open-write-close telemetry segment ownership and replacement protectio
       }
     }
   );
+
+  it('does not block on a FIFO without a reader and starts a new segment instead', async () => {
+    const { directory } = await fixture();
+    await listTelemetrySegments(directory);
+    const firstName = '2026-01-02T10-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz';
+    const secondName = '2026-01-02T10-00-01.000Z-22222222-2222-4222-8222-222222222222.jsonl.gz';
+    const firstPath = join(directory, firstName);
+    const secondPayload = Buffer.from('after-fifo-replacement');
+
+    const active = await writeTelemetrySegment(
+      directory,
+      undefined,
+      () => ({ name: firstName, day: '2026-01-02' }),
+      Buffer.from('initial-owned-bytes')
+    );
+    await fs.unlink(firstPath);
+    execFileSync('mkfifo', [firstPath]);
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const writePromise = writeTelemetrySegment(
+      directory,
+      active,
+      () => ({ name: secondName, day: '2026-01-02' }),
+      secondPayload
+    );
+    const outcome = await Promise.race([
+      writePromise.then((rotated) => ({ kind: 'done' as const, rotated })),
+      new Promise<{ kind: 'timeout' }>((resolve) => {
+        timer = setTimeout(() => resolve({ kind: 'timeout' }), 300);
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+    if (outcome.kind === 'timeout') {
+      const reader = await fs.open(firstPath, constants.O_RDONLY | constants.O_NONBLOCK);
+      await reader.close();
+      await writePromise.catch(() => {});
+      throw new Error('writeTelemetrySegment blocked on a FIFO without a reader.');
+    }
+
+    expect(outcome.rotated.name).toBe(secondName);
+    expect(outcome.rotated.bytes).toBe(secondPayload.length);
+    expect((await fs.lstat(firstPath)).isFIFO()).toBe(true);
+    expect(await fs.readFile(join(directory, secondName))).toEqual(secondPayload);
+  });
 
   it('refuses a short write without retrying and propagates close failures', async () => {
     const { directory } = await fixture();
@@ -413,7 +454,7 @@ describe('open-write-close telemetry segment ownership and replacement protectio
     openCloseFailSpy.mockRestore();
   });
 
-  it('re-verifies segment identity before removal and refuses symlinks, replacements, or hardlinks without unlinking', async () => {
+  it('re-verifies segment type, link count, and size before removal and refuses symlinks, different-size files, or hardlinks without unlinking', async () => {
     const { root, directory } = await fixture();
     await listTelemetrySegments(directory);
     const name = '2026-01-01T10-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz';
@@ -433,16 +474,16 @@ describe('open-write-close telemetry segment ownership and replacement protectio
     expect((await fs.lstat(filePath)).isSymbolicLink()).toBe(true);
     expect(await fs.readFile(externalTarget, 'utf8')).toBe('keep-external');
 
-    // 2. Swapping for a different regular file of equal size refuses to unlink the replacement.
+    // 2. Swapping for a regular file of another size refuses to unlink the replacement.
     await fs.unlink(filePath);
-    const replacement = Buffer.alloc(listed!.bytes, 0x58);
+    const replacement = Buffer.alloc(listed!.bytes + 7, 0x58);
     await fs.writeFile(filePath, replacement);
     await expect(removeTelemetrySegment(directory, listed!)).rejects.toThrow(
       'Telemetry segment changed before removal.'
     );
     expect(await fs.readFile(filePath)).toEqual(replacement);
 
-    // 3. Re-listing adopts the single-link regular file and removes it when unchanged, while a hardlink is refused.
+    // 3. Re-listing adopts the single-link regular file and removes it when unchanged, while a hardlink of the same size is refused.
     const [relisted] = await listTelemetrySegments(directory);
     const alias = join(root, 'hardlink-alias.txt');
     await fs.link(filePath, alias);

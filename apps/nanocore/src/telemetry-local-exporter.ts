@@ -218,14 +218,7 @@ class LocalTraceExporter implements LocalTelemetryExporter {
 
     const listed = this.active && files.find((entry) => entry.name === this.active?.name);
     const candidateActive =
-      this.active &&
-      this.active.day === todayUtc &&
-      listed &&
-      listed.dev === this.active.dev &&
-      listed.ino === this.active.ino &&
-      listed.bytes === this.active.bytes
-        ? this.active
-        : undefined;
+      this.active && this.active.day === todayUtc && listed ? this.active : undefined;
     this.active = undefined;
     this.active = await writeTelemetrySegment(
       this.directory,

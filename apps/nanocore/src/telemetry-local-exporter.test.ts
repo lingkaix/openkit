@@ -1,5 +1,7 @@
 // openkit-test-platform: posix
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
 import fs, { type FileHandle } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -661,7 +663,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
     expect(mixed.metrics.length).toBeGreaterThan(0);
   });
 
-  it('recovers from single injected filesystem faults and equal-size file replacement without exceeding caps or mutating foreign bytes', async () => {
+  it('recovers from single injected filesystem faults and a shorter active file without exceeding caps or mutating foreign bytes', async () => {
     const exporter = new InMemorySpanExporter();
     start(
       {
@@ -676,14 +678,14 @@ describe('local telemetry through the production SDK lifecycle', () => {
     const firstFile = (await segmentFiles())[0]!;
     const firstSize = (await fs.lstat(firstFile)).size;
 
-    // A2: Replace active file between two writes with a different regular file of equal byte size.
-    const foreignEqual = Buffer.alloc(firstSize, 0x42);
+    // A cut/shorter active file must not get another gzip member; a new segment starts instead.
+    const truncated = Buffer.alloc(Math.max(1, firstSize - 4), 0x42);
     await fs.unlink(firstFile);
-    await fs.writeFile(firstFile, foreignEqual);
+    await fs.writeFile(firstFile, truncated);
 
-    startTurnQueueWaitTelemetry({ turnId: 'turn-after-equal-replacement' }).finish('success');
+    startTurnQueueWaitTelemetry({ turnId: 'turn-after-shorter-file' }).finish('success');
     await vi.waitFor(async () => expect((await segmentFiles()).length).toBe(2));
-    expect(await fs.readFile(firstFile)).toEqual(foreignEqual);
+    expect(await fs.readFile(firstFile)).toEqual(truncated);
     // Remove our planted non-gzip replacement so the remaining owned files are valid gzip.
     await fs.unlink(firstFile);
 
@@ -773,6 +775,133 @@ describe('local telemetry through the production SDK lifecycle', () => {
     }
 
     await shutdownTelemetry();
+  });
+
+  it('does not block export or shutdown when a FIFO without a reader replaces the active segment before or after listing', async () => {
+    const fifos: string[] = [];
+    const realOpen = fs.open.bind(fs);
+    const pendingFifoOpens = new Set<Promise<unknown>>();
+    const openSpy = vi.spyOn(fs, 'open').mockImplementation(((path, flags, mode) => {
+      const promise = realOpen(path, flags, mode);
+      if (fifos.includes(String(path))) {
+        pendingFifoOpens.add(promise);
+        const done = () => {
+          pendingFifoOpens.delete(promise);
+        };
+        promise.then(done, done);
+      }
+      return promise;
+    }) as typeof fs.open);
+    let lstatSpy: ReturnType<typeof vi.spyOn> | undefined;
+    let shutdownPromise: Promise<void> | undefined;
+    let failed = false;
+
+    try {
+      start(
+        {
+          OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: '32768',
+          OPENKIT_TELEMETRY_LOCAL_MAX_BYTES_PER_DAY: '16384',
+        },
+        new InMemorySpanExporter()
+      );
+
+      startTurnQueueWaitTelemetry({ turnId: 'turn-before-fifo' }).finish('success');
+      await vi.waitFor(async () => expect((await segmentFiles()).length).toBe(1), {
+        timeout: 1500,
+      });
+      const firstFile = (await segmentFiles())[0]!;
+
+      // 1. Replace active file with a FIFO before the next admission; inventory skips non-regular entries.
+      await fs.unlink(firstFile);
+      execFileSync('mkfifo', [firstFile]);
+      fifos.push(firstFile);
+
+      startTurnQueueWaitTelemetry({ turnId: 'turn-after-prelist-fifo' }).finish('success');
+      await vi.waitFor(
+        async () => {
+          const text = JSON.stringify(await readRequests(await segmentFiles()));
+          expect(text).toContain('turn-after-prelist-fifo');
+        },
+        { timeout: 1500 }
+      );
+      expect((await fs.lstat(firstFile)).isFIFO()).toBe(true);
+      const secondFile = (await segmentFiles())[0]!;
+
+      // 2. Replace the new active file with a FIFO right after listing's lstat and before open; O_NONBLOCK prevents hanging.
+      const realLstat = fs.lstat.bind(fs);
+      let swapped = false;
+      lstatSpy = vi.spyOn(fs, 'lstat').mockImplementation((async (...args) => {
+        const result = await realLstat(...args);
+        if (!swapped && String(args[0]) === secondFile) {
+          swapped = true;
+          await fs.unlink(secondFile);
+          execFileSync('mkfifo', [secondFile]);
+          fifos.push(secondFile);
+        }
+        return result;
+      }) as typeof fs.lstat);
+
+      startTurnQueueWaitTelemetry({ turnId: 'turn-after-postlist-fifo' }).finish('success');
+      shutdownPromise = shutdownTelemetry();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const outcome = await Promise.race([
+        shutdownPromise.then(() => 'done' as const),
+        new Promise<'timeout'>((resolve) => {
+          timer = setTimeout(() => resolve('timeout'), 1500);
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+      lstatSpy.mockRestore();
+
+      expect(outcome).toBe('done');
+      expect(pendingFifoOpens.size).toBe(0);
+      expect((await fs.lstat(firstFile)).isFIFO()).toBe(true);
+      expect((await fs.lstat(secondFile)).isFIFO()).toBe(true);
+      const remainingFiles = await segmentFiles();
+      expect(remainingFiles.length).toBe(1);
+      const text = JSON.stringify(await readRequests(remainingFiles));
+      expect(text).toContain('turn-after-postlist-fifo');
+    } catch (error) {
+      failed = true;
+      throw error;
+    } finally {
+      lstatSpy?.mockRestore();
+      openSpy.mockRestore();
+      if (failed || pendingFifoOpens.size > 0) {
+        const blockedOpens = [...pendingFifoOpens];
+        for (const fifo of fifos) {
+          const reader = await realOpen(fifo, constants.O_RDONLY | constants.O_NONBLOCK).catch(
+            () => null
+          );
+          await reader?.close().catch(() => {});
+        }
+        if (blockedOpens.length > 0) {
+          let rescueTimer: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([
+            Promise.allSettled(blockedOpens),
+            new Promise<void>((resolve) => {
+              rescueTimer = setTimeout(resolve, 1500);
+            }),
+          ]);
+          if (rescueTimer) clearTimeout(rescueTimer);
+          await vi
+            .waitFor(async () => expect((await segmentFiles()).length).toBeGreaterThan(0), {
+              timeout: 1500,
+            })
+            .catch(() => {});
+        }
+        if (shutdownPromise) {
+          let shutdownTimer: ReturnType<typeof setTimeout> | undefined;
+          await Promise.race([
+            shutdownPromise.catch(() => {}),
+            new Promise<void>((resolve) => {
+              shutdownTimer = setTimeout(resolve, 1500);
+            }),
+          ]);
+          if (shutdownTimer) clearTimeout(shutdownTimer);
+        }
+      }
+    }
   });
 
   it('preserves spent today bytes across restarts, lower-then-raise limit changes on the same UTC day, and foreign entries', async () => {

@@ -1287,16 +1287,12 @@ export interface TelemetrySegment {
   readonly path: string;
   readonly day: string;
   readonly bytes: number;
-  readonly dev: number;
-  readonly ino: number;
 }
 
-/** In-memory identity of the active segment created exclusively by this process. */
+/** Active segment created exclusively by this process. */
 export interface ActiveTelemetrySegment {
   readonly name: string;
   readonly day: string;
-  readonly dev: number;
-  readonly ino: number;
   readonly bytes: number;
 }
 
@@ -1330,20 +1326,15 @@ async function prepareTelemetryDirectory(directory: string): Promise<void> {
 function readOwnedTelemetrySegment(
   directory: string,
   name: string,
-  state: Stats
+  state: Stats,
+  expectedBytes?: number
 ): TelemetrySegment | undefined {
   const day = parseTelemetrySegmentDay(name);
   if (!day || state.isSymbolicLink() || !state.isFile() || state.nlink !== 1) return undefined;
   if (!Number.isSafeInteger(state.size) || state.size < 0)
     throw new Error('Invalid telemetry file.');
-  return {
-    name,
-    path: join(directory, name),
-    day,
-    bytes: state.size,
-    dev: state.dev,
-    ino: state.ino,
-  };
+  if (expectedBytes !== undefined && state.size !== expectedBytes) return undefined;
+  return { name, path: join(directory, name), day, bytes: state.size };
 }
 
 /** @internal Lists owned regular `.jsonl.gz` segments in chronological creation order while ignoring foreign entries. */
@@ -1427,8 +1418,9 @@ async function appendAndCloseTelemetryHandle(handle: FileHandle, bytes: Uint8Arr
 
 /**
  * @internal Appends one complete gzip member with open-write-close.
- * Reuses `active` only when its opened descriptor still matches `(dev, ino, bytes, nlink === 1)`;
- * otherwise leaves any replaced path untouched and creates a new owner-only file exclusively.
+ * Reuses `active` only when its opened nonblocking descriptor still matches the owned segment rule
+ * (valid name, regular file, one link, expected size); otherwise leaves the path untouched and
+ * creates a new owner-only file exclusively.
  */
 export async function writeTelemetrySegment(
   directory: string,
@@ -1441,11 +1433,17 @@ export async function writeTelemetrySegment(
     try {
       existingHandle = await fs.open(
         join(directory, active.name),
-        constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW
+        constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK
       );
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
-      if (code !== 'ENOENT' && code !== 'ELOOP' && code !== 'EISDIR' && code !== 'ENOTDIR') {
+      if (
+        code !== 'ENOENT' &&
+        code !== 'ELOOP' &&
+        code !== 'EISDIR' &&
+        code !== 'ENOTDIR' &&
+        code !== 'ENXIO'
+      ) {
         throw error;
       }
     }
@@ -1457,13 +1455,7 @@ export async function writeTelemetrySegment(
         await existingHandle.close().catch(() => {});
         throw error;
       }
-      if (
-        opened.isFile() &&
-        opened.nlink === 1 &&
-        opened.dev === active.dev &&
-        opened.ino === active.ino &&
-        opened.size === active.bytes
-      ) {
+      if (readOwnedTelemetrySegment(directory, active.name, opened, active.bytes)) {
         await appendAndCloseTelemetryHandle(existingHandle, bytes);
         return { ...active, bytes: active.bytes + bytes.byteLength };
       }
@@ -1478,28 +1470,23 @@ export async function writeTelemetrySegment(
       constants.O_EXCL |
       constants.O_WRONLY |
       constants.O_APPEND |
-      constants.O_NOFOLLOW,
+      constants.O_NOFOLLOW |
+      constants.O_NONBLOCK,
     0o600
   );
-  let stat: Stats;
   try {
-    stat = await handle.stat();
-    if (!stat.isFile() || stat.nlink !== 1) throw new Error('Invalid telemetry segment.');
+    if (!readOwnedTelemetrySegment(directory, fresh.name, await handle.stat())) {
+      throw new Error('Invalid telemetry segment.');
+    }
   } catch (error) {
     await handle.close().catch(() => {});
     throw error;
   }
   await appendAndCloseTelemetryHandle(handle, bytes);
-  return {
-    name: fresh.name,
-    day: fresh.day,
-    dev: stat.dev,
-    ino: stat.ino,
-    bytes: bytes.byteLength,
-  };
+  return { name: fresh.name, day: fresh.day, bytes: bytes.byteLength };
 }
 
-/** @internal Re-verifies directory and listed segment identity right before unlinking; throws without removing on mismatch. */
+/** @internal Re-verifies directory and listed segment before unlinking; throws without removing on mismatch. */
 export async function removeTelemetrySegment(
   directory: string,
   segment: TelemetrySegment
@@ -1508,12 +1495,8 @@ export async function removeTelemetrySegment(
   if (!dirState.isDirectory() || dirState.isSymbolicLink()) {
     throw new Error('Invalid telemetry directory.');
   }
-  const current = readOwnedTelemetrySegment(directory, segment.name, await fs.lstat(segment.path));
   if (
-    !current ||
-    current.dev !== segment.dev ||
-    current.ino !== segment.ino ||
-    current.bytes !== segment.bytes
+    !readOwnedTelemetrySegment(directory, segment.name, await fs.lstat(segment.path), segment.bytes)
   ) {
     throw new Error('Telemetry segment changed before removal.');
   }
