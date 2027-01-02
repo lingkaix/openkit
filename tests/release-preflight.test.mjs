@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 
 import { DRIZZLE_ROOT, journalScopesFromPaths } from '../scripts/lib/drizzle-journal.mjs';
+import { requiresUpgradeSection } from '../scripts/release-notes.mjs';
 import {
   admittedTransitionFacts,
   compatibleTransitionFacts,
@@ -1230,13 +1231,21 @@ function makeTaggedDrizzleRepo(
 
   const appImageId = `sha256:${'a'.repeat(64)}`;
   const repository = 'lingkaix/openkit';
-  const notesTemplate = readFileSync(join(process.cwd(), 'release-notes/v0.1.0-rc.11.md'));
+  const notesTemplate = readFileSync(join(process.cwd(), 'release-notes/v0.1.0-rc.11.md'), 'utf8');
   const resetToPredecessor = () => {
     git('reset', '--hard', previousTag);
     git('clean', '-fdx');
   };
   const stageCandidate = (assessment, candidateTag = tag) => {
-    writeFileSync(join(repoRoot, 'release-notes', `${candidateTag}.md`), notesTemplate);
+    let candidateNotes = notesTemplate;
+    if (requiresUpgradeSection(candidateTag)) {
+      const migrationBlock =
+        /### In-place forward migration\n\n[\s\S]*?(?=\n\n### )/u.exec(notesTemplate)?.[0] ?? '';
+      candidateNotes = notesTemplate
+        .replace(`${migrationBlock}\n\n`, '')
+        .replace('\n## Known issues\n', `\n## Upgrade\n\n${migrationBlock}\n\n## Known issues\n`);
+    }
+    writeFileSync(join(repoRoot, 'release-notes', `${candidateTag}.md`), candidateNotes);
     writeJson(join(repoRoot, 'release-notes', `${candidateTag}.manifest.json`), assessment);
     return commit(`candidate ${candidateTag}`);
   };

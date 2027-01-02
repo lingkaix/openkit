@@ -215,12 +215,35 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   try {
     const { values } = parseArgs({
       options: {
+        repository: { type: 'string' },
+        'observe-issues': { type: 'string' },
         input: { type: 'string' },
         output: { type: 'string' },
         publish: { type: 'boolean', default: false },
         'issue-review-hash': { type: 'string' },
       },
     });
+    if (values['observe-issues']) {
+      if (values.publish || values.output || values['issue-review-hash'])
+        throw Error('Issue observation runs alone');
+      const repository =
+        values.repository ??
+        (values.input ? JSON.parse(readFileSync(values.input, 'utf8')).repository : undefined);
+      const snapshot = observeIssues(repository);
+      noSecrets(snapshot);
+      writeFileSync(values['observe-issues'], `${JSON.stringify(snapshot, null, 2)}\n`, {
+        flag: 'wx',
+        mode: 0o600,
+      });
+      console.log(
+        JSON.stringify({
+          repository: snapshot.repository,
+          issues: snapshot.issues.length,
+          sha256: snapshot.sha256,
+        })
+      );
+      process.exit(0);
+    }
     if (!values.input) throw Error('Explicit private input required');
     const input = JSON.parse(readFileSync(values.input, 'utf8'));
     if (values['issue-review-hash']) {

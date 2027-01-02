@@ -464,7 +464,7 @@ async function main() {
         .map((n) => n.slice(0, -3)),
       tags: run('git', ['tag', '--list']).split('\n'),
     });
-    if (tag) parseReleaseNotesInput(readFileSync(`release-notes/${tag}.md`, 'utf8'));
+    if (tag) parseReleaseNotesInput(readFileSync(`release-notes/${tag}.md`, 'utf8'), tag);
     output({
       enabled: String(Boolean(tag)),
       direct: String(isDirectStableTag(tag)),

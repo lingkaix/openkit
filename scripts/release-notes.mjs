@@ -2,10 +2,40 @@
 import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { parseVersionTag } from './lib/release-version.mjs';
 
 const CHANGES_HEADING = 'Changes since the previous candidate';
+const UPGRADE_HEADING = 'Upgrade';
 const KNOWN_ISSUES_HEADING = 'Known issues';
-const REQUIRED_HEADINGS = [CHANGES_HEADING, KNOWN_ISSUES_HEADING];
+const HISTORIC_HEADINGS = [CHANGES_HEADING, KNOWN_ISSUES_HEADING];
+const UPGRADE_HEADINGS = [CHANGES_HEADING, UPGRADE_HEADING, KNOWN_ISSUES_HEADING];
+
+/**
+ * Selects the three-section release-notes grammar from v0.2.0-rc.13 onward while preserving historic two-section tags.
+ *
+ * @param {string | undefined} tag Release tag.
+ * @returns {boolean} True when `## Upgrade` is required.
+ */
+export function requiresUpgradeSection(tag) {
+  if (!tag) return false;
+  const version = parseVersionTag(tag);
+  const dash = version.indexOf('-');
+  const core = dash < 0 ? version : version.slice(0, dash);
+  const prerelease = dash < 0 ? undefined : version.slice(dash + 1);
+  const [major, minor, patch] = core.split('.').map(Number);
+  if (major >= 1) return true;
+  if (major === 0 && minor >= 3) return true;
+  if (major === 0 && minor === 2) {
+    if (patch >= 1 || !prerelease) return true;
+    const rc = /^rc\.(\d+)$/u.exec(prerelease);
+    return rc ? Number(rc[1]) >= 13 : true;
+  }
+  return false;
+}
+
+function requiredHeadingsForTag(tag) {
+  return requiresUpgradeSection(tag) ? UPGRADE_HEADINGS : HISTORIC_HEADINGS;
+}
 
 /**
  * Resolves the committed notes input for one tag.
@@ -21,18 +51,17 @@ function notesInputPath(repoRoot, tag) {
   return join(repoRoot, 'release-notes', `${tag}.md`);
 }
 
-const EXACT_HEADINGS = REQUIRED_HEADINGS.map((title) => `## ${title}`);
-
 /**
  * Classifies one input line under the closed notes grammar.
  *
  * @param {string} line One line without its newline.
+ * @param {string[]} exactHeadings Exact allowed level-2 heading lines.
  * @returns {{ kind: 'body' | 'fence' | 'section' | 'setext' | 'atx', level?: number, title?: string }} Line class.
  */
-function classifyNotesLine(line) {
+function classifyNotesLine(line, exactHeadings) {
   if (/^( {0,3})(`{3,}|~{3,})/u.test(line)) return { kind: 'fence' };
   if (/^ {0,3}(?:=+|-+)[ \t]*$/u.test(line)) return { kind: 'setext' };
-  if (EXACT_HEADINGS.includes(line)) {
+  if (exactHeadings.includes(line)) {
     return { kind: 'section', title: line.slice(3) };
   }
   const atx = /^( {0,3})(#{1,2})(?:[ \t](.*))?$/u.exec(line);
@@ -63,20 +92,27 @@ function rejectClosedGrammar(classified) {
 }
 
 /**
- * Parses the two reviewed sections and returns them unchanged.
+ * Parses the reviewed sections for a tag and returns them unchanged.
  *
  * @param {string} text Notes input.
- * @returns {string} The two sections, starting at the first heading.
+ * @param {string} [tag] Release tag selecting the two-section or three-section grammar.
+ * @param {{ allowDraftMarkers?: boolean }} [options] Draft validation options.
+ * @returns {string} The reviewed sections, starting at the first heading.
  */
-export function parseReleaseNotesInput(text) {
+export function parseReleaseNotesInput(text, tag, { allowDraftMarkers = false } = {}) {
+  const requiredHeadings = requiredHeadingsForTag(tag);
+  const exactHeadings = requiredHeadings.map((title) => `## ${title}`);
   const normalized = text.replaceAll('\r\n', '\n');
+  if (!allowDraftMarkers && normalized.includes('[DRAFT:')) {
+    throw new Error('Release notes input contains an unresolved [DRAFT: marker.');
+  }
   /** @type {{ title: string, lines: string[] }[]} */
   const sections = [];
   /** @type {{ title: string, lines: string[] } | null} */
   let current = null;
   const preamble = [];
   for (const line of normalized.split('\n')) {
-    const classified = classifyNotesLine(line);
+    const classified = classifyNotesLine(line, exactHeadings);
     rejectClosedGrammar(classified);
     if (classified.kind === 'section') {
       if (current) sections.push(current);
@@ -104,16 +140,16 @@ export function parseReleaseNotesInput(text) {
     seen.add(title);
   }
   for (const title of titles) {
-    if (!REQUIRED_HEADINGS.includes(title)) {
+    if (!requiredHeadings.includes(title)) {
       throw new Error(`Release notes input has an extra level-2 heading: ${title}.`);
     }
   }
-  for (const title of REQUIRED_HEADINGS) {
+  for (const title of requiredHeadings) {
     if (!seen.has(title)) {
       throw new Error(`Release notes input is missing the heading "${title}".`);
     }
   }
-  if (titles.join('\n') !== REQUIRED_HEADINGS.join('\n')) {
+  if (titles.join('\n') !== requiredHeadings.join('\n')) {
     throw new Error('Release notes input headings are out of order.');
   }
   for (const section of sections) {
@@ -125,10 +161,16 @@ export function parseReleaseNotesInput(text) {
 }
 
 /** Require the reviewed operator instructions in a visible, canonical subsection. */
-function checkForwardMigrationNotes(notes) {
+function checkForwardMigrationNotes(notes, tag) {
   const heading = '### In-place forward migration';
-  const changes = notes.split(`\n## ${KNOWN_ISSUES_HEADING}\n`)[0];
-  const parts = changes.split(/(?:^|[\r\n])### In-place forward migration(?=[\r\n]|$)/u);
+  const headingPattern = /(?:^|[\r\n])### In-place forward migration(?=[\r\n]|$)/u;
+  const beforeKnownIssues = notes.split(`\n## ${KNOWN_ISSUES_HEADING}\n`)[0];
+  const fullParts = beforeKnownIssues.split(headingPattern);
+  const container = requiresUpgradeSection(tag)
+    ? `## ${UPGRADE_HEADING}\n${beforeKnownIssues.split(`\n## ${UPGRADE_HEADING}\n`)[1] ?? ''}`
+    : beforeKnownIssues;
+  const totalMatches = notes.split(headingPattern).length - 1;
+  const parts = container.split(headingPattern);
   const body = parts[1]?.split(/(?:^|[\r\n]) {0,3}#{3,}(?=[ \t\r\n]|$)/u)[0].trim();
   const paragraphs = body?.split('\n\n');
   const required = [
@@ -140,6 +182,9 @@ function checkForwardMigrationNotes(notes) {
   ];
   const plainVisibleText = /^[A-Za-z0-9 ,.#:-]+$/u;
   if (
+    totalMatches !== 1 ||
+    fullParts.length !== 2 ||
+    fullParts[0].includes('<') ||
     parts.length !== 2 ||
     parts[0].includes('<') ||
     paragraphs?.length !== 2 ||
@@ -168,19 +213,19 @@ function checkForwardMigrationNotes(notes) {
  *
  * @param {string} repoRoot Repository root.
  * @param {string} tag Release tag.
- * @returns {string} The two reviewed sections.
+ * @returns {string} The reviewed sections.
  */
 export function readReleaseNotesInput(repoRoot, tag) {
   const path = notesInputPath(repoRoot, tag);
   if (!existsSync(path)) {
     throw new Error(`Release notes input is missing: release-notes/${tag}.md`);
   }
-  const notes = parseReleaseNotesInput(readFileSync(path, 'utf8'));
+  const notes = parseReleaseNotesInput(readFileSync(path, 'utf8'), tag);
   const assessment = join(repoRoot, 'release-notes', `${tag}.manifest.json`);
   if (existsSync(assessment)) {
     const facts = JSON.parse(readFileSync(assessment, 'utf8'));
     if (facts?.forwardMigration || facts?.recovery === 'restore-pre-update-backup')
-      checkForwardMigrationNotes(notes);
+      checkForwardMigrationNotes(notes, tag);
   }
   return notes;
 }

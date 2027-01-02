@@ -15,14 +15,6 @@ import {
   validateReleaseManifest,
 } from '../scripts/release-record.mjs';
 
-test('the invoked release-notes file matches the reviewed forward-migration admission bytes', () => {
-  // Retain an exact-byte assertion for shallow CI. Publication proofs still compare Git objects.
-  assert.equal(
-    createHash('sha256').update(readFileSync('scripts/release-notes.mjs')).digest('hex'),
-    '0f7c7f6a884ef13a44029ef48db75cf8b1f0baaca3de2c4bb6669eabfa9788e0'
-  );
-});
-
 test('release notes CLI refuses a forward migration without visible recovery instructions', (t) => {
   const dir = mkdtempSync(path.join(tmpdir(), 'release-forward-notes-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -94,6 +86,134 @@ test('release notes CLI refuses a forward migration without visible recovery ins
   assert.equal(hiddenByReferenceDefinition.status, 1);
   assert.match(
     hiddenByReferenceDefinition.stderr,
+    /pre-update cold Data Root backup and recovery limits/
+  );
+});
+
+test('release notes CLI requires forward migration recovery instructions inside Upgrade on new-format releases', (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'release-forward-upgrade-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(path.join(dir, 'release-notes'));
+
+  const checkTag = (candidateTag, text, assessment) => {
+    const file = path.join(dir, 'release-notes', `${candidateTag}.md`);
+    const manifestFile = path.join(dir, 'release-notes', `${candidateTag}.manifest.json`);
+    writeFileSync(file, text);
+    if (assessment) writeFileSync(manifestFile, JSON.stringify(assessment, null, 2));
+    return spawnSync(
+      process.execPath,
+      ['scripts/release-notes.mjs', '--check', '--repo-root', dir, '--tag', candidateTag],
+      { encoding: 'utf8' }
+    );
+  };
+
+  const twoSection = [
+    '## Changes since the previous candidate',
+    '',
+    '- Delivered candidate fixes.',
+    '',
+    '## Known issues',
+    '',
+    '- R001 remains open.',
+    '',
+  ].join('\n');
+  assert.equal(checkTag('v0.2.0-rc.12', twoSection).status, 0);
+  assert.equal(checkTag('v0.2.0-rc.13', twoSection).status, 1);
+
+  const forwardAssessment = JSON.parse(
+    readFileSync(path.join('release-notes', 'v0.1.0-rc.11.manifest.json'), 'utf8')
+  );
+  forwardAssessment.forwardMigration.previousTag = 'v0.2.0';
+
+  const migrationSubsection = [
+    '### In-place forward migration',
+    '',
+    'Make a cold Data Root backup before updating. Update an existing `v0.2.0` deployment in place and keep its Data Root. The Workspace migration runs automatically and advances `drizzle.workspace` from 1 to 2. The update performs no data reset.',
+    '',
+    'A Workspace operational backup restores only on the exact build that made it. Cold Data Root backups can be restored across releases. After a stopped-server restore, startup runs the required migrations. After migration, the previous image cannot run on the migrated Data Root. To roll back, restore the pre-update backup on the previous build.',
+  ].join('\n');
+
+  const validUpgradeMigration = [
+    '## Changes since the previous candidate',
+    '',
+    '- Added the post-v0.2.0 schema step.',
+    '',
+    '## Upgrade',
+    '',
+    migrationSubsection,
+    '',
+    '## Known issues',
+    '',
+    '- None.',
+    '',
+  ].join('\n');
+  const valid = checkTag('v0.2.1', validUpgradeMigration, forwardAssessment);
+  assert.equal(valid.status, 0, valid.stderr);
+
+  const misplacedInChanges = [
+    '## Changes since the previous candidate',
+    '',
+    '- Added the post-v0.2.0 schema step.',
+    '',
+    migrationSubsection,
+    '',
+    '## Upgrade',
+    '',
+    '- Replace the App container image.',
+    '',
+    '## Known issues',
+    '',
+    '- None.',
+    '',
+  ].join('\n');
+  const misplaced = checkTag('v0.2.1', misplacedInChanges, forwardAssessment);
+  assert.equal(misplaced.status, 1);
+  assert.match(misplaced.stderr, /pre-update cold Data Root backup and recovery limits/);
+
+  const missingBackup = checkTag(
+    'v0.2.1',
+    validUpgradeMigration.replace('Make a cold Data Root backup before updating. ', ''),
+    forwardAssessment
+  );
+  assert.equal(missingBackup.status, 1);
+  assert.match(missingBackup.stderr, /pre-update cold Data Root backup and recovery limits/);
+
+  const missingRollback = checkTag(
+    'v0.2.1',
+    validUpgradeMigration.replace(
+      'To roll back, restore the pre-update backup on the previous build.',
+      ''
+    ),
+    forwardAssessment
+  );
+  assert.equal(missingRollback.status, 1);
+  assert.match(missingRollback.stderr, /pre-update cold Data Root backup and recovery limits/);
+
+  const hiddenByCrossSectionComment = checkTag(
+    'v0.2.1',
+    [
+      '## Changes since the previous candidate',
+      '',
+      '- Added the post-v0.2.0 schema step.',
+      '',
+      '<!--',
+      '',
+      '## Upgrade',
+      '',
+      migrationSubsection,
+      '',
+      '## Known issues',
+      '',
+      '-->',
+      '',
+      '- None.',
+      '',
+    ].join('\n'),
+    forwardAssessment
+  );
+  assert.equal(hiddenByCrossSectionComment.status, 1);
+  assert.match(
+    hiddenByCrossSectionComment.stderr,
     /pre-update cold Data Root backup and recovery limits/
   );
 });

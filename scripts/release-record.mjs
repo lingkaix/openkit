@@ -12,7 +12,11 @@ import {
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { createReleaseNotes, parseReleaseNotesInput } from './release-notes.mjs';
+import {
+  createReleaseNotes,
+  parseReleaseNotesInput,
+  requiresUpgradeSection,
+} from './release-notes.mjs';
 import {
   admittedTransitionFacts,
   isDirectStableTag,
@@ -278,10 +282,11 @@ export function readPublishedManifest({
 }
 
 const CHANGES_HEADING = 'Changes since the previous candidate';
+const UPGRADE_HEADING = 'Upgrade';
 const KNOWN_ISSUES_HEADING = 'Known issues';
 
-/** Produce the reviewable two-section draft from accepted changes and carried-forward issues. */
-export function draftReleaseNotes({ changes, knownIssues }) {
+/** Produce the reviewable notes draft from accepted changes, optional upgrade steps and carried-forward issues. */
+export function draftReleaseNotes({ changes, upgrade, knownIssues, tag }) {
   const section = (entries, name) => {
     if (
       !Array.isArray(entries) ||
@@ -291,6 +296,9 @@ export function draftReleaseNotes({ changes, knownIssues }) {
       throw Error(`Release notes draft requires ${name}`);
     return entries.map((v) => `- ${v}`).join('\n');
   };
+  if (requiresUpgradeSection(tag) || upgrade !== undefined) {
+    return `## ${CHANGES_HEADING}\n\n${section(changes, 'accepted changes')}\n\n## ${UPGRADE_HEADING}\n\n${section(upgrade, 'upgrade instructions')}\n\n## ${KNOWN_ISSUES_HEADING}\n\n${section(knownIssues, 'known-issue dispositions')}\n`;
+  }
   return `## ${CHANGES_HEADING}\n\n${section(changes, 'accepted changes')}\n\n## ${KNOWN_ISSUES_HEADING}\n\n${section(knownIssues, 'known-issue dispositions')}\n`;
 }
 
@@ -442,8 +450,8 @@ function main() {
   }
   if (args['draft-input']) {
     if (!args.output) throw Error('Release record output path is required.');
-    const draft = draftReleaseNotes(json(args['draft-input']));
-    parseReleaseNotesInput(draft);
+    const draft = draftReleaseNotes({ ...json(args['draft-input']), tag });
+    parseReleaseNotesInput(draft, tag);
     writeFileSync(args.output, draft);
     return;
   }

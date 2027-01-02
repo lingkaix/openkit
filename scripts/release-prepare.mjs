@@ -1,208 +1,158 @@
 #!/usr/bin/env node
-/** Generate reviewable release facts and a reconciliation delta; never create release authority or change P. */
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+/** Draft fresh-install release notes and assessment exclusively from Git range commits without overwriting or deleting files. */
+import { closeSync, lstatSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { isDirectStableTag } from './lib/release-version.mjs';
-import { parseReleaseNotesInput } from './release-notes.mjs';
-import {
-  command,
-  commitAt,
-  githubJson,
-  issueDelta,
-  observeIssues,
-  publicText,
-  requireRepository,
-  validateShaReferences,
-} from './release-observe.mjs';
-import { publicationInputsAt } from './release-publication-check.mjs';
-import { draftReleaseNotes } from './release-record.mjs';
-import { canonical, noSecrets, sha } from './release-safety.mjs';
+import { parseVersionTag } from './lib/release-version.mjs';
+import { parseReleaseNotesInput, requiresUpgradeSection } from './release-notes.mjs';
+import { command, commitAt, publicText } from './release-observe.mjs';
+import { admittedTransitionFacts, isFreshInstallRelease } from './release-preflight.mjs';
+import { noSecrets } from './release-safety.mjs';
 
-/** Import a complete prior snapshot, or retain explicit issue rows from the existing Markdown record. */
-export function previousIssues(bytes) {
-  if (bytes.trimStart().startsWith('{')) {
-    const value = JSON.parse(bytes);
-    if (!Array.isArray(value.issues)) throw Error('Previous reconciliation has no issues');
-    return value;
-  }
-  const rows = bytes.split('\n').filter((line) => /^\| \[#\d+\]\(/.test(line));
-  if (!rows.length) throw Error('Previous record has no explicit reconciliation rows');
-  const issues = new Map();
-  const repositories = new Set();
-  for (const row of rows) {
-    const match = row.match(
-      /^\| \[#(\d+)\]\(https:\/\/github\.com\/([^/]+\/[^/]+)\/issues\/(\d+)\)/
-    );
-    if (!match || match[1] !== match[3]) throw Error('Invalid prior issue identity');
-    repositories.add(match[2]);
-    const number = Number(match[1]);
-    const issue = issues.get(number) ?? { number, state: 'unobserved', recordRows: [] };
-    issue.recordRows.push(sha(row));
-    issues.set(number, issue);
-  }
-  if (repositories.size !== 1) throw Error('Previous record mixes repositories');
-  return {
-    source: 'reviewed-markdown-record',
-    repository: [...repositories][0],
-    issues: [...issues.values()],
-  };
+function check(ok, msg) {
+  if (!ok) throw Error(msg);
 }
-
-/** Facts stay generated; the human reviews meaning and dispositions without retyping source identities. */
-export function notesDraft({ commits, closedIssues, knownIssues }) {
-  const changes = [
-    ...commits.map((c) => `${publicText(c.subject)} (\`${c.sha}\`).`),
-    ...closedIssues.map(
-      (i) =>
-        `Closed issue #${i.number}: ${publicText(i.title)}. Confirm that its change is included.`
-    ),
-  ];
-  if (!changes.length)
-    changes.push('Review the selected range; no commit or issue change was observed.');
-  const draft = draftReleaseNotes({
-    changes,
-    knownIssues: ['Review retained known issues and current dispositions before commitment.'],
-  });
-  const result = knownIssues?.trim()
-    ? `${draft.split('## Known issues')[0]}## Known issues\n\n${knownIssues.trim()}\n`
-    : draft;
-  return `${parseReleaseNotesInput(result)}\n`;
-}
-
-/** Produce an exclusive private bundle; every source SHA comes from an actual Git commit object. */
-export function prepareRelease(
-  { repository, tag, previousTag, previous, output, root = process.cwd() },
-  { issues = observeIssues, read = githubJson } = {}
-) {
-  requireRepository(repository);
-  if (previous.repository !== repository) throw Error('Previous reconciliation repository differs');
-  const direct = isDirectStableTag(tag);
-  if (
-    (!direct && !/^v\d+\.\d+\.\d+-[a-z0-9][a-z0-9.-]*$/.test(tag ?? '')) ||
-    !/^v\d+\.\d+\.\d+(?:-[a-z0-9][a-z0-9.-]*)?$/.test(previousTag ?? '')
-  )
-    throw Error('Explicit lowercase release range required');
-  const source = commitAt('HEAD', { cwd: root });
-  const previousCommit = commitAt(`refs/tags/${previousTag}`, { cwd: root });
-  const raw = command(
-    'git',
-    ['log', '--no-merges', '--format=%H%x00%s', `${previousCommit}..${source}`],
-    { cwd: root }
-  );
-  const commits = raw
-    ? raw.split('\n').map((line) => {
-        const [commit, subject, extra] = line.split('\0');
-        if (!subject || extra !== undefined || commitAt(commit, { cwd: root }) !== commit)
-          throw Error('Invalid commit-range observation');
-        return { sha: commit, subject: publicText(subject) };
-      })
-    : [];
-  const snapshot = issues(repository);
-  const delta = issueDelta(previous, snapshot);
-  const release = read(`repos/${repository}/releases/tags/${previousTag}`);
-  if (!release?.published_at || !Number.isFinite(Date.parse(release.published_at)))
-    throw Error('Previous published release observation required');
-  const closedIssues = snapshot.issues.filter(
-    (i) => i.state === 'closed' && Date.parse(i.closedAt) >= Date.parse(release.published_at)
-  );
-  const exactNotes = `release-notes/${previousTag}.md`;
-  const notesFiles = command(
-    'git',
-    ['ls-tree', '-r', '--name-only', previousCommit, '--', 'release-notes'],
-    { cwd: root }
-  ).split('\n');
-  let notesFile = exactNotes;
-  if (direct && !notesFiles.includes(exactNotes)) {
-    const historic =
-      release.assets
-        ?.map(({ name }) => /^openkit-release-(v0\.1\.[0-9]+-[a-z0-9.-]+)\.json$/u.exec(name)?.[1])
-        .filter((sourceTag) => sourceTag?.startsWith(`${previousTag}-`)) ?? [];
-    if (
-      historic.length !== 1 ||
-      commitAt(`refs/tags/${historic[0]}`, { cwd: root }) !== previousCommit ||
-      !notesFiles.includes(`release-notes/${historic[0]}.md`)
-    )
-      throw Error('Exact published predecessor notes input required');
-    notesFile = `release-notes/${historic[0]}.md`;
+function pathExists(file) {
+  try {
+    return Boolean(lstatSync(file));
+  } catch (e) {
+    return e?.code === 'ENOENT' ? false : check(false, e.message);
   }
-  const knownIssues = parseReleaseNotesInput(
-    command('git', ['show', `${previousCommit}:${notesFile}`], { cwd: root })
-  ).split('## Known issues\n')[1];
-  const draft = notesDraft({ commits, closedIssues, knownIssues });
-  validateShaReferences(draft, { cwd: root });
-  const facts = {
-    repository,
-    tag,
-    sourceCommit: source,
-    previousTag,
-    previousCommit,
-    snapshotSha256: snapshot.sha256,
-    commits,
-    closedIssues,
-    publicationInputs: { candidate: publicationInputsAt(root, source) },
-    delta,
-    status: 'draft-requires-meaning-and-disposition-review',
-  };
-  noSecrets(facts);
-  mkdirSync(output, { mode: 0o700 });
-  for (const [name, value] of Object.entries({
-    'snapshot.json': snapshot,
-    'preparation.json': facts,
-    'reconciliation-delta.json': delta,
-  }))
-    writeFileSync(join(output, name), `${JSON.stringify(value, null, 2)}\n`, {
-      flag: 'wx',
-      mode: 0o600,
-    });
-  writeFileSync(join(output, 'notes-draft.md'), draft, { flag: 'wx', mode: 0o600 });
-  return {
-    sourceCommit: source,
-    issues: snapshot.issues.length,
-    changedIssues: delta.length,
-    factsSha256: sha(canonical(facts)),
-    status: facts.status,
-  };
 }
-
+function rmCmd(paths) {
+  for (const p of paths) check(!/[\0\r\n]/u.test(p), 'Control character in release-notes path');
+  return `rm -- ${paths.map((p) => `'${p.replaceAll("'", "'\\''")}'`).join(' ')}`;
+}
+function parseRefs(raw) {
+  const refs = new Map();
+  for (const line of raw.split(/\r?\n/u).filter(Boolean)) {
+    const m = /^([a-f0-9]{40})[ \t]+(refs\/\S+)$/u.exec(line);
+    check(m, 'Malformed Git ref line');
+    if (!m[2].endsWith('^{}')) refs.set(m[2], m[1]);
+  }
+  return refs;
+}
+export function prepareRelease(options = {}) {
+  const [tag, prev, root] = [options.tag, options.previousTag, options.root ?? process.cwd()];
+  const [env, log] = [options.env ?? process.env, options.log ?? console.log];
+  check(tag && prev, 'Usage: pnpm release:prepare -- --tag <tag> --previous-tag <prev>');
+  parseVersionTag(tag);
+  parseVersionTag(prev);
+  check(tag !== prev, 'Target and previous tag must differ; choose the next tag.');
+  const guide = 'docs/cookbooks/release.md#prepare-the-release';
+  check(isFreshInstallRelease(tag), `${tag} requires manual assessment under ${guide}`);
+  const head = commitAt('HEAD', { cwd: root });
+  const git = (args, opts) => command('git', args, { cwd: root, env, ...opts });
+  const local = parseRefs(git(['for-each-ref', '--format=%(objectname) %(refname)', 'refs/tags']));
+  let remoteRaw;
+  try {
+    const lsArgs = ['ls-remote', 'origin', 'refs/heads/main', 'refs/tags/*'];
+    remoteRaw = git(lsArgs, { timeout: 30000, attempts: 3 });
+  } catch {
+    const hint = 'run `git ls-remote origin` to see why, then run again';
+    check(false, `origin not readable after 3 attempts; ${hint}`);
+  }
+  const remote = parseRefs(remoteRaw);
+  const hasTag = (t) => local.has(`refs/tags/${t}`) || remote.has(`refs/tags/${t}`);
+  check(!hasTag(tag), `Tag ${tag} already exists; choose the next tag.`);
+  const prevRef = `refs/tags/${prev}`;
+  const [lPrev, rPrev] = [local.get(prevRef), remote.get(prevRef)];
+  check(lPrev || !rPrev, `Tag ${prev} is remote only; run: git fetch origin ${prevRef}:${prevRef}`);
+  const mismatch = `local=${lPrev ?? 'absent'}, origin=${rPrev ?? 'absent'}`;
+  check(lPrev && lPrev === rPrev, `Tag ${prev} differs (${mismatch}); escalate to SUPERVISOR.`);
+  const isAncestor = (sha) => {
+    try {
+      return Boolean(sha) && git(['rev-list', '--count', sha, '--not', head]) === '0';
+    } catch {
+      return false;
+    }
+  };
+  const rMain = remote.get('refs/heads/main');
+  const mergeCmd = '`git fetch origin main && git merge FETCH_HEAD`';
+  check(isAncestor(rMain), `origin/main (${rMain ?? 'absent'}) ahead; run ${mergeCmd} and land.`);
+  const prevCommit = git(['rev-parse', '--verify', '--end-of-options', `${lPrev}^{commit}`]);
+  check(/^[a-f0-9]{40}$/u.test(prevCommit), 'Invalid peeled predecessor commit');
+  check(isAncestor(prevCommit), `Tag ${prev} (${prevCommit}) not in HEAD; escalate to SUPERVISOR.`);
+  const targets = [`release-notes/${tag}.manifest.json`, `release-notes/${tag}.md`];
+  const present = targets.filter((r) => pathExists(join(root, r)));
+  check(!present.length, `Existing target; edit or remove:\n${rmCmd(present)}`);
+  const untagged = [];
+  for (const n of readdirSync(join(root, 'release-notes')).sort()) {
+    const m = /^(v.+)\.(?:md|manifest\.json)$/u.exec(n);
+    if (m && !hasTag(m[1])) untagged.push(`release-notes/${n}`);
+  }
+  check(!untagged.length, `Untagged draft; remove first:\n${rmCmd(untagged)}`);
+  const rawLog = git(['log', '--no-merges', '--format=%H%x00%s', `${prevCommit}..${head}`]);
+  const toCommit = (l) => ({ sha: l.slice(0, 40), subject: l.slice(41) });
+  const commits = rawLog ? rawLog.split('\n').map(toCommit) : [];
+  const [breaking, standard, leftOut] = [[], [], []];
+  for (const c of commits) {
+    const m = /^([a-z]+)(?:\([^)]*\))?(!)?:\s+.+$/u.exec(c.subject);
+    const keep = ['feat', 'fix', 'perf'].includes(m?.[1] ?? '');
+    (m?.[2] === '!' ? breaking : keep ? standard : leftOut).push(c);
+  }
+  const bullets = [...breaking, ...standard].map((c) => `- ${publicText(c.subject)}`);
+  if (!bullets.length) bullets.push(`- Review changes in ${prev}..${head} before landing.`);
+  const [rows, nonShaIds] = [[], []];
+  const planLines = options.plan ? readFileSync(options.plan, 'utf8').split(/\r?\n/u) : [];
+  for (const line of planLines.filter(Boolean)) {
+    const r = JSON.parse(line);
+    const raw = r?.state === 'done' && typeof r.landed_sha === 'string' ? r.landed_sha : '';
+    const p = raw.trim().toLowerCase();
+    if (!p) continue;
+    if (!/^[a-f0-9]{7,40}$/u.test(p)) nonShaIds.push(String(r.id ?? ''));
+    else if (commits.filter((c) => c.sha.startsWith(p)).length > 1)
+      check(false, `Ambiguous landed_sha ${p} on plan row ${r.id}`);
+    else if (commits.some((c) => c.sha.startsWith(p))) rows.push(`${r.id}: ${r.title}`);
+  }
+  const prevRaw = git(['show', `${prevCommit}:release-notes/${prev}.md`]);
+  const prevNotes = parseReleaseNotesInput(prevRaw, prev);
+  const known = prevNotes.split(/^## Known issues[ \t]*\r?$/mu)[1]?.trim() || '- None.';
+  const upText = 'Fresh install release. Stop Server, back up Data Root, and update CLI too.';
+  const upgrade = requiresUpgradeSection(tag) ? `\n\n## Upgrade\n\n${upText}` : '';
+  const draft = `## Changes since the previous candidate\n\n${bullets.join('\n')}${upgrade}\n\n## Known issues\n\n${known}\n`;
+  const notesText = `${parseReleaseNotesInput(draft, tag)}\n`;
+  const provenance = `${tag.toLowerCase().replace(/[^a-z0-9]+/gu, '-')}-fresh-install-assessment`;
+  const [migrationFree, configurationCompatible, retainedDataCompatible] = [false, false, false];
+  const manifest = { migrationFree, configurationCompatible, retainedDataCompatible, provenance };
+  check(admittedTransitionFacts(manifest, tag), 'Generated manifest validation failed');
+  noSecrets({ manifest, notesText });
+  const mine = [];
+  const createExcl = (rel, text) => {
+    const fd = openSync(join(root, rel), 'wx');
+    mine.push(rel);
+    try {
+      writeFileSync(fd, text);
+    } finally {
+      closeSync(fd);
+    }
+  };
+  let writing = targets[0];
+  try {
+    createExcl(targets[0], `${JSON.stringify(manifest, null, 2)}\n`);
+    writing = targets[1];
+    createExcl(targets[1], notesText);
+  } catch (e) {
+    const none = 'no files created by this call';
+    const note = mine.length ? `created by this call: ${mine.join(', ')}` : none;
+    const act = e?.code === 'EEXIST' ? ` inspect and reconcile ${writing} before retrying.` : '';
+    const fix = mine.length ? `\n${rmCmd(mine)}` : '';
+    check(false, `Failed writing ${writing} (${e.code ?? e.message}; ${note});${act}${fix}`);
+  }
+  log(`Created ${targets[0]}, ${targets[1]} (${prev}..${head}); assess configurationCompatible.`);
+  log(`Later commits: git log --no-merges ${head}..HEAD`);
+  for (const c of leftOut) log(`Left out: ${c.sha.slice(0, 10)} ${publicText(c.subject)}`);
+  for (const r of rows) log(`Plan row: ${r}`);
+  if (nonShaIds.length) log(`Unjoined non-SHA rows: ${nonShaIds.join(', ')}`);
+  return { tag, head, previousTag: prev, previousCommit: prevCommit };
+}
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try {
-    const { values } = parseArgs({
-      options: {
-        repository: { type: 'string' },
-        tag: { type: 'string' },
-        'previous-tag': { type: 'string' },
-        'previous-record': { type: 'string' },
-        output: { type: 'string' },
-        validate: { type: 'string' },
-      },
-    });
-    if (values.validate)
-      console.log(
-        JSON.stringify({
-          validatedReferences: validateShaReferences(readFileSync(values.validate, 'utf8')),
-        })
-      );
-    else {
-      if (
-        ['repository', 'tag', 'previous-tag', 'previous-record', 'output'].some((k) => !values[k])
-      )
-        throw Error(
-          'Release preparation needs repository, tag, previous-tag, previous-record and a new output directory.'
-        );
-      console.log(
-        JSON.stringify(
-          prepareRelease({
-            repository: values.repository,
-            tag: values.tag,
-            previousTag: values['previous-tag'],
-            previous: previousIssues(readFileSync(values['previous-record'], 'utf8')),
-            output: values.output,
-          })
-        )
-      );
-    }
+    const [str, a] = [{ type: 'string' }, process.argv.slice(process.argv[2] === '--' ? 3 : 2)];
+    const opts = { tag: str, 'previous-tag': str, plan: str };
+    const { values: v } = parseArgs({ args: a, options: opts });
+    prepareRelease({ tag: v.tag, previousTag: v['previous-tag'], plan: v.plan });
   } catch (error) {
     console.error(error.message);
     process.exitCode = 1;

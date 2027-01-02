@@ -193,7 +193,10 @@ test('notes alone make no claim that stable Worker readiness is closed', (t) => 
   const stable = 'v0.2.0';
   t.after(() => rmSync(repoRoot, { recursive: true, force: true }));
   mkdirSync(join(repoRoot, 'release-notes'));
-  writeFileSync(join(repoRoot, 'release-notes', `${stable}.md`), validInput);
+  writeFileSync(
+    join(repoRoot, 'release-notes', `${stable}.md`),
+    `## Changes since the previous candidate\n\nShipped the notes fix.\n\n## Upgrade\n\nFresh install release.\n\n## Known issues\n\nR001 remains open.\n`
+  );
   const recordsDir = writeRecords(repoRoot, 'false');
   const notes = createReleaseNotes({
     repoRoot,
@@ -436,4 +439,150 @@ test('publisher and verifier annotate their own records and render the same note
   const twice = annotate(verifiedRecords);
   assert.equal(twice.status, 1);
   assert.match(twice.stderr, /^Release records are already annotated\.$/mu);
+});
+
+const validThreeSectionInput = `## Changes since the previous candidate
+
+Shipped the notes fix.
+
+## Upgrade
+
+Fresh install release with NanoHost binary replacement.
+
+## Known issues
+
+R001 remains open.
+`;
+
+test('release notes check selects three ordered sections from v0.2.0-rc.13 on and preserves historic two-section tags', (t) => {
+  for (const historicTag of ['v0.0.0-scratch.1', 'v0.1.0-rc.11', 'v0.2.0-rc.9', 'v0.2.0-rc.12']) {
+    const dir = fixtureRoot();
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    mkdirSync(join(dir, 'release-notes'), { recursive: true });
+    writeFileSync(join(dir, 'release-notes', `${historicTag}.md`), validInput);
+    const twoSection = runNotes(['--check', '--repo-root', dir, '--tag', historicTag]);
+    assert.equal(twoSection.status, 0, `${historicTag}: ${twoSection.stderr}`);
+
+    writeFileSync(join(dir, 'release-notes', `${historicTag}.md`), validThreeSectionInput);
+    const threeSection = runNotes(['--check', '--repo-root', dir, '--tag', historicTag]);
+    assert.notEqual(threeSection.status, 0, historicTag);
+    assert.match(threeSection.stderr, /extra level-2 heading: Upgrade/);
+  }
+
+  for (const newTag of ['v0.2.0-rc.13', 'v0.2.0', 'v0.2.1', 'v1.0.0-rc.1']) {
+    const dir = fixtureRoot();
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    mkdirSync(join(dir, 'release-notes'), { recursive: true });
+    writeFileSync(join(dir, 'release-notes', `${newTag}.md`), validThreeSectionInput);
+    const valid = runNotes(['--check', '--repo-root', dir, '--tag', newTag]);
+    assert.equal(valid.status, 0, `${newTag}: ${valid.stderr}`);
+
+    const recordsDir = writeRecords(dir, 'false');
+    const rendered = createReleaseNotes({
+      repoRoot: dir,
+      recordsDir,
+      tag: newTag,
+      checksum: 'a'.repeat(64),
+      visibility: 'public',
+      sha: 'd'.repeat(40),
+      runUrl: 'https://github.com/example/openkit/actions/runs/1',
+    });
+    assert.match(
+      rendered,
+      /## Upgrade\n\nFresh install release with NanoHost binary replacement\./
+    );
+
+    writeFileSync(join(dir, 'release-notes', `${newTag}.md`), validInput);
+    const missingUpgrade = runNotes(['--check', '--repo-root', dir, '--tag', newTag]);
+    assert.notEqual(missingUpgrade.status, 0, newTag);
+    assert.match(missingUpgrade.stderr, /missing the heading "Upgrade"/);
+  }
+});
+
+test('release notes check refuses empty or out-of-order Upgrade sections and unresolved draft markers', (t) => {
+  const dir = fixtureRoot();
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const targetTag = 'v0.2.0-rc.13';
+  mkdirSync(join(dir, 'release-notes'), { recursive: true });
+
+  writeFileSync(
+    join(dir, 'release-notes', `${targetTag}.md`),
+    `## Changes since the previous candidate
+
+Shipped the notes fix.
+
+## Upgrade
+
+## Known issues
+
+R001 remains open.
+`
+  );
+  const emptyUpgrade = runNotes(['--check', '--repo-root', dir, '--tag', targetTag]);
+  assert.notEqual(emptyUpgrade.status, 0);
+  assert.match(emptyUpgrade.stderr, /section "Upgrade" is empty/);
+
+  writeFileSync(
+    join(dir, 'release-notes', `${targetTag}.md`),
+    `## Changes since the previous candidate
+
+Shipped the notes fix.
+
+## Known issues
+
+R001 remains open.
+
+## Upgrade
+
+Fresh install release.
+`
+  );
+  const outOfOrder = runNotes(['--check', '--repo-root', dir, '--tag', targetTag]);
+  assert.notEqual(outOfOrder.status, 0);
+  assert.match(outOfOrder.stderr, /headings are out of order/);
+
+  writeFileSync(
+    join(dir, 'release-notes', `${targetTag}.md`),
+    validThreeSectionInput.replace(
+      'Fresh install release with NanoHost binary replacement.',
+      '[DRAFT: confirm operator upgrade steps before wave]'
+    )
+  );
+  const draftMarkerNew = runNotes(['--check', '--repo-root', dir, '--tag', targetTag]);
+  assert.notEqual(draftMarkerNew.status, 0);
+  assert.match(draftMarkerNew.stderr, /\[DRAFT:/);
+
+  writeFileSync(
+    join(dir, 'release-notes', 'v0.2.0-rc.12.md'),
+    validInput.replace('Shipped the notes fix.', '[DRAFT: review change bullet]')
+  );
+  const draftMarkerHistoric = runNotes(['--check', '--repo-root', dir, '--tag', 'v0.2.0-rc.12']);
+  assert.notEqual(draftMarkerHistoric.status, 0);
+  assert.match(draftMarkerHistoric.stderr, /\[DRAFT:/);
+
+  const draftJson = join(dir, 'draft.json');
+  const draftOut = join(dir, 'draft.md');
+  writeFileSync(
+    draftJson,
+    JSON.stringify({
+      changes: ['Accepted change.'],
+      upgrade: ['Fresh install release.'],
+      knownIssues: ['R001 remains open.'],
+    })
+  );
+  const recordDraft = spawnSync(
+    process.execPath,
+    [
+      join(process.cwd(), 'scripts', 'release-record.mjs'),
+      '--tag',
+      targetTag,
+      '--draft-input',
+      draftJson,
+      '--output',
+      draftOut,
+    ],
+    { encoding: 'utf8' }
+  );
+  assert.equal(recordDraft.status, 0, recordDraft.stderr);
+  assert.match(readFileSync(draftOut, 'utf8'), /## Upgrade\n\n- Fresh install release\./);
 });

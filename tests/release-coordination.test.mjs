@@ -1,7 +1,21 @@
+// openkit-test-platform: posix
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { premerge, validateMergeSnapshot } from '../scripts/ci-premerge.mjs';
 import {
@@ -23,7 +37,7 @@ import {
   validateRun,
   validateShaReferences,
 } from '../scripts/release-observe.mjs';
-import { notesDraft, prepareRelease, previousIssues } from '../scripts/release-prepare.mjs';
+import { readReleaseAssessment } from '../scripts/release-preflight.mjs';
 import { candidateJobs, publicationJobs } from '../scripts/release-publication-check.mjs';
 
 test('exact-head premerge refuses changed source, main, missing ancestry or dirty inputs', () => {
@@ -361,22 +375,6 @@ test('direct admission ignores unrelated edits and refuses material issue or dis
     );
 });
 
-test('preparation imports existing authored issue rows and generates the two-section factual draft', () => {
-  const previous = previousIssues(
-    '| [#12](https://github.com/example/openkit/issues/12) | accepted owner | disclosed |\n'
-  );
-  assert.equal(previous.issues[0].number, 12);
-  assert.equal(previous.issues[0].state, 'unobserved');
-  const draft = notesDraft({
-    commits: [{ sha: 'a'.repeat(40), subject: 'fix: accepted change' }],
-    closedIssues: [{ number: 12, title: 'accepted issue' }],
-    knownIssues: '- Retain the disclosed limitation.',
-  });
-  assert.match(draft, /## Changes since the previous candidate/);
-  assert.match(draft, /Confirm that its change is included/);
-  assert.match(draft, /## Known issues\n\n- Retain the disclosed limitation\./);
-});
-
 test('preparation validates real commit objects and refuses a hand-typed nonexistent SHA', () => {
   const head = commitAt('HEAD');
   assert.equal(validateShaReferences({ sha: head }), 1);
@@ -553,80 +551,6 @@ test('a foreign or multiple push destination cannot inherit the fetch origin aut
   }
 });
 
-test('legacy reconciliation retains repeated rows for one issue and refuses mixed repository identities', () => {
-  const row = '| [#12](https://github.com/example/openkit/issues/12) | owner | disclosed |';
-  const previous = previousIssues(`${row}\n${row}\n`);
-  assert.equal(previous.issues.length, 1);
-  assert.equal(previous.issues[0].recordRows.length, 2);
-  assert.throws(() =>
-    previousIssues(`${row}\n${row.replace('example/openkit', 'other/openkit')}\n`)
-  );
-});
-
-test('preparation generates private facts from actual Git objects without changing the checkout', () => {
-  const root = mkdtempSync(join(tmpdir(), 'openkit-release-prepare-'));
-  const fixture = join(root, 'repository');
-  mkdirSync(fixture);
-  const env = {
-    ...process.env,
-    GIT_AUTHOR_NAME: 'Fixture',
-    GIT_AUTHOR_EMAIL: 'fixture',
-    GIT_COMMITTER_NAME: 'Fixture',
-    GIT_COMMITTER_EMAIL: 'fixture',
-  };
-  const git = (...args) => command('git', args, { cwd: fixture, env });
-  git('init', '--initial-branch=fixture');
-  mkdirSync(join(fixture, '.github/workflows'), { recursive: true });
-  mkdirSync(join(fixture, 'scripts'));
-  mkdirSync(join(fixture, 'release-notes'));
-  writeFileSync(
-    join(fixture, '.github/workflows/ci.yml'),
-    'jobs:\n' +
-      ['publish-container-images', 'github-release', 'verify-release']
-        .map((id) => `  ${id}:\n    steps:\n      - run: node scripts/fixture.mjs\n`)
-        .join('')
-  );
-  writeFileSync(join(fixture, 'scripts/fixture.mjs'), 'export const fixture = true;\n');
-  writeFileSync(
-    join(fixture, 'release-notes/v0.1.0-rc.6.md'),
-    notesDraft({ commits: [], closedIssues: [], knownIssues: '- Retained fixture limitation.' })
-  );
-  git('add', '.');
-  git('commit', '-m', 'fixture baseline');
-  git('tag', 'v0.1.0-rc.6');
-  git('commit', '--allow-empty', '-m', 'fixture source');
-  const head = commitAt('HEAD', { cwd: fixture });
-  const output = join(root, 'facts');
-  const previous = { repository: 'example/openkit', issues: [] };
-  const snapshot = {
-    repository: previous.repository,
-    complete: true,
-    sha256: 'a'.repeat(64),
-    issues: [],
-  };
-  try {
-    const result = prepareRelease(
-      {
-        repository: previous.repository,
-        tag: 'v0.1.0-rc.99',
-        previousTag: 'v0.1.0-rc.6',
-        previous,
-        output,
-        root: fixture,
-      },
-      { issues: () => snapshot, read: () => ({ published_at: '2026-10-14T00:00:00Z' }) }
-    );
-    assert.equal(result.sourceCommit, head);
-    const facts = JSON.parse(readFileSync(join(output, 'preparation.json'), 'utf8'));
-    assert.ok(facts.commits.length > 0);
-    assert.ok(facts.commits.every((c) => commitAt(c.sha, { cwd: fixture }) === c.sha));
-    assert.match(readFileSync(join(output, 'notes-draft.md'), 'utf8'), /## Known issues/);
-    assert.throws(() => prepareRelease({ repository: 'other/openkit', previous }));
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
 test('explicit branch and tag pushes suppress configured annotated-tag following', () => {
   const root = mkdtempSync(join(tmpdir(), 'openkit-push-boundary-'));
   const env = {
@@ -660,4 +584,477 @@ test('explicit branch and tag pushes suppress configured annotated-tag following
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+const PREPARE_SCRIPT = resolve('scripts/release-prepare.mjs');
+const NOTES_SCRIPT = resolve('scripts/release-notes.mjs');
+const GIT_ENV = {
+  ...process.env,
+  GIT_AUTHOR_NAME: 'Fixture',
+  GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+  GIT_COMMITTER_NAME: 'Fixture',
+  GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+};
+
+function makePrepareRepo(t, { annotatedPrev = false } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'openkit-prepare-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const origin = join(root, 'origin.git');
+  const repo = join(root, 'repo');
+  mkdirSync(join(repo, 'release-notes'), { recursive: true });
+  const git = (...args) => command('git', args, { cwd: repo, env: GIT_ENV });
+  command('git', ['init', '--bare', origin], { env: GIT_ENV });
+  git('init', '--initial-branch=dev');
+  git('remote', 'add', 'origin', origin);
+  writeFileSync(join(repo, 'release-notes/README.md'), '# Release Notes\n');
+  writeFileSync(join(repo, 'release-notes/v0.2.0-breaking-list.txt'), 'draft-list\n');
+  writeFileSync(
+    join(repo, 'release-notes/v0.1.0-rc.8.md'),
+    '## Changes since the previous candidate\n\n- Historic.\n\n## Known issues\n\n- Historic issue.\n'
+  );
+  git('add', '.');
+  git('commit', '-m', 'chore: historic baseline');
+  git('tag', 'v0.1.0-rc.8');
+  writeFileSync(
+    join(repo, 'release-notes/v0.2.0-rc.12.manifest.json'),
+    '{\n  "migrationFree": false,\n  "configurationCompatible": false,\n  "retainedDataCompatible": false,\n  "provenance": "v0-2-0-rc-12-fresh-install-assessment"\n}\n'
+  );
+  writeFileSync(
+    join(repo, 'release-notes/v0.2.0-rc.12.md'),
+    '## Changes since the previous candidate\n\n- Prior candidate.\n\n## Known issues\n\nRetained known issue from rc.12.\n'
+  );
+  git('add', '.');
+  git('commit', '-m', 'chore: publish rc.12');
+  if (annotatedPrev) git('tag', '-a', 'v0.2.0-rc.12', '-m', 'rc.12');
+  else git('tag', 'v0.2.0-rc.12');
+  git('push', 'origin', 'HEAD:refs/heads/main', 'refs/tags/v0.1.0-rc.8', 'refs/tags/v0.2.0-rc.12');
+  git('fetch', 'origin', 'main');
+  const runPrepare = (args = [], env = GIT_ENV) =>
+    spawnSync(
+      process.execPath,
+      [PREPARE_SCRIPT, '--tag', 'v0.2.0-rc.13', '--previous-tag', 'v0.2.0-rc.12', ...args],
+      { cwd: repo, env, encoding: 'utf8' }
+    );
+  const runRmLine = (stderr) => {
+    const line = stderr.split('\n').find((l) => l.startsWith('rm -- '));
+    assert.ok(line, `expected rm -- line in: ${stderr}`);
+    const r = spawnSync('bash', ['-c', line], { cwd: repo, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+  };
+  return { root, origin, repo, git, runPrepare, runRmLine };
+}
+
+function snapshotTree(dir, prefix = '') {
+  const out = new Map();
+  for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+    a.name.localeCompare(b.name)
+  )) {
+    if (entry.name === '.git') continue;
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      for (const [k, v] of snapshotTree(full, rel)) out.set(k, v);
+    } else {
+      out.set(rel, createHash('sha256').update(readFileSync(full)).digest('hex'));
+    }
+  }
+  return out;
+}
+
+test('release preparation creates exclusively the two validated fresh-install files while leaving all other checkout bytes unchanged', (t) => {
+  const { repo, git } = makePrepareRepo(t);
+  git('commit', '--allow-empty', '-m', 'fix: repair retry handling');
+  git('commit', '--allow-empty', '-m', 'feat!: require explicit upgrade section');
+  git('commit', '--allow-empty', '-m', 'perf: reduce observation reads');
+  git('commit', '--allow-empty', '-m', 'chore: internal comment cleanup');
+  const before = snapshotTree(repo);
+  const nonFresh = spawnSync(
+    'pnpm',
+    ['release:prepare', '--', '--tag', 'v0.2.1', '--previous-tag', 'v0.2.0-rc.12'],
+    { cwd: process.cwd(), encoding: 'utf8' }
+  );
+  assert.notEqual(nonFresh.status, 0);
+  assert.match(nonFresh.stderr, /docs\/cookbooks\/release\.md#prepare-the-release/);
+  assert.deepEqual([...snapshotTree(repo)], [...before]);
+
+  const ok = spawnSync(
+    process.execPath,
+    [PREPARE_SCRIPT, '--', '--tag', 'v0.2.0-rc.13', '--previous-tag', 'v0.2.0-rc.12'],
+    { cwd: repo, env: GIT_ENV, encoding: 'utf8' }
+  );
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /chore: internal comment cleanup/);
+  const after = snapshotTree(repo);
+  const added = [...after.keys()].filter((k) => !before.has(k));
+  assert.deepEqual(added, [
+    'release-notes/v0.2.0-rc.13.manifest.json',
+    'release-notes/v0.2.0-rc.13.md',
+  ]);
+  for (const [k, v] of before) assert.equal(after.get(k), v, k);
+  const check = spawnSync(
+    process.execPath,
+    [NOTES_SCRIPT, '--check', '--repo-root', repo, '--tag', 'v0.2.0-rc.13'],
+    { encoding: 'utf8' }
+  );
+  assert.equal(check.status, 0, check.stderr);
+  assert.equal(readReleaseAssessment(repo, 'v0.2.0-rc.13').configurationCompatible, false);
+  const notes = readFileSync(join(repo, 'release-notes/v0.2.0-rc.13.md'), 'utf8');
+  assert.ok(notes.indexOf('feat!:') < notes.indexOf('fix:'));
+  assert.doesNotMatch(notes, /chore: internal comment cleanup/);
+  assert.match(notes, /Retained known issue from rc\.12\./);
+});
+
+test('release preparation refuses existing target files, partial manifests, dangling symlinks, tagged targets, untagged drafts, and half-write failures with an executable rm command', (t) => {
+  const { repo, origin, git, runPrepare, runRmLine } = makePrepareRepo(t);
+  git('commit', '--allow-empty', '-m', `feat: ${'x'.repeat(1300)}`);
+  const md = join(repo, 'release-notes/v0.2.0-rc.13.md');
+  const mf = join(repo, 'release-notes/v0.2.0-rc.13.manifest.json');
+
+  writeFileSync(md, 'kept-notes\n');
+  let r = runPrepare();
+  assert.notEqual(r.status, 0);
+  assert.equal(readFileSync(md, 'utf8'), 'kept-notes\n');
+  assert.equal(existsSync(mf), false);
+  runRmLine(r.stderr);
+  assert.equal(runPrepare().status, 0);
+  rmSync(md);
+  rmSync(mf);
+
+  writeFileSync(mf, '{"kept":true}\n');
+  r = runPrepare();
+  assert.notEqual(r.status, 0);
+  assert.equal(readFileSync(mf, 'utf8'), '{"kept":true}\n');
+  assert.equal(existsSync(md), false);
+  runRmLine(r.stderr);
+  assert.equal(runPrepare().status, 0);
+  rmSync(md);
+  rmSync(mf);
+
+  symlinkSync('missing-target', md);
+  r = runPrepare();
+  assert.notEqual(r.status, 0);
+  assert.equal(lstatSync(md).isSymbolicLink(), true);
+  assert.equal(existsSync(mf), false);
+  runRmLine(r.stderr);
+  assert.equal(runPrepare().status, 0);
+  rmSync(md);
+  rmSync(mf);
+
+  writeFileSync(md, 'tagged-notes\n');
+  git('tag', 'v0.2.0-rc.13');
+  r = runPrepare();
+  assert.notEqual(r.status, 0);
+  assert.doesNotMatch(r.stderr, /^rm -- /m);
+  assert.equal(readFileSync(md, 'utf8'), 'tagged-notes\n');
+  git('push', 'origin', 'refs/tags/v0.2.0-rc.13');
+  git('tag', '-d', 'v0.2.0-rc.13');
+  r = runPrepare();
+  assert.notEqual(r.status, 0);
+  assert.equal(readFileSync(md, 'utf8'), 'tagged-notes\n');
+  command('git', ['--git-dir', origin, 'tag', '-d', 'v0.2.0-rc.13']);
+  rmSync(md);
+
+  const older = join(repo, 'release-notes/v0.2.0-rc.99.md');
+  writeFileSync(older, 'older-draft\n');
+  r = runPrepare();
+  assert.notEqual(r.status, 0);
+  assert.equal(readFileSync(older, 'utf8'), 'older-draft\n');
+  assert.equal(existsSync(mf), false);
+  runRmLine(r.stderr);
+  assert.equal(runPrepare().status, 0);
+  rmSync(md);
+  rmSync(mf);
+
+  const rootSentinel = join(repo, 'old.md');
+  const spacedDraft = join(repo, 'release-notes/v0.2.0-rc.13 old.md');
+  writeFileSync(rootSentinel, 'keep-root-sentinel\n');
+  writeFileSync(spacedDraft, 'spaced-draft\n');
+  r = runPrepare();
+  assert.notEqual(r.status, 0);
+  runRmLine(r.stderr);
+  assert.equal(readFileSync(rootSentinel, 'utf8'), 'keep-root-sentinel\n');
+  assert.equal(existsSync(spacedDraft), false);
+  assert.equal(runPrepare().status, 0);
+  rmSync(md);
+  rmSync(mf);
+
+  const zero = spawnSync(
+    'bash',
+    [
+      '-c',
+      'ulimit -f 0 && exec "$@"',
+      '--',
+      process.execPath,
+      PREPARE_SCRIPT,
+      '--tag',
+      'v0.2.0-rc.13',
+      '--previous-tag',
+      'v0.2.0-rc.12',
+    ],
+    { cwd: repo, env: GIT_ENV, encoding: 'utf8' }
+  );
+  assert.notEqual(zero.status, 0);
+  assert.match(zero.stderr, /release-notes\/v0\.2\.0-rc\.13\.manifest\.json/);
+  assert.match(zero.stderr, /created by this call/);
+  runRmLine(zero.stderr);
+  assert.equal(runPrepare().status, 0);
+  rmSync(md);
+  rmSync(mf);
+
+  const half = spawnSync(
+    'bash',
+    [
+      '-c',
+      'ulimit -f 1 && exec "$@"',
+      '--',
+      process.execPath,
+      PREPARE_SCRIPT,
+      '--tag',
+      'v0.2.0-rc.13',
+      '--previous-tag',
+      'v0.2.0-rc.12',
+    ],
+    { cwd: repo, env: GIT_ENV, encoding: 'utf8' }
+  );
+  assert.notEqual(half.status, 0);
+  assert.equal(existsSync(mf), true);
+  assert.match(half.stderr, /release-notes\/v0\.2\.0-rc\.13\.manifest\.json/);
+  assert.match(half.stderr, /release-notes\/v0\.2\.0-rc\.13\.md/);
+  runRmLine(half.stderr);
+  assert.equal(runPrepare().status, 0);
+  rmSync(md);
+  rmSync(mf);
+
+  const fifo = join(repo, '.git/plan-fifo');
+  command('mkfifo', [fifo]);
+  const runFifoRace = (writeExternal) =>
+    spawnSync(
+      'bash',
+      [
+        '-c',
+        `( exec 3>"${fifo}"; ${writeExternal}; exec 3>&- ) & wp=$!; "${process.execPath}" "${PREPARE_SCRIPT}" --tag v0.2.0-rc.13 --previous-tag v0.2.0-rc.12 --plan "${fifo}"; rc=$?; wait "$wp"; exit "$rc"`,
+      ],
+      { cwd: repo, env: GIT_ENV, encoding: 'utf8' }
+    );
+
+  const pairRace = runFifoRace(`printf 'ext-mf\\n' > "${mf}"; printf 'ext-md\\n' > "${md}"`);
+  assert.notEqual(pairRace.status, 0);
+  assert.equal(readFileSync(mf, 'utf8'), 'ext-mf\n');
+  assert.equal(readFileSync(md, 'utf8'), 'ext-md\n');
+  assert.match(pairRace.stderr, /no files created by this call/);
+  assert.match(pairRace.stderr, /inspect and reconcile/);
+  assert.doesNotMatch(pairRace.stderr, /^rm -- /m);
+  rmSync(mf);
+  rmSync(md);
+
+  const mfRace = runFifoRace(`printf 'ext-only-mf\\n' > "${mf}"`);
+  assert.notEqual(mfRace.status, 0);
+  assert.equal(readFileSync(mf, 'utf8'), 'ext-only-mf\n');
+  assert.equal(existsSync(md), false);
+  assert.match(mfRace.stderr, /no files created by this call/);
+  assert.match(mfRace.stderr, /inspect and reconcile/);
+  assert.doesNotMatch(mfRace.stderr, /^rm -- /m);
+  rmSync(mf);
+
+  const mdRace = runFifoRace(`printf 'ext-only-md\\n' > "${md}"`);
+  assert.notEqual(mdRace.status, 0);
+  assert.equal(readFileSync(md, 'utf8'), 'ext-only-md\n');
+  assert.match(
+    mdRace.stderr,
+    /\(EEXIST; created by this call: release-notes\/v0\.2\.0-rc\.13\.manifest\.json\)/
+  );
+  assert.doesNotMatch(mdRace.stderr, /^rm -- .*v0\.2\.0-rc\.13\.md/m);
+  assert.match(mdRace.stderr, /inspect and reconcile/);
+  runRmLine(mdRace.stderr);
+  assert.equal(existsSync(mf), false);
+  assert.equal(readFileSync(md, 'utf8'), 'ext-only-md\n');
+  rmSync(md);
+  assert.equal(runPrepare().status, 0);
+});
+
+test('release preparation and commitAt resolve full tag refs, annotated tags, short landed_sha prefixes, plan privacy, and origin ancestry mismatches', (t) => {
+  const { root, repo, origin, git, runPrepare } = makePrepareRepo(t, { annotatedPrev: true });
+  git('commit', '--allow-empty', '-m', 'feat: first landed change');
+  const c1 = commitAt('HEAD', { cwd: repo });
+  git('commit', '--allow-empty', '-m', 'fix: second landed change');
+  const c2 = commitAt('HEAD', { cwd: repo });
+  git('branch', 'v0.2.0-rc.12', c2);
+  git('branch', c1.slice(0, 8), c2);
+  git('branch', 'deadbeef', c2);
+  assert.equal(commitAt(c1.slice(0, 8), { cwd: repo }), c1);
+  assert.throws(() => commitAt('deadbeef', { cwd: repo }));
+
+  const planFile = join(root, 'plan.jsonl');
+  writeFileSync(
+    planFile,
+    [
+      JSON.stringify({
+        id: 'PRIV_ID_JOINED',
+        state: 'done',
+        title: 'PRIV_TITLE_JOINED',
+        owner: 'PRIV_OWNER_SECRET',
+        notes: ['PRIV_NOTE_SECRET'],
+        result: 'PRIV_RESULT_SECRET',
+        done: 'PRIV_DONE_SECRET',
+        landed_sha: c1.slice(0, 8),
+      }),
+      JSON.stringify({
+        id: 'PRIV_OPEN_ROW',
+        state: 'doing',
+        title: 'PRIV_OPEN_TITLE',
+        landed_sha: c2.slice(0, 8),
+      }),
+      JSON.stringify({
+        id: 'PRIV_NONCANON_ROW',
+        state: 'done',
+        title: 'PRIV_NONCANON_TITLE',
+        landed_sha: `${c2.slice(0, 8)} (historical note PRIV_NONCANON_SECRET)`,
+      }),
+      JSON.stringify({
+        id: 'PRIV_DEAD_ROW',
+        state: 'done',
+        title: 'PRIV_DEAD_TITLE',
+        landed_sha: 'deadbeef',
+      }),
+      JSON.stringify({
+        id: 'PRIV_PROSE_ONLY',
+        state: 'done',
+        title: `Mentions ${c1}`,
+        notes: [c1],
+      }),
+    ].join('\n')
+  );
+  const prevAnnotatedSha = command('git', ['rev-parse', 'refs/tags/v0.2.0-rc.12'], { cwd: repo });
+  const raceStub = join(root, 'race-ssh.sh');
+  writeFileSync(
+    raceStub,
+    `#!/usr/bin/env bash\nif [ "$1" = "-G" ]; then exit 255; fi\ngit -C "${repo}" tag -f v0.2.0-rc.12 refs/tags/v0.1.0-rc.8\nexec sh -c "\${@: -1}"\n`
+  );
+  chmodSync(raceStub, 0o755);
+  git('remote', 'set-url', 'origin', `ssh://stub${origin}`);
+  const ok = runPrepare(['--plan', planFile], { ...GIT_ENV, GIT_SSH_COMMAND: raceStub });
+  git('remote', 'set-url', 'origin', origin);
+  command('git', ['update-ref', 'refs/tags/v0.2.0-rc.12', prevAnnotatedSha], { cwd: repo });
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.match(ok.stdout, /Plan row: PRIV_ID_JOINED: PRIV_TITLE_JOINED/);
+  assert.doesNotMatch(ok.stdout, /Plan row: PRIV_OPEN_ROW|Plan row: PRIV_NONCANON_ROW/);
+  assert.doesNotMatch(
+    ok.stdout,
+    /PRIV_NOTE_SECRET|PRIV_DEAD_ROW|PRIV_PROSE_ONLY|PRIV_NONCANON_SECRET/
+  );
+  const notes = readFileSync(join(repo, 'release-notes/v0.2.0-rc.13.md'), 'utf8');
+  const manifest = readFileSync(join(repo, 'release-notes/v0.2.0-rc.13.manifest.json'), 'utf8');
+  assert.match(notes, /feat: first landed change/);
+  assert.match(notes, /fix: second landed change/);
+  assert.match(notes, /Retained known issue from rc\.12\./);
+  assert.doesNotMatch(notes, /Historic issue\./);
+  assert.doesNotMatch(notes + manifest, /PRIV_/);
+  rmSync(join(repo, 'release-notes/v0.2.0-rc.13.md'));
+  rmSync(join(repo, 'release-notes/v0.2.0-rc.13.manifest.json'));
+
+  command('git', ['--git-dir', origin, 'tag', '-f', 'v0.2.0-rc.12', 'refs/tags/v0.1.0-rc.8']);
+  const movedTag = runPrepare();
+  assert.notEqual(movedTag.status, 0);
+  assert.match(movedTag.stderr, new RegExp(prevAnnotatedSha));
+  assert.match(movedTag.stderr, /SUPERVISOR/);
+  command('git', ['--git-dir', origin, 'update-ref', 'refs/tags/v0.2.0-rc.12', prevAnnotatedSha]);
+
+  const side = join(root, 'side');
+  command('git', ['clone', origin, side], { env: GIT_ENV });
+  command('git', ['checkout', '--orphan', 'diverged-tag'], { cwd: side, env: GIT_ENV });
+  command('git', ['commit', '--allow-empty', '-m', 'chore: orphan tag'], {
+    cwd: side,
+    env: GIT_ENV,
+  });
+  command('git', ['tag', 'v0.2.0-rc.11'], { cwd: side, env: GIT_ENV });
+  command('git', ['push', 'origin', 'refs/tags/v0.2.0-rc.11'], { cwd: side, env: GIT_ENV });
+  git('fetch', 'origin', 'refs/tags/v0.2.0-rc.11:refs/tags/v0.2.0-rc.11');
+  const nonAncestorTag = spawnSync(
+    process.execPath,
+    [PREPARE_SCRIPT, '--tag', 'v0.2.0-rc.13', '--previous-tag', 'v0.2.0-rc.11'],
+    { cwd: repo, env: GIT_ENV, encoding: 'utf8' }
+  );
+  assert.notEqual(nonAncestorTag.status, 0);
+  assert.match(nonAncestorTag.stderr, /SUPERVISOR/);
+  command('git', ['checkout', '-B', 'main', 'origin/main'], { cwd: side, env: GIT_ENV });
+  command('git', ['commit', '--allow-empty', '-m', 'fix: hotfix on main'], {
+    cwd: side,
+    env: GIT_ENV,
+  });
+  command('git', ['push', 'origin', 'HEAD:refs/heads/main'], { cwd: side, env: GIT_ENV });
+  const staleMain = runPrepare();
+  assert.notEqual(staleMain.status, 0);
+  assert.match(staleMain.stderr, /git fetch origin main && git merge FETCH_HEAD/);
+});
+
+test('release preparation retries transient origin reads up to three attempts and command enforces SIGKILL deadlines', (t) => {
+  const { root, repo, origin, git, runPrepare } = makePrepareRepo(t);
+  git('commit', '--allow-empty', '-m', 'feat: retry verification');
+  git('remote', 'set-url', 'origin', `ssh://stub${origin}`);
+  const countFile = join(root, 'ssh-count');
+  const stub = join(root, 'ssh-stub.sh');
+  writeFileSync(
+    stub,
+    `#!/usr/bin/env bash\nif [ "$1" = "-G" ]; then exit 255; fi\nn=$(cat "${countFile}" 2>/dev/null || echo 0)\nn=$((n + 1))\necho "$n" > "${countFile}"\nif [ "$n" -le "$FAIL_UNTIL" ]; then exit 255; fi\nexec sh -c "\${@: -1}"\n`
+  );
+  chmodSync(stub, 0o755);
+
+  writeFileSync(countFile, '0');
+  const retryOk = runPrepare([], { ...GIT_ENV, GIT_SSH_COMMAND: stub, FAIL_UNTIL: '1' });
+  assert.equal(retryOk.status, 0, retryOk.stderr);
+  assert.equal(readFileSync(countFile, 'utf8').trim(), '2');
+  rmSync(join(repo, 'release-notes/v0.2.0-rc.13.md'));
+  rmSync(join(repo, 'release-notes/v0.2.0-rc.13.manifest.json'));
+
+  writeFileSync(countFile, '0');
+  const retryFail = runPrepare([], { ...GIT_ENV, GIT_SSH_COMMAND: stub, FAIL_UNTIL: '3' });
+  assert.notEqual(retryFail.status, 0);
+  assert.equal(readFileSync(countFile, 'utf8').trim(), '3');
+  assert.match(retryFail.stderr, /origin not readable after 3 attempts/);
+  assert.equal(existsSync(join(repo, 'release-notes/v0.2.0-rc.13.manifest.json')), false);
+
+  const marker = join(root, 'sigterm-ignored-marker');
+  assert.throws(
+    () =>
+      command(
+        process.execPath,
+        [
+          '-e',
+          `process.on('SIGTERM', () => {}); setTimeout(() => require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'late'), 5000);`,
+        ],
+        { timeout: 200 }
+      ),
+    /Release observation failed/
+  );
+  assert.equal(existsSync(marker), false);
+
+  const ghDir = join(root, 'gh-bin');
+  mkdirSync(ghDir);
+  writeFileSync(
+    join(ghDir, 'gh'),
+    '#!/usr/bin/env bash\nif [[ "$2" == *"/issues?"* ]]; then echo \'[[{"number":1,"title":"Open issue","body":"detail","state":"open","updated_at":"2026-12-01T00:00:00Z","closed_at":null,"labels":[{"name":"release-blocker"}]}]]\'; else echo \'[[{"name":"release-blocker"}]]\'; fi\n'
+  );
+  chmodSync(join(ghDir, 'gh'), 0o755);
+  const snapOut = join(root, 'observed-issues.json');
+  const coordScript = resolve('scripts/release-coordinate.mjs');
+  const snapRun = spawnSync(
+    process.execPath,
+    [coordScript, '--repository', 'lingkaix/openkit', '--observe-issues', snapOut],
+    { env: { ...process.env, PATH: `${ghDir}:${process.env.PATH}` }, encoding: 'utf8' }
+  );
+  assert.equal(snapRun.status, 0, snapRun.stderr);
+  const admissionIn = join(root, 'admission-in.json');
+  writeFileSync(
+    admissionIn,
+    JSON.stringify({
+      triage: { issues: [{ number: 1, state: 'open', applicable: true, blocker: true }] },
+    })
+  );
+  const hashRun = spawnSync(
+    process.execPath,
+    [coordScript, '--input', admissionIn, '--issue-review-hash', snapOut],
+    { encoding: 'utf8' }
+  );
+  assert.equal(hashRun.status, 0, hashRun.stderr);
+  assert.match(hashRun.stdout.trim(), /^[a-f0-9]{64}$/);
 });

@@ -4,33 +4,70 @@ import { parseVersionTag } from './release-preflight.mjs';
 import { candidateJobs, publicationJobs } from './release-publication-check.mjs';
 import { canonical, redact, sha } from './release-safety.mjs';
 
+function spawnBounded(
+  executable,
+  args,
+  {
+    cwd = process.cwd(),
+    input,
+    env = process.env,
+    timeout = 300000,
+    maxBuffer = 32 * 1024 * 1024,
+    attempts = 1,
+    pauseMs = 2000,
+  } = {}
+) {
+  if (!Number.isSafeInteger(attempts) || attempts < 1) throw Error('Invalid command attempt count');
+  const wait = new Int32Array(new SharedArrayBuffer(4));
+  let r;
+  for (let i = 1; i <= attempts; i++) {
+    r = spawnSync(executable, args, {
+      cwd,
+      input,
+      env,
+      encoding: 'utf8',
+      timeout,
+      killSignal: 'SIGKILL',
+      maxBuffer,
+    });
+    if (!r.error && !r.signal && r.status === 0) return r;
+    if (!r.error && !r.signal && r.status !== 0 && /HTTP 404/.test(r.stderr ?? '')) return r;
+    if (i < attempts && pauseMs > 0) Atomics.wait(wait, 0, 0, pauseMs);
+  }
+  return r;
+}
+
 /** Execute bounded read commands without a shell or unfiltered transport diagnostics. */
 export function command(
   executable,
   args,
-  { cwd = process.cwd(), input, env = process.env, timeout = 300000 } = {}
-) {
-  const r = spawnSync(executable, args, {
-    cwd,
+  {
+    cwd = process.cwd(),
     input,
-    env,
-    encoding: 'utf8',
-    timeout,
-    maxBuffer: 32 * 1024 * 1024,
-  });
+    env = process.env,
+    timeout = 300000,
+    attempts = 1,
+    pauseMs = 2000,
+  } = {}
+) {
+  const r = spawnBounded(executable, args, { cwd, input, env, timeout, attempts, pauseMs });
   if (r.error || r.signal || r.status !== 0)
     throw Error(`Release observation failed: ${executable}`);
   return r.stdout.trim();
 }
 
 /** Fixed GitHub API reads retain complete pagination; only an observed HTTP 404 can mean absence. */
-export function githubJson(endpoint, { paginate = false, allowMissing = false } = {}) {
+export function githubJson(
+  endpoint,
+  { paginate = false, allowMissing = false, attempts = 1, pauseMs = 2000 } = {}
+) {
   if (!/^repos\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\//.test(endpoint))
     throw Error('Invalid GitHub observation endpoint');
-  const r = spawnSync('gh', ['api', endpoint, ...(paginate ? ['--paginate', '--slurp'] : [])], {
-    encoding: 'utf8',
+  const r = spawnBounded('gh', ['api', endpoint, ...(paginate ? ['--paginate', '--slurp'] : [])], {
     timeout: 120000,
     maxBuffer: 64 * 1024 * 1024,
+    attempts,
+    pauseMs,
   });
   if (allowMissing && !r.error && !r.signal && r.status !== 0 && /HTTP 404/.test(r.stderr ?? ''))
     return null;
@@ -49,12 +86,26 @@ export function requireRepository(repository) {
   return repository;
 }
 
-/** Resolve only a real commit object; never accept a well-shaped but nonexistent SHA. */
+/** Resolve only a real commit object; never accept a well-shaped but nonexistent SHA or branch name. */
 export function commitAt(ref, { cwd = process.cwd() } = {}) {
-  const result = command('git', ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`], {
-    cwd,
-  });
-  if (!/^[a-f0-9]{40}$/.test(result)) throw Error('Invalid commit object');
+  let target = ref;
+  const isHex = /^[a-f0-9]{4,40}$/iu.test(ref ?? '');
+  if (isHex) {
+    const matches = command('git', ['rev-parse', `--disambiguate=${ref.toLowerCase()}`], { cwd })
+      .split('\n')
+      .filter(Boolean);
+    if (matches.length !== 1) throw Error('Invalid commit object');
+    target = matches[0];
+  } else if (ref !== 'HEAD' && !String(ref ?? '').startsWith('refs/')) {
+    throw Error('Invalid commit object');
+  }
+  const result = command(
+    'git',
+    ['rev-parse', '--verify', '--end-of-options', `${target}^{commit}`],
+    { cwd }
+  );
+  if (!/^[a-f0-9]{40}$/.test(result) || (isHex && result !== target))
+    throw Error('Invalid commit object');
   return result;
 }
 
