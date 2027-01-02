@@ -415,7 +415,7 @@ export function readBetterAuthInTx(
 }
 
 // ============================================================================
-// Pure StorageWriteTx execution for all 18 configured Better Auth mutations
+// Pure StorageWriteTx execution for every configured Better Auth mutation
 // ============================================================================
 
 export type BetterAuthTxOutcome =
@@ -822,25 +822,6 @@ export function applyControlBetterAuthInTx(
       return {
         ok: true,
         result: { kind: 'account', record: saved ? projectAccount(saved) : null },
-      };
-    }
-
-    case 'user-passwords-update': {
-      const runResult = tx.run(
-        `UPDATE account SET password = ?, updated_at = ?
-         WHERE user_id = ? AND provider_id = 'credential' AND account_id = ?`,
-        input.password,
-        input.updatedAt.getTime(),
-        input.userId,
-        input.userId
-      );
-      return {
-        ok: true,
-        result: {
-          kind: 'mutation',
-          changes: runResult.changes,
-          lastInsertRowid: runResult.lastInsertRowid,
-        },
       };
     }
 

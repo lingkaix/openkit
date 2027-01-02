@@ -1,4 +1,5 @@
 import type { JsonOperationId } from '@openkit/app-api-schemas';
+import { createSignInLimiter } from '../auth/sign-in-limiter.js';
 import type { CommandIntentCheck } from '../history/pending-request-operations.js';
 import { type AdmissionReaders, callableOperations } from '../operation-admission.js';
 import type { OperationImplementations } from '../operation-contract.js';
@@ -83,7 +84,12 @@ export interface CoreComposition {
 export function composeCore(
   base: Omit<
     CoreServices,
-    'admission' | 'invoke' | 'callable' | 'commandIntentChecks' | 'readInFlightCommandCount'
+    | 'admission'
+    | 'invoke'
+    | 'callable'
+    | 'commandIntentChecks'
+    | 'readInFlightCommandCount'
+    | 'signInLimiter'
   >,
   facts: LiveFacts
 ): CoreComposition {
@@ -102,6 +108,7 @@ export function composeCore(
     ...base,
     admission,
     commandIntentChecks,
+    signInLimiter: createSignInLimiter({ dataRoot: base.dataRoot }),
     readInFlightCommandCount: mutatingCounter.readCount,
     invoke: (id, value, entry) => {
       if (!engine) throw new Error('An operation was invoked while the modules were created.');

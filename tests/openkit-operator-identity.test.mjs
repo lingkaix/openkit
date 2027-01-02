@@ -18,7 +18,7 @@ test('account lookup directs changes to an existing identity or administrator ro
 });
 
 // The installed account lookup procedure uses the returned ID in a Workspace invitation.
-test('the bundled lookup returns the exact User ID and protects private selectors', async (t) => {
+test('the bundled account reads return the exact User ID and protect private selectors', async (t) => {
   const userId = 'usr_00000000-0000-7000-8000-000000000001';
   const credential = ['okt', randomUUID()].join('_');
   const contact = `${randomUUID()}@example.test`;
@@ -35,20 +35,32 @@ test('the bundled lookup returns the exact User ID and protects private selector
     const { selector } = JSON.parse(body);
     // Even a display name echoing the input must pass through the output protection.
     const displayName = selector.email ?? selector.displayName ?? credential;
-    reply.end(JSON.stringify({ userId, displayName, status: 'active' }));
+    const account = { userId, displayName, status: 'active' };
+    reply.end(
+      JSON.stringify(
+        request.url.endsWith('/user.sign-in-read')
+          ? {
+              account,
+              hasPassword: true,
+              invitation: null,
+              waitSeconds: null,
+              lastRefusal: { reason: 'credentials', at: '2027-01-02T00:00:00.000Z' },
+            }
+          : account
+      )
+    );
   });
   server.listen(0, '127.0.0.1');
   t.after(() => server.close());
   await once(server, 'listening');
 
-  for (const selector of [
-    { targetUserId: userId },
-    { email: contact },
-    { displayName: randomUUID() },
-  ]) {
+  const selectors = [{ targetUserId: userId }, { email: contact }, { displayName: randomUUID() }];
+  for (const [operation, selector] of ['user.lookup', 'user.sign-in-read'].flatMap((id) =>
+    selectors.map((selector) => [id, selector])
+  )) {
     const child = spawn(
       process.execPath,
-      ['skills/openkit-ops/scripts/openkit', 'ops', 'call', 'user.lookup', '--input', '-'],
+      ['skills/openkit-ops/scripts/openkit', 'ops', 'call', operation, '--input', '-'],
       {
         env: {
           OPENKIT_NANOCORE_URL: `http://127.0.0.1:${server.address().port}`,
@@ -72,8 +84,9 @@ test('the bundled lookup returns the exact User ID and protects private selector
     }
     assert.equal(exit, 0);
     const { data } = JSON.parse(stdout);
-    assert.equal(data.userId, userId);
-    assert.equal(data.status, 'active');
+    const account = operation === 'user.lookup' ? data : data.account;
+    assert.equal(account.userId, userId);
+    assert.equal(account.status, 'active');
   }
 });
 

@@ -55,6 +55,49 @@ export function lookupCanonicalUserInTx(
   return rows.length === 1 ? rows[0] : undefined;
 }
 
+/** What the store knows about why one person can or cannot sign in. */
+export interface SignInFacts {
+  readonly account: CanonicalUserLookupRow | null;
+  readonly hasPassword: boolean;
+  /** The current registration invitation for this address, also after it expired. */
+  readonly invitation: { readonly expiresAt: string } | null;
+  /** The address that sign-in uses. It stays inside Core. */
+  readonly email: string | null;
+}
+
+/** Reads the sign-in facts of one person from one snapshot; the selector means the same as in the lookup. */
+export function readSignInFactsInTx(
+  tx: StorageReadTx,
+  selector: OperationInput<'user.lookup'>['selector']
+): SignInFacts {
+  const account = lookupCanonicalUserInTx(tx, selector) ?? null;
+  const stored = account
+    ? tx.get<{ readonly email: string | null; readonly hasPassword: 0 | 1 }>(
+        `SELECT email, EXISTS (
+           SELECT 1 FROM account
+           WHERE user_id = users.id AND provider_id = 'credential' AND password IS NOT NULL
+         ) AS hasPassword FROM users WHERE id = ?`,
+        account.userId
+      )
+    : undefined;
+  const email = (stored?.email ?? ('email' in selector ? selector.email : null))
+    ?.trim()
+    .toLowerCase();
+  const invitation = email
+    ? tx.get<{ readonly expiresAt: number }>(
+        `SELECT expires_at AS expiresAt FROM verification
+         WHERE identifier LIKE 'registration:%' AND value = ?`,
+        email
+      )
+    : undefined;
+  return {
+    account,
+    hasPassword: stored?.hasPassword === 1,
+    invitation: invitation ? { expiresAt: new Date(invitation.expiresAt).toISOString() } : null,
+    email: email || null,
+  };
+}
+
 /** Checks canonical active user status inside a read-only storage transaction. */
 export function isCanonicalUserActiveInTx(tx: StorageReadTx, userId: string): boolean {
   if (!isEntityId('usr', userId)) return false;

@@ -5,12 +5,14 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import {
+  type Caller,
   type Core,
   disposeCores,
   ok,
   openSession,
   PASSWORD,
   type Person,
+  type Reply,
   setUpAdministrator,
   startCore,
   startEmptyDeployment,
@@ -264,5 +266,112 @@ describe('a new account', () => {
     await new Promise((resolve) => setTimeout(resolve, 1600));
     expect(await register(code, 'slow')).toBeGreaterThanOrEqual(400);
     expect(await known(administrator, ['slow'])).toEqual([]);
+  });
+});
+
+describe('an account whose person cannot sign in', () => {
+  const email = (name: string) => `${name}@example.invalid`;
+
+  /** One sign-in attempt, as the public sign-in page sends it. */
+  async function attempt(name: string, password: string): Promise<Reply> {
+    return core.request('/api/auth/sign-in/email', {
+      headers: { 'content-type': 'application/json', origin: WEB_ORIGIN },
+      body: JSON.stringify({ email: email(name), password }),
+    });
+  }
+
+  it('tells an administrator why sign-in is refused, and tells the person nothing new', async () => {
+    const { token } = ok(await setUpAdministrator(core, setupToken));
+    const administrator = await openSession(core, 'administrator');
+    expect(await register(await invite(administrator, 'guest'), 'guest')).toBe(200);
+    const guest = await openSession(core, 'guest');
+    const read = async (name: string, caller: Caller = administrator.session) =>
+      ok(await core.call('user.sign-in-read', { selector: { email: email(name) } }, caller));
+    const account = { userId: guest.userId, displayName: 'guest', status: 'active' };
+    const quiet = { invitation: null, waitSeconds: null, lastRefusal: null };
+
+    expect(await read('guest')).toEqual({ account, hasPassword: true, ...quiet });
+    expect(await read('nobody')).toEqual({ account: null, hasPassword: false, ...quiet });
+    await invite(administrator, 'invited');
+    const invited = await read('invited');
+    expect(invited).toMatchObject({ account: null, hasPassword: false });
+    expect(Date.parse(invited.invitation.expiresAt)).toBeGreaterThan(Date.now());
+
+    const wrong = await attempt('guest', 'not-the-password');
+    const unknown = await attempt('nobody', 'not-the-password');
+    expect(wrong.status).toBe(401);
+    expect({ status: unknown.status, body: unknown.body }).toEqual({
+      status: wrong.status,
+      body: wrong.body,
+    });
+    const refused = await read('guest', { authorization: `Bearer ${token}` });
+    expect(refused).toMatchObject({ waitSeconds: null, lastRefusal: { reason: 'credentials' } });
+    expect(Math.abs(Date.now() - Date.parse(refused.lastRefusal.at))).toBeLessThan(60_000);
+    expect(JSON.stringify(refused)).not.toContain(email('guest'));
+
+    for (const caller of [guest.session, {}]) {
+      const reply = await core.call(
+        'user.sign-in-read',
+        { selector: { targetUserId: administrator.userId } },
+        caller
+      );
+      expect(reply.status, reply.raw).toBeGreaterThanOrEqual(401);
+      expect(reply.raw).not.toContain('lastRefusal');
+    }
+
+    const incomplete = await core.request('/api/auth/sign-in/email', {
+      headers: { 'content-type': 'application/json', origin: WEB_ORIGIN },
+      body: JSON.stringify({ email: email('guest') }),
+    });
+    expect(incomplete.status, incomplete.raw).toBe(400);
+    expect((await read('guest')).lastRefusal.reason).toBe('other');
+
+    ok(await core.call('user.disable', { targetUserId: guest.userId }, administrator.session));
+    expect((await attempt('guest', PASSWORD)).status).toBe(403);
+    expect(await read('guest')).toMatchObject({
+      account: { ...account, status: 'disabled' },
+      lastRefusal: { reason: 'disabled' },
+    });
+  });
+
+  it('shows how long the person has to wait after too many tries, until the server starts again', async () => {
+    ok(await setUpAdministrator(core, setupToken));
+    const administrator = await openSession(core, 'administrator');
+    expect(await register(await invite(administrator, 'guest'), 'guest')).toBe(200);
+    const read = async () =>
+      ok(
+        await core.call(
+          'user.sign-in-read',
+          { selector: { email: email('guest') } },
+          administrator.session
+        )
+      );
+    for (let count = 0; count < 10; count += 1)
+      expect((await attempt('guest', 'not-the-password')).status).toBe(401);
+    expect((await attempt('guest', PASSWORD)).status).toBe(429);
+    const waiting = await read();
+    expect(waiting.lastRefusal.reason).toBe('too-many-tries');
+    expect(waiting.waitSeconds).toBeGreaterThan(0);
+    expect(waiting.waitSeconds).toBeLessThanOrEqual(900);
+
+    await crash();
+    expect(await read()).toMatchObject({ hasPassword: true, waitSeconds: null, lastRefusal: null });
+    expect((await attempt('guest', PASSWORD)).status).toBe(200);
+    expect(await read()).toMatchObject({ waitSeconds: null, lastRefusal: null });
+  });
+
+  it('has no way to ask for a new password without an administrator', async () => {
+    ok(await setUpAdministrator(core, setupToken));
+    for (const [path, body] of [
+      ['/api/auth/request-password-reset', { email: email('administrator') }],
+      ['/api/auth/reset-password', { newPassword: `${PASSWORD}-new`, token: 'A'.repeat(24) }],
+    ] as const) {
+      const reply = await core.request(path, {
+        headers: { 'content-type': 'application/json', origin: WEB_ORIGIN },
+        body: JSON.stringify(body),
+      });
+      expect(reply.status, `${path} ${reply.raw}`).toBe(404);
+    }
+    expect((await attempt('administrator', PASSWORD)).status).toBe(200);
   });
 });

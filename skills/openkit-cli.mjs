@@ -402,7 +402,7 @@ async function callOperation(operationId, env, state, destination) {
     let sensitive = { ...input, requestId: undefined };
     if (operationId === 'user.registration-invite')
       sensitive = { ...sensitive, destination: undefined };
-    if (operationId === 'user.lookup') {
+    if (operationId === 'user.lookup' || operationId === 'user.sign-in-read') {
       sensitive = { ...sensitive, selector: { ...input.selector, targetUserId: undefined } };
     }
     if (operationId === 'config.apply') {

@@ -149,14 +149,6 @@ export const ControlBetterAuthInputSchema = z.discriminatedUnion('kind', [
     .strict(),
   z
     .object({
-      kind: z.literal('user-passwords-update'),
-      userId: z.string(),
-      password: z.string(),
-      updatedAt: z.date(),
-    })
-    .strict(),
-  z
-    .object({
       kind: z.literal('account-unlink'),
       accountId: z.string(),
       userId: z.string(),

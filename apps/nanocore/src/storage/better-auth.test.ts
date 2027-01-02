@@ -16,6 +16,7 @@ import {
   writeServerBootstrapTokenEmission,
 } from '../auth/bootstrap-token.js';
 import { applyAccessTokenLifecycleOffMain } from '../auth/identity-storage.js';
+import { createSignInLimiter } from '../auth/sign-in-limiter.js';
 import { acquireDataRootLock, dataRootLockPath } from '../bootstrap/lock.js';
 import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
 import { composeCore } from '../composition/compose.js';
@@ -670,6 +671,56 @@ describe('createBetterAuth', () => {
     } finally {
       coreDb.sqlite.close();
       await shutdownAllCoreStorageClients();
+    }
+  });
+
+  it('tells a fault of the server and a busy source apart from a wrong password', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-better-auth-refusals-'));
+    const coreDb = openCoreDb(dataRoot);
+    let fails = false;
+    try {
+      applyMigrations(coreDb);
+      const signInLimiter = createSignInLimiter(coreDb);
+      const auth = createBetterAuth(coreDb, {
+        openKitConfig: { auth: { signup: { enabled: true } } },
+        signInLimiter,
+        onActiveUserSession: async () => {
+          if (fails) throw new Error('Injected fault before the session is stored.');
+        },
+      });
+      vi.spyOn((await auth.$context).logger, 'error').mockImplementation(() => {});
+      const send = (entry: 'sign-up' | 'sign-in', email: string, password = 'password123456') =>
+        auth.handler(
+          new Request(`http://127.0.0.1:3000/api/auth/${entry}/email`, {
+            body: JSON.stringify({
+              email,
+              password,
+              ...(entry === 'sign-up' ? { name: 'P' } : {}),
+            }),
+            headers: { 'content-type': 'application/json' },
+            method: 'POST',
+          }),
+          '198.51.100.7'
+        );
+      expect((await send('sign-up', 'person@example.test')).status).toBe(200);
+      fails = true;
+      expect((await send('sign-in', 'person@example.test')).status).toBe(500);
+      expect(signInLimiter.recent(' Person@Example.test ')).toMatchObject({
+        waitSeconds: null,
+        lastRefusal: { reason: 'server-fault' },
+      });
+      fails = false;
+      for (let count = 1; count < 50; count += 1)
+        expect((await send('sign-in', `other-${count}@example.test`)).status).toBe(401);
+      expect((await send('sign-in', 'person@example.test')).status).toBe(429);
+      expect(signInLimiter.recent('person@example.test')).toMatchObject({
+        waitSeconds: null,
+        lastRefusal: { reason: 'too-many-tries' },
+      });
+    } finally {
+      coreDb.sqlite.close();
+      await shutdownAllCoreStorageClients();
+      rmSync(dataRoot, { recursive: true, force: true });
     }
   });
 

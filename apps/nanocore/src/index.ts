@@ -348,6 +348,7 @@ async function serve(core: CoreComposition, server: CoreListeners): Promise<void
           mode: 'server',
           openKitConfig: config(),
           currentOpenKitConfig: config,
+          signInLimiter: core.services.signInLimiter,
           onActiveUserSession: async (userId) => {
             await core.services.admission.readers.personalWorkspace?.(userId, 'session');
           },

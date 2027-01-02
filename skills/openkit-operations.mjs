@@ -661,6 +661,12 @@ export const operationCatalog = [
               'Deployment administrator. Supply one exact person selector through stdin. To change an existing email or grant or revoke administrator access, have an authorized human verify the account and make the change in Web.',
           }
         : {}),
+      ...(id === 'user.sign-in-read'
+        ? {
+            requiredAccess:
+              'Deployment administrator. Supply one exact person selector through stdin.',
+          }
+        : {}),
       ...(id === 'token.set-delegation'
         ? {
             requiredAccess:

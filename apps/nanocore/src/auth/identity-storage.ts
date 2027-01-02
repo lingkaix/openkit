@@ -96,6 +96,8 @@ import {
   activeUserDisplayName,
   isCanonicalUserActiveInTx,
   lookupCanonicalUserInTx,
+  readSignInFactsInTx,
+  type SignInFacts,
 } from './canonical-user-records.js';
 import {
   type ChannelTokenGrant,
@@ -1180,6 +1182,21 @@ export const identityStorageOperations = defineOwnerStorageOperations('Identity'
       lookupCanonicalUserInTx(ctx.tx, payload.selector as CanonicalUserLookupSelector),
   },
 
+  signInFactsRead: {
+    kind: 'read',
+    op: 'identity.user.sign-in-facts',
+    families: ['core'],
+    validateInput: (payload: unknown): LookupUserInput => LookupUserInputSchema.parse(payload),
+    bindSubject: (_payload: LookupUserInput) => 'core',
+    authorize: (_ctx: StorageReadContext, _payload: LookupUserInput) => ({
+      allowed: true as const,
+      grant: undefined,
+    }),
+    validateOutput: (value: unknown) => value as SignInFacts,
+    handler: (ctx: StorageReadContext, payload: LookupUserInput): SignInFacts =>
+      readSignInFactsInTx(ctx.tx, payload.selector as CanonicalUserLookupSelector),
+  },
+
   bootstrapStatusRead: {
     kind: 'read',
     op: 'identity.bootstrap.status',
@@ -1907,6 +1924,18 @@ export async function lookupCanonicalUserOffMain(
   return getCoreStorageClient(dataRoot).read(
     coreStorageTarget(dataRoot),
     identityStorageOps.userLookupRead,
+    { selector }
+  );
+}
+
+/** Reads what the store knows about why one person can or cannot sign in. */
+export async function readSignInFactsOffMain(
+  dataRoot: string,
+  selector: CanonicalUserLookupSelector
+): Promise<SignInFacts> {
+  return getCoreStorageClient(dataRoot).read(
+    coreStorageTarget(dataRoot),
+    identityStorageOps.signInFactsRead,
     { selector }
   );
 }

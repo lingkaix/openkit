@@ -42,6 +42,26 @@ export function signInSource(
   return trusted.every((value) => value !== null) ? trusted[0]! : physical;
 }
 
+/** Why the last refused sign-in to an account was refused, in words that only an administrator reads. */
+export type SignInRefusalReason =
+  | 'credentials'
+  | 'disabled'
+  | 'too-many-tries'
+  | 'server-fault'
+  | 'other';
+
+/** What the running process knows about recent sign-ins to one account. */
+export interface RecentSignIns {
+  /** Seconds until the account admits an attempt again; null while it admits one now. */
+  readonly waitSeconds: number | null;
+  readonly lastRefusal: { readonly reason: SignInRefusalReason; readonly at: string } | null;
+}
+
+/** Limiter state holds this hash in place of the address. */
+function accountKey(email: string): string {
+  return createHash('sha256').update(email.trim().toLowerCase()).digest('hex');
+}
+
 type Bucket = { startedAt: number; attempts: number; failures: number; published: boolean };
 type KindBuckets = { accounts: Map<string, Bucket>; sources: Map<string, Bucket> };
 type RoutePoolName =
@@ -93,6 +113,7 @@ export function createSignInLimiter(
   coreDb: Pick<CoreDb, 'dataRoot'>,
   options: SignInLimiterOptions = {}
 ) {
+  const refusals = new Map<string, NonNullable<RecentSignIns['lastRefusal']>>();
   const maxRouteEntries = Math.max(1, Math.floor(options.maxRouteEntries ?? 10_000));
   const kinds: Record<AuthAttemptKind, KindBuckets> = {
     'sign-in': { accounts: new Map(), sources: new Map() },
@@ -187,7 +208,7 @@ export function createSignInLimiter(
           typeof body.email !== 'string'
         )
           return null;
-        return createHash('sha256').update(body.email.trim().toLowerCase()).digest('hex');
+        return accountKey(body.email);
       } catch {
         return null;
       }
@@ -205,6 +226,24 @@ export function createSignInLimiter(
         return Math.max(1, Math.ceil((entry.startedAt + SIGN_IN_WINDOW_MS - Date.now()) / 1000));
       entry.attempts++;
       return null;
+    },
+    /** Remembers the last refusal of an account; only this history gives way when it is full. */
+    refused(account: string | null, reason: SignInRefusalReason): void {
+      if (!account) return;
+      refusals.delete(account);
+      if (refusals.size >= 10_000) refusals.delete(refusals.keys().next().value!);
+      refusals.set(account, { reason, at: new Date().toISOString() });
+    },
+    /** Reads one account without an attempt: it neither starts a window nor counts in one. */
+    recent(email: string): RecentSignIns {
+      const key = accountKey(email);
+      const entry = kinds['sign-in'].accounts.get(key);
+      const left = entry ? entry.startedAt + SIGN_IN_WINDOW_MS - Date.now() : 0;
+      const isWaiting = entry && entry.attempts >= 10 && left > 0 && left <= SIGN_IN_WINDOW_MS;
+      return {
+        waitSeconds: isWaiting ? Math.ceil(left / 1000) : null,
+        lastRefusal: refusals.get(key) ?? null,
+      };
     },
     /** Emits one original event at each account/source crossing, including concurrent failures. */
     async failure(
@@ -246,3 +285,6 @@ export function createSignInLimiter(
     },
   };
 }
+
+/** The one limiter of a running process, which sign-in writes and an administrator's read asks. */
+export type SignInLimiter = ReturnType<typeof createSignInLimiter>;

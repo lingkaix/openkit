@@ -17,6 +17,7 @@ import { NativeEnvironmentRecordSchema } from '@openkit/worker-protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { resolveAgentSetup } from '../agents/setup-resolver.js';
+import { createSignInLimiter } from '../auth/sign-in-limiter.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createExecutionModule } from '../composition/execution.js';
 import type { GatewayModule } from '../composition/gateway.js';
@@ -1293,6 +1294,7 @@ describe('Wave 2 Runner Finding 2 consumer: worker-turn-runner pinned config lau
       runtimeConfig: realRuntimeConfig,
       vault: {} as never,
       fileAdmission: {} as never,
+      signInLimiter: createSignInLimiter({ dataRoot: ctx.dataRoot }),
       readiness: () => ({}) as never,
       listenerPosture: () => ({}) as never,
       shutdown: shutdown.signal,

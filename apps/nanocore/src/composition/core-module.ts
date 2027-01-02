@@ -6,6 +6,7 @@ import type {
 } from '@openkit/app-api-schemas';
 import type { Hono, MiddlewareHandler } from 'hono';
 import type { AuthVariables } from '../auth/middleware.js';
+import type { SignInLimiter } from '../auth/sign-in-limiter.js';
 import type { CoreListenerSnapshot } from '../bootstrap/listeners.js';
 import type { ListenerTlsRenewalOutcome } from '../config/config-spine-contract.js';
 import type { CoreMode } from '../config/mode.js';
@@ -47,6 +48,8 @@ export interface CoreServices {
   readonly runtimeConfig: RuntimeConfigManager;
   readonly vault: VaultUnlockState;
   readonly fileAdmission: FileStorageAdmission;
+  /** Counts sign-ins while the process runs. Browser sign-in writes it and Identity reads it. */
+  readonly signInLimiter: SignInLimiter;
   readonly readiness: () => BootReadinessSnapshot;
   /** Current live binding and TLS expiry of Core's listeners. */
   readonly listenerPosture: () => CoreListenerSnapshot;

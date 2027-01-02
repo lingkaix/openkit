@@ -31,6 +31,19 @@ import {
   WorkspaceOwnershipMutationResponseSchema,
 } from './workspace-sharing.js';
 
+/** Names exactly one person. */
+const PersonSelectorSchema = z.union([
+  z.strictObject({ targetUserId: UserIdSchema }),
+  z.strictObject({ email: HumanEmailInputLimitSchema.email() }),
+  z.strictObject({ displayName: HumanDisplayNameInputLimitSchema.min(1) }),
+]);
+
+const PersonSchema = z.strictObject({
+  userId: UserIdSchema,
+  displayName: z.string().nullable(),
+  status: z.enum(['active', 'disabled']),
+});
+
 /** Canonical Workspace lifecycle contracts; Core receipts, authority and deletion phases retain their existing owners. */
 export const WORKSPACE_LIFECYCLE_OPERATION_DEFINITIONS = defineApiOperations({
   'workspace.member-list': {
@@ -201,19 +214,32 @@ export const WORKSPACE_LIFECYCLE_OPERATION_DEFINITIONS = defineApiOperations({
     description:
       'Find one account by exact ID, email or unique display name without returning contact details.',
     inputSensitivity: 'secret stdin',
-    inputSchema: z.strictObject({
-      selector: z.union([
-        z.strictObject({ targetUserId: UserIdSchema }),
-        z.strictObject({ email: HumanEmailInputLimitSchema.email() }),
-        z.strictObject({ displayName: HumanDisplayNameInputLimitSchema.min(1) }),
-      ]),
-    }),
-    outputSchema: z.strictObject({
-      userId: UserIdSchema,
-      displayName: z.string().nullable(),
-      status: z.enum(['active', 'disabled']),
-    }),
+    inputSchema: z.strictObject({ selector: PersonSelectorSchema }),
+    outputSchema: PersonSchema,
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
+    target: { kind: 'server' },
+  },
+  'user.sign-in-read': {
+    stability: 'release-coupled',
+    returnsOneTimeSecret: false,
+    successStatus: 200,
+    description:
+      'Read why one person cannot sign in: the account, whether it has a password, an unfinished invitation and the last refusal since the server started, without contact details.',
+    inputSensitivity: 'secret stdin',
+    inputSchema: z.strictObject({ selector: PersonSelectorSchema }),
+    outputSchema: z.strictObject({
+      account: PersonSchema.nullable(),
+      hasPassword: z.boolean(),
+      invitation: z.strictObject({ expiresAt: z.string().datetime() }).nullable(),
+      waitSeconds: z.number().int().positive().nullable(),
+      lastRefusal: z
+        .strictObject({
+          reason: z.enum(['credentials', 'disabled', 'too-many-tries', 'server-fault', 'other']),
+          at: z.string().datetime(),
+        })
+        .nullable(),
+    }),
+    credentials: ['user-session', 'deployment-administrator'],
     target: { kind: 'server' },
   },
   'user.disable': {

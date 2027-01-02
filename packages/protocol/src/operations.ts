@@ -2055,6 +2055,19 @@ export const OPERATION_METADATA = deepFreeze({
       group: 'user',
     },
   },
+  'user.sign-in-read': {
+    binding: 'json',
+    scope: {
+      kind: 'server',
+    },
+    mutating: false,
+    policyOperation: 'api.call',
+    exposure: {
+      kind: 'switchable',
+      owner: 'user',
+      group: 'user',
+    },
+  },
   'user.disable': {
     binding: 'json',
     scope: {

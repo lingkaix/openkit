@@ -30,10 +30,14 @@ import {
   type AuthRouteRateLimitStorage,
   createSignInLimiter,
   SIGN_IN_SOURCE_HEADER,
+  type SignInLimiter,
+  type SignInRefusalReason,
   signInSource,
 } from './sign-in-limiter.js';
 
 const LOCAL_DEVELOPMENT_SECRET = 'openkit-local-development-secret-at-least-32-characters';
+
+const USER_DISABLED_MESSAGE = 'User is disabled.';
 
 /** True only when Better Auth rejected password change for a wrong current password. */
 async function isInvalidPasswordResponse(response: Response): Promise<boolean> {
@@ -49,6 +53,25 @@ async function isInvalidPasswordResponse(response: Response): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+/** Names a refused sign-in for an administrator; the answer to the person stays as it is. */
+async function signInRefusal(response: Response): Promise<SignInRefusalReason | null> {
+  if (response.status < 400) return null;
+  if (response.status === 401) return 'credentials';
+  if (response.status === 429) return 'too-many-tries';
+  if (response.status >= 500) return 'server-fault';
+  if (response.status !== 403) return 'other';
+  const body: unknown = await response
+    .clone()
+    .json()
+    .catch(() => null);
+  const isDisabled =
+    typeof body === 'object' &&
+    body !== null &&
+    'message' in body &&
+    body.message === USER_DISABLED_MESSAGE;
+  return isDisabled ? 'disabled' : 'other';
 }
 
 /** Today's refusal while server bootstrap has not been consumed. */
@@ -121,6 +144,8 @@ interface CreateBetterAuthOptions {
   onActiveUserSession?: (userId: string) => Promise<void>;
   /** Optional per-route source table bound (defaults to 10,000 entries per route pool). */
   maxRouteEntries?: number;
+  /** The limiter that the process shares with the administrator's sign-in read. */
+  signInLimiter?: SignInLimiter;
 }
 
 type AuthFacade = Pick<ReturnType<typeof createSdk>, 'api' | 'options' | '$context'> &
@@ -143,7 +168,9 @@ export function createBetterAuth(
   const config = options.openKitConfig ?? {};
   const secret = resolveBetterAuthSecret(env, mode);
   const override = env.BETTER_AUTH_URL;
-  const limiter = createSignInLimiter(coreDb, { maxRouteEntries: options.maxRouteEntries });
+  const limiter =
+    options.signInLimiter ??
+    createSignInLimiter(coreDb, { maxRouteEntries: options.maxRouteEntries });
   // Bind settings are process-owned even when a reload requests another listener.
   const bindHost = resolveBindHost(env, mode, config);
   const reachableHost = bindHost === '0.0.0.0' ? '127.0.0.1' : bindHost === '::' ? '::1' : bindHost;
@@ -230,12 +257,15 @@ export function createBetterAuth(
           : changePassword
             ? limiter.admit(account, 'change-password')
             : null;
+        if (signIn && retryAfter !== null) limiter.refused(account, 'too-many-tries');
         if (retryAfter !== null)
           return Response.json(
             { message: 'Too many requests. Please try again later.' },
             { status: 429, headers: { 'Retry-After': String(retryAfter) } }
           );
         const response = await handle(trusted);
+        const refusal = signIn ? await signInRefusal(response) : null;
+        if (refusal) limiter.refused(account, refusal);
         if (signIn && response.status === 401) {
           await limiter.failure(account, source, 'sign-in');
         } else if (changePassword && (await isInvalidPasswordResponse(response))) {
@@ -304,6 +334,8 @@ function createSdk(
         },
       },
     },
+    // An administrator decides who gets back into an account; the library's own reset stays closed.
+    disabledPaths: ['/request-password-reset', '/reset-password'],
     database: nativeBetterAuthAdapter(coreDb, mode === 'server'),
     databaseHooks: {
       account: {
@@ -358,7 +390,7 @@ function createSdk(
         create: {
           before: async (session) => {
             if (!(await isCanonicalUserActiveOffMain(coreDb.dataRoot, session.userId))) {
-              throw new APIError('FORBIDDEN', { message: 'User is disabled.' });
+              throw new APIError('FORBIDDEN', { message: USER_DISABLED_MESSAGE });
             }
             await options.onActiveUserSession?.(session.userId);
           },
@@ -459,7 +491,7 @@ function createSdk(
               matcher: (context) =>
                 // Server-only setPassword has no public path in the hook context.
                 context.path === undefined ||
-                ['/sign-up/email', '/change-password', '/reset-password'].includes(context.path),
+                ['/sign-up/email', '/change-password'].includes(context.path),
               handler: createAuthMiddleware(async (context) => {
                 const value =
                   context.path === '/sign-up/email'

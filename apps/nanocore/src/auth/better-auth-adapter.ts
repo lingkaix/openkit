@@ -259,37 +259,8 @@ export function nativeBetterAuthAdapter(
         );
         return result.kind === 'mutation' ? unsupported() : (result.record as T | null);
       },
-      updateMany: async ({ model, where, update }) => {
-        if (
-          model !== 'account' ||
-          Object.keys(update).some((key) => !['password', 'updatedAt'].includes(key))
-        ) {
-          return unsupported();
-        }
-        if (where.length !== 3) return unsupported();
-        const userId = predicate(
-          where.filter((item) => item.field === 'userId'),
-          'userId'
-        );
-        if (
-          predicate(
-            where.filter((item) => item.field === 'providerId'),
-            'providerId'
-          ) !== 'credential' ||
-          predicate(
-            where.filter((item) => item.field === 'accountId'),
-            'accountId'
-          ) !== userId
-        ) {
-          return unsupported();
-        }
-        const result = await commitBetterAuthStage(
-          coreDb,
-          ControlBetterAuthInputSchema.parse({ kind: 'user-passwords-update', userId, ...update })
-        );
-        if (result.kind !== 'mutation') return unsupported();
-        return result.changes;
-      },
+      // The library's password reset was the only bulk writer, and its routes are closed.
+      updateMany: async () => unsupported(),
       delete: async ({ model, where }) => {
         const input =
           model === 'session'

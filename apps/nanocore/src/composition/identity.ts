@@ -3,6 +3,7 @@ import {
   disableCanonicalUserOffMain,
   lookupCanonicalUserOffMain,
   readBootstrapAuthorityOffMain,
+  readSignInFactsOffMain,
 } from '../auth/identity-storage.js';
 import { publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
@@ -18,7 +19,7 @@ type CredentialRunOwners = Omit<
 
 /** Identity: people, sessions and access tokens. */
 export function createIdentityModule(
-  { admission, dataRoot, mode }: CoreServices,
+  { admission, dataRoot, mode, signInLimiter }: CoreServices,
   credentialRunOwners: CredentialRunOwners = {}
 ): CoreModule {
   return {
@@ -35,6 +36,13 @@ export function createIdentityModule(
           throw new OperationError('not_found', 'No unique account matches this selector.', 404);
         }
         return user;
+      },
+      'user.sign-in-read': async (input) => {
+        const { email, ...facts } = await readSignInFactsOffMain(dataRoot, input.selector);
+        const recent = email
+          ? signInLimiter.recent(email)
+          : { waitSeconds: null, lastRefusal: null };
+        return { ...facts, ...recent };
       },
       'user.disable': async (input, context) => {
         try {
