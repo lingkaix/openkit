@@ -33,14 +33,14 @@ import {
   txAuthorityReader,
 } from '../auth/identity-tx.js';
 import { loadBootConfig } from '../config/boot-config.js';
+import { parseStrictConfigJsonc } from '../config/config-spine-contract.js';
 import {
   type ConfigurationRevisionKind,
   defineConfigurationRevisionKind,
   type OfflineApplyConfirmation,
-  parseStrictConfigJsonc,
   type RevisionScope,
   type StoredRevisionRecord,
-} from '../config/index.js';
+} from '../config/configuration-revisions.js';
 import { OperationError } from '../operation-error-core.js';
 import type {
   EarlierRequest,

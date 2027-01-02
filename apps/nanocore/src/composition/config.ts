@@ -5,7 +5,7 @@ import {
   hydrateRuntimeConfigFromS2Storage,
 } from '../config/config-operation-implementations.js';
 import { applyAdministrationConfiguration } from '../config/configuration-apply.js';
-import type { ConfigurationRevisionService } from '../config/index.js';
+import type { ConfigurationRevisionService } from '../config/configuration-revisions.js';
 import { createRuntimeConfigOperationImplementations } from '../config/runtime-config-operation-implementations.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { publicOperationActor } from '../operation-contract.js';

@@ -11,7 +11,7 @@ import {
 } from '@openkit/protocol';
 import type { WorkspaceRegistryStatus } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import type { RevisionOrigin } from '../config/index.js';
+import type { RevisionOrigin } from '../config/configuration-revisions.js';
 import {
   evaluateNanoHostTransportTokenUsability,
   type NanoHostTransportTokenUsabilityInput,

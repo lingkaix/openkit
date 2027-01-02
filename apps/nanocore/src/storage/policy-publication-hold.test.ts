@@ -9,7 +9,7 @@ import { resolveSessionDeploymentAdminTokenIdOffMain } from '../auth/identity-st
 import {
   createConfigurationRevisionRegistry,
   createConfigurationRevisionService,
-} from '../config/index.js';
+} from '../config/configuration-revisions.js';
 import { readArtifactVersionRecord } from '../history/artifact-version-records.js';
 import { policyRevisionKind } from '../policy/policy-revision-kind.js';
 import { restrictionOf } from '../test-support/conversation-policy.js';

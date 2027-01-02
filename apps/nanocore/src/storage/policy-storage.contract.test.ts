@@ -28,7 +28,7 @@ import { loadBootPolicyKernel } from '../bootstrap/policy.js';
 import {
   createConfigurationRevisionRegistry,
   createConfigurationRevisionService,
-} from '../config/index.js';
+} from '../config/configuration-revisions.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   compileServerPolicy,

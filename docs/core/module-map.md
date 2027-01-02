@@ -58,7 +58,9 @@ Each owner module has its own directories (`auth/` holds `identity`, `runtime/` 
 - Production code outside an owner uses its public entry files for both values and types. Directories of the same owner share their internals. The owner’s composition file builds the module, the worker entry assembles its storage operations, and `workspace-record-families.ts` imports its `*-copy.ts` hooks for backup and restore.
 - Each entry serves a caller outside those roles. A storage implementation (`*-storage.ts`), a backend (`*-backend.ts`) or a file that only forwards exports cannot be an entry. The check rejects files consisting only of imports and re-exports, including a default export of a directly imported name, while a reviewer judges expressions such as `export default impl.read`.
 
-[`module-map.json`](module-map.json) lists each checked owner, its entry files and the caller need for each entry. An empty entry list keeps the directory private. `scripts/check-structure.mjs` checks these boundaries, import cycles and shared decisions. It lists the other running owners as “not checked yet” for a reviewer to check by hand.
+[`module-map.json`](module-map.json) lists for each owner its directories, its entry files and the other owners that it uses, with paths relative to `apps/nanocore/src/`. An empty entry list keeps the directories private. An owner without an entry list is “not checked yet”: a reviewer checks its entries by hand. `storage/` and `lib/` are open to every owner and list the owners that they use themselves. `scripts/check-structure.mjs` compares both lists with the imports and refuses a line that is missing or no longer used. It also checks import cycles and shared decisions.
+
+A new line under `uses` ties two owners together. Before you add one, ask whether the code belongs to the other owner, or whether the composition can pass in what it needs. To see who uses a file or a directory, run `pnpm check:structure --users <path>`.
 
 `scripts/check-storage-path.mjs` guards the storage path and `scripts/check-package-boundaries.mjs` guards the packages.
 

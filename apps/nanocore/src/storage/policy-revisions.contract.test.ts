@@ -20,7 +20,7 @@ import { acquireDataRootLock } from '../bootstrap/lock.js';
 import {
   createConfigurationRevisionRegistry,
   createConfigurationRevisionService,
-} from '../config/index.js';
+} from '../config/configuration-revisions.js';
 import { preparePolicyConfiguration } from '../policy/configuration.js';
 import { applyPolicyOffline } from '../policy/policy-offline-apply.js';
 import {

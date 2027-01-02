@@ -10,7 +10,7 @@ import { resolveSessionDeploymentAdminTokenIdOffMain } from '../auth/identity-st
 import {
   createConfigurationRevisionRegistry,
   createConfigurationRevisionService,
-} from '../config/index.js';
+} from '../config/configuration-revisions.js';
 import { policyRevisionKind } from '../policy/policy-revision-kind.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';

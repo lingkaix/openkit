@@ -1,6 +1,6 @@
 import { PermissionDecisionIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
-import type { ConfigurationRevisionService } from '../config/index.js';
+import type { ConfigurationRevisionService } from '../config/configuration-revisions.js';
 import { decodeContinuation, encodeContinuation } from '../evidence-paging.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error.js';

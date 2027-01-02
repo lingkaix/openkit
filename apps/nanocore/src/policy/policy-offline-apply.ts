@@ -6,7 +6,7 @@ import {
   type OfflineApplyConfirmation,
   type RevisionPublishResult,
   type RevisionScope,
-} from '../config/index.js';
+} from '../config/configuration-revisions.js';
 import { type PolicyPublishInput, policyRevisionKind } from './policy-revision-kind.js';
 
 /** Input for offline break-glass Policy publication while Core is stopped. */

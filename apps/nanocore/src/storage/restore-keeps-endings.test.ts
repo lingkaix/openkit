@@ -11,7 +11,7 @@ import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { runOpenKitOperatorCli } from '../auth/admin-recovery.js';
 import * as accounts from '../auth/better-auth-native.js';
-import type { RevisionScope } from '../config/index.js';
+import type { RevisionScope } from '../config/configuration-revisions.js';
 import { readAdmittedPolicyRevisionsOffMain } from '../policy/admitted-document.js';
 import * as revisions from '../policy/policy-revision-sql.js';
 import { publishServerPolicy } from '../test-support/conversation-policy.js';

@@ -1,7 +1,7 @@
 import {
   createConfigurationRevisionRegistry,
   createConfigurationRevisionService,
-} from '../config/index.js';
+} from '../config/configuration-revisions.js';
 import { createActionCalls, isActionApproval } from '../generative-kernel/action-calls.js';
 import { getTurnMetadata, workspaceHistory } from '../history/work-history.js';
 import { revokeAdmittedNanoHostInboundCredential } from '../hosts/nanohost-operations.js';

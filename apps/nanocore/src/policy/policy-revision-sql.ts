@@ -16,7 +16,7 @@ import {
 import { effectivePolicyStatementDigest, policyDigest } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
-import type { RevisionScope, StoredRevisionRecord } from '../config/index.js';
+import type { RevisionScope, StoredRevisionRecord } from '../config/configuration-revisions.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 import { readRevisionGenerationContextInTx } from '../storage/installation-audit.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';

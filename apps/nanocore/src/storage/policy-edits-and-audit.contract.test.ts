@@ -16,7 +16,7 @@ import {
 import {
   createConfigurationRevisionRegistry,
   createConfigurationRevisionService,
-} from '../config/index.js';
+} from '../config/configuration-revisions.js';
 import {
   type ActionAuthorityCaller,
   type ActionAuthorityTarget,

@@ -35,7 +35,7 @@ import {
   getOpenKitAccessTokenRecordInTx,
   resolveSessionDeploymentAdminTokenIdInTx,
 } from '../auth/identity-tx.js';
-import type { RevisionOrigin } from '../config/index.js';
+import type { RevisionOrigin } from '../config/configuration-revisions.js';
 import { readInitialArtifactAcceptance } from '../history/artifact-version-records.js';
 import { readThreadRow } from '../history/history-records.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';

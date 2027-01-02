@@ -1084,15 +1084,12 @@ test('named owner, entrypoint, and baseline file paths fail closed when missing 
 });
 
 const core = 'apps/nanocore/src';
-const vaultDirectory = {
-  path: `${core}/vault`,
-  owner: 'vault',
-  entries: [{ path: `${core}/vault/grants.ts`, reason: 'Callers check grant use.' }],
-};
+const vaultModule = { directories: ['vault'], entries: ['vault/grants.ts'], uses: [] };
+const workspaceModule = { directories: ['workspace'], uses: ['vault'] };
 
-function entryTree(directories = [vaultDirectory]) {
+function entryTree(modules = { vault: vaultModule, workspace: workspaceModule }) {
   return {
-    'docs/core/module-map.json': JSON.stringify({ version: 4, bridgeFiles: [], directories }),
+    'docs/core/module-map.json': JSON.stringify({ version: 5, bridgeFiles: [], modules }),
     [`${core}/composition/modules.ts`]: [
       "import { createVaultModule } from './vault.js';",
       "import { createWorkspaceModule } from './workspace.js';",
@@ -1110,7 +1107,10 @@ test('module entries admit owner siblings and fixed callers, and report unchecke
   const internal = "import '../vault/vault-storage.js';";
   withTree(
     {
-      ...entryTree([vaultDirectory, { path: `${core}/keys`, owner: 'vault', entries: [] }]),
+      ...entryTree({
+        vault: { ...vaultModule, directories: ['vault', 'keys'] },
+        workspace: workspaceModule,
+      }),
       [`${core}/keys/key.ts`]: internal,
       [`${core}/composition/vault.ts`]: internal,
       [`${core}/storage-worker-entry.ts`]: "import './vault/vault-storage.js';",
@@ -1178,43 +1178,144 @@ test('module entries limit composition and copy access and require an external c
   }
 });
 
-test('module declarations require a running owner, plain production paths and a reason', () => {
-  const [entry] = vaultDirectory.entries;
-  for (const [change, expected] of [
-    [{ owner: 'missing' }, /owner.*missing/],
-    [{ path: `${core}/missing` }, /directory.*missing/],
-    [{ path: `${core}/./vault` }, /directory.*vault/],
-    [{ entries: [{ ...entry, reason: ' ' }] }, /reason/],
-    [{ entries: [{ ...entry, path: `${core}/vault/missing.ts` }] }, /entry.*missing/],
-    [{ entries: [{ ...entry, path: `${core}/vault/../vault/grants.ts` }] }, /entry.*grants/],
-    [
-      { entries: [{ ...entry, path: `${core}/workspace/export-service.ts` }] },
-      /entry.*export-service/,
-    ],
-    [{ entries: [{ ...entry, path: `${core}/vault/vault-storage.ts` }] }, /entry.*vault-storage/],
-    [{ entries: [{ ...entry, path: `${core}/vault/keys-backend.ts` }] }, /entry.*keys-backend/],
-    [{ entries: [{ ...entry, path: `${core}/vault/barrel.ts` }] }, /only forwards/],
-    [{ entries: [entry, entry] }, /duplicate.*grants/],
+test('module declarations require a running owner and plain production paths', () => {
+  for (const [vault, expected] of [
+    [{ directories: ['missing'] }, /directory.*missing/],
+    [{ directories: ['./vault'] }, /directory.*vault/],
+    [{ directories: ['vault', 'vault'] }, /duplicate directory.*vault/],
+    [{ entries: ['vault/missing.ts'] }, /entry.*missing/],
+    [{ entries: ['vault/../vault/grants.ts'] }, /entry.*grants/],
+    [{ entries: ['workspace/export-service.ts'] }, /entry.*export-service/],
+    [{ entries: ['vault/vault-storage.ts'] }, /entry.*vault-storage/],
+    [{ entries: ['vault/keys-backend.ts'] }, /entry.*keys-backend/],
+    [{ entries: ['vault/barrel.ts'] }, /only forwards/],
+    [{ entries: ['vault/grants.ts', 'vault/grants.ts'] }, /duplicate entry of vault/],
   ]) {
     withTree(
       {
-        ...entryTree([{ ...vaultDirectory, ...change }]),
+        ...entryTree({ vault: { ...vaultModule, ...vault }, workspace: workspaceModule }),
         [`${core}/vault/barrel.ts`]: "export * from './vault-storage.js';",
         [`${core}/vault/keys-backend.ts`]: 'export const keys = [];',
       },
       (root) => assert.throws(() => analyzeStructure(root), expected)
     );
   }
+  withTree(entryTree({ vault: vaultModule, missing: workspaceModule }), (root) =>
+    assert.throws(() => analyzeStructure(root), /unknown composition owner: missing/)
+  );
+});
+
+test('a module lists exactly the owners that it uses', () => {
+  const withUses = (uses, more = {}) => ({
+    ...entryTree({ vault: vaultModule, workspace: { ...workspaceModule, uses }, ...more.modules }),
+    ...more.files,
+  });
+  withTree(withUses(['vault']), (root) => assert.doesNotThrow(() => analyzeStructure(root)));
+  withTree(withUses([]), (root) =>
+    assert.throws(
+      () => analyzeStructure(root),
+      /workspace does not list vault under uses.*workspace\/export-service\.ts:1/
+    )
+  );
+  withTree(withUses(['vault', 'entry']), (root) =>
+    assert.throws(() => analyzeStructure(root), /workspace no longer uses entry/)
+  );
+  // The shared directories are open to everybody, and name the owners that they use themselves.
+  const storage = {
+    [`${core}/storage/engine.ts`]: "import '../vault/grants.js';",
+    [`${core}/workspace/stored.ts`]: "import '../storage/engine.js';",
+  };
+  withTree(
+    withUses(['vault'], {
+      modules: { storage: { directories: ['storage'], uses: ['vault'] } },
+      files: storage,
+    }),
+    (root) => assert.doesNotThrow(() => analyzeStructure(root))
+  );
+  withTree(
+    withUses(['vault'], {
+      modules: { storage: { directories: ['storage'], uses: [] } },
+      files: storage,
+    }),
+    (root) => assert.throws(() => analyzeStructure(root), /storage does not list vault/)
+  );
+  withTree(withUses(['vault'], { files: { [`${core}/stray/a.ts`]: '' } }), (root) =>
+    assert.throws(() => analyzeStructure(root), /directories without a module: stray/)
+  );
+});
+
+test('module entries hold for production code outside the source directory of NanoCore', () => {
+  const outside = ['apps/nanocore/drizzle.config.ts', 'apps/web/src/vault/sample.ts'];
+  for (const caller of outside) {
+    const source = (file) =>
+      `import type {} from '${caller.includes('web') ? '../../../nanocore/src' : './src'}/${file}.js';`;
+    withTree({ ...entryTree(), [caller]: source('vault/vault-storage') }, (root) =>
+      assert.throws(
+        () => analyzeStructure(root),
+        (error) =>
+          error.message.includes(`${caller}:1 imports private`) &&
+          error.message.includes('vault/vault-storage.ts')
+      )
+    );
+    // The only caller of an entry may sit outside. It has no list of used modules.
+    const modules = { vault: vaultModule, workspace: { directories: ['workspace'], uses: [] } };
+    withTree(
+      {
+        ...entryTree(modules),
+        [`${core}/workspace/export-service.ts`]: '',
+        [caller]: source('vault/grants'),
+      },
+      (root) => {
+        const { moduleEdges } = analyzeStructure(root);
+        assert.deepEqual(
+          moduleEdges.filter(({ to }) => to === 'vault/grants.ts').map(({ from }) => from),
+          [caller]
+        );
+      }
+    );
+  }
+});
+
+test('the name of an owner does not stand in for a directory in the map', () => {
+  const modules = {
+    vault: { ...vaultModule, directories: ['keys'], entries: ['keys/grants.ts'] },
+    workspace: workspaceModule,
+  };
+  const tree = {
+    ...entryTree(modules),
+    [`${core}/keys/grants.ts`]: 'export interface Grant {}',
+    [`${core}/workspace/export-service.ts`]: "import type { Grant } from '../keys/grants.js';",
+  };
+  withTree(tree, (root) =>
+    assert.throws(() => analyzeStructure(root), /directories without a module: vault/)
+  );
+});
+
+test('--users names every file that uses a file or a directory from outside', () => {
+  withTree({ ...entryTree(), 'baseline.json': JSON.stringify(emptyBaseline()) }, (root) => {
+    for (const path of [`${core}/vault/grants.ts`, 'vault']) {
+      const run = spawnSync(
+        process.execPath,
+        [script, '--root', root, '--baseline', join(root, 'baseline.json'), '--users', path],
+        { encoding: 'utf8' }
+      );
+      assert.equal(run.status, 0, run.stderr);
+      assert.match(run.stdout, /workspace\/export-service\.ts:1 uses vault\/grants\.ts/);
+    }
+  });
 });
 
 test('module entries keep a checked owner private even with no public entries', () => {
   const caller = { [`${core}/workspace/caller.ts`]: "import '../vault/vault-storage.js';" };
-  withTree({ ...entryTree([]), ...caller }, (root) => {
+  withTree({ ...entryTree({}), ...caller }, (root) => {
     assert.deepEqual(analyzeStructure(root).uncheckedOwners, ['vault', 'workspace']);
   });
   withTree(
     {
-      ...entryTree([{ ...vaultDirectory, entries: [] }]),
+      ...entryTree({
+        vault: { ...vaultModule, entries: [] },
+        workspace: workspaceModule,
+      }),
       ...caller,
       [`${core}/workspace/export-service.ts`]: '',
     },
@@ -1246,22 +1347,22 @@ for (const [kind, statement] of [
 
 test('Goal record boundary rejects private goals/* imports and raw Goal reads outside goals/', () => {
   const goalMap = {
-    version: 4,
+    version: 5,
     bridgeFiles: [],
-    directories: [
-      {
-        path: `${core}/goals`,
-        owner: 'goals',
-        entries: [{ path: `${core}/goals/index.ts`, reason: 'Single Goal reader door.' }],
-      },
-    ],
+    modules: {
+      goals: { directories: ['goals'], entries: ['goals/index.ts'], uses: [] },
+      execution: { directories: ['runtime'], uses: ['goals'] },
+      storage: { directories: ['storage'], uses: [] },
+    },
   };
   const baseTree = {
     'docs/core/module-map.json': JSON.stringify(goalMap),
     [`${core}/composition/modules.ts`]: [
       "import { createGoalsModule } from './goals.js';",
-      'export const modules = [createGoalsModule()];',
+      "import { createExecutionModule } from './execution.js';",
+      'export const modules = [createGoalsModule(), createExecutionModule()];',
     ].join('\n'),
+    [`${core}/composition/execution.ts`]: 'export function createExecutionModule() {}',
     [`${core}/composition/goals.ts`]: 'export function createGoalsModule() {}',
     [`${core}/goals/index.ts`]:
       "import { projectGoalInTx } from './goal-reader.js'; export function readProjectedGoal() { return projectGoalInTx(); }",

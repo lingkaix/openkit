@@ -22,7 +22,7 @@ import {
 import { restoreGatewayHistoryInTx } from '../capability/gateway-storage.js';
 import { disableSupplyToolsOnRestoreInTx } from '../catalog/supply-copy.js';
 import { deleteAllChannelMessageSourcesInTx } from '../channels/channel-message-sources-sql.js';
-import type { RevisionScope } from '../config/index.js';
+import type { RevisionScope } from '../config/configuration-revisions.js';
 import { BootConfigError } from '../config/mode.js';
 import {
   type RestoreNanoHostCredentialsSnapshot,

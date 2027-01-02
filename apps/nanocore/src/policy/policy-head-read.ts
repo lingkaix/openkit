@@ -1,4 +1,4 @@
-import type { RevisionScope } from '../config/index.js';
+import type { RevisionScope } from '../config/configuration-revisions.js';
 import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 

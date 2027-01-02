@@ -1,5 +1,5 @@
 {
-  "version": 4,
+  "version": 5,
   "bridgeFiles": [
     "apps/nanocore/src/auth/access-token-lifecycle-codecs.ts",
     "apps/nanocore/src/auth/access-token-store.ts",
@@ -14,162 +14,469 @@
     "apps/nanocore/src/hosts/nanohost-transport-token-store.ts",
     "apps/nanocore/src/hosts/nanohost-transport-token.ts"
   ],
-  "directories": [
-    {
-      "path": "apps/nanocore/src/agents",
-      "owner": "agents",
+  "modules": {
+    "identity": {
+      "directories": ["auth"],
+      "uses": ["config", "execution", "hosts", "policy", "vault", "workspace"]
+    },
+    "policy": {
+      "directories": ["policy"],
+      "uses": ["assistant", "config", "execution", "gateway", "history", "identity", "workspace"]
+    },
+    "workspace": {
+      "directories": ["workspace"],
       "entries": [
-        {
-          "path": "apps/nanocore/src/agents/catalog-projection.ts",
-          "reason": "Workspace projects the selectable Agent catalog without private setup details."
-        },
-        {
-          "path": "apps/nanocore/src/agents/manifest.ts",
-          "reason": "Configuration and execution validate authored Agent manifests."
-        },
-        {
-          "path": "apps/nanocore/src/agents/readiness.ts",
-          "reason": "Turn admission checks whether an Agent can start."
-        },
-        {
-          "path": "apps/nanocore/src/agents/selector.ts",
-          "reason": "Execution chooses an Agent for a Workspace or Turn."
-        },
-        {
-          "path": "apps/nanocore/src/agents/setup-resolver.ts",
-          "reason": "Turn admission resolves the effective Agent setup and required rights."
-        }
+        "workspace/channel-refusal.ts",
+        "workspace/data-root-backup.ts",
+        "workspace/data-root-capture.ts",
+        "workspace/data-root-restore-cli.ts",
+        "workspace/data-root-restore-record.ts",
+        "workspace/file-handlers.ts",
+        "workspace/file-operations.ts",
+        "workspace/repository-source.ts",
+        "workspace/workspace-backup-shelf.ts",
+        "workspace/workspace-damage.ts",
+        "workspace/workspace-drain.ts",
+        "workspace/workspace-import-authority.ts",
+        "workspace/workspace-provisioning.ts",
+        "workspace/workspace-restore-files.ts",
+        "workspace/workspace-restore-inventory.ts",
+        "workspace/workspace-storage-operations.ts"
+      ],
+      "uses": [
+        "agents",
+        "channels",
+        "config",
+        "diagnostics",
+        "entry",
+        "execution",
+        "files",
+        "gateway",
+        "goals",
+        "history",
+        "hosts",
+        "identity",
+        "knowledge",
+        "policy",
+        "supply",
+        "vault"
       ]
     },
-    {
-      "path": "apps/nanocore/src/app-update",
-      "owner": "app-update",
-      "entries": [
-        {
-          "path": "apps/nanocore/src/app-update/host-transport.ts",
-          "reason": "Configuration and diagnostics use the host update transport contract."
-        }
+    "history": {
+      "directories": ["history"],
+      "uses": [
+        "agents",
+        "assistant",
+        "config",
+        "entry",
+        "execution",
+        "files",
+        "gateway",
+        "goals",
+        "identity",
+        "knowledge",
+        "light-apps",
+        "policy",
+        "turns",
+        "vault",
+        "workspace"
       ]
     },
-    {
-      "path": "apps/nanocore/src/conversation",
-      "owner": "conversations",
-      "entries": []
-    },
-    {
-      "path": "apps/nanocore/src/diagnostics",
-      "owner": "diagnostics",
+    "turns": {
+      "directories": ["turns"],
       "entries": [
-        {
-          "path": "apps/nanocore/src/diagnostics/release-identity.ts",
-          "reason": "Startup and Gateway identify the running release."
-        },
-        {
-          "path": "apps/nanocore/src/diagnostics/setup.ts",
-          "reason": "Worker image selection reports a notice for the admitted Agent to setup diagnostics."
-        }
+        "turns/agent-delivery-operations.ts",
+        "turns/agent-delivery.ts",
+        "turns/turn-admission.ts",
+        "turns/turn-commands.ts",
+        "turns/turn-error-presentation.ts",
+        "turns/turn-steer-operations.ts",
+        "turns/turn-steer.ts"
+      ],
+      "uses": [
+        "agents",
+        "assistant",
+        "config",
+        "execution",
+        "gateway",
+        "goals",
+        "history",
+        "identity",
+        "policy"
       ]
     },
-    {
-      "path": "apps/nanocore/src/entry",
-      "owner": "entry",
-      "entries": [
-        {
-          "path": "apps/nanocore/src/entry/app-search.ts",
-          "reason": "Search providers implement the Workspace search contract."
-        },
-        {
-          "path": "apps/nanocore/src/entry/attention.ts",
-          "reason": "Modules contribute pending work and links for a person to act on."
-        },
-        {
-          "path": "apps/nanocore/src/entry/remote-mcp-audit.ts",
-          "reason": "The server records the result of a remote MCP request."
-        },
-        {
-          "path": "apps/nanocore/src/entry/service-routes.ts",
-          "reason": "Diagnostics reads the capabilities advertised by the service."
-        }
+    "conversations": {
+      "directories": ["conversation"],
+      "entries": [],
+      "uses": [
+        "agents",
+        "assistant",
+        "config",
+        "entry",
+        "execution",
+        "files",
+        "gateway",
+        "goals",
+        "history",
+        "identity",
+        "knowledge",
+        "policy",
+        "turns"
       ]
     },
-    {
-      "path": "apps/nanocore/src/evaluation",
-      "owner": "evaluation",
-      "entries": []
-    },
-    {
-      "path": "apps/nanocore/src/generative-kernel",
-      "owner": "light-apps",
+    "assistant": {
+      "directories": ["internal-agents", "administration"],
       "entries": [
-        {
-          "path": "apps/nanocore/src/generative-kernel/action-calls.ts",
-          "reason": "Composition builds Action calls. History and Execution present the Action that needs approval."
-        },
-        {
-          "path": "apps/nanocore/src/generative-kernel/app-publication.ts",
-          "reason": "The Storage Worker opens an existing Light App or publishes its first transaction."
-        },
-        {
-          "path": "apps/nanocore/src/generative-kernel/errors.ts",
-          "reason": "Files and History preserve the error from a Kernel command."
-        }
+        "administration/conversation-identity.ts",
+        "administration/operations-agent.ts",
+        "administration/operations-redaction.ts",
+        "internal-agents/assistant-answer.ts",
+        "internal-agents/assistant-tools.ts",
+        "internal-agents/assistant-turn.ts",
+        "internal-agents/builtin-prompts.ts",
+        "internal-agents/delegation.ts",
+        "internal-agents/internal-agent-loop.ts",
+        "internal-agents/operation-tool.ts"
+      ],
+      "uses": [
+        "agents",
+        "config",
+        "execution",
+        "files",
+        "gateway",
+        "history",
+        "hosts",
+        "identity",
+        "knowledge",
+        "light-apps",
+        "policy"
       ]
     },
-    {
-      "path": "apps/nanocore/src/generative-ui",
-      "owner": "light-apps",
+    "goals": {
+      "directories": ["goals"],
       "entries": [
-        {
-          "path": "apps/nanocore/src/generative-ui/commands.ts",
-          "reason": "Execution presents published content to a Worker as a resource."
-        },
-        {
-          "path": "apps/nanocore/src/generative-ui/internal-tools.ts",
-          "reason": "The Assistant offers the admitted Light App tools."
-        },
-        {
-          "path": "apps/nanocore/src/generative-ui/presentation-audience.ts",
-          "reason": "History checks whether the caller may see the exact presentation reference."
-        }
+        "goals/goal-decisions.ts",
+        "goals/goal-retained-v1.ts",
+        "goals/goal-stop.ts",
+        "goals/goal-task-admission.ts",
+        "goals/goal-task-operations.ts",
+        "goals/goal-task-plan.ts",
+        "goals/goal-task-state.ts",
+        "goals/index.ts"
+      ],
+      "uses": [
+        "agents",
+        "assistant",
+        "config",
+        "execution",
+        "gateway",
+        "history",
+        "identity",
+        "knowledge",
+        "policy",
+        "turns"
       ]
     },
-    {
-      "path": "apps/nanocore/src/goals",
-      "owner": "goals",
+    "execution": {
+      "directories": ["runtime", "worker-environments", "context"],
       "entries": [
-        {
-          "path": "apps/nanocore/src/goals/index.ts",
-          "reason": "Single public Goal reader, projection, and Worker tool door for callers outside goals/."
-        },
-        {
-          "path": "apps/nanocore/src/goals/goal-decisions.ts",
-          "reason": "History Gate applies settled Goal decisions and cascade previews collect Goal end effects."
-        },
-        {
-          "path": "apps/nanocore/src/goals/goal-retained-v1.ts",
-          "reason": "Storage lifecycle bindings and backup copy validate retained Goal schemas."
-        },
-        {
-          "path": "apps/nanocore/src/goals/goal-stop.ts",
-          "reason": "Workspace drain and cascade preview stop and settle Goals."
-        },
-        {
-          "path": "apps/nanocore/src/goals/goal-task-admission.ts",
-          "reason": "History turn commands continue admitted Goal Task Threads."
-        },
-        {
-          "path": "apps/nanocore/src/goals/goal-task-operations.ts",
-          "reason": "Execution and Turns read Core-internal Goal Task scope bindings."
-        },
-        {
-          "path": "apps/nanocore/src/goals/goal-task-plan.ts",
-          "reason": "Execution and Turns evaluate Goal Task policy envelopes."
-        },
-        {
-          "path": "apps/nanocore/src/goals/goal-task-state.ts",
-          "reason": "History and Workspace drain check Goal Task liveness and waiting responsibility."
-        }
+        "runtime/aep-snapshot-store.ts",
+        "runtime/aep-snapshot-worker-ops.ts",
+        "runtime/agent-environment-snapshot-errors.ts",
+        "runtime/agent-work-pause.ts",
+        "runtime/automation-storage-ops.ts",
+        "runtime/built-in-tool-servers.ts",
+        "runtime/deleted-workspace-storages.ts",
+        "runtime/execution-barrier.ts",
+        "runtime/execution-step-journal.ts",
+        "runtime/execution-turn-storage-ops.ts",
+        "runtime/file-handlers.ts",
+        "runtime/file-operations.ts",
+        "runtime/kept-worker-files.ts",
+        "runtime/native-environment.ts",
+        "runtime/openkit-generative-supply.ts",
+        "runtime/openkit-work-supply.ts",
+        "runtime/provider-credential-binding.ts",
+        "runtime/recurring-portable-history.ts",
+        "runtime/recurring-records.ts",
+        "runtime/runtime-evidence-v1.ts",
+        "runtime/scheduler-records.ts",
+        "runtime/scheduler-storage-ops.ts",
+        "runtime/submission-mark.ts",
+        "runtime/team-tool-credentials.ts",
+        "runtime/team-tools.ts",
+        "runtime/tool-definition-review.ts",
+        "runtime/turn-execution.ts",
+        "runtime/worker-backend-session-storage-ops.ts",
+        "runtime/worker-check-values.ts",
+        "runtime/worker-checkpoint-storage-ops.ts",
+        "runtime/worker-checkpoints.ts",
+        "runtime/worker-context-record.ts",
+        "runtime/worker-control-gateway.ts",
+        "runtime/worker-control-storage-ops.ts",
+        "runtime/worker-environment-runtime-effects.ts",
+        "runtime/worker-outcomes.ts",
+        "runtime/worker-sources.ts",
+        "runtime/worker-stage.ts",
+        "runtime/worker-storage-binding-records.ts",
+        "runtime/worker-storage-binding-storage-ops.ts",
+        "runtime/worker-supply.ts",
+        "runtime/worker-transcript-evidence.ts",
+        "runtime/worker-transcript-reading.ts",
+        "runtime/worker-turn-runner.ts",
+        "runtime/worker-work-place.ts",
+        "runtime/workspace-work-inputs-storage-ops.ts",
+        "worker-environments/worker-environment-preparation.ts",
+        "worker-environments/worker-image-maintenance.ts"
+      ],
+      "uses": [
+        "agents",
+        "assistant",
+        "config",
+        "diagnostics",
+        "entry",
+        "files",
+        "gateway",
+        "goals",
+        "history",
+        "hosts",
+        "identity",
+        "knowledge",
+        "light-apps",
+        "policy",
+        "supply",
+        "turns",
+        "vault",
+        "workspace"
       ]
+    },
+    "hosts": {
+      "directories": ["hosts"],
+      "uses": ["config", "execution", "files", "history", "identity", "vault"]
+    },
+    "files": {
+      "directories": ["files"],
+      "entries": [
+        "files/artifact-folder-cache.ts",
+        "files/artifacts.ts",
+        "files/evidence-bundle-records.ts",
+        "files/file-admission.ts",
+        "files/file-payload.ts",
+        "files/file-records.ts",
+        "files/files-storage-operations.ts",
+        "files/materials.ts",
+        "files/workspace-candidate-diff.ts",
+        "files/workspace-collect-wire.ts",
+        "files/workspace-collection.ts",
+        "files/workspace-handoff-read.ts",
+        "files/workspace-snapshot-chain.ts"
+      ],
+      "uses": ["execution", "history", "hosts", "identity", "knowledge", "light-apps", "policy"]
+    },
+    "knowledge": {
+      "directories": ["knowledge"],
+      "entries": [
+        "knowledge/assistant-overview.ts",
+        "knowledge/credential-review.ts",
+        "knowledge/file-handlers.ts",
+        "knowledge/file-operations.ts",
+        "knowledge/knowledge-answer.ts",
+        "knowledge/knowledge-given.ts",
+        "knowledge/knowledge-package-remint.ts",
+        "knowledge/knowledge-package/format.ts",
+        "knowledge/knowledge-retrieval.ts",
+        "knowledge/knowledge-storage-operations.ts",
+        "knowledge/notebook-audience.ts",
+        "knowledge/notebook-edit.ts",
+        "knowledge/notebook-error.ts",
+        "knowledge/notebook-origins.ts",
+        "knowledge/notebook-pages.ts",
+        "knowledge/notebook.ts",
+        "knowledge/okf.ts",
+        "knowledge/retrieval-service.ts",
+        "knowledge/retrieval-traces.ts",
+        "knowledge/server-knowledge-service.ts",
+        "knowledge/server-knowledge.ts",
+        "knowledge/workspace-knowledge-service.ts"
+      ],
+      "uses": [
+        "assistant",
+        "config",
+        "entry",
+        "execution",
+        "files",
+        "history",
+        "identity",
+        "policy",
+        "workspace"
+      ]
+    },
+    "gateway": {
+      "directories": ["llm", "capability", "providers", "local-ai"],
+      "uses": [
+        "agents",
+        "config",
+        "execution",
+        "history",
+        "identity",
+        "policy",
+        "supply",
+        "turns",
+        "vault"
+      ]
+    },
+    "vault": {
+      "directories": ["vault"],
+      "uses": [
+        "config",
+        "execution",
+        "files",
+        "gateway",
+        "history",
+        "identity",
+        "policy",
+        "supply",
+        "workspace"
+      ]
+    },
+    "channels": {
+      "directories": ["channels"],
+      "entries": ["channels/channel-message-sources-sql.ts"],
+      "uses": ["history", "identity", "policy"]
+    },
+    "supply": {
+      "directories": ["catalog"],
+      "uses": ["config", "execution", "files", "history", "identity", "policy", "vault"]
+    },
+    "agents": {
+      "directories": ["agents"],
+      "entries": [
+        "agents/catalog-projection.ts",
+        "agents/manifest.ts",
+        "agents/readiness.ts",
+        "agents/selector.ts",
+        "agents/setup-resolver.ts"
+      ],
+      "uses": ["config", "diagnostics", "execution", "gateway", "history", "policy"]
+    },
+    "light-apps": {
+      "directories": ["generative-kernel", "generative-ui"],
+      "entries": [
+        "generative-kernel/action-calls.ts",
+        "generative-kernel/app-publication.ts",
+        "generative-kernel/errors.ts",
+        "generative-ui/commands.ts",
+        "generative-ui/internal-tools.ts",
+        "generative-ui/presentation-audience.ts"
+      ],
+      "uses": [
+        "assistant",
+        "config",
+        "execution",
+        "gateway",
+        "history",
+        "knowledge",
+        "policy",
+        "supply",
+        "vault"
+      ]
+    },
+    "evaluation": {
+      "directories": ["evaluation"],
+      "entries": [],
+      "uses": ["files", "history"]
+    },
+    "config": {
+      "directories": ["config"],
+      "entries": [
+        "config/boot-config.ts",
+        "config/config-kind-descriptors.ts",
+        "config/config-operation-implementations.ts",
+        "config/config-spine-contract.ts",
+        "config/config-spine-sql.ts",
+        "config/config-storage-operations.ts",
+        "config/config-turn-continuity.ts",
+        "config/configuration-apply.ts",
+        "config/configuration-candidate.ts",
+        "config/configuration-revisions.ts",
+        "config/data-root.ts",
+        "config/file-handlers.ts",
+        "config/file-operations.ts",
+        "config/fresh-core-defaults.ts",
+        "config/knowledge-base.ts",
+        "config/mode.ts",
+        "config/openkit-config.ts",
+        "config/providers-loader.ts",
+        "config/runtime-config.ts",
+        "config/workspace-config-lookup.ts"
+      ],
+      "uses": [
+        "agents",
+        "diagnostics",
+        "execution",
+        "files",
+        "gateway",
+        "history",
+        "hosts",
+        "identity",
+        "knowledge",
+        "policy",
+        "supply",
+        "vault",
+        "workspace"
+      ]
+    },
+    "diagnostics": {
+      "directories": ["diagnostics"],
+      "entries": ["diagnostics/release-identity.ts", "diagnostics/setup.ts"],
+      "uses": [
+        "agents",
+        "app-update",
+        "config",
+        "entry",
+        "gateway",
+        "hosts",
+        "identity",
+        "vault",
+        "workspace"
+      ]
+    },
+    "app-update": {
+      "directories": ["app-update"],
+      "entries": ["app-update/host-transport.ts"],
+      "uses": ["history", "identity"]
+    },
+    "entry": {
+      "directories": ["entry"],
+      "entries": [
+        "entry/app-search.ts",
+        "entry/attention.ts",
+        "entry/remote-mcp-audit.ts",
+        "entry/service-routes.ts"
+      ],
+      "uses": ["config", "history", "identity", "knowledge", "policy", "supply", "workspace"]
+    },
+    "storage": {
+      "directories": ["storage"],
+      "uses": [
+        "channels",
+        "config",
+        "diagnostics",
+        "execution",
+        "files",
+        "goals",
+        "history",
+        "hosts",
+        "knowledge",
+        "light-apps",
+        "policy",
+        "vault",
+        "workspace"
+      ]
+    },
+    "lib": {
+      "directories": ["lib"],
+      "uses": []
     }
-  ]
+  }
 }

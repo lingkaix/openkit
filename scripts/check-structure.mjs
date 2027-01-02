@@ -91,7 +91,7 @@ export function analyzeStructure(repoRoot, options = {}) {
   const owners = options.owners ?? PRIMITIVE_OWNERS;
   const files = collectFiles(repoRoot, scopeRoots);
   const findings = emptyFindings();
-  const { bridgeFiles, directories } = loadModuleMap(repoRoot);
+  const { bridgeFiles, modules } = loadModuleMap(repoRoot);
   const ctx = {
     owners,
     findings,
@@ -116,7 +116,8 @@ export function analyzeStructure(repoRoot, options = {}) {
   }
 
   if (resolve(repoRoot) === resolve(REPO_ROOT) && !options.scopeRoots) ctx.refusals.assertScopes();
-  const uncheckedOwners = checkModuleEntries(directories, sources, ctx.moduleImports);
+  const moduleEdges = resolveModuleImports(sources, ctx.moduleImports);
+  const uncheckedOwners = checkModules(modules, sources, moduleEdges);
   checkWebChanges(sources, findings);
   checkGoalRecordBoundary(sources);
   checkMcpCredentialOpening(sources);
@@ -127,6 +128,7 @@ export function analyzeStructure(repoRoot, options = {}) {
   return {
     findings,
     uncheckedOwners,
+    moduleEdges,
     files: parsed.length,
     parsedFiles: parsed,
     parseErrors: ctx.parseErrors,
@@ -370,6 +372,13 @@ function main() {
   if (result.uncheckedOwners.length) {
     console.log(`NanoCore module entries not checked yet: ${result.uncheckedOwners.join(', ')}`);
   }
+  if (args.users !== undefined) {
+    const path = args.users.replace(CORE_SRC, '').replace(/\/$/, '');
+    for (const { from, to, line } of result.moduleEdges)
+      if (to === path || (to.startsWith(`${path}/`) && !from.startsWith(`${CORE_SRC}${path}/`)))
+        console.log(`${from}:${line} uses ${to}`);
+    return 0;
+  }
   if (args.report) {
     process.stdout.write(renderReport(result.findings));
     return 0;
@@ -403,6 +412,7 @@ function parseArgs(argv) {
     init: false,
     report: false,
     checkNamedPaths: false,
+    users: undefined,
   };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -410,6 +420,7 @@ function parseArgs(argv) {
     else if (arg === '--init') args.init = true;
     else if (arg === '--report') args.report = true;
     else if (arg === '--check-named-paths') args.checkNamedPaths = true;
+    else if (arg === '--users') args.users = argv[++index] ?? '';
     else if (arg === '--root') args.root = argv[++index] ?? '';
     else if (arg === '--baseline') args.baseline = argv[++index] ?? '';
     else {
@@ -1110,7 +1121,7 @@ function loadModuleMap(repoRoot) {
     }
     files.add(entry);
   }
-  return { bridgeFiles: files, directories: map.directories };
+  return { bridgeFiles: files, modules: map.modules };
 }
 
 const CORE_SRC = 'apps/nanocore/src/';
@@ -1154,71 +1165,120 @@ function onlyForwardsExports(source) {
   });
 }
 
-/** A declared directory is private by default. No baseline can admit a private import. */
-function checkModuleEntries(directories, sources, imports) {
+/**
+ * Every import of a file of NanoCore. `from` is a path in the repository, because production code
+ * outside NanoCore can be a caller too, and `to` is a path in the source directory of NanoCore.
+ */
+function resolveModuleImports(sources, imports) {
+  const edges = [];
+  for (const { from, spec, line } of imports) {
+    const target = resolveSpecifier(from, spec, sources);
+    if (target?.startsWith(CORE_SRC)) edges.push({ from, to: target.slice(CORE_SRC.length), line });
+  }
+  return edges;
+}
+
+/** Directories that every owner may use. They name the owners that they use, and have no entries. */
+const SHARED_MODULES = new Set(['storage', 'lib']);
+/** Directories that put the owners together. They may use the entries of each of them. */
+const ASSEMBLY_DIRECTORIES = new Set(['composition', 'bootstrap']);
+
+/**
+ * Compares the module map with the code. A directory is private by default, an entry needs a caller
+ * outside its owner, and the list of used modules is exact: a new use is a line that somebody adds by
+ * hand, and a use that has gone leaves the list. No baseline can admit a private import.
+ */
+function checkModules(modules, sources, edges) {
   const composition = sources.get(`${CORE_SRC}composition/modules.ts`);
-  if (!composition && directories === undefined) return [];
+  if (!composition && modules === undefined) return [];
   const fail = (reason) => {
     throw new Error(`${MODULE_MAP_REL} (owner: ${MODULE_MAP_OWNER}): ${reason}`);
   };
   if (!composition) fail('missing composition/modules.ts');
-  if (!Array.isArray(directories)) fail('expected a directories array');
+  if (!modules || typeof modules !== 'object' || Array.isArray(modules))
+    fail('expected a modules object');
   const owners = composedOwners(composition);
-  const byDirectory = new Map();
-  const entriesByPath = new Map();
-  const folder = (file) => {
-    const end = file.indexOf('/', CORE_SRC.length);
-    return end < 0 || !file.startsWith(CORE_SRC) ? null : file.slice(0, end);
-  };
-  const folders = new Set([...sources.keys()].map(folder).filter(Boolean));
-  if (folders.has(`${CORE_SRC}storage-operations`))
+  const folder = (file) => (file.includes('/') ? file.slice(0, file.indexOf('/')) : null);
+  const folders = new Set();
+  for (const file of sources.keys()) {
+    const directory = file.startsWith(CORE_SRC) && folder(file.slice(CORE_SRC.length));
+    if (directory) folders.add(directory);
+  }
+  if (folders.has('storage-operations'))
     fail('storage-operations/ is retired. Storage operations sit in the directory of their owner.');
-  for (const directory of directories) {
-    const { path, owner, entries } = directory ?? {};
-    if (!owners.has(owner)) fail(`unknown composition owner: ${owner}`);
-    if (!folders.has(path) || !Array.isArray(entries)) fail(`invalid directory: ${path}`);
-    if (byDirectory.has(path)) fail(`duplicate directory: ${path}`);
-    byDirectory.set(path, owner);
-    for (const entry of entries) {
-      const file = entry?.path;
-      const source = sources.get(file);
+  const moduleOf = new Map();
+  const entries = new Map();
+  for (const [name, module] of Object.entries(modules)) {
+    if (!owners.has(name) && !SHARED_MODULES.has(name)) fail(`unknown composition owner: ${name}`);
+    if (!Array.isArray(module?.directories)) fail(`missing directories of ${name}`);
+    for (const directory of module.directories) {
+      if (!folders.has(directory)) fail(`invalid directory of ${name}: ${directory}`);
+      if (moduleOf.has(directory)) fail(`duplicate directory: ${directory}`);
+      moduleOf.set(directory, name);
+    }
+    if (module.entries === undefined) continue;
+    if (!Array.isArray(module.entries) || SHARED_MODULES.has(name))
+      fail(`invalid entries of ${name}`);
+    entries.set(name, new Set(module.entries));
+    if (entries.get(name).size !== module.entries.length) fail(`duplicate entry of ${name}`);
+    for (const file of module.entries) {
+      const source = sources.get(CORE_SRC + file);
       if (
         !source ||
-        folder(file) !== path ||
+        moduleOf.get(folder(file)) !== name ||
         /(?:-(?:storage|backend)|\.test-d)\.tsx?$/.test(file)
-      ) {
-        fail(`invalid entry for ${path}: ${file}`);
-      }
-      if (typeof entry.reason !== 'string' || !entry.reason.trim())
-        fail(`missing reason for ${file}`);
-      if (entriesByPath.has(file)) fail(`duplicate entry: ${file}`);
+      )
+        fail(`invalid entry of ${name}: ${file}`);
       if (onlyForwardsExports(source)) fail(`entry only forwards exports: ${file}`);
-      entriesByPath.set(file, owner);
     }
   }
-  const unused = new Set(entriesByPath.keys());
-  for (const { from, spec, line } of imports) {
-    const target = resolveSpecifier(from, spec, sources);
-    if (!target?.startsWith(CORE_SRC)) continue;
-    const owner = byDirectory.get(folder(target));
-    if (!owner || byDirectory.get(folder(from)) === owner) continue;
+
+  const unusedEntries = new Set([...entries.values()].flatMap((files) => [...files]));
+  const uses = new Map(Object.keys(modules).map((name) => [name, new Map()]));
+  for (const { from, to, line } of edges) {
+    const owner = moduleOf.get(folder(to));
+    // Code outside NanoCore has no owner here: it may use entries, and has no list of used modules.
+    const user = from.startsWith(CORE_SRC)
+      ? moduleOf.get(folder(from.slice(CORE_SRC.length)))
+      : undefined;
+    if (!owner || user === owner) continue;
+    if (user && !SHARED_MODULES.has(owner) && !uses.get(user).has(owner))
+      uses.get(user).set(owner, `${from}:${line}`);
     if (
+      !entries.has(owner) ||
       from === `${CORE_SRC}composition/${owner}.ts` ||
       from === `${CORE_SRC}storage-worker-entry.ts` ||
-      (from === `${CORE_SRC}workspace-record-families.ts` && target.endsWith('-copy.ts'))
+      (from === `${CORE_SRC}workspace-record-families.ts` && to.endsWith('-copy.ts'))
     )
       continue;
-    if (!entriesByPath.has(target)) {
-      const allowed = [...entriesByPath.keys()].filter((file) => entriesByPath.get(file) === owner);
+    if (!entries.get(owner).has(to))
       fail(
-        `${from}:${line} imports private ${target} (${owner} entries: ${allowed.join(', ') || 'none'})`
+        `${from}:${line} imports private ${to} (${owner} entries: ${[...entries.get(owner)].join(', ') || 'none'})`
       );
-    }
-    unused.delete(target);
+    unusedEntries.delete(to);
   }
-  if (unused.size) fail(`unused entries: ${[...unused].join(', ')}`);
-  const checked = new Set(byDirectory.values());
-  return [...owners].filter((owner) => !checked.has(owner)).sort();
+  if (unusedEntries.size) fail(`unused entries: ${[...unusedEntries].join(', ')}`);
+
+  for (const [name, used] of uses) {
+    const listed = modules[name].uses;
+    if (!Array.isArray(listed) || new Set(listed).size !== listed.length)
+      fail(`uses of ${name} must be a list without repeats`);
+    for (const [owner, place] of used)
+      if (!listed.includes(owner))
+        fail(
+          `${name} does not list ${owner} under uses, but ${place} imports it. Ask first whether the code belongs to ${owner} or can get what it needs as an argument`
+        );
+    const gone = listed.filter((owner) => !used.has(owner));
+    if (gone.length) fail(`${name} no longer uses ${gone.join(', ')}. Remove it from uses`);
+  }
+  // An owner that is not in the map at all is reported below.
+  const isAbsentOwner = (name) => owners.has(name) && !Object.hasOwn(modules, name);
+  const homeless = [...folders].filter(
+    (directory) =>
+      !moduleOf.has(directory) && !ASSEMBLY_DIRECTORIES.has(directory) && !isAbsentOwner(directory)
+  );
+  if (homeless.length) fail(`directories without a module: ${homeless.sort().join(', ')}`);
+  return [...owners].filter((owner) => !entries.has(owner)).sort();
 }
 
 const GOAL_RECORD_READ_ALLOWLIST = new Set([

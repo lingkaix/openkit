@@ -6,7 +6,7 @@ import {
 } from '@openkit/protocol';
 import type { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
-import type { ConfigurationRevisionService } from '../config/index.js';
+import type { ConfigurationRevisionService } from '../config/configuration-revisions.js';
 import type { CoreMode } from '../config/mode.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import {

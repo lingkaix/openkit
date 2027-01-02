@@ -48,7 +48,7 @@ import {
   type ConfigurationRevisionService,
   createConfigurationRevisionRegistry,
   createConfigurationRevisionService,
-} from './index.js';
+} from './configuration-revisions.js';
 import { admitDelegatedRepair, delegationRequired } from './worker-git-read-delegation.js';
 
 const MAX_OUTCOME_BYTES = 1_048_576;

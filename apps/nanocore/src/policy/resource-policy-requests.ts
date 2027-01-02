@@ -25,7 +25,7 @@ import {
   type ConfigurationRevisionService,
   createConfigurationRevisionRegistry,
   createConfigurationRevisionService,
-} from '../config/index.js';
+} from '../config/configuration-revisions.js';
 import type { CoreMode } from '../config/mode.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { runApprovedCommand } from '../history/approved-commands.js';

@@ -4,14 +4,14 @@ import { z } from 'zod';
 import { OperationError } from '../operation-error-core.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
+import { parseStrictConfigJsonc } from './config-spine-contract.js';
 import {
   computeReviewContextDigest,
   createConfigurationRevisionRegistry,
   createConfigurationRevisionService,
   defineConfigurationRevisionKind,
-  parseStrictConfigJsonc,
   type StoredRevisionRecord,
-} from './index.js';
+} from './configuration-revisions.js';
 
 interface MockDoc {
   readonly schemaVersion: 1;

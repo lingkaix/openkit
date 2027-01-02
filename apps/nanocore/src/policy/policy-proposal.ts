@@ -1,6 +1,9 @@
 import type { PolicyDocumentV1, ValidatedPolicyEdit } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
-import { computeReviewContextDigest, type RevisionScope } from '../config/index.js';
+import {
+  computeReviewContextDigest,
+  type RevisionScope,
+} from '../config/configuration-revisions.js';
 import type { StorageReadContext } from '../storage/core-write-operation-table.js';
 import { readRevisionGenerationContextInTx } from '../storage/installation-audit.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
