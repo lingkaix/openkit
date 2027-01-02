@@ -260,7 +260,7 @@ fn a_stop_that_waits_past_its_bound_still_ends_its_sandbox_and_no_other() {
         };
         let ingress = coordinator.docker_ingress_handle().unwrap();
         assert!(ingress.closed_mutations(&name).is_err());
-        let bound = Duration::from_millis(crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS);
+        let bound = Duration::from_millis(crate::contract::Contract::sandbox_release_deadline_ms());
         let mut late = now + bound;
         for _ in 0..2 {
             let actions = session.control.step(ControlEvent::Tick, late);
@@ -788,7 +788,7 @@ fn unprovable_stops_fail_closed_and_keep_the_epoch_healthy() {
             // Give the Stop loop at least one retry cycle to prove it keeps failing closed.
             tokio::time::sleep(Duration::from_millis(300)).await;
             let bound =
-                Duration::from_millis(crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS);
+                Duration::from_millis(crate::contract::Contract::sandbox_release_deadline_ms());
             let actions = session.control.step(ControlEvent::Tick, now + bound);
             assert!(session.apply_control_actions(actions, None, None).is_ok());
             let stop_exit = tokio::time::timeout(Duration::from_secs(10), next_exit(&mut session))

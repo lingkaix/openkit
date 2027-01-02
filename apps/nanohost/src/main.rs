@@ -1003,7 +1003,7 @@ impl SessionControlLoop {
             ControlAction::RetireStandingCustody { custody_ids } => {
                 let vault = self.sandbox_deps.vault.clone();
                 let deadline = self.clock.now()
-                    + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
+                    + Duration::from_millis(crate::contract::Contract::cancel_join_grace_ms());
                 self.cleanup_tasks.spawn(async move {
                     let _ = vault
                         .retire_and_join_custody_ids(&custody_ids, deadline)
@@ -1130,7 +1130,7 @@ impl SessionControlLoop {
         self.close_epoch_off_loop(reason);
         let deadline = exec_core::ExecDeadline::from_std_deadline(
             self.clock.now()
-                + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS),
+                + Duration::from_millis(crate::contract::Contract::cancel_join_grace_ms()),
         );
         let _ = deadline
             .run_cancellable(async { while self.cleanup_tasks.join_next().await.is_some() {} })
@@ -2197,7 +2197,7 @@ mod local_work {
             self.take_registered_readiness_write();
             let deadline = crate::exec_core::ExecDeadline::from_std_deadline(
                 session_loop.clock.now()
-                    + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS),
+                    + Duration::from_millis(crate::contract::Contract::cancel_join_grace_ms()),
             );
             let _ = deadline
                 .run_cancellable(async {
@@ -4023,7 +4023,12 @@ mod tests {
                         assert!(crate::contract::Contract::hex_id(receipt_store));
                         assert!(host_sequence > 0);
                         assert!(slot_count >= 1 && slot_count <= machine_max);
-                        assert!(machine_max <= crate::contract::Contract::MAX_SANDBOX_SLOTS as u64);
+                        assert!(
+                            machine_max
+                                <= crate::contract::Contract::exchange()
+                                    .bounds
+                                    .max_sandbox_slots() as u64
+                        );
                         assert_eq!(
                             body,
                             serde_json::json!({
@@ -4347,7 +4352,11 @@ mod tests {
             tokio::time::Instant::now() + super::STARTUP_READINESS_HARD_LIMIT,
         );
         tokio::pin!(host);
-        let bound = Duration::from_millis(crate::contract::Contract::EXCHANGE_INTERVAL_MS);
+        let bound = Duration::from_millis(
+            crate::contract::Contract::exchange()
+                .bounds
+                .exchange_interval_ms,
+        );
         tokio::select! {
             result = &mut host => panic!("Host ended: {}", result.unwrap_err()),
             observed = tokio::time::timeout(bound, async {

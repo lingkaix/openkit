@@ -6851,7 +6851,7 @@ mod tests {
         let spec = serde_json::json!({"operation":"presence","imageDigest":digest});
         assert_eq!(
             Contract::class_deadline_ms(HostObjectKind::Image, &spec),
-            crate::contract::DEADLINE_IMAGE_INSPECT_MS
+            Contract::exchange().deadlines_ms.image_inspect
         );
         assert_eq!(
             Contract::required_pools_for_object("p", HostObjectKind::Image, &spec),

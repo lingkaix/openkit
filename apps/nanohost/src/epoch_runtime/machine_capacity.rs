@@ -77,7 +77,10 @@ pub(crate) fn compute_machine_sandbox_capacity(
     total_ram_mib: u64,
     free_disk_mib: u64,
 ) -> MachineSandboxCapacity {
-    let object_ceiling = crate::contract::Contract::MAX_SANDBOX_SLOTS.max(1);
+    let object_ceiling = crate::contract::Contract::exchange()
+        .bounds
+        .max_sandbox_slots()
+        .max(1);
     let ram_slots = total_ram_mib.saturating_sub(HOST_RESERVE_MIB) / SANDBOX_RAM_MIB;
     let disk_slots = free_disk_mib.saturating_sub(DISK_RESERVE_MIB) / SANDBOX_DISK_MIB;
     let max_slots = usize::try_from(ram_slots.min(disk_slots))

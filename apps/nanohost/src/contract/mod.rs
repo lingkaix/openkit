@@ -27,12 +27,6 @@ pub(crate) use filesystem_capacity::inode_reserve_available;
 
 #[allow(unused_imports)]
 pub(crate) use object_contract::HostDesiredObject;
-#[cfg(test)]
-pub(crate) use object_contract::{
-    CANCEL_JOIN_GRACE_MS, DEADLINE_IMAGE_ACQUIRE_MS, DEADLINE_IMAGE_BUILD_MS,
-    DEADLINE_IMAGE_INSPECT_MS, EXCHANGE_INTERVAL_MS, HostSessionRef, MAX_OBJECTS,
-    MAX_SNAPSHOT_BYTES, OBJECT_SCHEMA_VERSION, OBJECTS_PER_SANDBOX_BUDGET, canonical_json_string,
-};
 pub(crate) use object_contract::{
     FailureResidue, HostDesiredSet, HostHealth, HostHealthStatus, HostImageObjectSpec,
     HostImagePresence, HostImagePresenceResult, HostInventorySession, HostObjectAbsenceProof,
@@ -40,6 +34,8 @@ pub(crate) use object_contract::{
     HostStorageOperation, HostTransferCollectMode, HostTransferEntryKind,
     HostTransferExportPresence, HostTransferExportPurpose, HostTransferObjectSpec,
 };
+#[cfg(test)]
+pub(crate) use object_contract::{HostSessionRef, OBJECT_SCHEMA_VERSION, canonical_json_string};
 
 pub(crate) use openshell_address::{AddressError, BoundAddress, IncarnationRow, ProviderScope};
 #[cfg(test)]

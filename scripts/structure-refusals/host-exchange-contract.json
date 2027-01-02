@@ -1,0 +1,55 @@
+[
+  {
+    "scope": ["apps/nanohost/src/contract/object_contract.rs", "apps/nanohost/src/contract/api.rs"],
+    "symbol": "MAX_SNAPSHOT_BYTES",
+    "allowedModules": [],
+    "message": "a value that Core and the Host share belongs in docs/core/nanohost-object-contract.json; read it through Contract::exchange()."
+  },
+  {
+    "scope": ["apps/nanohost/src/contract/object_contract.rs", "apps/nanohost/src/contract/api.rs"],
+    "symbol": "MAX_OBJECTS",
+    "allowedModules": [],
+    "message": "a value that Core and the Host share belongs in docs/core/nanohost-object-contract.json; read it through Contract::exchange()."
+  },
+  {
+    "scope": ["apps/nanohost/src/contract/object_contract.rs", "apps/nanohost/src/contract/api.rs"],
+    "symbol": "OBJECTS_PER_SANDBOX_BUDGET",
+    "allowedModules": [],
+    "message": "a value that Core and the Host share belongs in docs/core/nanohost-object-contract.json; read it through Contract::exchange()."
+  },
+  {
+    "scope": ["apps/nanohost/src/contract/object_contract.rs", "apps/nanohost/src/contract/api.rs"],
+    "symbol": "MAX_SANDBOX_SLOTS",
+    "allowedModules": [],
+    "message": "a value that Core and the Host share belongs in docs/core/nanohost-object-contract.json; read it through Contract::exchange()."
+  },
+  {
+    "scope": ["apps/nanohost/src/contract/object_contract.rs", "apps/nanohost/src/contract/api.rs"],
+    "symbol": "EXCHANGE_INTERVAL_MS",
+    "allowedModules": [],
+    "message": "a value that Core and the Host share belongs in docs/core/nanohost-object-contract.json; read it through Contract::exchange()."
+  },
+  {
+    "scope": ["apps/nanohost/src/contract/object_contract.rs", "apps/nanohost/src/contract/api.rs"],
+    "symbol": "CANCEL_JOIN_GRACE_MS",
+    "allowedModules": [],
+    "message": "a value that Core and the Host share belongs in docs/core/nanohost-object-contract.json; read it through Contract::exchange()."
+  },
+  {
+    "scope": ["apps/nanohost/src/contract/object_contract.rs", "apps/nanohost/src/contract/api.rs"],
+    "literal": "const DEADLINE_",
+    "allowedModules": [],
+    "message": "a value that Core and the Host share belongs in docs/core/nanohost-object-contract.json; read it through Contract::exchange()."
+  },
+  {
+    "scope": ["apps/nanohost/src/session/nanocore_session.rs"],
+    "literal": "\"{}/api/nanohost/transport/objects/",
+    "allowedModules": [],
+    "message": "a value that Core and the Host share belongs in docs/core/nanohost-object-contract.json; read it through Contract::exchange()."
+  },
+  {
+    "scope": "production",
+    "symbol": "NANOHOST_OBJECT_EXCHANGE_INTERVAL_MS",
+    "allowedModules": []
+  }
+]

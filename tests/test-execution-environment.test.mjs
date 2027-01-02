@@ -1032,3 +1032,155 @@ test('NanoHost build and lint cache inputs include the shared transport revision
     );
   }
 });
+
+// Both NanoHost production code (docs/core/nanohost-object-contract.json via include_str!) and
+// NanoCore/NanoHost boundary tests depend on the shared object-exchange contract, so editing it
+// must invalidate Host build, Host lint, Host test, and NanoCore test caches.
+test('NanoHost build, lint, test, and NanoCore test caches invalidate when the shared object contract changes', () => {
+  const contractPath = join(repoRoot, 'docs/core/nanohost-object-contract.json');
+  const trackedTasks = [
+    ['@openkit/nanohost#build', 'apps/nanohost'],
+    ['@openkit/nanohost#lint', 'apps/nanohost'],
+    ['@openkit/nanohost#test', 'apps/nanohost'],
+    ['@openkit/nanocore#test', 'apps/nanocore'],
+  ];
+
+  const live = spawnSync(
+    join(repoRoot, 'node_modules/.bin/turbo'),
+    [
+      'run',
+      'build',
+      'lint',
+      'test',
+      '--filter=@openkit/nanohost',
+      '--filter=@openkit/nanocore',
+      '--only',
+      '--dry=json',
+    ],
+    { cwd: repoRoot, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }
+  );
+  assert.equal(live.status, 0, live.stderr);
+  const liveTasks = JSON.parse(live.stdout.slice(live.stdout.indexOf('{'))).tasks;
+  for (const [taskId, packageDir] of trackedTasks) {
+    const task = liveTasks.find((candidate) => candidate.taskId === taskId);
+    assert.ok(task, `${taskId} task is missing`);
+    assert.ok(
+      Object.keys(task.inputs).some(
+        (input) => resolve(repoRoot, packageDir, input) === contractPath
+      ),
+      `${taskId} cache omits docs/core/nanohost-object-contract.json`
+    );
+  }
+  const nanocoreTestTask = liveTasks.find(
+    (candidate) => candidate.taskId === '@openkit/nanocore#test'
+  );
+  assert.ok(
+    Object.keys(nanocoreTestTask.inputs).some(
+      (input) =>
+        resolve(repoRoot, 'apps/nanocore', input) ===
+        join(repoRoot, 'apps/nanocore/src/storage/hosts-boot-enroll.test.ts')
+    ),
+    '@openkit/nanocore#test must retain its default package inputs alongside the shared contract'
+  );
+
+  const fixture = mkdtempSync(join(tmpdir(), 'openkit-object-contract-cache-'));
+  try {
+    mkdirSync(join(fixture, 'apps/nanohost/src'), { recursive: true });
+    mkdirSync(join(fixture, 'apps/nanocore/src/hosts'), { recursive: true });
+    mkdirSync(join(fixture, 'docs/core'), { recursive: true });
+
+    writeFileSync(
+      join(fixture, 'package.json'),
+      JSON.stringify({
+        name: 'openkit-cache-fixture',
+        private: true,
+        packageManager: rootManifest.packageManager,
+      })
+    );
+    writeFileSync(join(fixture, 'pnpm-workspace.yaml'), 'packages:\n  - apps/*\n');
+    writeFileSync(
+      join(fixture, 'pnpm-lock.yaml'),
+      'lockfileVersion: "9.0"\nimporters:\n  .: {}\n  apps/nanohost: {}\n  apps/nanocore: {}\n'
+    );
+    writeFileSync(join(fixture, '.mise.toml'), read('.mise.toml'));
+    writeFileSync(join(fixture, 'biome.json'), read('biome.json'));
+    writeFileSync(join(fixture, 'tsconfig.base.json'), read('tsconfig.base.json'));
+    writeFileSync(join(fixture, 'turbo.json'), read('turbo.json'));
+    writeFileSync(join(fixture, 'apps/nanohost/mise.toml'), read('apps/nanohost/mise.toml'));
+    writeFileSync(
+      join(fixture, 'apps/nanohost/package.json'),
+      JSON.stringify({
+        name: '@openkit/nanohost',
+        private: true,
+        scripts: { build: 'true', lint: 'true', test: 'true' },
+      })
+    );
+    writeFileSync(join(fixture, 'apps/nanohost/Cargo.toml'), '[package]\nname = "nanohost"\n');
+    writeFileSync(join(fixture, 'apps/nanohost/Cargo.lock'), 'version = 4\n');
+    writeFileSync(join(fixture, 'apps/nanohost/src/main.rs'), 'fn main() {}\n');
+    writeFileSync(
+      join(fixture, 'apps/nanocore/package.json'),
+      JSON.stringify({
+        name: '@openkit/nanocore',
+        private: true,
+        scripts: { build: 'true', lint: 'true', test: 'true' },
+      })
+    );
+    writeFileSync(join(fixture, 'apps/nanocore/tsconfig.json'), '{}');
+    writeFileSync(
+      join(fixture, 'apps/nanocore/src/hosts/nanohost-transport-revision.json'),
+      read('apps/nanocore/src/hosts/nanohost-transport-revision.json')
+    );
+
+    const originalContract = read('docs/core/nanohost-object-contract.json');
+    writeFileSync(join(fixture, 'docs/core/nanohost-object-contract.json'), originalContract);
+
+    const gitInit = spawnSync('git', ['init', '-q'], { cwd: fixture, encoding: 'utf8' });
+    assert.equal(gitInit.status, 0, gitInit.stderr);
+
+    const readHashes = () => {
+      const dry = spawnSync(
+        join(repoRoot, 'node_modules/.bin/turbo'),
+        [
+          'run',
+          'build',
+          'lint',
+          'test',
+          '--filter=@openkit/nanohost',
+          '--filter=@openkit/nanocore',
+          '--only',
+          '--dry=json',
+        ],
+        { cwd: fixture, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }
+      );
+      assert.equal(dry.status, 0, dry.stderr);
+      const tasks = JSON.parse(dry.stdout.slice(dry.stdout.indexOf('{'))).tasks;
+      return Object.fromEntries(
+        trackedTasks.map(([taskId]) => {
+          const found = tasks.find((candidate) => candidate.taskId === taskId);
+          assert.ok(found, `fixture missing ${taskId}`);
+          return [taskId, found.hash];
+        })
+      );
+    };
+
+    const beforeHashes = readHashes();
+    const updatedContract = originalContract.replace(
+      '"image.acquire": 900000',
+      '"image.acquire": 900001'
+    );
+    assert.notEqual(updatedContract, originalContract);
+    writeFileSync(join(fixture, 'docs/core/nanohost-object-contract.json'), updatedContract);
+    const afterHashes = readHashes();
+
+    for (const [taskId] of trackedTasks) {
+      assert.notEqual(
+        afterHashes[taskId],
+        beforeHashes[taskId],
+        `${taskId} task hash did not change when docs/core/nanohost-object-contract.json changed`
+      );
+    }
+  } finally {
+    rmSync(fixture, { recursive: true, force: true });
+  }
+});

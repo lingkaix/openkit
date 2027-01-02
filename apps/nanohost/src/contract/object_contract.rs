@@ -1,31 +1,93 @@
 //! Machine-readable NanoHost object-exchange wire contract and canonical JSON helpers.
 //!
-//! Embeds `docs/core/nanohost-object-contract.json` so Rust and TypeScript enforce the exact
-//! same schema version, bounds, deadlines, resource pools, and transition semantics.
+//! Reads the routes, bounds and deadlines from the embedded `docs/core/nanohost-object-contract.json`,
+//! so the Host holds no second copy of a value that Core and the Host share.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
 pub const OBJECT_SCHEMA_VERSION: u32 = 1;
-pub const MAX_SNAPSHOT_BYTES: usize = 1_048_576;
-pub const MAX_OBJECTS: usize = 256;
-pub const OBJECTS_PER_SANDBOX_BUDGET: usize = 4;
-pub const MAX_SANDBOX_SLOTS: usize = MAX_OBJECTS / OBJECTS_PER_SANDBOX_BUDGET;
-pub const EXCHANGE_INTERVAL_MS: u64 = 5_000;
-pub const CANCEL_JOIN_GRACE_MS: u64 = 15_000;
 
-/// Class deadlines in milliseconds (must match `docs/core/nanohost-object-contract.json`).
-pub const DEADLINE_IMAGE_ACQUIRE_MS: u64 = 900_000;
-pub const DEADLINE_IMAGE_BUILD_MS: u64 = 1_800_000;
-pub const DEADLINE_IMAGE_INSPECT_MS: u64 = 60_000;
-pub const DEADLINE_SANDBOX_RUN_MS: u64 = 300_000;
-pub const DEADLINE_SANDBOX_RELEASE_MS: u64 = 120_000;
-pub const DEADLINE_STORAGE_INSPECT_MS: u64 = 60_000;
-pub const DEADLINE_STORAGE_PURGE_MS: u64 = 120_000;
-pub const DEADLINE_TRANSFER_IMPORT_MS: u64 = 300_000;
-pub const DEADLINE_TRANSFER_EXPORT_MS: u64 = 300_000;
-pub const DEADLINE_TRANSFER_COLLECT_MS: u64 = 300_000;
+/// The one source of the values that Core and this Host must agree on, fixed when the Host is built.
+static OBJECT_CONTRACT: LazyLock<ObjectContract> = LazyLock::new(|| {
+    serde_json::from_str(include_str!(
+        "../../../../docs/core/nanohost-object-contract.json"
+    ))
+    .expect("the embedded NanoHost object contract has every value that the Host enforces")
+});
+
+/// Routes, bounds and deadlines of the shared contract that this Host enforces.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectContract {
+    pub exchange_path: String,
+    pub byte_transfer_paths: ByteTransferPaths,
+    pub bounds: ExchangeBounds,
+    pub deadlines_ms: ClassDeadlines,
+}
+
+/// Object-addressed routes for bytes that never travel inside a snapshot.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ByteTransferPaths {
+    pub build_input: String,
+    pub import_source: String,
+    pub export_upload: String,
+    pub collect_checks: String,
+    pub collect_upload: String,
+}
+
+/// Limits of one snapshot, its cadence, and the time in which a cancelled task has to join.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExchangeBounds {
+    pub max_snapshot_bytes: usize,
+    pub max_objects: usize,
+    pub objects_per_sandbox_budget: usize,
+    pub exchange_interval_ms: u64,
+    pub cancel_join_grace_ms: u64,
+}
+
+impl ExchangeBounds {
+    /// Sandboxes whose objects fit into one snapshot.
+    pub fn max_sandbox_slots(&self) -> usize {
+        self.max_objects / self.objects_per_sandbox_budget
+    }
+}
+
+/// How long one attempt of each operation may take, in milliseconds.
+#[derive(Deserialize)]
+pub struct ClassDeadlines {
+    #[serde(rename = "image.acquire")]
+    pub image_acquire: u64,
+    #[serde(rename = "image.build")]
+    pub image_build: u64,
+    #[serde(rename = "image.inspect")]
+    pub image_inspect: u64,
+    #[serde(rename = "image.presence")]
+    pub image_presence: u64,
+    #[serde(rename = "sandbox.run")]
+    pub sandbox_run: u64,
+    #[serde(rename = "sandbox.release")]
+    pub sandbox_release: u64,
+    #[serde(rename = "storage.inspect")]
+    pub storage_inspect: u64,
+    #[serde(rename = "storage.purge")]
+    pub storage_purge: u64,
+    #[serde(rename = "transfer.import")]
+    pub transfer_import: u64,
+    #[serde(rename = "transfer.export")]
+    pub transfer_export: u64,
+    #[serde(rename = "transfer.collect")]
+    pub transfer_collect: u64,
+}
+
+/// Returns the contract that Core and this Host share.
+pub fn object_contract() -> &'static ObjectContract {
+    &OBJECT_CONTRACT
+}
 
 /// Closed set of Host-reconciled object kinds.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -747,19 +809,20 @@ pub fn spec_operation_tag(kind: HostObjectKind, spec: &Value) -> &'static str {
     }
 }
 
-/// Returns the class start/attempt deadline in milliseconds from `docs/core/nanohost-object-contract.json`.
+/// Returns how long one attempt of this object may take, in milliseconds.
 pub fn class_deadline_ms(kind: HostObjectKind, spec: &Value) -> u64 {
+    let deadlines = &object_contract().deadlines_ms;
     match spec_operation_tag(kind, spec) {
-        "image.acquire" => DEADLINE_IMAGE_ACQUIRE_MS,
-        "image.build" => DEADLINE_IMAGE_BUILD_MS,
-        "image.inspect" | "image.presence" => DEADLINE_IMAGE_INSPECT_MS,
-        "sandbox.run" => DEADLINE_SANDBOX_RUN_MS,
-        "storage.inspect" => DEADLINE_STORAGE_INSPECT_MS,
-        "storage.purge" => DEADLINE_STORAGE_PURGE_MS,
-        "transfer.import" => DEADLINE_TRANSFER_IMPORT_MS,
-        "transfer.export" => DEADLINE_TRANSFER_EXPORT_MS,
-        "transfer.collect" => DEADLINE_TRANSFER_COLLECT_MS,
-        _ => DEADLINE_IMAGE_INSPECT_MS,
+        "image.acquire" => deadlines.image_acquire,
+        "image.build" => deadlines.image_build,
+        "image.presence" => deadlines.image_presence,
+        "sandbox.run" => deadlines.sandbox_run,
+        "storage.inspect" => deadlines.storage_inspect,
+        "storage.purge" => deadlines.storage_purge,
+        "transfer.import" => deadlines.transfer_import,
+        "transfer.export" => deadlines.transfer_export,
+        "transfer.collect" => deadlines.transfer_collect,
+        _ => deadlines.image_inspect,
     }
 }
 

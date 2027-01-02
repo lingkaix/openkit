@@ -1201,7 +1201,7 @@ async fn run_sandbox_start_inner(
             if !retire_ids.is_empty() {
                 let rollback_deadline =
                     crate::exec_core::Clock::now(&crate::exec_core::SystemClock::new())
-                        + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
+                        + Duration::from_millis(crate::contract::Contract::cancel_join_grace_ms());
                 let _ = deps
                     .vault
                     .retire_and_join_custody_ids(&retire_ids, rollback_deadline)
@@ -1384,7 +1384,7 @@ async fn run_sandbox_start_inner(
         || handle.adopt_standing(bootstrap_record.clone()).is_err()
     {
         let rollback_deadline = crate::exec_core::Clock::now(&crate::exec_core::SystemClock::new())
-            + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
+            + Duration::from_millis(crate::contract::Contract::cancel_join_grace_ms());
         let _ = deps
             .vault
             .retire_and_join_custody_ids(&[bridge_custody_id, boot_custody_id], rollback_deadline)
@@ -1406,7 +1406,7 @@ async fn run_sandbox_start_inner(
         .await;
     if bridge_pub != PublicationDecision::Accepted {
         let rollback_deadline = crate::exec_core::Clock::now(&crate::exec_core::SystemClock::new())
-            + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
+            + Duration::from_millis(crate::contract::Contract::cancel_join_grace_ms());
         let _ = deps
             .vault
             .retire_and_join_custody_ids(&[bridge_custody_id, boot_custody_id], rollback_deadline)
@@ -1427,7 +1427,7 @@ async fn run_sandbox_start_inner(
         .await;
     if boot_service_pub != PublicationDecision::Accepted {
         let rollback_deadline = crate::exec_core::Clock::now(&crate::exec_core::SystemClock::new())
-            + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
+            + Duration::from_millis(crate::contract::Contract::cancel_join_grace_ms());
         let _ = deps
             .vault
             .retire_and_join_custody_ids(&[boot_custody_id], rollback_deadline)
@@ -1445,7 +1445,7 @@ async fn run_sandbox_start_inner(
         .await;
     if boot_attach != PublicationDecision::Accepted {
         let rollback_deadline = crate::exec_core::Clock::now(&crate::exec_core::SystemClock::new())
-            + Duration::from_millis(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
+            + Duration::from_millis(crate::contract::Contract::cancel_join_grace_ms());
         let _ = deps
             .vault
             .retire_and_join_custody_ids(&[boot_custody_id], rollback_deadline)

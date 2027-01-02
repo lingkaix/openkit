@@ -31,7 +31,8 @@
         "$TURBO_DEFAULT$",
         "Cargo.toml",
         "Cargo.lock",
-        "$TURBO_ROOT$/apps/nanocore/src/hosts/nanohost-transport-revision.json"
+        "$TURBO_ROOT$/apps/nanocore/src/hosts/nanohost-transport-revision.json",
+        "$TURBO_ROOT$/docs/core/nanohost-object-contract.json"
       ],
       "outputs": ["target/debug/nanohost", "target/debug/nanohost.d"]
     },
@@ -39,7 +40,8 @@
       "dependsOn": [],
       "inputs": [
         "$TURBO_DEFAULT$",
-        "$TURBO_ROOT$/apps/nanocore/src/hosts/nanohost-transport-revision.json"
+        "$TURBO_ROOT$/apps/nanocore/src/hosts/nanohost-transport-revision.json",
+        "$TURBO_ROOT$/docs/core/nanohost-object-contract.json"
       ],
       "outputs": []
     },
@@ -56,7 +58,8 @@
         "$TURBO_ROOT$/apps/nanocore/package.json",
         "$TURBO_ROOT$/apps/nanocore/tsconfig.json",
         "$TURBO_ROOT$/pnpm-lock.yaml",
-        "$TURBO_ROOT$/tsconfig.base.json"
+        "$TURBO_ROOT$/tsconfig.base.json",
+        "$TURBO_ROOT$/docs/core/nanohost-object-contract.json"
       ],
       "outputs": []
     },
@@ -95,6 +98,7 @@
     },
     "@openkit/nanocore#test": {
       "dependsOn": ["^build", "^test", "@openkit/nanocore#build"],
+      "inputs": ["$TURBO_DEFAULT$", "$TURBO_ROOT$/docs/core/nanohost-object-contract.json"],
       "outputs": ["coverage/**"]
     },
     "@openkit/nanocore#build": {

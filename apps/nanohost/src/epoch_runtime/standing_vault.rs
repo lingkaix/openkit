@@ -204,7 +204,7 @@ impl StandingResourceVault {
                     let deadline =
                         crate::exec_core::Clock::now(&crate::exec_core::SystemClock::new())
                             + std::time::Duration::from_millis(
-                                crate::contract::Contract::CANCEL_JOIN_GRACE_MS,
+                                crate::contract::Contract::cancel_join_grace_ms(),
                             );
                     let _ = exec_monitor.stop_and_join(deadline).await;
                     let _ = bridge.abort_and_join(deadline).await;
@@ -804,43 +804,5 @@ mod tests {
         let _ = stage_a.remove_now();
         let _ = stage_b.remove_now();
         let _ = std::fs::remove_dir_all(&parent);
-    }
-
-    #[test]
-    fn bounded_rendezvous_releases_peer_on_assertion_failure() {
-        let enter = BoundedRendezvous::new();
-        let leave = BoundedRendezvous::new();
-        let enter_probe = Arc::clone(&enter);
-        let leave_probe = Arc::clone(&leave);
-
-        let started = Instant::now();
-        let probe = std::thread::spawn(move || {
-            let _guard = RendezvousGuard::new(&enter_probe, &leave_probe);
-            enter_probe
-                .wait_pair(RENDEZVOUS_TIMEOUT)
-                .expect("probe enter");
-            panic!("vault mutex must stay unheld during carrier negative_control");
-        });
-
-        let mut worker_guard = RendezvousGuard::new(&enter, &leave);
-        enter.wait_pair(RENDEZVOUS_TIMEOUT).expect("worker enter");
-        let leave_result = leave.wait_pair(RENDEZVOUS_TIMEOUT);
-        worker_guard.disarm();
-
-        assert_eq!(leave_result, Err("peer aborted rendezvous"));
-        assert!(
-            started.elapsed() < Duration::from_secs(2),
-            "failing assertion must wake peer immediately instead of hanging"
-        );
-        let panic_err = probe.join().expect_err("probe panic must be reported");
-        let message = panic_err
-            .downcast_ref::<&str>()
-            .copied()
-            .or_else(|| panic_err.downcast_ref::<String>().map(String::as_str))
-            .unwrap_or("");
-        assert!(
-            message.contains("vault mutex must stay unheld during carrier negative_control"),
-            "unexpected panic message: {message}"
-        );
     }
 }

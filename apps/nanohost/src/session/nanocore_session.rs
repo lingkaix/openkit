@@ -3422,7 +3422,11 @@ async fn exchange_objects_unbounded(
         )
     })?;
     let body_text = crate::contract::Contract::canonical_json_string(&body_value);
-    if body_text.len() > crate::contract::Contract::MAX_SNAPSHOT_BYTES {
+    if body_text.len()
+        > crate::contract::Contract::exchange()
+            .bounds
+            .max_snapshot_bytes
+    {
         return Err(OuterSessionFailure::terminal(
             OuterSessionStage::Poll,
             OuterSessionOperation::None,
@@ -3433,8 +3437,9 @@ async fn exchange_objects_unbounded(
     let request = Request::builder()
         .method(Method::POST)
         .uri(format!(
-            "{}/api/nanohost/transport/objects/exchange",
-            authority.trim_end_matches('/')
+            "{}{}",
+            authority.trim_end_matches('/'),
+            crate::contract::Contract::exchange().exchange_path
         ))
         .header("content-type", "application/json")
         .body(())
@@ -3500,7 +3505,11 @@ async fn exchange_objects_unbounded(
                 None,
             )
         })?;
-        if bytes.len() + chunk.len() > crate::contract::Contract::MAX_SNAPSHOT_BYTES {
+        if bytes.len() + chunk.len()
+            > crate::contract::Contract::exchange()
+                .bounds
+                .max_snapshot_bytes
+        {
             return Err(OuterSessionFailure::terminal(
                 OuterSessionStage::Poll,
                 OuterSessionOperation::None,
@@ -3605,8 +3614,11 @@ async fn fetch_object_build_input(
     let request = Request::builder()
         .method(Method::POST)
         .uri(format!(
-            "{}/api/nanohost/transport/objects/bytes/build-input",
-            authority.trim_end_matches('/')
+            "{}{}",
+            authority.trim_end_matches('/'),
+            crate::contract::Contract::exchange()
+                .byte_transfer_paths
+                .build_input
         ))
         .header("content-type", "application/json")
         .body(())
@@ -3740,8 +3752,11 @@ pub(super) async fn fetch_transfer_import_bytes_inner(
     let request = Request::builder()
         .method(Method::POST)
         .uri(format!(
-            "{}/api/nanohost/transport/objects/bytes/import",
-            authority.trim_end_matches('/')
+            "{}{}",
+            authority.trim_end_matches('/'),
+            crate::contract::Contract::exchange()
+                .byte_transfer_paths
+                .import_source
         ))
         .header("content-type", "application/json")
         .body(())
@@ -4059,8 +4074,11 @@ async fn upload_transfer_export_bytes(
     let request = Request::builder()
         .method(Method::POST)
         .uri(format!(
-            "{}/api/nanohost/transport/objects/bytes/export",
-            authority.trim_end_matches('/')
+            "{}{}",
+            authority.trim_end_matches('/'),
+            crate::contract::Contract::exchange()
+                .byte_transfer_paths
+                .export_upload
         ))
         .header("content-type", FILE_CONTENT_TYPE)
         .header("content-length", result.byte_length().to_string())
@@ -4142,8 +4160,11 @@ async fn fetch_transfer_collect_checks(
     let request = Request::builder()
         .method(Method::POST)
         .uri(format!(
-            "{}/api/nanohost/transport/objects/bytes/collect-checks",
-            authority.trim_end_matches('/')
+            "{}{}",
+            authority.trim_end_matches('/'),
+            crate::contract::Contract::exchange()
+                .byte_transfer_paths
+                .collect_checks
         ))
         .header("content-type", "application/json")
         .body(())
@@ -4227,8 +4248,11 @@ async fn upload_transfer_collect_candidate_inner(
         let mut builder = Request::builder()
             .method(Method::POST)
             .uri(format!(
-                "{}/api/nanohost/transport/objects/bytes/collect",
-                authority.trim_end_matches('/')
+                "{}{}",
+                authority.trim_end_matches('/'),
+                crate::contract::Contract::exchange()
+                    .byte_transfer_paths
+                    .collect_upload
             ))
             .header(OBJECT_ID_HEADER, object_id);
         for header in result.delivery_headers() {
@@ -5975,7 +5999,8 @@ mod tests {
         Desired,
         Rejected(StatusCode),
         PhysicalClose,
-        OversizedBody,
+        /// A valid desired set, padded with spaces to this many bytes.
+        DesiredOfLength(usize),
         /// The link stays open and nothing comes any more.
         Silence,
     }
@@ -6009,12 +6034,31 @@ mod tests {
         .unwrap()
     }
 
+    /// The longest message that the contract of Core and Host allows in each direction.
+    fn contract_snapshot_bytes() -> usize {
+        let contract: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../docs/core/nanohost-object-contract.json"
+        ))
+        .unwrap();
+        contract["bounds"]["maxSnapshotBytes"].as_u64().unwrap() as usize
+    }
+
     async fn exchange_session(
         generation: u64,
         objects: serde_json::Value,
         replies: Vec<ExchangeReply>,
     ) -> Result<u64, OuterSessionFailure> {
         let count = replies.len();
+        exchange_session_of(generation, objects, count, replies).await
+    }
+
+    /// Sends `count` reports to a Core that expects exactly one report for each of `replies`.
+    async fn exchange_session_of(
+        generation: u64,
+        objects: serde_json::Value,
+        count: usize,
+        replies: Vec<ExchangeReply>,
+    ) -> Result<u64, OuterSessionFailure> {
         let (io, server) = scripted_outer_server(
             generation,
             TestReadinessResponse::Status(StatusCode::NO_CONTENT),
@@ -6239,10 +6283,11 @@ mod tests {
                     ExchangeReply::Rejected(status) => {
                         (status, br#"{"code":"unavailable"}"#.to_vec())
                     }
-                    ExchangeReply::OversizedBody => (
-                        StatusCode::OK,
-                        vec![b'x'; crate::contract::MAX_SNAPSHOT_BYTES + 1],
-                    ),
+                    ExchangeReply::DesiredOfLength(length) => {
+                        let mut payload = desired_reply_bytes(generation);
+                        payload.resize(length, b' ');
+                        (StatusCode::OK, payload)
+                    }
                     ExchangeReply::Desired => (StatusCode::OK, desired_reply_bytes(generation)),
                 };
                 let mut response = respond
@@ -6303,10 +6348,15 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_exchange_body_failure_preserves_received_http_status() {
-        let failure =
-            exchange_session(1, serde_json::json!([]), vec![ExchangeReply::OversizedBody])
-                .await
-                .unwrap_err();
+        let failure = exchange_session(
+            1,
+            serde_json::json!([]),
+            vec![ExchangeReply::DesiredOfLength(
+                contract_snapshot_bytes() + 1,
+            )],
+        )
+        .await
+        .unwrap_err();
         assert_eq!(failure.disposition(), OuterSessionDisposition::Terminal);
         assert_eq!(
             failure.reason(),
@@ -6315,6 +6365,45 @@ mod tests {
         assert_eq!(
             failure.to_string(),
             "nanohost outer session failure: disposition=terminal stage=poll operation=none status=200"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_desired_set_of_exactly_the_contract_length_is_accepted() {
+        let longest = ExchangeReply::DesiredOfLength(contract_snapshot_bytes());
+        let generation = exchange_session(1, serde_json::json!([]), vec![longest])
+            .await
+            .unwrap();
+        assert_eq!(generation, 1);
+    }
+
+    #[tokio::test]
+    async fn a_report_leaves_the_host_up_to_exactly_the_contract_length() {
+        let failed_image = |cause: String| {
+            serde_json::json!([{
+                "id":"a".repeat(64), "kind":"image", "phase":"failed", "attempt":1,
+                "cause":cause, "residue":"none",
+            }])
+        };
+        let shortest = serde_json::to_value(inventory(1, 1, failed_image(String::new()))).unwrap();
+        let room =
+            contract_snapshot_bytes() - crate::contract::canonical_json_string(&shortest).len();
+
+        let longest = failed_image("x".repeat(room));
+        let generation = exchange_session(1, longest, vec![ExchangeReply::Desired])
+            .await
+            .unwrap();
+        assert_eq!(generation, 1);
+
+        // The stand-in for Core expects no report at all, so nothing of this one may arrive.
+        let failure = exchange_session_of(1, failed_image("x".repeat(room + 1)), 1, vec![])
+            .await
+            .unwrap_err();
+        assert_eq!(failure.disposition(), OuterSessionDisposition::Terminal);
+        assert_eq!(failure.stage, OuterSessionStage::Poll);
+        assert_eq!(
+            failure.reason(),
+            "object exchange inventory exceeds snapshot bound"
         );
     }
 

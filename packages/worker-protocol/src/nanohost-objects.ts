@@ -15,9 +15,6 @@ export const NANOHOST_MAX_SANDBOX_SLOTS = Math.floor(
   NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS / NANOHOST_OBJECTS_PER_SANDBOX_BUDGET
 );
 
-/** Maximum interval between periodic Host snapshot exchanges; also the sole lease renewal (R2). */
-export const NANOHOST_OBJECT_EXCHANGE_INTERVAL_MS = 5_000;
-
 /** Canonical private HTTP/2 route for the Host object-exchange snapshot (R1, R2). */
 export const NANOHOST_OBJECT_EXCHANGE_PATH = '/api/nanohost/transport/objects/exchange' as const;
 

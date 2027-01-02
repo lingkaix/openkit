@@ -39,17 +39,6 @@ function parseRustDurationMs(relativePath, name) {
   return match[1] === 'secs' ? amount * 1_000 : amount;
 }
 
-function parseRustU64Ms(relativePath, name) {
-  const source = readRepoFile(relativePath);
-  const pattern = new RegExp(
-    `(?:pub(?:\\([^)]*\\))?\\s+)?const\\s+${name}\\s*:\\s*u64\\s*=\\s*([0-9_]+)\\s*;`,
-    'u'
-  );
-  const match = pattern.exec(source);
-  assert.ok(match, `missing Rust u64 constant ${name} in ${relativePath}`);
-  return parseInteger(match[1], `${relativePath}:${name}`);
-}
-
 function readSharedAdmissionBudgetMs() {
   return parseTsMsConstant(
     'apps/nanocore/src/hosts/nanohost-transport-admission.ts',
@@ -85,10 +74,7 @@ function readActualLimits() {
       'apps/nanocore/src/hosts/nanohost-transport-readiness.ts',
       'DEFAULT_HOST_LEASE_TTL_MS'
     ),
-    exchangeIntervalMs: parseRustU64Ms(
-      'apps/nanohost/src/contract/object_contract.rs',
-      'EXCHANGE_INTERVAL_MS'
-    ),
+    exchangeIntervalMs: contract.bounds.exchangeIntervalMs,
     coreAnswerLimitMs: parseRustDurationMs(
       'apps/nanohost/src/session/nanocore_session.rs',
       'CORE_ANSWER_LIMIT'
@@ -132,36 +118,6 @@ function readActualLimits() {
       'GATEWAY_HEALTH_ACTIVE_FENCE_LIMIT'
     ),
     contractDeadlinesMs: contract.deadlinesMs,
-    hostDeadlinesMs: {
-      'sandbox.run': parseRustU64Ms(
-        'apps/nanohost/src/contract/object_contract.rs',
-        'DEADLINE_SANDBOX_RUN_MS'
-      ),
-      'sandbox.release': parseRustU64Ms(
-        'apps/nanohost/src/contract/object_contract.rs',
-        'DEADLINE_SANDBOX_RELEASE_MS'
-      ),
-      'storage.inspect': parseRustU64Ms(
-        'apps/nanohost/src/contract/object_contract.rs',
-        'DEADLINE_STORAGE_INSPECT_MS'
-      ),
-      'storage.purge': parseRustU64Ms(
-        'apps/nanohost/src/contract/object_contract.rs',
-        'DEADLINE_STORAGE_PURGE_MS'
-      ),
-      'transfer.import': parseRustU64Ms(
-        'apps/nanohost/src/contract/object_contract.rs',
-        'DEADLINE_TRANSFER_IMPORT_MS'
-      ),
-      'transfer.export': parseRustU64Ms(
-        'apps/nanohost/src/contract/object_contract.rs',
-        'DEADLINE_TRANSFER_EXPORT_MS'
-      ),
-      'transfer.collect': parseRustU64Ms(
-        'apps/nanohost/src/contract/object_contract.rs',
-        'DEADLINE_TRANSFER_COLLECT_MS'
-      ),
-    },
   };
 }
 
@@ -224,17 +180,7 @@ function checkNanoHostCoreTimeLimits(limits) {
     `gateway-health-create-budget: GATEWAY_HEALTH_ACTIVE_FENCE_LIMIT (${limits.gatewayHealthActiveFenceMs} ms) must not exceed sandbox.run (${limits.contractDeadlinesMs['sandbox.run']} ms); otherwise a permanently silent Gateway outlives the Sandbox creation deadline.`
   );
 
-  // 7. Remaining Host class deadlines not checked in apps/nanohost/src/exec_core/kernel.rs against the shared contract.
-  for (const [operation, hostMs] of Object.entries(limits.hostDeadlinesMs)) {
-    const contractMs = limits.contractDeadlinesMs[operation];
-    assert.equal(
-      hostMs,
-      contractMs,
-      `class-deadline-drift(${operation}): Host compiled deadline (${hostMs} ms) must equal docs/core/nanohost-object-contract.json (${contractMs} ms); otherwise Core and the Host disagree on when a stalled ${operation} times out, leaving a person's Turn stuck or ended early.`
-    );
-  }
-
-  // 8. Core/App-API build-input Dockerfile ceiling matches NanoHost object_contract.rs (dockerfile-limit-1225).
+  // 7. Core/App-API build-input Dockerfile ceiling matches NanoHost object_contract.rs (dockerfile-limit-1225).
   assert.equal(
     limits.protocolDockerfileBlobMaxBytes,
     limits.hostDockerfileBlobMaxBytes,
@@ -315,14 +261,6 @@ test('NanoHost/NanoCore time-limit check goes red for every perturbed relation a
         gatewayHealthActiveFenceMs: baseline.contractDeadlinesMs['sandbox.run'] + 1_000,
       }),
     /gateway-health-create-budget/u
-  );
-  assert.throws(
-    () =>
-      checkNanoHostCoreTimeLimits({
-        ...baseline,
-        hostDeadlinesMs: { ...baseline.hostDeadlinesMs, 'sandbox.release': 999_000 },
-      }),
-    /class-deadline-drift\(sandbox\.release\)/u
   );
   assert.throws(
     () =>

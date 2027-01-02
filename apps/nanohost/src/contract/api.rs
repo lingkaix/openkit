@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::object_contract::{
     HostImageObjectSpec, HostObjectKind, HostSandboxObjectSpec, HostStorageObjectSpec,
-    HostTransferObjectSpec,
+    HostTransferObjectSpec, ObjectContract,
 };
 use super::openshell_address::AddressError;
 use super::openshell_provider::ProviderProjection;
@@ -21,13 +21,6 @@ pub struct Contract;
 
 impl Contract {
     pub const OBJECT_SCHEMA_VERSION: u32 = super::object_contract::OBJECT_SCHEMA_VERSION;
-    pub const MAX_SNAPSHOT_BYTES: usize = super::object_contract::MAX_SNAPSHOT_BYTES;
-    pub const MAX_OBJECTS: usize = super::object_contract::MAX_OBJECTS;
-    pub const MAX_SANDBOX_SLOTS: usize = super::object_contract::MAX_SANDBOX_SLOTS;
-    pub const EXCHANGE_INTERVAL_MS: u64 = super::object_contract::EXCHANGE_INTERVAL_MS;
-    pub const CANCEL_JOIN_GRACE_MS: u64 = super::object_contract::CANCEL_JOIN_GRACE_MS;
-    pub const DEADLINE_SANDBOX_RELEASE_MS: u64 =
-        super::object_contract::DEADLINE_SANDBOX_RELEASE_MS;
     pub const GATEWAY_WORKSPACE: &str = super::openshell_address::GATEWAY_WORKSPACE;
     pub const INCARNATION_LABEL: &str = super::openshell_address::INCARNATION_LABEL;
     pub const NANOHOST_TRANSPORT_REVISION: &str = super::shared_values::NANOHOST_TRANSPORT_REVISION;
@@ -67,6 +60,21 @@ impl Contract {
 
     pub fn canonical_json_string(value: &Value) -> String {
         super::object_contract::canonical_json_string(value)
+    }
+
+    /// Routes, bounds and deadlines that Core and this Host share.
+    pub fn exchange() -> &'static ObjectContract {
+        super::object_contract::object_contract()
+    }
+
+    /// How long a cancelled task may take to join before its outcome counts as unknown.
+    pub fn cancel_join_grace_ms() -> u64 {
+        Self::exchange().bounds.cancel_join_grace_ms
+    }
+
+    /// How long the release of one Sandbox may take.
+    pub fn sandbox_release_deadline_ms() -> u64 {
+        Self::exchange().deadlines_ms.sandbox_release
     }
 
     pub fn class_deadline_ms(kind: HostObjectKind, spec: &Value) -> u64 {

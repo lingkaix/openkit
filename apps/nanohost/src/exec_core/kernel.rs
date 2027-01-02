@@ -5,9 +5,7 @@
 //! `docs/core/nanohost-object-contract.json`.
 
 #[cfg(test)]
-use crate::contract::{
-    CANCEL_JOIN_GRACE_MS, EXCHANGE_INTERVAL_MS, MAX_OBJECTS, OBJECT_SCHEMA_VERSION,
-};
+use crate::contract::OBJECT_SCHEMA_VERSION;
 use crate::contract::{
     FailureResidue, HostDesiredSet, HostHealth, HostHealthStatus, HostInventorySession,
     HostObjectAbsenceProof, HostObjectInventory, HostObjectKind, HostObjectStatus, HostObjectWant,
@@ -1121,7 +1119,9 @@ impl HostKernel {
                     && !self.exchange_in_flight
                     && (self.dirty
                         || now_ms.saturating_sub(self.last_exchange_sent_ms)
-                            >= crate::contract::Contract::EXCHANGE_INTERVAL_MS)
+                            >= crate::contract::Contract::exchange()
+                                .bounds
+                                .exchange_interval_ms)
                 {
                     actions.push(KernelAction::SendExchange);
                 }
@@ -1732,7 +1732,7 @@ impl HostKernel {
         if desired.schema_version != crate::contract::Contract::OBJECT_SCHEMA_VERSION
             || desired.session.physical_epoch != session.physical_epoch
             || desired.session.connection_generation != session.connection_generation
-            || desired.objects.len() > crate::contract::Contract::MAX_OBJECTS
+            || desired.objects.len() > crate::contract::Contract::exchange().bounds.max_objects
         {
             return DesiredAccept::Rejected;
         }
@@ -1836,8 +1836,9 @@ impl HostKernel {
                 if let Some(obj) = self.objects.get_mut(&id) {
                     let wire_attempt = obj.phase.wire_attempt();
                     let release_deadline_ms = obj.release_deadline_ms.unwrap_or_else(|| {
-                        now_ms
-                            .saturating_add(crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS)
+                        now_ms.saturating_add(
+                            crate::contract::Contract::sandbox_release_deadline_ms(),
+                        )
                     });
                     obj.phase = ObjectPhaseState::Releasing {
                         attempt: wire_attempt,
@@ -2002,7 +2003,7 @@ impl HostKernel {
                         // H-P1 / Delta 1 D5: anchor ONE release deadline at the first valid withdrawal.
                         existing.release_deadline_ms.get_or_insert_with(|| {
                             now_ms.saturating_add(
-                                crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS,
+                                crate::contract::Contract::sandbox_release_deadline_ms(),
                             )
                         });
                         withdrawn_ids.push(entry.id.clone());
@@ -2092,7 +2093,7 @@ impl HostKernel {
                         // I7 / OQ-5: preserve an already-armed T12 cancel grace deadline.
                         let emit_cancel = cancelling_grace_ms.is_none();
                         let grace_deadline_ms = cancelling_grace_ms.unwrap_or_else(|| {
-                            now_ms.saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS)
+                            now_ms.saturating_add(crate::contract::Contract::cancel_join_grace_ms())
                         });
                         WithdrawalPlan::CancelAttempt {
                             kind,
@@ -2281,7 +2282,7 @@ impl HostKernel {
             // H-P1 / Delta 1 D5: preserve the release deadline anchored at first withdrawal
             // across T13/T19/T22; never restart a fresh 120s window on late Create exit.
             let release_deadline_ms = *obj.release_deadline_ms.get_or_insert_with(|| {
-                now_ms.saturating_add(crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS)
+                now_ms.saturating_add(crate::contract::Contract::sandbox_release_deadline_ms())
             });
             // A Stop that comes after its bound runs all the same. `check_deadlines` marks it.
             obj.phase = ObjectPhaseState::Releasing {
@@ -2327,7 +2328,7 @@ impl HostKernel {
                 && cancelling_grace_ms.is_none()
             {
                 *cancelling_grace_ms =
-                    Some(now_ms.saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS));
+                    Some(now_ms.saturating_add(crate::contract::Contract::cancel_join_grace_ms()));
                 *step = "sandbox_stopping".to_string();
                 actions.push(KernelAction::CancelAttempt {
                     id: obj.id.clone(),
@@ -2660,7 +2661,8 @@ impl HostKernel {
                                 let release_deadline_ms =
                                     obj.release_deadline_ms.unwrap_or_else(|| {
                                         now_ms.saturating_add(
-                                            crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS,
+                                            crate::contract::Contract::sandbox_release_deadline_ms(
+                                            ),
                                         )
                                     });
                                 obj.phase = ObjectPhaseState::Releasing {
@@ -2677,7 +2679,7 @@ impl HostKernel {
                                 release_deadline_ms
                             } else {
                                 now_ms.saturating_add(
-                                    crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS,
+                                    crate::contract::Contract::sandbox_release_deadline_ms(),
                                 )
                             };
                             actions.push(KernelAction::PrepareStopReleaseCleanup {
@@ -2852,7 +2854,7 @@ impl HostKernel {
                 && cancelling_grace_ms.is_none()
             {
                 *cancelling_grace_ms =
-                    Some(now_ms.saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS));
+                    Some(now_ms.saturating_add(crate::contract::Contract::cancel_join_grace_ms()));
                 *step = "deadline_exceeded".to_string();
                 actions.push(KernelAction::CancelAttempt { id, kind });
                 self.dirty = true;
@@ -2865,7 +2867,7 @@ impl HostKernel {
                 && let ObjectPhaseState::Releasing { step, state, .. } = &mut obj.phase
             {
                 let grace_deadline_ms =
-                    now_ms.saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
+                    now_ms.saturating_add(crate::contract::Contract::cancel_join_grace_ms());
                 *step = "release_deadline_exceeded".to_string();
                 *state = ReleasingState::CancellingStopRunning {
                     exec_id,
@@ -2913,7 +2915,7 @@ impl HostKernel {
                 && grace_deadline_ms.is_none()
             {
                 *grace_deadline_ms =
-                    Some(now_ms.saturating_add(crate::contract::Contract::CANCEL_JOIN_GRACE_MS));
+                    Some(now_ms.saturating_add(crate::contract::Contract::cancel_join_grace_ms()));
                 *step = "release_deadline_exceeded".to_string();
                 self.dirty = true;
             }
@@ -3015,7 +3017,7 @@ impl HostKernel {
             if let Some(obj) = self.objects.get_mut(&id) {
                 let wire_attempt = obj.phase.wire_attempt();
                 let release_deadline_ms = obj.release_deadline_ms.unwrap_or_else(|| {
-                    now_ms.saturating_add(crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS)
+                    now_ms.saturating_add(crate::contract::Contract::sandbox_release_deadline_ms())
                 });
                 obj.phase = ObjectPhaseState::Releasing {
                     attempt: wire_attempt,
@@ -3101,7 +3103,9 @@ impl HostKernel {
                 Some(ObjectPhaseState::Releasing {
                     state: ReleasingState::StopQueued { .. },
                     ..
-                }) => now_ms.saturating_add(crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS),
+                }) => {
+                    now_ms.saturating_add(crate::contract::Contract::sandbox_release_deadline_ms())
+                }
                 _ => continue,
             };
             let Some(obj) = self.objects.get(&id) else {
@@ -3401,10 +3405,7 @@ mod fixtures;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::contract::{
-        DEADLINE_IMAGE_ACQUIRE_MS, DEADLINE_IMAGE_BUILD_MS, DEADLINE_IMAGE_INSPECT_MS,
-        HostDesiredObject, HostSessionRef,
-    };
+    use crate::contract::{Contract, HostDesiredObject, HostSessionRef};
 
     const NANOHOST_OBJECT_CONTRACT_JSON: &str =
         include_str!("../../../../docs/core/nanohost-object-contract.json");
@@ -4140,19 +4141,11 @@ mod tests {
     }
 
     #[test]
-    fn embedded_contract_json_matches_kernel_constants() {
+    fn embedded_contract_json_names_the_transitions_of_the_kernel() {
         let contract: Value = serde_json::from_str(NANOHOST_OBJECT_CONTRACT_JSON).unwrap();
         assert_eq!(
             contract["schemaVersion"].as_u64(),
             Some(OBJECT_SCHEMA_VERSION as u64)
-        );
-        assert_eq!(
-            contract["bounds"]["maxObjects"].as_u64(),
-            Some(MAX_OBJECTS as u64)
-        );
-        assert_eq!(
-            contract["bounds"]["exchangeIntervalMs"].as_u64(),
-            Some(EXCHANGE_INTERVAL_MS)
         );
         assert!(contract["bounds"].get("ownerReviewMaxIntervalMs").is_none());
         let transitions = contract["transitions"].as_array().unwrap();
@@ -4175,22 +4168,6 @@ mod tests {
         assert_eq!(
             t04["guard"].as_str(),
             Some("synced_and_want_run_and_not_deadline_exceeded_and_all_resources_available")
-        );
-        assert_eq!(
-            contract["bounds"]["cancelJoinGraceMs"].as_u64(),
-            Some(CANCEL_JOIN_GRACE_MS)
-        );
-        assert_eq!(
-            contract["deadlinesMs"]["image.acquire"].as_u64(),
-            Some(DEADLINE_IMAGE_ACQUIRE_MS)
-        );
-        assert_eq!(
-            contract["deadlinesMs"]["image.build"].as_u64(),
-            Some(DEADLINE_IMAGE_BUILD_MS)
-        );
-        assert_eq!(
-            contract["deadlinesMs"]["image.inspect"].as_u64(),
-            Some(DEADLINE_IMAGE_INSPECT_MS)
         );
         assert!(contract["transitions"].as_array().unwrap().len() >= 25);
     }
@@ -6019,12 +5996,11 @@ mod tests {
 
     #[test]
     fn desired_set_accepts_exact_max_objects_and_refuses_one_above() {
-        assert_eq!(MAX_OBJECTS, 256);
-        assert_eq!(crate::contract::Contract::MAX_SNAPSHOT_BYTES, 1_048_576);
-        assert_eq!(
-            crate::contract::Contract::MAX_SANDBOX_SLOTS,
-            MAX_OBJECTS / crate::contract::OBJECTS_PER_SANDBOX_BUDGET
-        );
+        let bounds = &Contract::exchange().bounds;
+        let max_objects = bounds.max_objects;
+        assert_eq!(max_objects, 256);
+        assert_eq!(bounds.max_snapshot_bytes, 1_048_576);
+        assert_eq!(bounds.max_sandbox_slots(), 64);
 
         let make_inspects = |count: usize| -> Vec<HostDesiredObject> {
             (0..count)
@@ -6041,14 +6017,14 @@ mod tests {
         };
 
         let mut at_bound = connected_kernel_with_slots(4, 0);
-        let accepted = at_bound.decide(desired_event(1, make_inspects(MAX_OBJECTS)), 10);
+        let accepted = at_bound.decide(desired_event(1, make_inspects(max_objects)), 10);
         let started_count = accepted
             .iter()
             .filter(|a| matches!(a, KernelAction::StartObject { .. }))
             .count();
         assert_eq!(
             at_bound.objects.len(),
-            MAX_OBJECTS,
+            max_objects,
             "exact MAX_OBJECTS desired set must be accepted into kernel state"
         );
         assert_eq!(
@@ -6058,7 +6034,7 @@ mod tests {
         assert_eq!(at_bound.applied_revision, 1);
 
         let mut above_bound = connected_kernel_with_slots(4, 0);
-        let rejected = above_bound.decide(desired_event(1, make_inspects(MAX_OBJECTS + 1)), 10);
+        let rejected = above_bound.decide(desired_event(1, make_inspects(max_objects + 1)), 10);
         assert!(
             rejected.is_empty(),
             "MAX_OBJECTS + 1 desired set must be refused with zero actions"
@@ -6342,7 +6318,7 @@ mod tests {
                     ),
                     // Advance Tick (exercises T24 deadlines and bounded CancelGrace expiry).
                     7 => {
-                        now_ms += CANCEL_JOIN_GRACE_MS + 1;
+                        now_ms += Contract::cancel_join_grace_ms() + 1;
                         k.decide(KernelEvent::Tick, now_ms)
                     }
                     // Toggle gateway health suspicion.
@@ -6400,13 +6376,16 @@ mod tests {
                 );
                 // Ensure snapshot_inventory succeeds and respects bounded object count.
                 if let Some(inv) = k.snapshot_inventory(now_ms) {
-                    assert!(inv.objects.len() <= MAX_OBJECTS);
+                    assert!(inv.objects.len() <= Contract::exchange().bounds.max_objects);
                 }
             }
 
             // Explicit bounded-hold check: after advancing beyond CANCEL_JOIN_GRACE_MS, no object
             // remains stuck in an overdue CancelGrace hold.
-            let _ = k.decide(KernelEvent::Tick, now_ms + CANCEL_JOIN_GRACE_MS + 5_000);
+            let _ = k.decide(
+                KernelEvent::Tick,
+                now_ms + Contract::cancel_join_grace_ms() + 5_000,
+            );
             assert_kernel_invariants(
                 &k,
                 max_slots,

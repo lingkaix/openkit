@@ -28,7 +28,7 @@ pub const GATEWAY_HEALTH_INTERVAL: Duration = Duration::from_secs(15);
 pub const GATEWAY_HEALTH_TIMEOUT: Duration = Duration::from_secs(10);
 pub const GATEWAY_HEALTH_IDLE_FENCE_LIMIT: Duration = Duration::from_secs(90);
 /// Running Workers depend directly on `openshell-gateway` (`OpenSandboxBridge` `ForwardTcp` and
-/// `ExecSandbox`); 300 s matches `DEADLINE_SANDBOX_CREATE_MS` and outlasts slow-disk image writes
+/// `ExecSandbox`); 300 s matches `sandbox.run` in the shared contract and outlasts slow-disk image writes
 /// while fencing a truly stuck Gateway within the creation deadline (`A-FLT-37`).
 pub const GATEWAY_HEALTH_ACTIVE_FENCE_LIMIT: Duration = Duration::from_secs(300);
 pub const GATEWAY_HEALTH_SUSPICION_THRESHOLD: u32 = 2;

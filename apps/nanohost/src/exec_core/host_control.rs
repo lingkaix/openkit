@@ -1754,7 +1754,7 @@ impl HostControl {
                             .and_then(|(_, _, deadline)| deadline)
                             .unwrap_or_else(|| {
                                 now_ms.saturating_add(
-                                    crate::contract::Contract::DEADLINE_SANDBOX_RELEASE_MS,
+                                    crate::contract::Contract::sandbox_release_deadline_ms(),
                                 )
                             });
                         self.finish_or_dispatch_stop_release_cleanup(
@@ -2676,7 +2676,7 @@ mod tests {
 
         clock.advance_ms(5_000);
         ctrl.step(ControlEvent::Tick, clock.now());
-        clock.advance_ms(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
+        clock.advance_ms(crate::contract::Contract::cancel_join_grace_ms());
         ctrl.step(ControlEvent::Tick, clock.now());
         let inventory = ctrl.snapshot_inventory(clock.now_ms()).unwrap();
         assert!(matches!(

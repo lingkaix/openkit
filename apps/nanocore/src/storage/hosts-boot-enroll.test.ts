@@ -16,6 +16,9 @@ import { allocateEntityId } from '@openkit/protocol';
 import { HostDesiredSetSchema } from '@openkit/worker-protocol';
 import Database from 'better-sqlite3';
 import { afterAll, describe, expect, it } from 'vitest';
+import hostContract from '../../../../docs/core/nanohost-object-contract.json' with {
+  type: 'json',
+};
 import transportRevision from '../hosts/nanohost-transport-revision.json' with { type: 'json' };
 import {
   configuredCorePorts,
@@ -71,6 +74,7 @@ async function writeNanoHostConfig(
   return { port, slots };
 }
 
+/** Sends one JSON body, or a text exactly as it is. */
 async function h2Post(
   client: ClientHttp2Session,
   path: string,
@@ -88,7 +92,7 @@ async function h2Post(
     stream.once('error', reject);
     stream.once('close', () => reject(new Error(`Core closed ${path} without a reply.`)));
   });
-  stream.end(JSON.stringify(body));
+  stream.end(typeof body === 'string' ? body : JSON.stringify(body));
   const status = await statusPromise;
   const chunks: Buffer[] = [];
   for await (const chunk of stream) chunks.push(Buffer.from(chunk));
@@ -279,13 +283,16 @@ describe('Core prepares the NanoHost extension database at boot', () => {
 
       const epoch = allocateEntityId('hepoch');
       const receiptStoreId = 'a'.repeat(64);
+      // The most places that the contract of Core and Host allows for one Host.
+      const { maxObjects, objectsPerSandboxBudget, maxSnapshotBytes } = hostContract.bounds;
+      const slotCount = maxObjects / objectsPerSandboxBudget;
       const ready = await h2Post(client, '/api/nanohost/transport/session/readiness', {
         physicalEpoch: epoch,
         receiptStoreId,
         predecessorFenced: true,
         ready: true,
-        slotCount: 4,
-        machineMaxSandboxes: 8,
+        slotCount,
+        machineMaxSandboxes: slotCount,
         freshEmpty: true,
         hostSequence: 1,
         liveSandboxes: [],
@@ -299,8 +306,8 @@ describe('Core prepares the NanoHost extension database at boot', () => {
         receiptStoreId,
         predecessorFenced: true,
         ready: true,
-        slotCount: 4,
-        machineMaxSandboxes: 8,
+        slotCount,
+        machineMaxSandboxes: slotCount,
         freshEmpty: true,
         hostSequence: 2,
         liveSandboxes: [],
@@ -372,6 +379,18 @@ describe('Core prepares the NanoHost extension database at boot', () => {
         seq: 3,
       });
       expect(wrongEpoch.status).toBe(409);
+
+      // A report may be as long as the contract allows, and not one byte longer.
+      const longest = JSON.stringify({ ...sync1Body, seq: 3 }).padEnd(maxSnapshotBytes);
+      const tooLong = await h2Post(
+        client,
+        '/api/nanohost/transport/objects/exchange',
+        `${longest} `
+      );
+      expect(tooLong.status).toBe(413);
+      expect(JSON.parse(tooLong.text)).toMatchObject({ code: 'nanohost_object_payload_too_large' });
+      const atBound = await h2Post(client, '/api/nanohost/transport/objects/exchange', longest);
+      expect(atBound.status).toBe(200);
     } finally {
       client.destroy();
     }
