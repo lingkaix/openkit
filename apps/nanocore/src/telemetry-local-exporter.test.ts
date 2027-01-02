@@ -309,7 +309,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
     const cap = 5_500;
     const filesByBoot: string[][] = [];
     for (let boot = 0; boot < 3; boot++) {
-      vi.setSystemTime(new Date(`2027-01-0${boot + 1}T12:00:00.000Z`));
+      vi.setSystemTime(new Date(`2026-01-0${boot + 1}T12:00:00.000Z`));
       start({ OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: String(cap) });
       startTurnQueueWaitTelemetry({ turnId: `turn-${boot}-${incompressibleToken(boot, 80)}` });
       await shutdownTelemetry();
@@ -370,14 +370,14 @@ describe('local telemetry through the production SDK lifecycle', () => {
     'drops batches when filesystem headroom is %s without unlinking prior days on unknown EIO or touching today',
     async (failure) => {
       vi.useFakeTimers({ toFake: ['Date'] });
-      vi.setSystemTime(new Date('2027-01-01T10:00:00.000Z'));
+      vi.setSystemTime(new Date('2026-01-01T10:00:00.000Z'));
       start();
       startTurnQueueWaitTelemetry({ turnId: 'turn-prior-day' });
       await shutdownTelemetry();
       const priorDayFiles = await segmentFiles();
       expect(priorDayFiles).toHaveLength(1);
 
-      vi.setSystemTime(new Date('2027-01-02T10:00:00.000Z'));
+      vi.setSystemTime(new Date('2026-01-02T10:00:00.000Z'));
       start();
       startTurnQueueWaitTelemetry({ turnId: 'turn-today-before-pressure' });
       await shutdownTelemetry();
@@ -444,7 +444,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
 
   it('reads the existing reserve and drops on low or unknown allowance without unlinking prior days on unknown', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(new Date('2027-01-01T12:00:00.000Z'));
+    vi.setSystemTime(new Date('2026-01-01T12:00:00.000Z'));
     const reserve = vi.fn(() => 1_000_000_000);
     const options = {
       bootId: BOOT_ID,
@@ -460,7 +460,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
     expect(reserve).toHaveBeenCalled();
 
     // Test unknown reserve (NaN, unsafe integer) first: Ruling 3 requires prior-day files to survive untouched.
-    vi.setSystemTime(new Date('2027-01-02T12:00:00.000Z'));
+    vi.setSystemTime(new Date('2026-01-02T12:00:00.000Z'));
     for (const unknownReserve of [Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
       reserve.mockReturnValue(unknownReserve);
       startTelemetry(options as never);
@@ -619,7 +619,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
     }) as typeof fs.unlink);
 
     for (let dayOffset = 0; dayOffset < 4; dayOffset += 1) {
-      vi.setSystemTime(new Date(`2027-01-0${dayOffset + 1}T14:00:00.000Z`));
+      vi.setSystemTime(new Date(`2026-01-0${dayOffset + 1}T14:00:00.000Z`));
       start(
         {
           OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: String(totalCap),
@@ -777,7 +777,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
 
   it('preserves spent today bytes across restarts, lower-then-raise limit changes on the same UTC day, and foreign entries', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(new Date('2027-01-01T18:00:00.000Z'));
+    vi.setSystemTime(new Date('2026-01-01T18:00:00.000Z'));
 
     // Day 1: write one prior-day file plus plant foreign file, directory, and segment-named symlink.
     start(
@@ -799,18 +799,18 @@ describe('local telemetry through the production SDK lifecycle', () => {
     const foreignFile = join(telemetryDirectory, 'foreign.txt');
     const foreignDir = join(
       telemetryDirectory,
-      '2026-12-31T00-00-00.000Z-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.jsonl.gz'
+      '2025-12-31T00-00-00.000Z-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa.jsonl.gz'
     );
     const foreignSymlink = join(
       telemetryDirectory,
-      '2026-12-30T00-00-00.000Z-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.jsonl.gz'
+      '2025-12-30T00-00-00.000Z-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb.jsonl.gz'
     );
     await fs.writeFile(foreignFile, 'foreign-file-bytes');
     await fs.mkdir(foreignDir, { mode: 0o700 });
     await fs.symlink(externalTarget, foreignSymlink);
 
     // Day 2: write ~2,400 gz bytes under 4,000 daily / 6,000 total.
-    vi.setSystemTime(new Date('2027-01-02T09:00:00.000Z'));
+    vi.setSystemTime(new Date('2026-01-02T09:00:00.000Z'));
     start(
       {
         OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: '6000',
@@ -827,7 +827,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
     await shutdownTelemetry();
 
     const day2OwnedFiles = (await ownedSegmentFiles()).filter((f) =>
-      basename(f).startsWith('2027-01-02')
+      basename(f).startsWith('2026-01-02')
     );
     expect(day2OwnedFiles).toHaveLength(1);
     const spentDay2Bytes = (await fs.lstat(day2OwnedFiles[0]!)).size;
@@ -847,7 +847,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
     // startTurnQueueWaitTelemetry ends worker.turn.dispatch (1 request), and .finish ends worker.queue.wait (2nd request).
     startTurnQueueWaitTelemetry({ turnId: 'turn-blocked-under-lowered' }).finish('success');
     await new Promise((resolve) => setTimeout(resolve, 60));
-    expect(readLocalTelemetryBudget(new Date('2027-01-02T10:00:00.000Z'))).toEqual({
+    expect(readLocalTelemetryBudget(new Date('2026-01-02T10:00:00.000Z'))).toEqual({
       usedBytes: spentDay2Bytes,
       limitBytes: loweredCap,
       todayBytes: spentDay2Bytes,
@@ -874,14 +874,14 @@ describe('local telemetry through the production SDK lifecycle', () => {
       turnId: `turn-exceeds-remaining-budget-${incompressibleToken(4, 30)}`,
     });
     await new Promise((resolve) => setTimeout(resolve, 60));
-    expect(readLocalTelemetryBudget(new Date('2027-01-02T11:00:00.000Z'))!.droppedRequests).toBe(1);
-    expect(readLocalTelemetryBudget(new Date('2027-01-02T11:00:00.000Z'))!.todayBytes).toBe(
+    expect(readLocalTelemetryBudget(new Date('2026-01-02T11:00:00.000Z'))!.droppedRequests).toBe(1);
+    expect(readLocalTelemetryBudget(new Date('2026-01-02T11:00:00.000Z'))!.todayBytes).toBe(
       spentDay2Bytes
     );
     await shutdownTelemetry();
 
     // Next UTC day under the lowered cap: yesterday's larger file is now a prior day and rolls off, and new writes resume.
-    vi.setSystemTime(new Date('2027-01-03T01:00:00.000Z'));
+    vi.setSystemTime(new Date('2026-01-03T01:00:00.000Z'));
     start(
       {
         OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: '2500',
@@ -908,7 +908,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
     vi.useFakeTimers({ toFake: ['Date'] });
 
     // 1. Seed Day 1 segment, then step to Day 2 with tight total cap requiring Day 1 eviction.
-    vi.setSystemTime(new Date('2027-01-01T12:00:00.000Z'));
+    vi.setSystemTime(new Date('2026-01-01T12:00:00.000Z'));
     start(
       {
         OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: '4000',
@@ -925,7 +925,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
     const day1Bytes = (await fs.lstat(day1File!)).size;
 
     // 1a. Lowering ONLY daily cap while total cap still has room removes NO prior-day files at startup or on refused write.
-    vi.setSystemTime(new Date('2027-01-02T09:00:00.000Z'));
+    vi.setSystemTime(new Date('2026-01-02T09:00:00.000Z'));
     start(
       {
         OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: String(day1Bytes * 4),
@@ -936,7 +936,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
     startTurnQueueWaitTelemetry({ turnId: 'turn-over-lowered-daily-only' }).finish('success');
     await new Promise((resolve) => setTimeout(resolve, 60));
     expect((await fs.lstat(day1File!)).size).toBe(day1Bytes);
-    expect(readLocalTelemetryBudget(new Date('2027-01-02T09:01:00.000Z'))).toEqual({
+    expect(readLocalTelemetryBudget(new Date('2026-01-02T09:01:00.000Z'))).toEqual({
       usedBytes: day1Bytes,
       limitBytes: day1Bytes * 4,
       todayBytes: 0,
@@ -976,7 +976,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
     await vi.waitFor(async () => {
       const files = await ownedSegmentFiles();
       expect(files).toHaveLength(1);
-      expect(basename(files[0]!)).toMatch(/^2027-01-02/);
+      expect(basename(files[0]!)).toMatch(/^2026-01-02/);
     });
     await shutdownTelemetry();
 
@@ -988,7 +988,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
     const externalTarget = join(root, 'swap-target.txt');
     await fs.writeFile(externalTarget, 'never-delete-target');
 
-    vi.setSystemTime(new Date('2027-01-03T10:00:00.000Z'));
+    vi.setSystemTime(new Date('2026-01-03T10:00:00.000Z'));
     start(
       {
         OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: String(swapCap),
@@ -1019,7 +1019,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
     await fs.unlink(day2File!);
 
     // 3. A2: Clock step backward never evicts a future UTC day; returning to that day still honors its spent bytes.
-    vi.setSystemTime(new Date('2027-01-05T12:00:00.000Z'));
+    vi.setSystemTime(new Date('2026-01-05T12:00:00.000Z'));
     start(
       {
         OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: '4000',
@@ -1037,7 +1037,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
     const exactDay5Cap = day5Bytes + 20;
 
     // Step clock back to Jan 4 under exactDay5Cap: Jan 5 is a future day, counts in total, and must not be evicted.
-    vi.setSystemTime(new Date('2027-01-04T12:00:00.000Z'));
+    vi.setSystemTime(new Date('2026-01-04T12:00:00.000Z'));
     start(
       {
         OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: String(exactDay5Cap),
@@ -1051,7 +1051,7 @@ describe('local telemetry through the production SDK lifecycle', () => {
     expect(await ownedSegmentFiles()).toEqual([day5File]);
 
     // Step clock forward back to Jan 5: already spent day5Bytes, so another batch still drops.
-    vi.setSystemTime(new Date('2027-01-05T13:00:00.000Z'));
+    vi.setSystemTime(new Date('2026-01-05T13:00:00.000Z'));
     start(
       {
         OPENKIT_TELEMETRY_LOCAL_MAX_BYTES: String(exactDay5Cap),

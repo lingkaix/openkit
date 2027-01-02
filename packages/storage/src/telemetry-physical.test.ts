@@ -47,17 +47,17 @@ function filesystemCapacity(
 describe('confined telemetry segment inventory and live measurement', () => {
   it('creates a private .telemetry directory, orders owned .jsonl.gz files chronologically, and ignores foreign entries', async () => {
     const { root, directory } = await fixture();
-    expect(measureTelemetrySegmentsSync(directory, '2027-01-02')).toBe('unknown');
+    expect(measureTelemetrySegmentsSync(directory, '2026-01-02')).toBe('unknown');
     expect(await listTelemetrySegments(directory)).toEqual([]);
     expect((await fs.stat(directory)).mode & 0o777).toBe(0o700);
-    expect(measureTelemetrySegmentsSync(directory, '2027-01-02')).toEqual({
+    expect(measureTelemetrySegmentsSync(directory, '2026-01-02')).toEqual({
       usedBytes: 0,
       todayBytes: 0,
     });
 
-    const ownedA = '2027-01-01T23-59-59.900Z-11111111-1111-4111-8111-111111111111.jsonl.gz';
-    const ownedB = '2027-01-02T00-00-01.100Z-22222222-2222-4222-8222-222222222222.jsonl.gz';
-    const ownedC = '2027-01-02T00-00-01.100Z-11111111-1111-4111-8111-111111111111.jsonl.gz';
+    const ownedA = '2026-01-01T23-59-59.900Z-11111111-1111-4111-8111-111111111111.jsonl.gz';
+    const ownedB = '2026-01-02T00-00-01.100Z-22222222-2222-4222-8222-222222222222.jsonl.gz';
+    const ownedC = '2026-01-02T00-00-01.100Z-11111111-1111-4111-8111-111111111111.jsonl.gz';
     await fs.writeFile(join(directory, ownedB), Buffer.from([1, 2, 3, 4]));
     await fs.writeFile(join(directory, ownedA), Buffer.from([9, 8]));
     await fs.writeFile(join(directory, ownedC), Buffer.from([7]));
@@ -67,35 +67,35 @@ describe('confined telemetry segment inventory and live measurement', () => {
     await fs.writeFile(externalTarget, 'external-bytes');
     await fs.writeFile(join(directory, 'operator-note.txt'), 'keep-me');
     await fs.writeFile(
-      join(directory, '2027-02-31T00-00-00.000Z-33333333-3333-4333-8333-333333333333.jsonl.gz'),
+      join(directory, '2026-02-31T00-00-00.000Z-33333333-3333-4333-8333-333333333333.jsonl.gz'),
       'invalid-date'
     );
     await fs.mkdir(
-      join(directory, '2027-01-02T01-00-00.000Z-44444444-4444-4444-8444-444444444444.jsonl.gz')
+      join(directory, '2026-01-02T01-00-00.000Z-44444444-4444-4444-8444-444444444444.jsonl.gz')
     );
     await fs.symlink(
       externalTarget,
-      join(directory, '2027-01-02T02-00-00.000Z-55555555-5555-4555-8555-555555555555.jsonl.gz')
+      join(directory, '2026-01-02T02-00-00.000Z-55555555-5555-4555-8555-555555555555.jsonl.gz')
     );
     const hardlinkSource = join(root, 'hardlinked-source');
     await fs.writeFile(hardlinkSource, 'shared-inode');
     await fs.link(
       hardlinkSource,
-      join(directory, '2027-01-02T03-00-00.000Z-66666666-6666-4666-8666-666666666666.jsonl.gz')
+      join(directory, '2026-01-02T03-00-00.000Z-66666666-6666-4666-8666-666666666666.jsonl.gz')
     );
 
     const inventory = await listTelemetrySegments(directory);
     expect(inventory.map((entry) => entry.name)).toEqual([ownedA, ownedC, ownedB]);
     expect(inventory.map((entry) => ({ day: entry.day, bytes: entry.bytes }))).toEqual([
-      { day: '2027-01-01', bytes: 2 },
-      { day: '2027-01-02', bytes: 1 },
-      { day: '2027-01-02', bytes: 4 },
+      { day: '2026-01-01', bytes: 2 },
+      { day: '2026-01-02', bytes: 1 },
+      { day: '2026-01-02', bytes: 4 },
     ]);
-    expect(measureTelemetrySegmentsSync(directory, '2027-01-02')).toEqual({
+    expect(measureTelemetrySegmentsSync(directory, '2026-01-02')).toEqual({
       usedBytes: 7,
       todayBytes: 5,
     });
-    expect(measureTelemetrySegmentsSync(directory, '2027-01-03')).toEqual({
+    expect(measureTelemetrySegmentsSync(directory, '2026-01-03')).toEqual({
       usedBytes: 7,
       todayBytes: 0,
     });
@@ -113,7 +113,7 @@ describe('confined telemetry segment inventory and live measurement', () => {
       await fs.mkdir(target, { recursive: true });
       const sentinel = join(
         target,
-        '2027-01-02T00-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz'
+        '2026-01-02T00-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz'
       );
       const bytes = Buffer.from('external diagnostic bytes');
       await fs.writeFile(sentinel, bytes);
@@ -121,7 +121,7 @@ describe('confined telemetry segment inventory and live measurement', () => {
       await fs.rm(linkedPath, { recursive: true });
       await fs.symlink(outside, linkedPath, 'dir');
       await expect(listTelemetrySegments(directory)).rejects.toThrow();
-      expect(measureTelemetrySegmentsSync(directory, '2027-01-02')).toBe('unknown');
+      expect(measureTelemetrySegmentsSync(directory, '2026-01-02')).toBe('unknown');
       expect(await fs.readFile(sentinel)).toEqual(bytes);
     }
   );
@@ -135,7 +135,7 @@ describe('confined telemetry segment inventory and live measurement', () => {
       const bytes = Buffer.from('retained non-directory');
       await fs.writeFile(target, bytes);
       await expect(listTelemetrySegments(directory)).rejects.toThrow();
-      expect(measureTelemetrySegmentsSync(directory, '2027-01-02')).toBe('unknown');
+      expect(measureTelemetrySegmentsSync(directory, '2026-01-02')).toBe('unknown');
       expect(await fs.readFile(target)).toEqual(bytes);
     }
   );
@@ -226,14 +226,14 @@ describe('open-write-close telemetry segment ownership and replacement protectio
   it('exclusively creates 0o600 files, appends when identity matches, and closes descriptors after each write', async () => {
     const { directory } = await fixture();
     await listTelemetrySegments(directory);
-    const firstName = '2027-01-02T10-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz';
+    const firstName = '2026-01-02T10-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz';
     const firstBytes = Buffer.from([0x1f, 0x8b, 0x08, 0x00]);
     const secondBytes = Buffer.from('second-member');
 
     const created = await writeTelemetrySegment(
       directory,
       undefined,
-      () => ({ name: firstName, day: '2027-01-02' }),
+      () => ({ name: firstName, day: '2026-01-02' }),
       firstBytes
     );
     expect(created.name).toBe(firstName);
@@ -266,7 +266,7 @@ describe('open-write-close telemetry segment ownership and replacement protectio
       const { root, directory } = await fixture();
       await listTelemetrySegments(directory);
       const collidingName =
-        '2027-01-02T10-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz';
+        '2026-01-02T10-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz';
       const original =
         kind === 'existing file' ? join(directory, collidingName) : join(root, 'orig');
       const retained = Buffer.from('retained-foreign-bytes');
@@ -279,7 +279,7 @@ describe('open-write-close telemetry segment ownership and replacement protectio
         writeTelemetrySegment(
           directory,
           undefined,
-          () => ({ name: collidingName, day: '2027-01-02' }),
+          () => ({ name: collidingName, day: '2026-01-02' }),
           Buffer.from('new-telemetry')
         )
       ).rejects.toThrow();
@@ -299,15 +299,15 @@ describe('open-write-close telemetry segment ownership and replacement protectio
     async (replacementKind) => {
       const { root, directory } = await fixture();
       await listTelemetrySegments(directory);
-      const firstName = '2027-01-02T10-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz';
-      const secondName = '2027-01-02T10-00-01.000Z-22222222-2222-4222-8222-222222222222.jsonl.gz';
+      const firstName = '2026-01-02T10-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz';
+      const secondName = '2026-01-02T10-00-01.000Z-22222222-2222-4222-8222-222222222222.jsonl.gz';
       const firstPayload = Buffer.from('initial-owned-bytes');
       const secondPayload = Buffer.from('next-owned-bytes');
 
       const active = await writeTelemetrySegment(
         directory,
         undefined,
-        () => ({ name: firstName, day: '2027-01-02' }),
+        () => ({ name: firstName, day: '2026-01-02' }),
         firstPayload
       );
       const firstPath = join(directory, firstName);
@@ -335,7 +335,7 @@ describe('open-write-close telemetry segment ownership and replacement protectio
       const rotated = await writeTelemetrySegment(
         directory,
         active,
-        () => ({ name: secondName, day: '2027-01-02' }),
+        () => ({ name: secondName, day: '2026-01-02' }),
         secondPayload
       );
       expect(rotated.name).toBe(secondName);
@@ -361,8 +361,8 @@ describe('open-write-close telemetry segment ownership and replacement protectio
   it('refuses a short write without retrying and propagates close failures', async () => {
     const { directory } = await fixture();
     await listTelemetrySegments(directory);
-    const shortName = '2027-01-02T10-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz';
-    const closeFailName = '2027-01-02T10-00-01.000Z-22222222-2222-4222-8222-222222222222.jsonl.gz';
+    const shortName = '2026-01-02T10-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz';
+    const closeFailName = '2026-01-02T10-00-01.000Z-22222222-2222-4222-8222-222222222222.jsonl.gz';
     const payload = Buffer.from('complete-compressed-member');
 
     const realOpen = fs.open.bind(fs);
@@ -384,7 +384,7 @@ describe('open-write-close telemetry segment ownership and replacement protectio
       writeTelemetrySegment(
         directory,
         undefined,
-        () => ({ name: shortName, day: '2027-01-02' }),
+        () => ({ name: shortName, day: '2026-01-02' }),
         payload
       )
     ).rejects.toThrow('Incomplete telemetry append.');
@@ -406,7 +406,7 @@ describe('open-write-close telemetry segment ownership and replacement protectio
       writeTelemetrySegment(
         directory,
         undefined,
-        () => ({ name: closeFailName, day: '2027-01-02' }),
+        () => ({ name: closeFailName, day: '2026-01-02' }),
         payload
       )
     ).rejects.toThrow('Selected close failure.');
@@ -416,7 +416,7 @@ describe('open-write-close telemetry segment ownership and replacement protectio
   it('re-verifies segment identity before removal and refuses symlinks, replacements, or hardlinks without unlinking', async () => {
     const { root, directory } = await fixture();
     await listTelemetrySegments(directory);
-    const name = '2027-01-01T10-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz';
+    const name = '2026-01-01T10-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz';
     const filePath = join(directory, name);
     await fs.writeFile(filePath, Buffer.from('original-segment'));
     const [listed] = await listTelemetrySegments(directory);

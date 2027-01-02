@@ -5943,7 +5943,7 @@ class TelemetrySiblingMountTests(unittest.TestCase):
             effects.bind(root)
             telemetry_dir = Path(effects.data_root + ".telemetry")
             telemetry_dir.mkdir(mode=0o700)
-            retained = telemetry_dir / "2027-01-02T00-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz"
+            retained = telemetry_dir / "2026-01-02T00-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz"
             retained.write_bytes(b"retained-gzip-bytes")
             effects.extra_mounts = [
                 {
@@ -6022,7 +6022,7 @@ class TelemetrySiblingMountTests(unittest.TestCase):
                 config_path = write_config(root)
                 effects.bind(root)
                 telemetry_dir = Path(effects.data_root + ".telemetry")
-                retained = telemetry_dir / "2027-01-01T00-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz"
+                retained = telemetry_dir / "2026-01-01T00-00-00.000Z-11111111-1111-4111-8111-111111111111.jsonl.gz"
                 if precreate:
                     telemetry_dir.mkdir(mode=0o700)
                     retained.write_bytes(b"prior-telemetry-bytes")

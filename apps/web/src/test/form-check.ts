@@ -277,7 +277,8 @@ export function textField(user: User, label: string) {
     async fill(value: string) {
       await waitFor(() => expect(field()).toBeEnabled());
       await user.clear(field());
-      await user.type(field(), value);
+      await user.click(field());
+      await user.paste(value);
       expect(field()).toHaveValue(value);
     },
     field,

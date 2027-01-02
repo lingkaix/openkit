@@ -63,6 +63,41 @@ function writeFixtureRepo(files) {
   return root;
 }
 
+test('a fixed date that is still to come is refused in tests and their support', async (t) => {
+  const { validateTestGovernance } = await loadGovernance();
+  // The dates and the check read one clock, at noon, so no day ends between them.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-01T12:00:00.000Z') });
+  const inDays = (days) => new Date(Date.now() + days * 86_400_000).toISOString();
+  const use = (date) => `export const expiresAt = '${date}';\n`;
+  const root = writeFixtureRepo({
+    'packages/a/src/soon.test.ts': use(inDays(2)),
+    'packages/a/src/later-test-support.ts': use(inDays(4000).slice(0, 10)),
+    'scripts/tool.test.py': `EXPIRES_AT = "${inDays(300)}"\n`,
+    'packages/a/src/passed.test.ts': use(inDays(-2)) + use('2099-01-01T00:00:00.000Z'),
+    'packages/a/src/product.ts': use(inDays(2)),
+    'packages/a/src/this-hour.test.ts': use(inDays(1 / 24)),
+    'packages/a/src/an-hour-ago.test.ts': use(inDays(-1 / 24)),
+    'packages/a/src/this-day.test.ts': use(inDays(0).slice(0, 10)),
+  });
+  try {
+    assert.deepEqual(
+      validateTestGovernance(root)
+        .filter((error) => error.includes('will pass'))
+        .map((error) => error.slice(root.length + 1).split(':')[0])
+        .sort(),
+      [
+        'packages/a/src/later-test-support.ts',
+        'packages/a/src/soon.test.ts',
+        'packages/a/src/this-day.test.ts',
+        'packages/a/src/this-hour.test.ts',
+        'scripts/tool.test.py',
+      ]
+    );
+  } finally {
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
 test('validateTestGovernance rejects a skip reachable from catch', async () => {
   const { validateTestGovernance } = await loadGovernance();
   const root = writeFixtureRepo({

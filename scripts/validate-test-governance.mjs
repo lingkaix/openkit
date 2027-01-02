@@ -136,6 +136,7 @@ export function validateTestGovernance(root) {
     });
   }
   errors.push(...supportFindings(resolvedRoot));
+  errors.push(...calendarFindings(resolvedRoot));
   const chat = join(resolvedRoot, 'apps/web/src/screens/chat');
   if (existsSync(chat)) {
     for (const file of sourceFiles(chat)) {
@@ -765,8 +766,8 @@ function executeTestSuite(options) {
   return { errors, stderr, stdout };
 }
 
-/** Returns JavaScript and TypeScript source files beneath one directory without generated trees. */
-function sourceFiles(root) {
+/** Returns the source files beneath one directory without generated trees, JavaScript and TypeScript by default. */
+function sourceFiles(root, extension = /\.[cm]?[jt]sx?$/u) {
   const files = [];
   const pending = [root];
   while (pending.length > 0) {
@@ -774,12 +775,45 @@ function sourceFiles(root) {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
       if (entry.isDirectory()) {
         if (!IGNORED_DIRECTORIES.has(entry.name)) pending.push(resolve(directory, entry.name));
-      } else if (entry.isFile() && /\.[cm]?[jt]sx?$/u.test(entry.name)) {
+      } else if (entry.isFile() && extension.test(entry.name)) {
         files.push(resolve(directory, entry.name));
       }
     }
   }
   return files.sort();
+}
+
+/**
+ * A fixed date or time that is still to come passes one day, and the same test can then give another answer. A date that
+ * has passed stays passed, and nobody waits for the last decade of the century. This rule only becomes weaker with
+ * time, so the calendar alone never turns it red.
+ */
+function calendarFindings(root) {
+  const now = Date.now();
+  // A date without a time lasts until the end of its day.
+  const passes = (date, time = 'T23:59:59.999Z') => Date.parse(date + time);
+  return sourceFiles(root, /\.(?:[cm]?[jt]sx?|py)$/u)
+    .filter((path) =>
+      /\.(?:test|spec)\.|[-./]test-support[./]|[./]fixtures?[./]|\/(?:tests|e2e)\//u.test(
+        `/${relative(root, path).split('\\').join('/')}`
+      )
+    )
+    .flatMap((path) =>
+      readFileSync(path, 'utf8')
+        .split('\n')
+        .flatMap((line, index) =>
+          [
+            ...line.matchAll(
+              /\b(20\d\d-[01]\d-[0-3]\d)(T\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:\d\d))?/gu
+            ),
+          ]
+            .filter(([, date, time]) => passes(date, time) > now && date < '2090')
+            .map(
+              ([date]) =>
+                `${path}:${index + 1}: ${date} will pass. Use a past date, a time from the clock of the test, or 2099`
+            )
+        )
+    );
 }
 
 /** Returns test files beneath one repository root without following generated dependency trees. */

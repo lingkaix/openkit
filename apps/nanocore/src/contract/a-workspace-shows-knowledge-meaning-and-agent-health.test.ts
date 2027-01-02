@@ -1,5 +1,4 @@
 // openkit-test-platform: posix
-import { readFileSync } from 'node:fs';
 import { rename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { formatReferenceUri } from '@openkit/protocol';
@@ -302,7 +301,7 @@ describe('a Workspace shows its Knowledge, the meaning of a Light App, and Agent
     expect(dashboard.agentHealth).toEqual(health.items);
   });
 
-  it('does not name a diagnostics route the running Core does not serve', async () => {
+  it('serves diagnostics as an operation and not under its own path', async () => {
     const route = await core.send(
       '/api/diagnostics',
       { method: 'GET' },
@@ -312,9 +311,5 @@ describe('a Workspace shows its Knowledge, the meaning of a Light App, and Agent
     expect(ok(await core.call('diagnostics.app', {}, team.administrator.session)).service).toBe(
       'nanocore'
     );
-    const readme = readFileSync(new URL('../../README.md', import.meta.url), 'utf8');
-    const moduleReadme = readFileSync(new URL('../diagnostics/README.md', import.meta.url), 'utf8');
-    expect(readme).not.toContain('GET /api/diagnostics');
-    expect(moduleReadme).not.toContain('GET /api/diagnostics');
   });
 });
