@@ -60,21 +60,6 @@ export const AgentCatalogEntrySchema = z.object({
 });
 
 /**
- * Short product-visible agent summary for attribution and selection views.
- */
-export const AgentSummarySchema = AgentCatalogEntrySchema.pick({
-  id: true,
-  name: true,
-  kind: true,
-  status: true,
-  modelId: true,
-  defaultProfileId: true,
-  capabilities: true,
-  sandboxSummary: true,
-  health: true,
-});
-
-/**
  * Stable product-visible agent definition.
  */
 export const AgentSchema = AgentCatalogEntrySchema;
