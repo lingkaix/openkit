@@ -7,6 +7,14 @@ import { z } from 'zod';
 
 export type { OpenKitAccessTokenScope } from '@openkit/protocol/retained';
 
+/** Single length and character limit for a client's self-declared name at entry and storage. */
+export const AccessTokenClientNameSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(128)
+  .regex(/^[^\p{Cc}\p{Bidi_Control}]+$/u);
+
 /** Private canonical issuance link, never a caller-supplied grant or a session lifetime. */
 export const ControlAccessTokenIssuerRefSchema = z
   .object({ kind: z.enum(['user', 'token']), id: z.string().min(1) })
@@ -54,6 +62,7 @@ export const ControlAccessTokenVerificationResultSchema = z
     ownerUserId: z.string(),
     issuerRef: ControlAccessTokenIssuerRefSchema.nullable(),
     principalRef: ControlAccessTokenPrincipalRefSchema.nullable(),
+    clientName: AccessTokenClientNameSchema.nullable().optional(),
     scope: OpenKitAccessTokenScopeSchema,
     workspaceIds: z.array(z.string()),
     status: z.enum(['active', 'expired', 'revoked', 'rotated']),

@@ -54,6 +54,8 @@ export interface OpenKitAccessTokenRecord {
   issuerRef: ControlAccessTokenIssuerRef | null;
   /** Actual native Integration selection; only NULL means an ordinary User token. */
   principalRef: ControlAccessTokenPrincipalRef | null;
+  /** Optional self-declared client name shown at browser sign-in consent and carried on rotation. */
+  clientName?: string | null | undefined;
   /** Token scope. */
   scope: OpenKitAccessTokenScope;
   /** Workspace ids bound to workspace-scoped tokens. */
@@ -93,6 +95,7 @@ export interface InsertOpenKitAccessTokenRecordInput {
   readonly predecessorTokenId?: string | null;
   readonly issuerRef?: ControlAccessTokenIssuerRef | null;
   readonly principalRef?: ControlAccessTokenPrincipalRef | null;
+  readonly clientName?: string | null | undefined;
 }
 
 /** Current non-secret deployment-administrator authority proved from durable Token state. */

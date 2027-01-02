@@ -141,6 +141,13 @@
       "when": 1798675200000,
       "tag": "0019_drop_unused_token_run_subject",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1798761600000,
+      "tag": "0020_token_client_name",
+      "breakpoints": true
     }
   ]
 }

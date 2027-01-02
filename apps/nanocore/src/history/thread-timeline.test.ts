@@ -1,8 +1,12 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { type ThreadTimelineInput, ThreadTimelineResponseSchema } from '@openkit/app-api-schemas';
 import { type ActorRef, allocateEntityId, type Item } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { disableCanonicalUserOffMain, identityStorageOps } from '../auth/identity-storage.js';
+import {
+  applyAccessTokenLifecycleOffMain,
+  disableCanonicalUserOffMain,
+  identityStorageOps,
+} from '../auth/identity-storage.js';
 import { startCapabilityCallOffMain } from '../capability/gateway-storage.js';
 import {
   finishCapabilityCall,
@@ -1020,4 +1024,87 @@ it('names every writer of a full page within the limit of the answer', async () 
   expect(new Set(Object.keys(namesOf({ runs, ...rest })))).toEqual(
     new Set([`user:${OWNER}`, ...shown])
   );
+});
+
+it('shows a consented client name in brackets after the person, hides it from non-Workspace readers, and bounds long names', async () => {
+  const { workspaceId, dataRoot } = fixture;
+  const issueNamed = async (
+    ownerUserId: string,
+    clientName: string | null
+  ): Promise<{ kind: 'integration'; id: string; responsibleUserId: string }> => {
+    const tokenId = allocateEntityId('tok');
+    const tokenHash = `sha256:${createHash('sha256').update(tokenId).digest('hex')}`;
+    const issued = await applyAccessTokenLifecycleOffMain(dataRoot, {
+      kind: 'issue',
+      actor: { kind: 'local', userId: OWNER },
+      ownerUserId,
+      scope: 'workspace',
+      workspaceIds: [workspaceId],
+      expiresAt: '2099-01-01T00:00:00.000Z',
+      forMcpClient: true,
+      ...(clientName ? { clientName } : {}),
+      token: { tokenId, tokenHash },
+    } as Parameters<typeof applyAccessTokenLifecycleOffMain>[1]);
+    expect(issued.kind).toBe('issue');
+    return { kind: 'integration', id: tokenId, responsibleUserId: ownerUserId };
+  };
+
+  const claude = await issueNamed(MEMBER, 'Claude Code');
+  const cjkClientA = `${'名'.repeat(32)}A`;
+  const cjkClientB = `${'名'.repeat(32)}B`;
+  const asciiClientA = `${'X'.repeat(95)}A`;
+  const asciiClientB = `${'X'.repeat(95)}B`;
+  const overBudgetClient = '名'.repeat(120);
+  const fittingCjkA = await issueNamed(MEMBER, cjkClientA);
+  const fittingCjkB = await issueNamed(MEMBER, cjkClientB);
+  const fittingAsciiA = await issueNamed(MEMBER, asciiClientA);
+  const fittingAsciiB = await issueNamed(MEMBER, asciiClientB);
+  const longClient = await issueNamed(MEMBER, overBudgetClient);
+  const unnamed = await issueNamed(MEMBER, null);
+  const unowned = { kind: 'integration' as const, id: claude.id, responsibleUserId: null };
+
+  const turnId = await startTurn((id) => [
+    question(id, 'From Claude Code', MEMBER, { actor: claude }),
+    question(id, 'From fitting CJK A', MEMBER, { actor: fittingCjkA }),
+    question(id, 'From fitting CJK B', MEMBER, { actor: fittingCjkB }),
+    question(id, 'From fitting ASCII A', MEMBER, { actor: fittingAsciiA }),
+    question(id, 'From fitting ASCII B', MEMBER, { actor: fittingAsciiB }),
+    question(id, 'From over-budget client', MEMBER, { actor: longClient }),
+    question(id, 'From manual token', MEMBER, { actor: unnamed }),
+  ]);
+
+  const ownerNames = namesOf(await timeline({ view: 'items', turnId }, OWNER));
+  expect(ownerNames[`integration:${claude.id}`]).toBe("Fixture User 2's agent (Claude Code)");
+  expect(ownerNames[`integration:${unnamed.id}`]).toBe("Fixture User 2's agent");
+  expect(ownerNames[`integration:${fittingCjkA.id}`]).toBe(
+    `Fixture User 2's agent (${cjkClientA})`
+  );
+  expect(ownerNames[`integration:${fittingCjkB.id}`]).toBe(
+    `Fixture User 2's agent (${cjkClientB})`
+  );
+  expect(ownerNames[`integration:${fittingAsciiA.id}`]).toBe(
+    `Fixture User 2's agent (${asciiClientA})`
+  );
+  expect(ownerNames[`integration:${fittingAsciiB.id}`]).toBe(
+    `Fixture User 2's agent (${asciiClientB})`
+  );
+  const longLabel = ownerNames[`integration:${longClient.id}`]!;
+  expect(Buffer.byteLength(JSON.stringify(longLabel))).toBeLessThanOrEqual(256);
+  expect(longLabel).toMatch(/^Fixture User 2's agent \(名+\)$/);
+
+  // A reader outside the Workspace learns neither another person's name nor their client's name.
+  workspaceOpen = false;
+  const outsiderNames = namesOf(await timeline({ view: 'items', turnId }, OWNER));
+  expect(outsiderNames[`integration:${claude.id}`]).toBe("Member's agent");
+  const selfNames = namesOf(await timeline({ view: 'items', turnId }, MEMBER));
+  expect(selfNames[`integration:${claude.id}`]).toBe("Fixture User 2's agent (Claude Code)");
+  workspaceOpen = true;
+
+  // Without a responsible person, the client name never stands alone.
+  await endTurn(core(), turnId, { outcome: 'completed' });
+  const unownedTurnId = await startTurn((id) => [
+    question(id, 'Unowned integration', MEMBER, { actor: unowned }),
+  ]);
+  const unownedNames = namesOf(await timeline({ view: 'items', turnId: unownedTurnId }, OWNER));
+  expect(unownedNames[`integration:${unowned.id}`]).toBe('Outside agent');
 });

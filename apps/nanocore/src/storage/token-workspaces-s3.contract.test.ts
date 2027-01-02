@@ -368,7 +368,7 @@ describe('S3 §4.2 token_workspaces Core 0014 migration and identity owner', () 
       const retained = before.tokens.map((token) => {
         const { run_subject_json, ...fields } = token as Record<string, unknown>;
         expect(run_subject_json).toBeNull();
-        return fields;
+        return { ...fields, client_name: null };
       });
       expect(before.bindings).toEqual(pairs);
       applyNativeScopeMigrations(preDb, 'core', CORE_DRIZZLE_DIR);
@@ -376,10 +376,11 @@ describe('S3 §4.2 token_workspaces Core 0014 migration and identity owner', () 
       const after = tokenMigrationState(preDb);
       expect(after.tokens).toEqual(retained);
       expect(after.bindings).toEqual(pairs);
-      expect(after.journal.slice(0, -1)).toEqual(before.journal);
+      expect(after.journal.slice(0, -2)).toEqual(before.journal);
       expect(listAppliedNativeMigrationIds(preDb, 'core')).toEqual([
         ...previousIds,
         'core_0019_drop_unused_token_run_subject',
+        'core_0020_token_client_name',
       ]);
       upgradedJournal = after.journal;
     } finally {

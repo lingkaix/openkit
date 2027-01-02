@@ -5,6 +5,7 @@ import {
   isCanonicalUserActiveInTx,
   lookupCanonicalUserInTx,
 } from '../auth/canonical-user-records.js';
+import { readAccessTokenClientNameInTx } from '../auth/identity-tx.js';
 import { boundedJsonText } from '../bounded-read-text.js';
 import { readRecurringSchedule } from '../runtime/recurring-records.js';
 import type { StorageReadContext } from '../storage/core-write-operation-table.js';
@@ -36,6 +37,8 @@ export interface ActorNames {
 
 const MAX_NAME_BYTES = 256;
 const AGENT_OF = "'s agent";
+const jsonContentBytes = (value: string) => Buffer.byteLength(JSON.stringify(value)) - 2;
+const AGENT_WRAPPER_JSON_BYTES = jsonContentBytes(`${AGENT_OF} ()`);
 const keyOf = ({ kind, id }: Pick<ActorRef, 'kind' | 'id'>) => `${kind}:${id}`;
 
 /**
@@ -81,15 +84,38 @@ export function readActorNames(
     }
   };
 
+  const integrationName = (tokenId: string, responsibleUserId: string): string => {
+    const person = personName(responsibleUserId);
+    const client =
+      seesWorkspace || (caller.kind === 'user' && caller.userId === responsibleUserId)
+        ? readAccessTokenClientNameInTx(coreTx, tokenId)
+        : null;
+    if (!client) {
+      // Only the name gives way: without the words after it, the agent would read as its person.
+      return boundedJsonText(person, MAX_NAME_BYTES - AGENT_OF.length) + AGENT_OF;
+    }
+    const full = `${person}${AGENT_OF} (${client})`;
+    if (Buffer.byteLength(JSON.stringify(full)) <= MAX_NAME_BYTES) return full;
+    const contentBudget = MAX_NAME_BYTES - 2 - AGENT_WRAPPER_JSON_BYTES;
+    const personBytes = jsonContentBytes(person);
+    const clientBytes = jsonContentBytes(client);
+    const personBudget = Math.min(
+      personBytes,
+      Math.max(contentBudget - clientBytes, Math.floor(contentBudget / 2))
+    );
+    const boundedPerson = boundedJsonText(person, personBudget + 2);
+    const clientBudget = contentBudget - jsonContentBytes(boundedPerson);
+    const boundedClient = boundedJsonText(client, clientBudget + 2);
+    return `${boundedPerson}${AGENT_OF} (${boundedClient})`;
+  };
+
   const nameOf = (actor: ActorRef): string => {
     switch (actor.kind) {
       case 'user':
         return personName(actor.id);
       case 'integration':
         return actor.responsibleUserId
-          ? // Only the name gives way: without the words after it, the agent would read as its person.
-            boundedJsonText(personName(actor.responsibleUserId), MAX_NAME_BYTES - AGENT_OF.length) +
-              AGENT_OF
+          ? integrationName(actor.id, actor.responsibleUserId)
           : 'Outside agent';
       case 'automation':
         return automationName(actor.id) || 'Automation';

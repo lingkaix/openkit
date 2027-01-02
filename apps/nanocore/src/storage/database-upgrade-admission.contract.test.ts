@@ -41,6 +41,7 @@ import {
   readCoreJournal,
   readServerOwnerJournal,
 } from './migrate.js';
+import { rewindSqliteDatabaseToMigration } from './test-support/drizzle-rewind.js';
 import { withReadOnlySqliteCopy } from './test-support/read-sqlite-copy.js';
 import { coreTarget, nanohostTarget } from './workspace-target.js';
 
@@ -131,7 +132,11 @@ async function withCwd<T>(dir: string, run: () => Promise<T>): Promise<T> {
 
 /** Seeds a valid deployment and sealed backup using the real shipped journals (version N). */
 async function seedVersionNDeployment(
-  beforeCapture?: (core: Database.Database, userId: string) => void
+  beforeCapture?: (core: Database.Database, userId: string) => void,
+  captureOptions?: {
+    readonly afterCloseBeforeCapture?: (corePath: string) => void;
+    readonly sealCwd?: string;
+  }
 ): Promise<{
   readonly dataRoot: string;
   readonly backupRoot: string;
@@ -158,6 +163,7 @@ async function seedVersionNDeployment(
   } finally {
     core.close();
   }
+  captureOptions?.afterCloseBeforeCapture?.(coreDbPath(dataRoot));
   const nh = new Database(serverStoragePath(dataRoot, 'nanohost'));
   try {
     nh.prepare(
@@ -170,23 +176,30 @@ async function seedVersionNDeployment(
     nh.close();
   }
 
-  const captured = await captureDataRoot({
-    dataRoot,
-    backupRoot,
-    earlier: null,
-    isHeld: true,
-  });
-  await sealDataRootBackup({
-    backupId: 'drb_00000000-0000-72d0-89a7-67474a8170db',
-    backupRoot,
-    captured,
-    startedAt: '2026-12-25T00:00:00.000Z',
-  });
+  const captureAndSeal = async () => {
+    const captured = await captureDataRoot({
+      dataRoot,
+      backupRoot,
+      earlier: null,
+      isHeld: true,
+    });
+    await sealDataRootBackup({
+      backupId: 'drb_00000000-0000-72d0-89a7-67474a8170db',
+      backupRoot,
+      captured,
+      startedAt: '2026-12-25T00:00:00.000Z',
+    });
+  };
+  if (captureOptions?.sealCwd) {
+    await withCwd(captureOptions.sealCwd, captureAndSeal);
+  } else {
+    await captureAndSeal();
+  }
 
   return { dataRoot, backupRoot, userId, targetId };
 }
 
-// Capture with the original Core 0018 journal. The sealed copy is never edited.
+// Seed through the real Token owner, rewind cleanly to Core 0018, then seal with the Core 0018 journal.
 async function sealedTokenBackup(subject: 'absent' | 'encoded null') {
   const prior = makeUpgradedWorkdir([]);
   const path = join(prior, 'drizzle', 'core', 'meta', '_journal.json');
@@ -201,8 +214,8 @@ async function sealedTokenBackup(subject: 'absent' | 'encoded null') {
   });
   const kept = token();
   const ended = token();
-  const deployment = await withCwd(prior, () =>
-    seedVersionNDeployment((core, ownerUserId) => {
+  const deployment = await seedVersionNDeployment(
+    (core, ownerUserId) => {
       controlStoreFor(core).write((tx) => {
         for (const identity of [kept, ended]) {
           insertOpenKitAccessTokenRecordInTx(tx, {
@@ -229,12 +242,29 @@ async function sealedTokenBackup(subject: 'absent' | 'encoded null') {
       );
       expect(issued.has(kept.tokenId)).toBe(true);
       expect(issued.has(ended.tokenId)).toBe(true);
-      if (subject === 'encoded null') {
-        core
-          .prepare("UPDATE openkit_access_tokens SET run_subject_json = 'null' WHERE token_id = ?")
-          .run(kept.tokenId); // write-time-exception: the issuer cannot store a historical encoded null.
-      }
-    })
+    },
+    {
+      sealCwd: prior,
+      afterCloseBeforeCapture: (corePath) => {
+        rewindSqliteDatabaseToMigration(corePath, {
+          scope: 'core',
+          throughTag: '0018_vault_session_fields',
+        });
+        if (subject === 'encoded null') {
+          const historical = new Database(corePath, { fileMustExist: true });
+          try {
+            historical
+              .prepare(
+                "UPDATE openkit_access_tokens SET run_subject_json = 'null' WHERE token_id = ?"
+              )
+              .run(kept.tokenId); // write-time-exception: the issuer cannot store a historical encoded null.
+            historical.pragma('wal_checkpoint(TRUNCATE)');
+          } finally {
+            historical.close();
+          }
+        }
+      },
+    }
   );
   const backupCore = coreDbPath(deployment.backupRoot);
   withReadOnlySqliteCopy(backupCore, (db) => {
@@ -369,7 +399,7 @@ describe('database upgrade admission at start, restore, and serving boundaries (
         );
       expect(use(kept.tokenHash)).toMatchObject({ tokenId: kept.tokenId });
       expect(use(ended.tokenHash)).toBeNull();
-      expect(listAppliedNativeMigrationIds(core, 'core').at(-1)).toBe(
+      expect(listAppliedNativeMigrationIds(core, 'core')).toContain(
         'core_0019_drop_unused_token_run_subject'
       );
       expect(

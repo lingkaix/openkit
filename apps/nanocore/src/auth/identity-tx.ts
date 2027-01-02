@@ -33,6 +33,7 @@ import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operat
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import { restoreRecord, storedRecord } from '../workspace/data-root-restore-record.js';
 import {
+  AccessTokenClientNameSchema,
   AccessTokenScopeError,
   type ControlAccessTokenIssuerRef,
   ControlAccessTokenIssuerRefSchema,
@@ -84,6 +85,7 @@ export interface OpenKitAccessTokenRow {
   owner_user_id: string;
   issuer_ref_json: string | null;
   principal_ref_json: string | null;
+  client_name?: string | null | undefined;
   scope: OpenKitAccessTokenScope;
   status: OpenKitAccessTokenStatus;
   issued_at: string;
@@ -281,6 +283,8 @@ function decodeAccessTokenRow(
       ownerUserId: row.owner_user_id,
       issuerRef: parseIssuerRef(row.issuer_ref_json),
       principalRef,
+      clientName:
+        row.client_name == null ? null : fields.parse(AccessTokenClientNameSchema, row.client_name),
       predecessorTokenId: row.predecessor_token_id,
       revokedAt: row.revoked_at,
       rotatedGraceExpiresAt: row.rotated_grace_expires_at,
@@ -419,6 +423,17 @@ export function currentAccessTokenActorInTx(tx: StorageReadTx, actor: Actor) {
   return readAccessTokenActor(txAuthorityReader(tx), actor);
 }
 
+/** Reads the optional consented client name of one access Token; returns null when absent or invalid. */
+export function readAccessTokenClientNameInTx(tx: StorageReadTx, tokenId: string): string | null {
+  const row = tx.get<{ readonly clientName: string | null }>(
+    'SELECT client_name AS clientName FROM openkit_access_tokens WHERE token_id = ?',
+    tokenId
+  );
+  if (row?.clientName == null) return null;
+  const parsed = AccessTokenClientNameSchema.safeParse(row.clientName);
+  return parsed.success ? parsed.data : null;
+}
+
 /** Inserts and reads back one hash-only access-token record inside an off-Main write transaction. */
 export function insertOpenKitAccessTokenRecordInTx(
   tx: StorageWriteTx,
@@ -431,6 +446,8 @@ export function insertOpenKitAccessTokenRecordInTx(
     input.principalRef == null
       ? null
       : ControlAccessTokenPrincipalRefSchema.parse(input.principalRef);
+  const clientName =
+    input.clientName == null ? null : AccessTokenClientNameSchema.parse(input.clientName);
   if (principalRef?.channel) {
     channelWorkspaceIds.parse(input.workspaceIds);
     checkChannelPrincipal(input);
@@ -450,8 +467,9 @@ export function insertOpenKitAccessTokenRecordInTx(
         expires_at,
         predecessor_token_id,
         issuer_ref_json,
-        principal_ref_json
-      ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)`,
+        principal_ref_json,
+        client_name
+      ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?)`,
     input.tokenId,
     input.tokenHash,
     input.ownerUserId,
@@ -461,7 +479,8 @@ export function insertOpenKitAccessTokenRecordInTx(
     input.expiresAt,
     input.predecessorTokenId ?? null,
     issuerRef === null ? null : JSON.stringify(issuerRef),
-    principalRef === null ? null : JSON.stringify(principalRef)
+    principalRef === null ? null : JSON.stringify(principalRef),
+    clientName
   );
   for (const workspaceId of [...binding.workspaceIds].sort()) {
     tx.run(
@@ -573,6 +592,7 @@ export function rotateOpenKitAccessTokenRecordInTx(
     predecessorTokenId: current.tokenId,
     issuerRef: current.issuerRef,
     principalRef: current.principalRef,
+    clientName: current.clientName,
     scope: current.scope,
     workspaceIds: current.workspaceIds,
   });
@@ -1235,6 +1255,7 @@ export function applyControlAccessTokenLifecycleInTx(
           ? { kind: 'token', id: input.actor.tokenId }
           : { kind: 'user', id: input.actor.userId }
       ),
+      clientName: input.clientName ?? null,
       scope: input.scope,
       workspaceIds: input.workspaceIds,
       issuedAt: now.toISOString(),

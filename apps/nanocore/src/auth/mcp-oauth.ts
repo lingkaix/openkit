@@ -13,6 +13,7 @@ import {
 } from '../policy/admitted-document.js';
 import { requireRouteOn, requireRouteStillOn } from '../route-exposure.js';
 import {
+  AccessTokenClientNameSchema,
   createOpenKitAccessTokenSecret,
   hashOpenKitAccessTokenSecret,
   normalizeOpenKitAccessTokenScope,
@@ -70,14 +71,10 @@ function registeredAddress(uri: string) {
     : uri;
 }
 
+const UNNAMED_CLIENT_NAME = 'Unnamed client';
+
 const registration = z.object({
-  client_name: z
-    .string()
-    .trim()
-    .min(1)
-    .max(128)
-    .regex(/^[^\p{Cc}\p{Bidi_Control}]+$/u)
-    .default('Unnamed client'),
+  client_name: AccessTokenClientNameSchema.optional(),
   redirect_uris: z.array(z.string().refine(validReturn)).min(1).max(4),
   token_endpoint_auth_method: z.literal('none').default('none'),
   grant_types: z
@@ -98,6 +95,7 @@ interface RequestDetails {
 }
 
 interface Consent extends RequestDetails {
+  clientName: string | null;
   state: string | null;
   canWrite: boolean;
   userId: string;
@@ -106,6 +104,7 @@ interface Consent extends RequestDetails {
 }
 
 interface Grant extends RequestDetails {
+  clientName: string | null;
   actor: Actor;
   until: number;
   tokenId: string;
@@ -181,10 +180,10 @@ export function createMcpOAuth(services: CoreServices) {
       const actor = publicOperationActor(context);
       const fields = parameters(query);
       const clientId = fields.get('client_id') ?? '';
-      const client = verify<Pick<z.infer<typeof registration>, 'client_name' | 'redirect_uris'>>(
-        `client:${issuer}`,
-        clientId
-      );
+      const client = verify<{
+        readonly client_name: string | null;
+        readonly redirect_uris: readonly string[];
+      }>(`client:${issuer}`, clientId);
       if (!client)
         throw new OperationError('invalid_client', 'The client must register again.', 400);
       const redirectUri = fields.get('redirect_uri') ?? '';
@@ -210,6 +209,7 @@ export function createMcpOAuth(services: CoreServices) {
       const canWrite = !scopes || scopes.includes('workspace');
       const consentToken = sign(`consent:${issuer}`, {
         clientId,
+        clientName: client.client_name,
         redirectUri,
         resource,
         challenge,
@@ -221,7 +221,7 @@ export function createMcpOAuth(services: CoreServices) {
       } satisfies Consent);
       return {
         userId: actor.userId,
-        clientName: client.client_name,
+        clientName: client.client_name ?? UNNAMED_CLIENT_NAME,
         redirectUri,
         resource,
         workspaces,
@@ -282,6 +282,7 @@ export function createMcpOAuth(services: CoreServices) {
       const tokenId = allocateEntityId('tok');
       codes.set(code, {
         clientId: consent.clientId,
+        clientName: consent.clientName,
         redirectUri: consent.redirectUri,
         resource,
         challenge: consent.challenge,
@@ -313,7 +314,7 @@ export function createMcpOAuth(services: CoreServices) {
       createHash('sha256').update(verifier).digest('base64url') !== grant.challenge
     )
       return;
-    const { actor, tokenId, scope, workspaceIds, expiresAt } = grant;
+    const { actor, tokenId, scope, workspaceIds, expiresAt, clientName } = grant;
     const secret = createOpenKitAccessTokenSecret();
     const result = await withAdmittedPolicySnapshot(services, () => {
       requireRouteStillOn(services, 'POST /api/oauth/token');
@@ -326,6 +327,7 @@ export function createMcpOAuth(services: CoreServices) {
           ownerUserId: actor.userId,
           forMcpClient: true,
           selfMcpOAuth: true,
+          clientName,
           expiresAt,
           ...normalizeOpenKitAccessTokenScope(scope, workspaceIds),
           token: { tokenId, tokenHash: hashOpenKitAccessTokenSecret(secret) },
@@ -400,11 +402,14 @@ export function createMcpOAuth(services: CoreServices) {
         );
       }
       const { client_name, redirect_uris } = parsed.data;
-      const client_id = sign(`client:${issuer}`, { client_name, redirect_uris });
+      const client_id = sign(`client:${issuer}`, {
+        client_name: client_name ?? null,
+        redirect_uris,
+      });
       return c.json(
         {
           client_id,
-          client_name,
+          client_name: client_name ?? UNNAMED_CLIENT_NAME,
           redirect_uris,
           token_endpoint_auth_method: 'none',
           grant_types: ['authorization_code'],

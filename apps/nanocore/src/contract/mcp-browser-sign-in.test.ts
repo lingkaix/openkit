@@ -651,3 +651,105 @@ it('limits outstanding codes and expires a code after one minute without ending 
   expect(endedAfterExpiry).toMatchObject({ status: 409, body: { code: 'connection_offer_ended' } });
   expect(endedAfterExpiry.body.message).not.toBe(full.body.message);
 });
+
+it('keeps the consented client name on the Token across rotation and shows it beside the person in Thread reads', async () => {
+  const { member, owner, administrator, workspaceId } = team;
+  const dataRoot = await copyRoot(team.dataRoot);
+  await arrangeActionRules(dataRoot, administrator.userId, [
+    { workspaceId, userId: member.userId, right: 'action.execute', effect: 'require_approval' },
+  ]);
+  const at = await startCore({ dataRoot, mode: 'server' });
+  const memberName = ok(
+    await at.call(
+      'user.lookup',
+      { selector: { targetUserId: member.userId } },
+      administrator.session
+    )
+  ).displayName as string;
+
+  const connectNamed = async (clientName?: string) => {
+    const registered = ok(
+      await at.request('/api/oauth/register', {
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          ...(clientName === undefined ? {} : { client_name: clientName }),
+          redirect_uris: [redirect],
+        }),
+      })
+    );
+    const { offer, exchange } = await connection(at, browser, registered.client_id);
+    expect(offer.clientName).toBe(clientName ?? 'Unnamed client');
+    const choice = {
+      decision: 'approve',
+      workspaceIds: [workspaceId],
+      access: 'write',
+      expiresAt: offer.expiresAt,
+    };
+    const approved = ok(await decide(at, offer, { choice }));
+    const granted = ok(await exchange(at, approved.redirectTo));
+    return {
+      tokenId: approved.tokenId as string,
+      token: granted.access_token as string,
+      agent: await connectAgent(at, granted.access_token),
+    };
+  };
+
+  const claude = await connectNamed('Claude Code');
+  const cursor = await connectNamed('Cursor');
+  const unnamed = await connectNamed();
+  const manual = await issueToken(at, administrator, member, {
+    scope: 'workspace',
+    workspaceIds: [workspaceId],
+    forMcpClient: true,
+  });
+  const manualAgent = await connectAgent(at, manual.token);
+  const birds = await BirdApp.create(at, workspaceId, owner);
+
+  const startInOwnThread = async (
+    agent: Awaited<ReturnType<typeof connectAgent>>,
+    kind: string
+  ) => {
+    const call = (await birds.find(agent))({ kind });
+    const { answer } = await agent.call('action.call', call);
+    expect(answer.code, JSON.stringify(answer)).toBe('approval_required');
+    return answer.details.threadId as string;
+  };
+
+  const claudeThread = await startInOwnThread(claude.agent, 'heron');
+  const cursorThread = await startInOwnThread(cursor.agent, 'egret');
+  const unnamedThread = await startInOwnThread(unnamed.agent, 'ibis');
+  const manualThread = await startInOwnThread(manualAgent, 'plover');
+
+  // Rotating the consented Token preserves its client name on the successor Token.
+  const rotated = ok(
+    await at.call(
+      'token.rotate',
+      { tokenId: claude.tokenId, graceSeconds: 0 },
+      administrator.session
+    )
+  ) as { token: string };
+  const claudeRotatedAgent = await connectAgent(at, rotated.token);
+  const rotatedThread = await startInOwnThread(claudeRotatedAgent, 'curlew');
+
+  const integrationDisplayName = async (threadId: string) => {
+    const timeline = ok(
+      await at.call('thread.timeline', { workspaceId, threadId }, member.session)
+    ) as { participants: Array<{ kind: string; id: string; displayName: string }> };
+    const dashboard = ok(
+      await at.call('thread.dashboard', { workspaceId, threadId }, administrator.session)
+    ) as { participants: Array<{ kind: string; id: string; displayName: string }> };
+    const timelineActor = timeline.participants.find((p) => p.kind === 'integration');
+    const dashboardActor = dashboard.participants.find((p) => p.kind === 'integration');
+    expect(timelineActor, `timeline ${JSON.stringify(timeline.participants)}`).toBeDefined();
+    expect(dashboardActor, `dashboard ${JSON.stringify(dashboard.participants)}`).toBeDefined();
+    expect(timelineActor!.displayName).toBe(dashboardActor!.displayName);
+    expect(timelineActor!.displayName).not.toContain('tok_');
+    return timelineActor!.displayName;
+  };
+
+  expect(await integrationDisplayName(claudeThread)).toBe(`${memberName}'s agent (Claude Code)`);
+  expect(await integrationDisplayName(rotatedThread)).toBe(`${memberName}'s agent (Claude Code)`);
+  expect(await integrationDisplayName(cursorThread)).toBe(`${memberName}'s agent (Cursor)`);
+  expect(await integrationDisplayName(unnamedThread)).toBe(`${memberName}'s agent`);
+  expect(await integrationDisplayName(manualThread)).toBe(`${memberName}'s agent`);
+});

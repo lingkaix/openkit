@@ -3,6 +3,7 @@ import { CreateOpenKitAccessTokenRequestSchema } from '@openkit/protocol/retaine
 import { z } from 'zod';
 import { ControlCoreSharingActorSchema } from '../storage/workspace-sharing-codecs.js';
 import {
+  AccessTokenClientNameSchema,
   ControlAccessTokenVerificationResultSchema,
   ControlAccessTokenVerificationSchema,
 } from './access-token.js';
@@ -32,6 +33,7 @@ export const ControlAccessTokenLifecycleSchema = z.discriminatedUnion('kind', [
       expiresAt: CreateOpenKitAccessTokenRequestSchema.shape.expiresAt,
       forMcpClient: z.boolean().optional(),
       selfMcpOAuth: z.literal(true).optional(),
+      clientName: AccessTokenClientNameSchema.nullable().optional(),
       token: preparedToken,
     })
     .strict(),
