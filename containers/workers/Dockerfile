@@ -33,7 +33,6 @@ COPY packages/worker-protocol/package.json packages/worker-protocol/package.json
 COPY packages/config-schema/package.json packages/config-schema/package.json
 COPY packages/pi-runtime-contract/package.json packages/pi-runtime-contract/package.json
 COPY packages/worker-shim/package.json packages/worker-shim/package.json
-COPY packages/codex-app-server-schema/package.json packages/codex-app-server-schema/package.json
 COPY packages/pi-runtime-host/package.json packages/pi-runtime-host/package.json
 COPY patches/ patches/
 
@@ -45,7 +44,6 @@ COPY packages/worker-protocol packages/worker-protocol
 COPY packages/config-schema packages/config-schema
 COPY packages/pi-runtime-contract packages/pi-runtime-contract
 COPY packages/worker-shim packages/worker-shim
-COPY packages/codex-app-server-schema packages/codex-app-server-schema
 COPY packages/pi-runtime-host packages/pi-runtime-host
 
 # Deploy production trees directly from pnpm-lock.yaml and the local store without legacy re-resolution.

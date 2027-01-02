@@ -10,26 +10,9 @@ Start from an official immutable OpenShell release and record its version, resol
 
 Before classifying a lost reply as a substrate limit, verify `mutationAdmission` in the [transport assumptions](../../apps/nanohost/openshell/transport-assumptions.json) against the candidate protobuf, SDK request builders and server. Exercise a repeated Create and Delete with the same key, a changed payload, a same-name replacement and an expired replay window. Check the returned native ID. Use raw gRPC for keyed admission when the curated client leaves `request_id` empty. Gateway replay alone cannot settle a Volume writer. Run the [Sandbox name and label vectors](../core/retained-format-register.json) before switching versions.
 
-Rebind and review the three source-backed forward, relay, and pairing entries in `apps/nanohost/openshell/transport-assumptions.json` and the Sandbox network endpoint policy clauses in `apps/nanohost/openshell/network-endpoint-assumptions.json` against every candidate commit, even when their values are unchanged. Review queue multiplicity together with frame size and pairing-buffer size per direction, and verify that rendered endpoints with `advisor_proposed = true` still select `AddressAuthorization::DefaultPublicOnly`; matching source hashes prove identity and staleness only. Keep the smallest Git object closure needed to verify those entries. Do not add protobuf copies, compile probes, RPC inventories, authentication catalogs, upstream history, or a general source review.
+Review the three forward, relay, and pairing entries in `apps/nanohost/openshell/transport-assumptions.json` against the candidate release source at `release.json`'s commit, even when their values are unchanged. Confirm queue multiplicity together with frame size and pairing-buffer size per direction, and update `sourceCommit` plus any changed capacities or derived byte totals. Do not add copied Git objects, protobuf copies, compile probes, RPC inventories, authentication catalogs, upstream history, or a general source review to the repository.
 
-From the OpenKit repository root, use a complete clean checkout of the candidate's immutable release source. Resolve the tag and root tree, then use `git ls-tree` down each of the three recorded source paths to identify the commit, required directory trees, and file blobs:
-
-```bash
-git -C /absolute/path/to/openshell rev-parse 'refs/tags/vX.Y.Z^{commit}'
-git -C /absolute/path/to/openshell rev-parse '<candidate-commit>^{tree}'
-git -C /absolute/path/to/openshell ls-tree <tree-object> <path-component>
-git -C /absolute/path/to/openshell cat-file -t <object-id>
-```
-
-For each object in that minimal closure, retain the exact decoded object payload under its object ID:
-
-```bash
-git -C /absolute/path/to/openshell cat-file <commit-or-tree-or-blob> <object-id> > apps/nanohost/openshell/git-objects/<object-id>
-```
-
-Recompute the SHA-256 of each cited source file, inspect the cited lines in the candidate, and update the source commit, object closure, citations, queue multiplicities, frame sizes, pairing size per direction, and derived byte totals. The integrity test proves that retained bytes, citations, and arithmetic agree; the reviewer must still decide whether the cited code bounds every stock holding point used by the memory argument.
-
-Before testing, inspect the diff and prove that the SDK source, Gateway, Supervisor, licenses, and retained assumption evidence all identify the candidate release. A mixed set is invalid and should be corrected before any live attempt.
+Before testing, inspect the diff and prove that the SDK source, Gateway, Supervisor, licenses, and `transport-assumptions.json` all identify the candidate release. A mixed set is invalid and should be corrected before any live attempt.
 
 ## Run The Fast Foundation
 
@@ -48,7 +31,7 @@ Run the packaging and installed-archive verification in a GNU-tar Linux environm
 OPENKIT_TEST_USE_IMAGE=1 bash scripts/test-env.sh any node --test tests/release-preflight.test.mjs tests/release-workflow.test.mjs tests/package-release-assets.test.mjs tests/nanohost-transport-assumptions.test.mjs
 ```
 
-These root checks are part of the foundation: the Cargo suite alone does not run release-preflight, workflow, packaging, installed-archive, or retained-source-evidence checks. Together the Cargo and root checks must compile the candidate SDK and validate release consistency, packaging inputs, exact byte preservation across arbitrary frame boundaries, backpressure when a queue is full, recovery after consumption resumes, capacity release on EOF, error, cancellation, and closure, and the retained assumption identity and arithmetic. They are required before a live-host attempt, but they do not qualify the stock Gateway and Supervisor, certify the semantic memory proof, or satisfy the A1 noninterference gate.
+These root checks are part of the foundation: the Cargo suite alone does not run release-preflight, workflow, packaging, installed-archive, or transport-assumption checks. Together the Cargo and root checks must compile the candidate SDK and validate release consistency, packaging inputs, exact byte preservation across arbitrary frame boundaries, backpressure when a queue is full, recovery after consumption resumes, capacity release on EOF, error, cancellation, and closure, and the pinned assumption identity and arithmetic. They are required before a live-host attempt, but they do not qualify the stock Gateway and Supervisor, certify the semantic memory proof, or satisfy the A1 noninterference gate.
 
 ## Run Real-Stock Qualification
 
@@ -79,7 +62,7 @@ The real-stock run must use the candidate's official Gateway and Supervisor with
 - cancellation during active transfer with prompt capacity release and no replay;
 - bridge loss, predecessor fencing, and successor readiness inside the accepted recovery bound;
 - the fixed bootstrap monitor and single-file Interactive helper through their success and ambiguous-failure paths; and
-- Sandbox network endpoint contract enforcement: confirm that rendered endpoints carrying `advisor_proposed = true` still select OpenShell's public-only resolved-address rule (`DefaultPublicOnly`) and refuse connections whose resolved address is non-public.
+- Sandbox network endpoint contract enforcement: confirm on the pinned Sandbox that rendered endpoints carrying `advisor_proposed = true` still select OpenShell's public-only resolved-address rule (`DefaultPublicOnly`), refusing connections whose resolved address is non-public while passing a paired allowed-destination control on the same Sandbox.
 
 Always run teardown after a live attempt, including collection or caller failure, using the command in the real-use host cookbook.
 

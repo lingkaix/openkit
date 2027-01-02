@@ -8,7 +8,7 @@ Two directories have their own guide: [`docker/`](docker/README.md) for the imag
 
 - `repo-init.sh` (`pnpm run init`) prepares a new checkout. `test-env.sh` puts a check into the place where it may run.
 - `install-security-tools.mjs`, `install-document-reader.mjs` and `download-native-client-tools.mjs` install the tools that `security-tools.json`, `document-reader-tools.json` and `native-client-tools.json` pin. Change a version or a checksum only in these files. A checksum is verified before anything is unpacked.
-- `retrieval-cargo.sh` runs Cargo for the Retrieval Kernel after `retrieval-dictionary.py` has verified the pinned dictionary. `retrieval-notices.py` collects the license notices of the locked crates and names each notice that is missing.
+- `retrieval-cargo.sh` runs Cargo for the Retrieval Kernel after `retrieval-dictionary.py` has verified the cached pinned dictionary offline or fetched and verified it on a cold cache miss, refusing any corrupt cached file unchanged. `retrieval-notices.py` collects the license notices of the locked crates and names each notice that is missing.
 
 ## Repository Checks
 

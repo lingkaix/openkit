@@ -7,31 +7,12 @@
     "capability": "CreateSandbox and DeleteSandbox admit request_id and can replay a completed result for the configured window (default 24 hours). Unresolved admissions remain protected. Delete replay can return the original sandbox_id.",
     "limit": "The curated SDK sends empty IDs. Keyed use requires the raw request with the original key and payload. The current adapter cannot infer physical absence from gateway replay."
   },
-  "sources": [
-    {
-      "path": "crates/openshell-server/src/grpc/sandbox.rs",
-      "sha256": "sha256:e5ecea276985c4124c18893f5cc7700060ed910b9d9161175627c357c910d4db"
-    },
-    {
-      "path": "crates/openshell-server/src/supervisor_session.rs",
-      "sha256": "sha256:6faacd27df03f2f4f5252c78c3773789ae7b179ea8a07c988cadc559f82a5c7e"
-    },
-    {
-      "path": "crates/openshell-supervisor-process/src/supervisor_session.rs",
-      "sha256": "sha256:ea11a12a53b84599a4136c4d62f65598032480ea6c45a920721fa442f7b889dc"
-    }
-  ],
   "assumptions": [
     {
       "name": "forward-response-queue",
       "chunkBytes": 65536,
       "queueFrames": 256,
       "queuedBytes": 16777216,
-      "sourceLocations": [
-        "crates/openshell-server/src/grpc/sandbox.rs:80",
-        "crates/openshell-server/src/grpc/sandbox.rs:2934",
-        "crates/openshell-server/src/grpc/sandbox.rs:3260-3278"
-      ],
       "reason": "The stock ForwardTcp response queue awaits bounded-channel capacity before another response chunk is enqueued. Its queued contribution is capacity times maximum chunk bytes; account for active read/send frames separately."
     },
     {
@@ -41,13 +22,6 @@
       "queuedBytesPerEndpoint": 262144,
       "endpoints": 2,
       "totalQueuedBytes": 524288,
-      "sourceLocations": [
-        "crates/openshell-server/src/supervisor_session.rs:1235",
-        "crates/openshell-server/src/supervisor_session.rs:1347-1360",
-        "crates/openshell-supervisor-process/src/supervisor_session.rs:331",
-        "crates/openshell-supervisor-process/src/supervisor_session.rs:1141",
-        "crates/openshell-supervisor-process/src/supervisor_session.rs:1231-1260"
-      ],
       "reason": "Both stock RelayStream directions use a bounded 16-frame output queue and a 16 KiB read buffer. Account for each endpoint queue and active read/send frames separately."
     },
     {
@@ -55,7 +29,6 @@
       "bytesPerDirection": 65536,
       "directions": 2,
       "totalBytes": 131072,
-      "sourceLocations": ["crates/openshell-server/src/supervisor_session.rs:1117"],
       "reason": "The stock relay pairing uses one bounded Tokio duplex. Its capacity applies separately in each direction; it is not a limit on the complete relay or process."
     }
   ]

@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readdirSync, readFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
@@ -380,4 +389,196 @@ test('every JS lockfile meets repository dependency floors declared solely in pn
     'containers/test-env/browser-tools/package-lock.json',
   ].flatMap((lockfile) => belowFloorVersions(floors, lockedPackageEntries(lockfile)));
   assert.deepEqual(violations, []);
+});
+
+const retiredUpstreamPaths = [
+  'packages/codex-app-server-schema',
+  'apps/nanohost/openshell/git-objects',
+  'apps/nanohost/openshell/network-endpoint-assumptions.json',
+];
+
+const retiredUpstreamReaderPatterns = [
+  {
+    name: 'codex-schema-package-reader',
+    pattern: /@openkit\/codex-app-server-schema|codex-app-server-schema\/generated-schema/u,
+  },
+  {
+    name: 'openshell-citation-reader',
+    pattern: /openshell\/git-objects|network-endpoint-assumptions\.json|\bsourceLocations\b/u,
+  },
+  {
+    name: 'vendored-ipadic-archive-reader',
+    pattern:
+      /(?:^|[\s'"`/=])vendor\/[^\s'"`]+\.(?:tar\.gz|tgz|tar\.xz|tar\.bz2|zip)\b|packages\/retrieval-kernel\/vendor\/?(?:['"`\s,;)\]]|$)|packages\/retrieval-kernel\/vendor\/(?!IPADIC-COPYING\b|README\.md\b)/u,
+  },
+];
+
+const scannedReaderRoots = ['apps', 'packages', 'scripts', 'containers', 'tests'];
+const ignoredScanDirs = new Set([
+  'node_modules',
+  'dist',
+  'target',
+  '.turbo',
+  '.git',
+  'build',
+  'coverage',
+]);
+const scannedTextFile =
+  /(?:^|\/)(?:Dockerfile|[^/]+\.(?:[cm]?[jt]sx?|py|sh|rs|json|jsonc|ya?ml))$/u;
+
+/** Finds retired copied upstream schemas, raw Git objects, and vendored archives. */
+function findRetiredUpstreamPaths(repoRoot) {
+  const violations = [];
+  for (const relativePath of retiredUpstreamPaths) {
+    if (existsSync(join(repoRoot, relativePath))) {
+      violations.push(`retired upstream path exists: ${relativePath}`);
+    }
+  }
+  const vendorDir = join(repoRoot, 'packages/retrieval-kernel/vendor');
+  if (existsSync(vendorDir)) {
+    for (const entry of readdirSync(vendorDir)) {
+      if (/\.(?:tar\.gz|tgz|tar\.xz|tar\.bz2|zip)$/iu.test(entry)) {
+        violations.push(
+          `retired vendored archive exists: packages/retrieval-kernel/vendor/${entry}`
+        );
+      }
+    }
+  }
+  const transportPath = join(repoRoot, 'apps/nanohost/openshell/transport-assumptions.json');
+  if (existsSync(transportPath)) {
+    const parsed = JSON.parse(readFileSync(transportPath, 'utf8'));
+    if ('sources' in parsed) {
+      violations.push(
+        'retired citation field exists: apps/nanohost/openshell/transport-assumptions.json#sources'
+      );
+    }
+    if (
+      Array.isArray(parsed.assumptions) &&
+      parsed.assumptions.some(
+        (item) => item && typeof item === 'object' && 'sourceLocations' in item
+      )
+    ) {
+      violations.push(
+        'retired citation field exists: apps/nanohost/openshell/transport-assumptions.json#sourceLocations'
+      );
+    }
+  }
+  return violations;
+}
+
+/** Reports references to retired copied upstream packages, citations, or vendored archives. */
+function findRetiredUpstreamReaders(entries) {
+  const violations = [];
+  for (const { path, content } of entries) {
+    if (path === 'tests/security-supply-chain.test.mjs') continue;
+    for (const { name, pattern } of retiredUpstreamReaderPatterns) {
+      if (pattern.test(content)) {
+        violations.push(`${path}: ${name}`);
+      }
+    }
+  }
+  return violations;
+}
+
+/** Collects text source, script, container, and test files beneath the scanned roots. */
+function collectRepoReaderEntries(repoRoot) {
+  const entries = [];
+  const walk = (relativeDir) => {
+    const absoluteDir = join(repoRoot, relativeDir);
+    if (!existsSync(absoluteDir)) return;
+    for (const dirent of readdirSync(absoluteDir, { withFileTypes: true })) {
+      if (ignoredScanDirs.has(dirent.name)) continue;
+      const relativePath = `${relativeDir}/${dirent.name}`;
+      if (dirent.isDirectory()) {
+        walk(relativePath);
+      } else if (dirent.isFile() && scannedTextFile.test(relativePath)) {
+        entries.push({
+          path: relativePath,
+          content: readFileSync(join(repoRoot, relativePath), 'utf8'),
+        });
+      }
+    }
+  };
+  for (const rootDir of scannedReaderRoots) walk(rootDir);
+  return entries;
+}
+
+test('repository keeps only pins, notices, and verified caches — never copied upstream schemas, git objects, archives, or their readers', (t) => {
+  // Self-check: retired paths and retired readers fail while pins, notices, and verified caches pass.
+  const fixture = mkdtempSync(join(tmpdir(), 'supply-chain-upstream-copies-'));
+  t.after(() => rmSync(fixture, { recursive: true, force: true }));
+  mkdirSync(join(fixture, 'packages/codex-app-server-schema'), { recursive: true });
+  mkdirSync(join(fixture, 'apps/nanohost/openshell/git-objects'), { recursive: true });
+  mkdirSync(join(fixture, 'packages/retrieval-kernel/vendor'), { recursive: true });
+  writeFileSync(join(fixture, 'apps/nanohost/openshell/network-endpoint-assumptions.json'), '{}');
+  writeFileSync(
+    join(fixture, 'apps/nanohost/openshell/transport-assumptions.json'),
+    JSON.stringify({ sources: [], assumptions: [{ sourceLocations: [] }] })
+  );
+  writeFileSync(
+    join(fixture, 'packages/retrieval-kernel/vendor/mecab-ipadic-2.7.0-20250920.tar.gz'),
+    'archive'
+  );
+  writeFileSync(join(fixture, 'packages/retrieval-kernel/vendor/IPADIC-COPYING'), 'license');
+  assert.deepEqual(findRetiredUpstreamPaths(fixture), [
+    'retired upstream path exists: packages/codex-app-server-schema',
+    'retired upstream path exists: apps/nanohost/openshell/git-objects',
+    'retired upstream path exists: apps/nanohost/openshell/network-endpoint-assumptions.json',
+    'retired vendored archive exists: packages/retrieval-kernel/vendor/mecab-ipadic-2.7.0-20250920.tar.gz',
+    'retired citation field exists: apps/nanohost/openshell/transport-assumptions.json#sources',
+    'retired citation field exists: apps/nanohost/openshell/transport-assumptions.json#sourceLocations',
+  ]);
+  assert.deepEqual(
+    findRetiredUpstreamReaders([
+      { path: 'a.ts', content: "import '@openkit/codex-app-server-schema';" },
+      { path: 'b.mjs', content: "readFileSync('apps/nanohost/openshell/git-objects/ab/cd');" },
+      {
+        path: 'c.mjs',
+        content: "const f = 'apps/nanohost/openshell/network-endpoint-assumptions.json';",
+      },
+      {
+        path: 'd.py',
+        content: "default='packages/retrieval-kernel/vendor/mecab-ipadic-2.7.0-20250920.tar.gz'",
+      },
+      {
+        path: 'containers/test-env/Dockerfile.copy',
+        content: 'COPY packages/retrieval-kernel/vendor/ /usr/local/lib/openkit/vendor/',
+      },
+      {
+        path: 'containers/test-env/Dockerfile.archive',
+        content:
+          'RUN python3 /usr/local/lib/openkit/retrieval-dictionary.py --archive /usr/local/lib/openkit/vendor/mecab-ipadic-2.7.0-20250920.tar.gz',
+      },
+      {
+        path: 'tests/retrieval-packaging.test.mjs',
+        content: [
+          "const archiveName = 'mecab-ipadic-2.7.0-20250920.tar.gz';",
+          "const archive = join(root, 'packages/retrieval-kernel/vendor', archiveName);",
+        ].join('\n'),
+      },
+      {
+        path: 'allowed.mjs',
+        content: [
+          "const pkg = '@openai/codex';",
+          "const notice = 'packages/retrieval-kernel/vendor/IPADIC-COPYING';",
+          "const cached = '/opt/openkit-lindera/5.3.0-fmt2/mecab-ipadic-2.7.0-20250920.tar.gz';",
+          "const url = 'https://Lindera.dev/mecab-ipadic-2.7.0-20250920.tar.gz';",
+          "const pin = 'apps/nanohost/openshell/release.json';",
+        ].join('\n'),
+      },
+    ]),
+    [
+      'a.ts: codex-schema-package-reader',
+      'b.mjs: openshell-citation-reader',
+      'c.mjs: openshell-citation-reader',
+      'd.py: vendored-ipadic-archive-reader',
+      'containers/test-env/Dockerfile.copy: vendored-ipadic-archive-reader',
+      'containers/test-env/Dockerfile.archive: vendored-ipadic-archive-reader',
+      'tests/retrieval-packaging.test.mjs: vendored-ipadic-archive-reader',
+    ]
+  );
+
+  // Live checkout: zero retired paths and zero retired readers even with files absent.
+  assert.deepEqual(findRetiredUpstreamPaths(process.cwd()), []);
+  assert.deepEqual(findRetiredUpstreamReaders(collectRepoReaderEntries(process.cwd())), []);
 });

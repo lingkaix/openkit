@@ -33,6 +33,6 @@ retrieval-kernel mcp [DIRECTORY]
 
 ## Build and test
 
-`mise.toml` pins the compiler. The package scripts (`build`, `test`, `lint`, `format`) belong to the root tasks, so NanoCore always has a built program before its tests. They run Cargo through `scripts/retrieval-cargo.sh`, which checks the Japanese dictionary in [`vendor/`](vendor/README.md) first; without that script, a first build downloads the dictionary. The App image builds the program for its platform and carries the [license notices](notices/README.md).
+`mise.toml` pins the compiler. The package scripts (`build`, `test`, `lint`, `format`) belong to the root tasks, so NanoCore always has a built program before its tests. They run Cargo through `scripts/retrieval-cargo.sh`, which runs `scripts/retrieval-dictionary.py` to verify the cached Japanese dictionary offline or fetch and verify the pinned archive on a cold cache miss; [`vendor/IPADIC-COPYING`](vendor/README.md) keeps the complete license notice. The App image builds the program for its platform and carries the [license notices](notices/README.md).
 
 The tests use real indexes, compare the scans with an independent search, and end the program in the middle of a publication.

@@ -115,7 +115,6 @@ const digest = digestBuildInputs(
     'scripts/download-native-client-tools.mjs',
     'scripts/native-client-tools.json',
     'scripts/retrieval-dictionary.py',
-    'packages/retrieval-kernel/vendor/mecab-ipadic-2.7.0-20250920.tar.gz',
     'packages/retrieval-kernel/vendor/IPADIC-COPYING',
   ],
   {

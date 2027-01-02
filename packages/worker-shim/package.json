@@ -31,7 +31,6 @@
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "2.16.0",
-    "@openkit/codex-app-server-schema": "workspace:*",
     "@openkit/config-schema": "workspace:*",
     "@openkit/pi-runtime-contract": "workspace:*",
     "@openkit/protocol": "workspace:*",

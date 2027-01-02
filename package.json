@@ -64,6 +64,7 @@
     "check:generated-truth-index": "node scripts/generate-truth-index.mjs --check",
     "check:truth-envelope": "node scripts/check-truth-envelope.mjs",
     "check:omni-validate": "node scripts/check-omni-validate.mjs",
+    "check:codex-app-server": "node packages/worker-shim/scripts/check-codex-app-server.mjs",
     "check:lifecycle-contract": "node scripts/check-lifecycle-contract.mjs"
   },
   "devDependencies": {

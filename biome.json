@@ -80,7 +80,6 @@
       "!packages/models-dev-catalog/snapshots/**/api.json",
       "!packages/models-dev-catalog/snapshots/**/retired.json",
       "!**/packages/protocol/generated",
-      "!**/packages/codex-app-server-schema/generated-schema",
       "!**/*.min.js",
       "!**/*.bundle.js"
     ]
