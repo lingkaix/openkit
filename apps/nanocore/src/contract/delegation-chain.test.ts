@@ -1,8 +1,7 @@
 // openkit-test-platform: posix
 
 import { randomUUID } from 'node:crypto';
-import { readdir, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { readFile } from 'node:fs/promises';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
@@ -13,6 +12,7 @@ import {
   ok,
   type Person,
   startCore,
+  walkLiveTree,
 } from '../test-support/core-process.js';
 import { dispatchFor, openGoal, workerDelegation } from '../test-support/goal-work.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -119,11 +119,8 @@ async function listWorkspaceAudit(
 
 async function exportFilesFor(core: Core, exportId: string): Promise<Map<string, string>> {
   const found = new Map<string, string>();
-  for (const entry of await readdir(core.dataRoot, { recursive: true, withFileTypes: true })) {
-    const fullPath = join(entry.parentPath, entry.name);
-    if (!entry.isFile() || !fullPath.includes(exportId)) continue;
-    found.set(fullPath, await readFile(fullPath, 'utf8'));
-  }
+  for (const { kind, path } of await walkLiveTree(core.dataRoot))
+    if (kind === 'file' && path.includes(exportId)) found.set(path, await readFile(path, 'utf8'));
   return found;
 }
 

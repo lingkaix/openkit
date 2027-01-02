@@ -810,6 +810,16 @@ export interface CoreStart {
   readonly drizzleDir?: string;
 }
 
+/**
+ * What a case that expects a certain UTC day adds to `daysLater` of each Core that it starts. In the last
+ * quarter of an hour of a day this moves Core past midnight, so the day cannot change while the case runs.
+ * Read it once for all Cores of the case, and take the day from `now()` of a Core.
+ */
+export function daysPastMidnight(): number {
+  const leftMs = 86_400_000 - (Date.now() % 86_400_000);
+  return leftMs > 900_000 ? 0 : (leftMs + 60_000) / 86_400_000;
+}
+
 /** For the helpers that start a Core for a case. */
 export const MOVABLE_CLOCK: Pick<CoreStart, 'movableClock' | 'shorterWaits'> = {
   movableClock: true,

@@ -11,6 +11,7 @@ import {
   type Caller,
   type Core,
   copyRoot,
+  daysPastMidnight,
   disposeCores,
   ok,
   startCore,
@@ -474,14 +475,16 @@ describe('a backup of a Workspace that lost files of its Workers', () => {
 
   it('is refused when Core lost something of its own', async () => {
     // A-STO-30
-    const core = await start(await copyRoot(written));
-    const place = placeOf(core);
-    await lose(core, join(contextOf(task), 'instructions.md'), 'missing');
-    ok(await backUp(core));
+    const dataRoot = await copyRoot(written);
+    const place = join(dataRoot, 'workspaces', seed.team.workspaceId);
+    // No Core runs yet: a running one makes and removes files of its databases at any time.
     const files: string[] = [];
     for (const path of await filesBelow(place, '.'))
       if ((await readFile(join(place, path))).includes(BUDGET)) files.push(path);
     expect(files).toHaveLength(1);
+    const core = await start(dataRoot);
+    await lose(core, join(contextOf(task), 'instructions.md'), 'missing');
+    ok(await backUp(core));
     // An unknown file belongs to nobody, also in the directory of a package.
     const unknown = join(contextOf(task), 'unknown.md');
     await writeFile(join(place, unknown), 'Nobody placed this.');
@@ -599,8 +602,8 @@ describe('a backup of a Workspace that lost files of its Workers', () => {
     const path = join(contextOf(task), 'instructions.md');
     await rm(join(dataRoot, 'workspaces', workspaceId, path));
     // The day on which the work was done can have its backup already.
-    const core = await start(dataRoot, 1);
-    const date = new Date(Date.now() + DAY_MS).toISOString().slice(0, 10);
+    const core = await start(dataRoot, daysPastMidnight() + 1);
+    const date = new Date(core.now()).toISOString().slice(0, 10);
     const made = async () => {
       const { auditEvents } = ok(await core.call('audit.server-list', { limit: 100 }, nextDay));
       return auditEvents.find(

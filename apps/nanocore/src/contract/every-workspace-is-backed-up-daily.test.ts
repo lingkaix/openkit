@@ -9,6 +9,7 @@ import {
   type Caller,
   type Core,
   copyRoot,
+  daysPastMidnight,
   disposeCores,
   ok,
   openSession,
@@ -18,6 +19,7 @@ import {
 } from '../test-support/core-process.js';
 
 const DAY_MS = 86_400_000;
+const PAST_MIDNIGHT = daysPastMidnight();
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 /** A Token of the administrator that outlives the days of these cases. */
@@ -32,11 +34,16 @@ interface Day {
 
 /** Starts the deployment so many days later. The owner signs in again, because sessions end. */
 async function startDay(dataRoot: string, daysLater: number): Promise<Day> {
-  const core = await startCore({ dataRoot, mode: 'server', identified: true, daysLater });
+  const core = await startCore({
+    dataRoot,
+    mode: 'server',
+    identified: true,
+    daysLater: PAST_MIDNIGHT + daysLater,
+  });
   return {
     core,
     owner: await openSession(core, 'owner'),
-    date: new Date(Date.now() + daysLater * DAY_MS).toISOString().slice(0, 10),
+    date: new Date(core.now()).toISOString().slice(0, 10),
   };
 }
 
@@ -158,7 +165,11 @@ describe('a Workspace that nobody backs up', () => {
   it('gets one on each day, also without a change; Core keeps the newest seven and every backup that a person made', async () => {
     const { workspaceId } = team;
     let day = await startDay(await copyRoot(team.dataRoot), 0);
-    const made = [await backupOfDay(day)];
+    await backupOfDay(day);
+    // Close to midnight the day of the setup has its own backup too.
+    const made = (await ownActs(day, 'workspace.backup-capture', workspaceId))
+      .map(backupOf)
+      .reverse();
     const ofPerson = allocateEntityId('wsbak');
     ok(
       await day.core.call(
@@ -182,14 +193,15 @@ describe('a Workspace that nobody backs up', () => {
       [...made].reverse()
     );
 
-    const removed = made.slice(0, 2);
+    const removed = made.slice(0, -7);
+    const kept = made.slice(-7);
     await expect
       .poll(async () => (await ownActs(day, 'workspace.backup-remove', workspaceId)).map(backupOf))
       .toEqual([...removed].reverse());
     for (const backupId of removed) expect((await verify(day, backupId)).status).toBe(404);
-    const [damaged] = made.splice(6, 1);
+    const [damaged] = kept.splice(4, 1);
     expect((await verify(day, damaged!)).status).toBeGreaterThanOrEqual(400);
-    for (const backupId of [ofPerson, ...made.slice(2)])
+    for (const backupId of [ofPerson, ...kept])
       expect(ok(await verify(day, backupId)).disposition).toBe('verified');
   });
 

@@ -10,6 +10,7 @@ import {
   type Caller,
   type Core,
   copyRoot,
+  daysPastMidnight,
   disposeCores,
   ok,
   openSession,
@@ -25,6 +26,7 @@ import {
 } from '../test-support/model-provider-stub.js';
 
 const DAY_MS = 86_400_000;
+const PAST_MIDNIGHT = daysPastMidnight();
 const SCHEDULED = 'Knowledge Manager scheduled maintenance.';
 const NO_AUTHORITY = 'Scheduled Workspace maintenance was skipped because there is no authority.';
 const PAUSED = 'Scheduled Workspace maintenance was skipped because work is paused.';
@@ -58,7 +60,7 @@ async function startDay(dataRoot: string, daysLater = 0): Promise<Day> {
     dataRoot,
     mode: 'server',
     identified: true,
-    ...(daysLater ? { daysLater } : {}),
+    daysLater: PAST_MIDNIGHT + daysLater,
   });
   return { core, owner: await openSession(core, 'owner') };
 }
