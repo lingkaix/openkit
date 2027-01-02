@@ -4746,6 +4746,7 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
     kind: 'write',
     op: 'gateway.capability-call.finish',
     families: ['core', 'workspace'],
+    whileArchiving: true,
     lifecycleObjects: ['Turn', 'Item'],
     effects: (ctx: StorageReadContext, payload: z.infer<typeof CallFinishInputSchema>) =>
       serverCallEffects(ctx.tx, [payload]),
@@ -4974,6 +4975,7 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
     kind: 'write',
     op: 'gateway.capability-call.recover-running',
     families: ['core', 'workspace'],
+    whileArchiving: true,
     lifecycleObjects: ['Turn', 'Item'],
     effects: (ctx: StorageReadContext, payload: z.infer<typeof CallRecoverRunningInputSchema>) => {
       const running = readRunningCallsInTx(ctx.tx, payload.scope, payload.workspaceId ?? null);
@@ -5029,6 +5031,7 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
     kind: 'write',
     op: 'gateway.usage.record',
     families: ['core', 'workspace'],
+    whileArchiving: true,
     validateInput: (payload: unknown): z.infer<typeof UsageRecordInputSchema> =>
       UsageRecordInputSchema.parse(payload),
     bindSubject: (payload: z.infer<typeof UsageRecordInputSchema>) => scopeDbKey(payload),
@@ -5775,12 +5778,18 @@ export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', 
 
 const gatewayOps = gatewayStorageOperations.ops;
 
+/**
+ * `end` is for the writes that record the end of a call that already runs. It resolves the selected
+ * generation even during an archive drain; the worker enforces `whileArchiving`.
+ */
 async function resolveOwnerTarget(
   owner: CapabilityLedgerOwner,
-  access: 'read' | 'write'
+  access: 'read' | 'write' | 'end'
 ): Promise<StorageDbTarget<'core' | 'workspace'>> {
   return owner.scope === 'workspace'
-    ? workspaceTarget(owner.dataRoot, owner.workspaceId, { access })
+    ? workspaceTarget(owner.dataRoot, owner.workspaceId, {
+        access: access === 'write' ? 'write' : 'read',
+      })
     : coreTarget(owner.dataRoot);
 }
 
@@ -5893,7 +5902,7 @@ export async function finishCapabilityCallOffMain(
     readonly now?: string | undefined;
   }
 ): Promise<void> {
-  const target = await resolveOwnerTarget(owner, 'write');
+  const target = await resolveOwnerTarget(owner, 'end');
   await getCoreStorageClient(owner.dataRoot).write(target, gatewayOps.capabilityCallFinish, {
     scope: owner.scope,
     ...(owner.scope === 'workspace' ? { workspaceId: owner.workspaceId } : {}),
@@ -5957,7 +5966,7 @@ export async function recordUsageOffMain(
     readonly now?: string | undefined;
   }
 ): Promise<string[]> {
-  const target = await resolveOwnerTarget(owner, 'write');
+  const target = await resolveOwnerTarget(owner, 'end');
   const { value } = await getCoreStorageClient(owner.dataRoot).write(
     target,
     gatewayOps.usageRecord,
@@ -6022,7 +6031,7 @@ export async function recoverRunningCapabilityCallsOffMain(
   owner: CapabilityLedgerOwner,
   now?: Date
 ): Promise<number> {
-  const target = await resolveOwnerTarget(owner, 'write');
+  const target = await resolveOwnerTarget(owner, 'end');
   const { value } = await getCoreStorageClient(owner.dataRoot).write(
     target,
     gatewayOps.capabilityCallRecoverRunning,

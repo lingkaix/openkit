@@ -3317,19 +3317,8 @@ export function createWorkerTurnRunner(deps: {
     )
       return keepClaim();
 
-    await releaseSandbox(
-      launchesOf(sandbox),
-      workers,
-      sandbox.originPhysicalEpoch,
-      {
-        sandboxRuntimeId: sandbox.sandboxRuntimeId,
-        physicalEpoch: observer.physicalEpoch,
-        receiptStoreId: observer.receiptStoreId,
-        stopProof,
-      },
-      signal
-    );
-
+    // First the record: after the release the archive of the Workspace can end and refuse it. A failure
+    // to record it does not keep the Sandbox.
     if (
       sandbox.workspaceId &&
       sandbox.threadId &&
@@ -3351,6 +3340,19 @@ export function createWorkerTurnRunner(deps: {
         });
       });
     }
+
+    await releaseSandbox(
+      launchesOf(sandbox),
+      workers,
+      sandbox.originPhysicalEpoch,
+      {
+        sandboxRuntimeId: sandbox.sandboxRuntimeId,
+        physicalEpoch: observer.physicalEpoch,
+        receiptStoreId: observer.receiptStoreId,
+        stopProof,
+      },
+      signal
+    );
 
     // 4. Settle the backend sessions and close the attempts. A failure here must not look like success.
     const settledAttempts = new Set<string>();

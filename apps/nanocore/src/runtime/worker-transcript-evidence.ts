@@ -258,7 +258,7 @@ export const workerTranscriptOperations = defineOwnerStorageOperations('History'
     handler: (ctx: StorageWriteContext, input: TeardownInput): null => {
       const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
       const row = readTurnRow(ctx.tx, owner, input.turnId);
-      // Release already happened. A missing Turn has nothing to attach, so it does not fail the release.
+      // The Sandbox is gone. A missing Turn has nothing to attach, so it does not hold up the release.
       if (!row) return null;
       if (row.turn.threadId !== input.threadId) refuseHistoryConflict('run-evidence');
       recordWorkerRunEvidence(
@@ -726,7 +726,8 @@ function listRunFact(
 /**
  * Records a teardown that was proved after the Turn had already ended.
  *
- * The release itself is unchanged. A failure here does not put the Sandbox back.
+ * Call it before the release: an archive can end as soon as the Sandbox is released, and an archived
+ * Workspace takes no record. A repeat changes nothing.
  */
 export async function recordProvedSandboxTeardown(
   scope: WorkspaceHistoryScope,
@@ -738,7 +739,8 @@ export async function recordProvedSandboxTeardown(
   }
 ): Promise<void> {
   const { dataRoot, owner, signal } = scope;
-  const target = await workspaceTarget(dataRoot, owner.workspaceId, { access: 'write', signal });
+  // Resolve the selected generation even during archive drain; the worker enforces `whileArchiving`.
+  const target = await workspaceTarget(dataRoot, owner.workspaceId, { access: 'read', signal });
   await getCoreStorageClient(dataRoot).write(
     target,
     workerTranscriptOperations.ops.teardown,

@@ -4960,6 +4960,8 @@ const vaultOperations = {
     kind: 'write',
     op: 'vault.use.mark-delivered',
     families: ['core', 'workspace', 'user'],
+    // The value left the Vault before the archive began. Its use still needs its record.
+    whileArchiving: true,
     validateInput: (payload: unknown): z.infer<typeof UseMarkDeliveredInputSchema> =>
       UseMarkDeliveredInputSchema.parse(payload),
     bindSubject: (payload: z.infer<typeof UseMarkDeliveredInputSchema>) => ownerDbKey(payload),
@@ -7873,7 +7875,8 @@ export async function markVaultUseDeliveredOffMain(
   }
 ): Promise<{ readonly updatedCount: number }> {
   if (input.useIds.length === 0) return { updatedCount: 0 };
-  const target = await resolveVaultTarget(dataRoot, owner, 'write');
+  // Resolve the selected generation even during an archive drain; the worker enforces `whileArchiving`.
+  const target = await resolveVaultTarget(dataRoot, owner, 'read');
   const { value } = await getCoreStorageClient(dataRoot).write(target, vaultOps.useMarkDelivered, {
     ownerScope: owner.ownerScope,
     ...(owner.workspaceId !== undefined ? { workspaceId: owner.workspaceId } : {}),

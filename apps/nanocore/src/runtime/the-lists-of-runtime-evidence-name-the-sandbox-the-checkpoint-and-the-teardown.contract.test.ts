@@ -153,6 +153,50 @@ it('does not list a teardown while the Sandbox is still held for its files', asy
   await core.kill();
 }, 120_000);
 
+it('lists the teardown of a Sandbox that was held for its files until the Workspace was archived', async () => {
+  const { workspaceId, owner } = seed.team;
+  const { core, host } = await openWorkers(seed);
+  host.collected = (mode) => (mode === 'capture' ? { outcome: 'effect_failed' } : undefined);
+  host.worker = async (turn) => {
+    await turn.start();
+    turn.say('The files stay with the Worker.');
+    accepted(await turn.finish());
+  };
+  const task = await startTask(core, workspaceId, owner, undefined, 'The Host keeps the files.');
+  expect((await endOfTask(core, host, task, owner)).status).toBe('failed');
+  expect(await openSandboxes(core)).toHaveLength(1);
+
+  const archive = (input: object = {}) =>
+    core.call('workspace.archive', { workspaceId, ...input }, owner.session);
+  const asked = await archive();
+  if (asked.body.code === 'cascade_confirmation_required')
+    await archive({ confirmCascadeDigest: asked.body.details.confirmationDigest });
+  await expect
+    .poll(
+      async () =>
+        ok(await core.call('workspace.list', {}, owner.session)).items.find(
+          ({ workspace }: { workspace: { id: string } }) => workspace.id === workspaceId
+        )?.workspace.status,
+      { timeout: 20_000 }
+    )
+    .toBe('archived');
+  expect(await openSandboxes(core)).toHaveLength(0);
+
+  ok(await core.call('workspace.unarchive', { workspaceId }, owner.session));
+  await expect
+    .poll(
+      async () =>
+        (await listsOf(core, task.turnId)).runtime.map(
+          (record: { readonly phase: string }) => record.phase
+        ),
+      { timeout: 10_000 }
+    )
+    .toContain('teardown');
+
+  await host.disconnect();
+  await core.stop();
+}, 120_000);
+
 it('lists the package of a Worker that did not start, and why the Turn stopped', async () => {
   const { workspaceId, owner } = seed.team;
   const { core, host } = await openWorkers(seed);

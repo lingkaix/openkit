@@ -11,5 +11,6 @@ This directory owns Threads, Turns, Items, their events, Artifacts, and requests
 - `core-agent-ids.ts` is the single owner home for built-in Core agent identifiers (`QUICK_CHAT_AGENT_ID`, `GOAL_COORDINATOR_AGENT_ID`, `KNOWLEDGE_MANAGER_AGENT_ID`).
 - `administration-invocation.ts` accepts a private Policy command or settles an admitted Administration Tool with its original Item and reference. `policy-proposal-proof.ts` verifies the original version and evidence inside the publishing transaction.
 - `gate.ts` admits pending requests and decisions onto a Thread.
+- `approved-commands.ts` runs what a person approved at most once and records its outcome. The archive of a Workspace waits for a command or call that still runs, and its end is recorded meanwhile; after a restart its outcome is unknown. Only a write that ends open work carries `whileArchiving`. A Workspace that is archiving refuses every other write.
 
 Read the [source guide](../README.md) first.

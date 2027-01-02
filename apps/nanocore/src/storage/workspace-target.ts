@@ -64,16 +64,19 @@ export const workspaceTargetOperations = defineOwnerStorageOperations('Workspace
     kind: 'read',
     op: 'workspace.active-database-selections',
     families: ['core'],
-    validateInput: (): Record<string, never> => ({}),
+    validateInput: (payload: unknown): { readonly withArchiving?: boolean } => ({
+      withArchiving: (payload as { withArchiving?: unknown } | null)?.withArchiving === true,
+    }),
     bindSubject: () => 'core',
     authorize: () => ({ allowed: true, grant: null }),
     validateOutput: (value: unknown) => value as ActiveWorkspaceDatabase[],
-    handler: (ctx): ActiveWorkspaceDatabase[] =>
+    handler: (ctx, { withArchiving }): ActiveWorkspaceDatabase[] =>
       ctx.tx.all<{ workspaceId: string; generation: number }>(
         `SELECT workspace_id AS workspaceId, active_db_generation AS generation
          FROM workspace_registry
-         WHERE lifecycle_state = 'active' AND active_db_generation IS NOT NULL
-         ORDER BY workspace_id`
+         WHERE lifecycle_state IN ('active', ?) AND active_db_generation IS NOT NULL
+         ORDER BY workspace_id`,
+        withArchiving ? 'archiving' : 'active'
       ),
   },
 });
@@ -168,14 +171,18 @@ export async function workspaceTarget(
  * Lists the current database target of every active Workspace for a background job.
  *
  * A Workspace that the start held is left out: its database must not be opened.
+ *
+ * @param options.withArchiving Also lists each Workspace that is archiving. Only a job that records the
+ * end of open work needs it, because such a Workspace admits no other write.
  */
 export async function activeWorkspaceTargets(
-  dataRoot: string
+  dataRoot: string,
+  options: { readonly withArchiving?: boolean | undefined } = {}
 ): Promise<StorageDbTarget<'workspace'>[]> {
   const active = await getCoreStorageClient(dataRoot).read(
     coreTarget(dataRoot),
     workspaceTargetOperations.ops.activeSelections,
-    {}
+    { withArchiving: options.withArchiving === true }
   );
   return active
     .filter(({ workspaceId }) => isScopeAdmitted(dataRoot, 'workspace', workspaceId))

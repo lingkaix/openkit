@@ -173,6 +173,8 @@ export const approvedCommandOperations = defineOwnerStorageOperations('History',
   finish: {
     ...shared,
     op: 'history.command.finish',
+    // A command that began before the archive still ends, and the archive waits for that.
+    whileArchiving: true,
     effects: (ctx: StorageReadContext, input: FinishRequest): LifecycleEffect[] => [
       {
         object: 'Gate',
@@ -335,7 +337,8 @@ export async function runCapturedCall(
   const { workspaceId, requestId } = request;
   const outcome = await run(request);
   try {
-    const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+    // Resolve the selected generation even during a drain. The worker admits only the registered ending.
+    const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
     await finishCommand(dataRoot, target, { workspaceId, requestId, outcome });
   } catch (error) {
     console.warn('The outcome of an approved call could not be recorded.', error);
@@ -352,13 +355,14 @@ export function changedNothing(error: unknown): boolean {
 }
 
 /**
- * Records every command that an earlier process claimed and did not finish as unknown.
+ * Records every command that an earlier process claimed and did not finish as unknown, also in a
+ * Workspace that is archiving: its archive waits for the end of each command.
  *
  * Run it before anything can claim. A Workspace that fails keeps its claims: they never run again,
  * and the next start tries once more.
  */
 export async function settleInterruptedCommands(dataRoot: string): Promise<void> {
-  for (const target of await activeWorkspaceTargets(dataRoot)) {
+  for (const target of await activeWorkspaceTargets(dataRoot, { withArchiving: true })) {
     const workspaceId = workspaceIdFromTarget(target);
     try {
       const interrupted = await getCoreStorageClient(dataRoot).read(

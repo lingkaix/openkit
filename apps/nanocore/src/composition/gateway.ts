@@ -425,7 +425,7 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
         lastObservedModelsAvailable = false;
       });
       await recoverRunningCapabilityCallsOffMain({ scope: 'core', dataRoot });
-      for (const target of await activeWorkspaceTargets(dataRoot)) {
+      for (const target of await activeWorkspaceTargets(dataRoot, { withArchiving: true })) {
         const workspaceId = target.dbKey.slice('workspace:'.length);
         try {
           await recoverRunningCapabilityCallsOffMain({

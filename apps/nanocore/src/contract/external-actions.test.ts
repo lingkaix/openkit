@@ -1570,6 +1570,140 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     expect(received.filter((m) => m === 'crash')).toHaveLength(2);
   }, 120_000);
 
+  /** Starts an approved call that the server holds at its connection or answer, then an archive that waits for it. */
+  async function archiveDuringApprovedCall(heldAt: 'connection' | 'answer' = 'answer') {
+    const received: string[] = [];
+    const answer = Promise.withResolvers<void>();
+    let connections: 'open' | 'hold' | 'held' = 'open';
+    const stub = await createMcpHttpStub({
+      toolNames: ['write_note'],
+      delayedResult: answer.promise,
+      beforeInitialize: async () => {
+        if (connections === 'open') return;
+        connections = 'held';
+        await answer.promise;
+      },
+      onCall: (message) => received.push(message),
+    });
+    const dataRoot = await copyRoot(team.dataRoot);
+    const local = localMcp(stub);
+    const start = () => startCore({ dataRoot, mode: 'server', env: local.env });
+    const core = await start();
+    const { workspaceId, owner, member } = team;
+    await setupWorkspaceMcpServer(core, await openOperator(core, team.administrator), {
+      mcpId: 'notes',
+      endpoint: local.endpoint(stub),
+      allowedTools: ['write_note'],
+      personTools: [{ name: 'write_note', effect: 'write' }],
+    });
+    const agent = await agentOf(core, member);
+    const { key, version, bindingRevision } = (await findAction(agent, workspaceId, 'write_note'))!;
+    const requestId = randomUUID();
+    const input: Issue = {
+      ...{ workspaceId, key, version, bindingRevision, requestId },
+      arguments: { message: 'delayed' },
+    };
+    const asked = await expectRefused(
+      agent.call('action.call', input, requestId),
+      'approval_required'
+    );
+    const { details } = asked.answer as { details: Record<string, string> };
+    if (heldAt === 'connection') connections = 'hold';
+    const granted = core.call(
+      'approval.respond',
+      { workspaceId, ...details, decision: 'granted' },
+      member.session
+    );
+    await expect
+      .poll(() => (heldAt === 'answer' ? received.length === 1 : connections === 'held'), {
+        timeout: 10_000,
+      })
+      .toBe(true);
+
+    const statusOf = async (running: Core) =>
+      (
+        ok(await running.call('workspace.list', {}, owner.session)).items as {
+          workspace: { id: string; status?: string };
+        }[]
+      ).find(({ workspace }) => workspace.id === workspaceId)?.workspace.status;
+    // A Core that ends during the approval does not answer it.
+    const approved = granted.catch(() => undefined);
+    // The archive is accepted, and waits for the call.
+    const waits = await core.call('workspace.archive', { workspaceId }, owner.session);
+    expect(waits.body.code, waits.raw).toBe('workspace_lifecycle_conflict');
+
+    return {
+      ...{ core, start, received, answer, approved, statusOf },
+      /** Makes the Workspace active again, and sends the same call under its request ID. */
+      repeatAfterUnarchive: async (running: Core) => {
+        ok(await running.call('workspace.unarchive', { workspaceId }, owner.session, randomUUID()));
+        return (await agentOf(running, member)).call('action.call', input, requestId);
+      },
+      /** The one record of the call, and the one use of its credential. */
+      recordsOf: async (running: Core) => {
+        const { session } = team.administrator;
+        const { capabilityCalls } = ok(await running.call('usage.read', { workspaceId }, session));
+        const { vaultUseRecords } = ok(
+          await running.call('vault.use-list', { workspaceId }, session)
+        );
+        return {
+          calls: (capabilityCalls as { operation: string; status: string }[])
+            .filter(({ operation }) => operation === 'action.call')
+            .map(({ status }) => status),
+          uses: (vaultUseRecords as { outcome: string; deliveredAt: string | null }[]).map(
+            ({ outcome, deliveredAt }) => ({ outcome, delivered: deliveredAt !== null })
+          ),
+        };
+      },
+    };
+  }
+
+  it('finishes the archive of a Workspace whose approved call was still running, and keeps the result of the call and the delivery of its credential', async () => {
+    // A-PRT-58, A-PRT-60, A-FLT-50
+    const { core, received, answer, approved, statusOf, repeatAfterUnarchive, recordsOf } =
+      await archiveDuringApprovedCall();
+    answer.resolve();
+    await approved;
+    await expect.poll(() => statusOf(core), { timeout: 20_000 }).toBe('archived');
+
+    const repeated = await repeatAfterUnarchive(core);
+    expect(repeated.refused, repeated.texts[0]).toBe(false);
+    expect(received).toEqual(['delayed']);
+    expect(await recordsOf(core)).toEqual({
+      calls: ['succeeded'],
+      uses: [{ outcome: 'succeeded', delivered: true }],
+    });
+  }, 120_000);
+
+  it('sends no approved call after the archive began, and records the delivery of the credential whose connection was still opening', async () => {
+    // A-PRT-60, A-VLT-9
+    const { core, received, answer, approved, statusOf, recordsOf } =
+      await archiveDuringApprovedCall('connection');
+    answer.resolve();
+    await approved;
+    await expect.poll(() => statusOf(core), { timeout: 20_000 }).toBe('archived');
+    expect(received).toEqual([]);
+    expect(await recordsOf(core)).toEqual({
+      calls: [],
+      uses: [{ outcome: 'succeeded', delivered: true }],
+    });
+  }, 120_000);
+
+  it('finishes the archive after Core ended during an approved call, and keeps the outcome of the call unknown without sending it again', async () => {
+    // A-PRT-58, A-PRT-60, A-FLT-50
+    const { core, start, received, answer, approved, statusOf, repeatAfterUnarchive, recordsOf } =
+      await archiveDuringApprovedCall();
+    await core.kill();
+    answer.resolve();
+    await approved;
+    const next = await start();
+    await expect.poll(() => statusOf(next), { timeout: 30_000 }).toBe('archived');
+
+    await expectRefused(repeatAfterUnarchive(next), 'recovery_required');
+    expect(received).toEqual(['delayed']);
+    expect((await recordsOf(next)).calls).toEqual(['unknown']);
+  }, 120_000);
+
   it('strips personActions on Workspace backup restore and requires recovery without resending an interrupted write', async () => {
     const received: string[] = [];
     let releaseDelayed!: () => void;
