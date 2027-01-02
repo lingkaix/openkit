@@ -859,7 +859,7 @@ async function prepareGoal(page: Page, answer?: ModelProvider['answer']) {
           (t) => t.kind === 'goal-coordinator' && t.availability === 'available'
         );
       },
-      { timeout: 30_000 }
+      { timeout: 0 }
     )
     .toBe(true);
   return {
@@ -951,6 +951,8 @@ for (const change of ['unread marker arrives', 'Mark read bar disappears']) {
 }
 
 test('follows a new reply at the end of a long Goal conversation', async ({ page }) => {
+  // Every wait below ends with its event. This limit only stops a case that hangs.
+  test.setTimeout(240_000);
   const paragraphs = Array.from(
     { length: 32 },
     (_, i) => `Section ${i + 1} of the release guide.`
@@ -960,7 +962,7 @@ test('follows a new reply at the end of a long Goal conversation', async ({ page
   }));
   await page.goto(url);
   const end = page.getByText('First draft complete.', { exact: true });
-  await expect(end).toBeVisible({ timeout: 30_000 });
+  await end.waitFor();
   const start = page.getByText('Section 1 of the release guide.', { exact: true });
   await expect(start).toBeVisible();
   await scrollToGoalEnd(page);
@@ -973,9 +975,9 @@ test('follows a new reply at the end of a long Goal conversation', async ({ page
     goalId,
     entry: { goalId, cardId: null, cardRevision: null, kind: 'note', body: 'Revise the guide.' },
   });
-  await expect(page.getByText('Revised draft complete.', { exact: true })).toBeInViewport({
-    timeout: 30_000,
-  });
+  const revised = page.getByText('Revised draft complete.', { exact: true });
+  await revised.waitFor({ state: 'attached' });
+  await expect(revised).toBeInViewport();
 });
 
 test('a cancelled Goal stays cancelled when the person asks for the same result again', async ({

@@ -758,7 +758,7 @@ if (process.platform === 'linux') {
       );
       writeFileSync(
         join(root, 'bin/cargo'),
-        '#!/bin/sh\nprintf \'%s\\n\' "$*" >> native-preparation\n',
+        `#!/bin/sh\nprintf '%s\\n' "$*" >> ${join(root, 'native-preparation')}\n`,
         { mode: 0o755 }
       );
       process.env.PATH = `${join(root, 'bin')}:${previousPath}`;
@@ -778,7 +778,10 @@ if (process.platform === 'linux') {
         existsSync(join(root, 'native-preparation'))
           ? readFileSync(join(root, 'native-preparation'), 'utf8').trim().split('\n')
           : [],
-        [`fetch --locked --manifest-path ${join(root, 'apps/nanohost/Cargo.toml')}`]
+        [
+          `fetch --locked --manifest-path ${join(root, 'apps/nanohost/Cargo.toml')}`,
+          'test --locked --offline --bin nanohost --no-run --message-format=json-render-diagnostics',
+        ]
       );
       const execution = readFileSync(join(root, 'executed'), 'utf8');
       process.env.P29_TEST_PRODUCER_ROOT = join(root, 'foreign-producer');
@@ -801,6 +804,8 @@ if (process.platform === 'linux') {
       });
       writeFileSync(join(root, 'bin/cargo'), '#!/bin/sh\nexit 1\n', { mode: 0o755 });
       assert.throws(() => rootNodeSuite({ root }), /locked Cargo/);
+      writeFileSync(join(root, 'bin/cargo'), '#!/bin/sh\n[ "$1" = fetch ]\n', { mode: 0o755 });
+      assert.throws(() => rootNodeSuite({ root }), /NanoHost test binary/);
       assert.equal(readFileSync(join(root, 'executed'), 'utf8'), execution);
       writeFileSync(
         join(root, 'scripts/release-tests.mjs'),

@@ -662,7 +662,12 @@ test('preserves Material delivery and delivers a durable simulator answer on the
 
 test('restarts Core on the same port and data root before final cleanup', async () => {
   test.setTimeout(45_000);
+  const started = performance.now();
   const stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
+  // The start leaves the case its full time, and gives it no more than that.
+  const longest = 45_000 + Math.ceil(performance.now() - started);
+  expect(test.info().timeout).toBeGreaterThan(45_000);
+  expect(test.info().timeout).toBeLessThanOrEqual(longest);
   const coreUrl = stack.coreUrl;
   const dataRoot = stack.dataRoot;
   const lockPath = join(dataRoot, 'server', 'runtime', 'nanocore.lock');

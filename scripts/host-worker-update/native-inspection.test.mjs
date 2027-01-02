@@ -6,8 +6,9 @@ import { once } from 'node:events';
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { after, before, test } from 'node:test';
+import { before, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { nanoHostTestBinary } from '../release-tests.mjs';
 import { observeOperatorHost } from './host-observation.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -17,41 +18,17 @@ const target = 'https://staging.example.invalid';
 const machine = Buffer.from('0123456789abcdef0123456789abcdef\n');
 const unit = Buffer.from('[Unit]\nDescription=fixture\n');
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
-let buildRoot;
 let executable;
 
-before(async () => {
-  // Compile the checkout's actual binary test target. Its test-only entry owns
-  // the local UID and socket; the production CLI remains root-only.
-  buildRoot = await fs.mkdtemp(path.join(tmpdir(), 'p29-native-producer-'));
-  const started = performance.now();
-  const built = spawnSync(
-    'cargo',
-    [
-      'test',
-      '--locked',
-      '--offline',
-      '--bin',
-      'nanohost',
-      '--no-run',
-      '--jobs',
-      '2',
-      '--message-format=json-render-diagnostics',
-    ],
-    {
-      cwd: path.join(producerRoot, 'apps/nanohost'),
-      encoding: 'utf8',
-      timeout: 300_000,
-      maxBuffer: 8 * 1024 * 1024,
-      env: {
-        ...process.env,
-        CARGO_TARGET_DIR: buildRoot,
-        CARGO_PROFILE_TEST_DEBUG: '0',
-        CARGO_INCREMENTAL: '0',
-      },
-    }
-  );
-  console.log(`P29 nanohost test build: ${Math.round(performance.now() - started)} ms`);
+before(() => {
+  // The root suite compiles this binary before its tests start (prepareScriptFixtures in release-tests.mjs).
+  // Cargo then only names the finished file. Its test-only entry owns the local UID and socket; the
+  // production CLI remains root-only.
+  const built = spawnSync('cargo', nanoHostTestBinary, {
+    cwd: path.join(producerRoot, 'apps/nanohost'),
+    encoding: 'utf8',
+    maxBuffer: 8 * 1024 * 1024,
+  });
   if (built.error) throw built.error;
   assert.equal(built.status, 0, built.stderr);
   executable = built.stdout
@@ -66,9 +43,6 @@ before(async () => {
         item.executable
     )?.executable;
   assert.ok(executable, 'actual NanoHost test binary required');
-});
-after(async () => {
-  if (buildRoot) await fs.rm(buildRoot, { recursive: true, force: true });
 });
 
 /** Independent accepted unit fixture; only its canonical digest leaves the real producer. */

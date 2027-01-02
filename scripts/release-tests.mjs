@@ -553,6 +553,12 @@ export function localRootSuite({ root = process.cwd() } = {}) {
   return local;
 }
 
+/** The Cargo call that compiles the NanoHost test binary, or names the finished file, in the usual target directory. */
+export const nanoHostTestBinary = [
+  ...['test', '--locked', '--offline', '--bin', 'nanohost', '--no-run'],
+  '--message-format=json-render-diagnostics',
+];
+
 /** Prepare P29's real native producer from the same checkout before its offline script fixture runs. */
 export function prepareScriptFixtures(files, { root = process.cwd() } = {}) {
   if (!files.includes('scripts/host-worker-update/native-inspection.test.mjs')) return;
@@ -586,6 +592,13 @@ export function prepareScriptFixtures(files, { root = process.cwd() } = {}) {
   );
   if (fetched.error || fetched.signal || fetched.status !== 0)
     throw Error('P29 native script fixture requires complete locked Cargo inputs');
+  // A cold compile takes minutes on a busy machine, so it belongs to no test and has no time limit.
+  const compiled = spawnSync('cargo', nanoHostTestBinary, {
+    cwd: join(root, 'apps/nanohost'),
+    stdio: ['ignore', 'ignore', 'inherit'],
+  });
+  if (compiled.error || compiled.signal || compiled.status !== 0)
+    throw Error('P29 native script fixture requires the NanoHost test binary');
 }
 
 /** Run the same selected Node files in local unit and release root lanes, with the existing skip guard. */

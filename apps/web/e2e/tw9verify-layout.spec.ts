@@ -342,6 +342,12 @@ test('TW9VERIFY keeps cumulative CLS at most 0.05 from navigation through divide
       expect(samples[index]).toBeGreaterThan(samples[index - 1] ?? 0);
     }
 
+    // A busy machine sends fewer updates in the same time, so wait for the number that the measure needs.
+    await page.waitForFunction(
+      () => ((window as unknown as { __measureDeltas?: number }).__measureDeltas ?? 0) >= 200,
+      null,
+      { timeout: 0 }
+    );
     const measured = await page.evaluate(() => {
       const cls = (window as unknown as { __cls?: { value: number } }).__cls?.value ?? 0;
       const deltas = (window as unknown as { __measureDeltas?: number }).__measureDeltas ?? 0;

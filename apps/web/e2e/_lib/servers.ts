@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify, stripVTControlCharacters } from 'node:util';
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
-import type { Page } from '@playwright/test';
+import { type Page, test } from '@playwright/test';
 import { type Core, mergeBootConfig } from '../../../nanocore/src/test-support/core-process.js';
 import { releaseHostPorts } from '../../../nanocore/src/test-support/host-port.js';
 import {
@@ -162,12 +162,24 @@ export interface ServerBootstrapOwner {
  * Both listeners retry bounded distinct probed ports after an early exit. Web candidates
  * are selected before Core boots so server-mode auth/CORS configuration can trust the final Web origin.
  *
+ * The start prepares a case, and its length follows the load of the machine. It therefore does not use
+ * up the time limit of the case: the limit moves by the time that the start took.
+ *
  * @param options Stack options.
  * @returns Running stack metadata and cleanup function.
  */
 export async function startIsolatedWebStack(
   options: IsolatedWebStackOptions = {}
 ): Promise<IsolatedWebStack> {
+  const started = performance.now();
+  const stack = await startStack(options);
+  const limit = test.info().timeout;
+  // Zero means no limit.
+  if (limit > 0) test.setTimeout(limit + Math.ceil(performance.now() - started));
+  return stack;
+}
+
+async function startStack(options: IsolatedWebStackOptions): Promise<IsolatedWebStack> {
   await assertRetrievalKernel();
   await assertNanoCoreBuilt();
 
