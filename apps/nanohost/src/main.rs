@@ -579,8 +579,6 @@ struct SessionControlLoop {
     cleanup_tasks: tokio::task::JoinSet<()>,
     gateway_health: epoch_runtime::GatewayHealthSignals,
     resource_pressure: epoch_runtime::HostResourcePressureSignals,
-    #[cfg(test)]
-    test_transfer_client: Option<Arc<dyn workers::SandboxTransferClient>>,
 }
 
 impl SessionControlLoop {
@@ -632,8 +630,6 @@ impl SessionControlLoop {
             cleanup_tasks: tokio::task::JoinSet::new(),
             gateway_health,
             resource_pressure,
-            #[cfg(test)]
-            test_transfer_client: None,
         }
     }
 
@@ -663,18 +659,6 @@ impl SessionControlLoop {
         } else {
             self.apply_control_actions(actions, authority, sender)
         }
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    fn set_test_transfer_client(&mut self, client: Arc<dyn workers::SandboxTransferClient>) {
-        self.test_transfer_client = Some(client);
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    fn drain_receipt_index_updates(&mut self) {
-        // Shared ArcSwap receipt root is always live with zero channel lag (R2-2 Part A).
     }
 
     fn apply_control_actions(
@@ -799,8 +783,7 @@ impl SessionControlLoop {
                                 .to_owned();
                             match transfer_op.as_str() {
                                 "import" => {
-                                    #[cfg_attr(not(test), allow(unused_mut))]
-                                    let mut deps = workers::TransferImportWorkerDeps::for_session(
+                                    let deps = workers::TransferImportWorkerDeps::for_session(
                                         self.worker_env.client.clone(),
                                         self.worker_env.physical_epoch.clone(),
                                         self.worker_env.docker_socket.clone(),
@@ -809,10 +792,6 @@ impl SessionControlLoop {
                                         self.sandbox_deps.vault.clone(),
                                         authority.zip(sender),
                                     );
-                                    #[cfg(test)]
-                                    if let Some(client) = &self.test_transfer_client {
-                                        deps.sandbox_client = Arc::clone(client);
-                                    }
                                     self.attempt_runtime.spawn(
                                         grant,
                                         loans,
@@ -831,18 +810,13 @@ impl SessionControlLoop {
                                     )
                                 }
                                 "export" => {
-                                    #[cfg_attr(not(test), allow(unused_mut))]
-                                    let mut deps = workers::TransferExportWorkerDeps::for_session(
+                                    let deps = workers::TransferExportWorkerDeps::for_session(
                                         self.worker_env.client.clone(),
                                         self.worker_env.physical_epoch.clone(),
                                         self.worker_env.docker_socket.clone(),
                                         self.worker_env.file_staging_root.clone(),
                                         authority.zip(sender),
                                     );
-                                    #[cfg(test)]
-                                    if let Some(client) = &self.test_transfer_client {
-                                        deps.sandbox_client = Arc::clone(client);
-                                    }
                                     self.attempt_runtime.spawn(
                                         grant,
                                         loans,
@@ -861,8 +835,7 @@ impl SessionControlLoop {
                                     )
                                 }
                                 "collect" => {
-                                    #[cfg_attr(not(test), allow(unused_mut))]
-                                    let mut deps = workers::TransferCollectWorkerDeps::for_session(
+                                    let deps = workers::TransferCollectWorkerDeps::for_session(
                                         self.worker_env.client.clone(),
                                         self.worker_env.physical_epoch.clone(),
                                         self.worker_env.docker_socket.clone(),
@@ -870,10 +843,6 @@ impl SessionControlLoop {
                                         self.worker_env.collection_scan_root.clone(),
                                         authority.zip(sender),
                                     );
-                                    #[cfg(test)]
-                                    if let Some(client) = &self.test_transfer_client {
-                                        deps.sandbox_client = Arc::clone(client);
-                                    }
                                     self.attempt_runtime.spawn(
                                         grant,
                                         loans,

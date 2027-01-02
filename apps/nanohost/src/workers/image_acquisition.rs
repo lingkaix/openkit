@@ -2108,51 +2108,6 @@ fn verify_oci_result_with_deadline(
     })
 }
 
-/// Verifies one OCI archive, its metadata digest, size, and layer bound.
-fn verify_oci_result(
-    archive_path: &Path,
-    metadata_path: &Path,
-    output_limit: u64,
-    layer_limit: u32,
-    deadline: Instant,
-) -> Result<VerifiedOciImage, AcquisitionError> {
-    OciArchive::ensure_before(deadline)?;
-    let size = fs::metadata(archive_path)?.len();
-    if size == 0 || size > output_limit || size > BUILD_MAX_OUTPUT_BYTES {
-        return Err(AcquisitionError::InvalidOciResult);
-    }
-    let metadata =
-        read_bounded_regular_utf8_before(metadata_path, OciArchive::DOCUMENT_MAX_BYTES, deadline)?;
-    let metadata_digest = json_string(&metadata, "containerimage.digest")
-        .ok_or(AcquisitionError::InvalidOciResult)?;
-    OciArchive::validate_digest(&metadata_digest)
-        .map_err(|_| AcquisitionError::InvalidOciResult)?;
-    let mut archive = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(archive_path)?;
-    if !archive.metadata()?.is_file() {
-        return Err(AcquisitionError::InvalidOciResult);
-    }
-    let verified =
-        OciArchive::verify_oci_archive_before(&mut archive, Some(&metadata_digest), deadline)?;
-    let digest = verified.digest;
-    if digest != metadata_digest {
-        return Err(AcquisitionError::InvalidOciResult);
-    }
-    let layers = verified.layers;
-    if layers > layer_limit {
-        return Err(AcquisitionError::InvalidOciResult);
-    }
-    OciArchive::ensure_before(deadline)?;
-    Ok(VerifiedOciImage {
-        digest,
-        archive,
-        size,
-        layers,
-    })
-}
-
 /// Returns the verified top-level OCI manifest digest from an archive.
 ///
 /// Creates one naming-neutral retained-parent archive under the owned build root.
@@ -3769,27 +3724,6 @@ fn read_bounded_regular_utf8(path: &Path, limit: usize) -> Result<String, Acquis
         return Err(AcquisitionError::InvalidOciResult);
     }
     read_bounded_utf8(&mut file, metadata.len(), limit)
-}
-
-/// Reads one bounded regular UTF-8 file before an absolute deadline.
-fn read_bounded_regular_utf8_before(
-    path: &Path,
-    limit: usize,
-    deadline: Instant,
-) -> Result<String, AcquisitionError> {
-    OciArchive::ensure_before(deadline)?;
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
-    OciArchive::ensure_before(deadline)?;
-    let metadata = file.metadata()?;
-    OciArchive::ensure_before(deadline)?;
-    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > limit as u64 {
-        return Err(AcquisitionError::InvalidOciResult);
-    }
-    let mut bounded = DeadlineReader::new(&mut file, deadline);
-    read_bounded_utf8(&mut bounded, metadata.len(), limit)
 }
 
 /// Reads an already-sized bounded UTF-8 document from its current position.
