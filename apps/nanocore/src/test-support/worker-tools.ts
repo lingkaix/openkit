@@ -98,10 +98,22 @@ export function sharedWorkers(
     for (const threadId of threads) over.add(threadId);
     const stillRuns = ({ lineage, sent }: WorkerTurn) =>
       threads.has(lineage.threadId) && !sent.some(({ path }) => path === 'final-status');
-    // Core refuses the end of a Turn that the case stopped, and `endOfTask` tells whether it is over.
-    for (const turn of host.turns.filter(stillRuns)) await turn.finish();
-    for (const { task, owner } of ending) await endOfTask(core, host, task, owner);
-    expect(host.failure).toBeUndefined();
+    let failure: unknown;
+    try {
+      // Core refuses the end of a Turn that the case stopped, and `endOfTask` tells whether it is over.
+      for (const turn of host.turns.filter(stillRuns)) {
+        const ended = turn.finish();
+        // A Turn ends once. A Worker that was about to end it by itself gets the same answer.
+        turn.finish = () => ended;
+        await ended;
+      }
+      for (const { task, owner } of ending) await endOfTask(core, host, task, owner);
+    } finally {
+      // The next case judges the Host by what happens in it, not by what this case left.
+      failure = host.failure;
+      host.failure = undefined;
+    }
+    expect(failure).toBeUndefined();
   });
   return {
     opened: () => opened,
