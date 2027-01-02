@@ -35,19 +35,18 @@ function makeSyntheticDb(): {
 function busyWaitSync(ms: number): void {
   const end = performance.now() + ms;
   while (performance.now() < end) {
-    // Synchronous CPU spin to trigger ControlStore synchronous read budget deterministically.
+    // The thread that owns the store must stay occupied, so that no checkpoint runs in between.
   }
 }
 
 describe('NC6 content-free storage refusal diagnostics and M2/M3 restore join guards (e0c8f47e)', () => {
-  it('produces distinct content-free diagnostics for slow read, pinned-reader denied write, and recovery after release while preserving public 503 semantics', () => {
+  it('produces distinct content-free diagnostics for a write denied by a pinned reader, recovery after release, and an expired deadline while preserving public 503 semantics', () => {
     const { dbPath, sqlite } = makeSyntheticDb();
     const store = new ControlStore(sqlite, {
       checkpointBytes: 8 * 1024 * 1024,
       checkpointAgeMs: 25,
       maxWalBytes: 32 * 1024 * 1024,
       maxWalAgeMs: 60,
-      maxReadMs: 35,
     });
 
     try {
@@ -56,42 +55,7 @@ describe('NC6 content-free storage refusal diagnostics and M2/M3 restore join gu
         tx.run('INSERT INTO nc6_items (id, note) VALUES (?, ?)', 'item-1', 'seed');
       });
 
-      // 1. Distinguishing input A: slow read exceeding maxReadMs -> read_budget_exceeded (NOT checkpoint pressure!).
-      let slowReadError: unknown;
-      try {
-        store.read((tx) => {
-          tx.get('SELECT id FROM nc6_items WHERE id = ?', 'item-1');
-          busyWaitSync(50);
-          return 'ok';
-        });
-      } catch (error) {
-        slowReadError = error;
-      }
-      expect(slowReadError).toBeInstanceOf(ControlStoreBusyError);
-      const readWire = serializeStorageError(
-        slowReadError,
-        'workspace.lifecycle.restore-preflight-read'
-      );
-      expect(readWire.kind).toBe('ControlStoreBusyError');
-      if (readWire.kind === 'ControlStoreBusyError') {
-        expect(readWire.message).not.toContain('checkpoint pressure');
-        expect(readWire.diagnostic).toMatchObject({
-          operation: 'workspace.lifecycle.restore-preflight-read',
-          mode: 'read',
-          limitingCondition: 'read_budget_exceeded',
-          configuredBound: 35,
-          checkpointProgress: { available: false },
-        });
-        expect(readWire.diagnostic?.actualValue).toBeGreaterThanOrEqual(35);
-      }
-      const readMain = deserializeStorageError(readWire);
-      expect(readMain).toBeInstanceOf(ControlStoreBusyError);
-      expect(projectOperationError(readMain)).toMatchObject({
-        code: 'operation_storage_unavailable',
-        status: 503,
-      });
-
-      // 2. Distinguishing input B: pinned external reader holds WAL past maxWalAgeMs -> wal_pressure_age with checkpoint progress.
+      // 1. Distinguishing input A: pinned external reader holds WAL past maxWalAgeMs -> wal_pressure_age with checkpoint progress.
       const pinnedReader = new Database(dbPath, { readonly: true });
       try {
         pinnedReader.exec('BEGIN');
@@ -150,7 +114,7 @@ describe('NC6 content-free storage refusal diagnostics and M2/M3 restore join gu
         pinnedReader.close();
       }
 
-      // 3. Distinguishing input C: once reader releases, checkpoint clears and write succeeds immediately.
+      // 2. Distinguishing input B: once reader releases, checkpoint clears and write succeeds immediately.
       store.write((tx) => {
         tx.run('INSERT INTO nc6_items (id, note) VALUES (?, ?)', 'item-3', 'after-release');
       });
@@ -159,7 +123,7 @@ describe('NC6 content-free storage refusal diagnostics and M2/M3 restore join gu
       );
       expect(recovered?.note).toBe('after-release');
 
-      // 4. Distinguishing input D: expired deadline before admission -> deadline_exceeded (distinct from WAL pressure).
+      // 3. Distinguishing input C: expired deadline before admission -> deadline_exceeded (distinct from WAL pressure).
       let deadlineError: unknown;
       try {
         store.write(

@@ -1203,7 +1203,6 @@ export class ControlStore {
     const queryOnly = this.sqlite.pragma('query_only', { simple: true });
     const { tx, state } = createReadTx(this.sqlite);
     this.active = true;
-    const started = performance.now();
     try {
       this.sqlite.pragma('query_only = ON');
       this.sqlite.exec('BEGIN');
@@ -1227,19 +1226,6 @@ export class ControlStore {
         !this.sqlite.inTransaction
       ) {
         throw new ControlStoreWorkerError('precondition', 'not-committed');
-      }
-      const elapsedMs = performance.now() - started;
-      if (elapsedMs > this.budget.maxReadMs) {
-        throw new ControlStoreBusyError({
-          cause: new Error('Control database read exceeded its page budget.'),
-          diagnostic: {
-            mode: 'read',
-            limitingCondition: 'read_budget_exceeded',
-            actualValue: Math.round(elapsedMs),
-            configuredBound: this.budget.maxReadMs,
-            checkpointProgress: { available: false },
-          },
-        });
       }
       state.expired = true;
       this.sqlite.exec('COMMIT');

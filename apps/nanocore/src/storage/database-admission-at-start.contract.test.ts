@@ -87,6 +87,61 @@ it('serves every intact database, however long its integrity check takes', async
   }
 }, 120_000);
 
+/** Makes Core see that a minute passed during each read of a database, and lists these databases. */
+async function slowReads() {
+  const root = await fixtureRoot();
+  const module = join(root, 'slow-reads.mjs');
+  const list = join(root, 'slow-reads.txt');
+  writeFileSync(list, '');
+  writeFileSync(
+    module,
+    `import { appendFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+const Database = createRequire(join(process.cwd(), 'package.json'))('better-sqlite3');
+const now = performance.now.bind(performance);
+let passed = 0;
+performance.now = () => now() + passed;
+const exec = Database.prototype.exec;
+Database.prototype.exec = function (sql) {
+  const result = exec.call(this, sql);
+  if (sql === 'BEGIN') {
+    passed = 60_000;
+    appendFileSync(${JSON.stringify(list)}, this.name + '\\n');
+  } else if (sql === 'COMMIT' || sql === 'ROLLBACK') passed = 0;
+  return result;
+};
+`
+  );
+  return {
+    env: { NODE_OPTIONS: `--import=${module}` },
+    read: () => new Set(readFileSync(list, 'utf8').trim().split('\n')),
+  };
+}
+
+it('starts and answers, however long its reads of a database take', async () => {
+  // A-FLT-64: a read that ended has its result, and the time that it took says nothing about the data.
+  const team = await seedTeam();
+  const slow = await slowReads();
+  const core = await startCore({ dataRoot: team.dataRoot, mode: 'server', env: slow.env });
+  try {
+    const { boot } = ok(await core.call('diagnostics.app', {}, team.administrator.session));
+    expect(boot.acceptingProductWork).toBe(true);
+    expect(boot.subsystems.storage).toMatchObject({ state: 'ready', reasons: [] });
+    const thread = { workspaceId: team.workspaceId, name: 'Works', visibility: 'workspace' };
+    const { id } = ok(await core.call('thread.create', thread, team.owner.session));
+    const { items } = ok(
+      await core.call('thread.list', { workspaceId: team.workspaceId }, team.owner.session)
+    );
+    expect(items.map((item: { readonly id: string }) => item.id)).toContain(id);
+    expect([...slow.read()]).toEqual(
+      expect.arrayContaining([coreDbPath(team.dataRoot), wsDbPath(team.dataRoot, team.workspaceId)])
+    );
+  } finally {
+    expect(await core.stop()).toBe(0);
+  }
+}, 120_000);
+
 it('holds a Workspace whose database another process keeps locked as unavailable, with untouched bytes, serves a sibling, and admits it on the next start', async () => {
   const team = await seedTeam();
   const heldWsId = team.workspaceId;

@@ -24,7 +24,6 @@ export interface ControlStoreBudget {
   readonly checkpointAgeMs: number;
   readonly maxWalBytes: number;
   readonly maxWalAgeMs: number;
-  readonly maxReadMs: number;
 }
 
 /** Initial qualification profile; final limits require the concurrent-load evidence. */
@@ -33,7 +32,6 @@ export const CONTROL_STORE_BUDGET: ControlStoreBudget = {
   checkpointAgeMs: 1000,
   maxWalBytes: 32 * 1024 * 1024,
   maxWalAgeMs: 5000,
-  maxReadMs: 250,
 };
 
 registerOperatorCauseProjector(Database.SqliteError, (error) => {

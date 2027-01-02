@@ -2035,7 +2035,6 @@ function codeLocations(error: unknown): readonly string[] {
 
 const BUSY_MODES = new Set<ControlStoreBusyDiagnostic['mode']>(['read', 'write', 'unknown']);
 const BUSY_CONDITIONS = new Set<ControlStoreBusyLimitingCondition>([
-  'read_budget_exceeded',
   'wal_pressure_bytes',
   'wal_pressure_age',
   'deadline_exceeded',

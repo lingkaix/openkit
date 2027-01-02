@@ -4,7 +4,6 @@ import { ControlStoreWorkerError } from './control-store-worker-error.js';
 
 /** Closed set of limiting conditions for a non-committed ControlStoreBusyError refusal (NC6). */
 export type ControlStoreBusyLimitingCondition =
-  | 'read_budget_exceeded'
   | 'wal_pressure_bytes'
   | 'wal_pressure_age'
   | 'deadline_exceeded'
@@ -44,7 +43,6 @@ const DEFAULT_BUSY_DIAGNOSTIC: ControlStoreBusyDiagnostic = Object.freeze({
 });
 
 const BUSY_MESSAGES: Record<ControlStoreBusyLimitingCondition, string> = {
-  read_budget_exceeded: 'Control database read exceeded its configured duration budget.',
   wal_pressure_bytes: 'Control database admission is blocked by checkpoint pressure.',
   wal_pressure_age: 'Control database admission is blocked by checkpoint pressure.',
   deadline_exceeded: 'Control database admission exceeded its remaining call deadline.',
