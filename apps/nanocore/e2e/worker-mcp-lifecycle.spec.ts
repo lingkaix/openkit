@@ -2559,29 +2559,6 @@ async function pollEffect(client: ClientHttp2Session, operation: string): Promis
   return noContentResponse;
 }
 
-/** Waits for one exact private Harness operation. */
-async function waitForHarnessOperation(
-  client: ClientHttp2Session,
-  binding: string,
-  sandboxBindingRef: string,
-  operation: string,
-  failure: () => unknown
-) {
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline) {
-    throwIfFailed(failure());
-    const response = await pollHarness(client, binding, sandboxBindingRef);
-    if (response.status === 200) {
-      const command = parseJson(response, `${operation} command`);
-      assert.equal(command.operation, operation);
-      return command;
-    }
-    assert.equal(response.status, 204, responseFailure('Harness poll', response));
-    await sleep(10);
-  }
-  throw new Error(`Timed out waiting for Harness ${operation}.`);
-}
-
 /** Settles the explicitly empty synthetic Sandbox workspace through the native collection wire. */
 async function settleEmptyWorkspaceCollection(client: ClientHttp2Session, response: Http2Response) {
   const command = parseJson(response, 'workspace.collect command');
