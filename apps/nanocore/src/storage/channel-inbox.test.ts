@@ -21,6 +21,7 @@ import {
   createStorageFixture,
   initializeFixturePolicy,
   type StorageFixture,
+  seedFixtureUsers,
 } from './test-support/storage-fixture.js';
 import {
   managedBoundaryDocument,
@@ -33,12 +34,7 @@ const peer = 'usr_00000000-0000-7000-8000-000000000002';
 let fixture: StorageFixture;
 beforeEach(() => {
   fixture = createStorageFixture([owner, peer]);
-  fixture.core
-    .prepare('INSERT INTO users (id, display_name, email) VALUES (?, ?, ?)')
-    .run(owner, 'Owner', 'owner@example.test');
-  fixture.core
-    .prepare('INSERT INTO users (id, display_name, email) VALUES (?, ?, ?)')
-    .run(peer, 'Peer', 'peer@example.test');
+  seedFixtureUsers(fixture);
   initializeFixturePolicy(fixture);
 });
 afterEach(() => {

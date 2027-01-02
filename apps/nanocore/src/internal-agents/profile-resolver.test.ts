@@ -34,43 +34,132 @@ const gatewayConfig = {
 
 describe('internal role profile resolution', () => {
   it('applies explicit, User, Workspace, Server profile, and Gateway preferences in order', () => {
-    const resolved = resolveInternalRoleProfile({
-      roleId: 'assistant',
-      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      gatewayConfig,
-      providerRegistry: providers,
-      profilesConfig: {
-        schemaVersion: 1,
-        defaultLogicalModelId: 'reasoning',
-        profiles: [
+    const modelIds = [
+      'explicit-model',
+      'user-model',
+      'workspace-model',
+      'profile-model',
+      'server-default',
+      'gateway-default',
+    ] as const;
+    const orderedGateway = {
+      ...gatewayConfig,
+      defaultLogicalModelId: 'gateway-default',
+      logicalModels: modelIds.map((id) => ({
+        ...gatewayConfig.logicalModels[0]!,
+        id,
+        displayName: id,
+      })),
+    };
+    const wsId = 'ws_00000000-0000-7000-8000-000000000001';
+    const baseProfile = {
+      id: 'assistant-default',
+      roleId: 'assistant' as const,
+      compatibleLogicalModelIds: [...modelIds],
+      requiredLogicalModelCapabilities: ['chat-completions'],
+      limits: { maxModelTurns: 16, maxToolCalls: 48, deadlineMs: 120_000 },
+    };
+    const workspaceWith = (preferredLogicalModelId?: string) => ({
+      schemaVersion: 1 as const,
+      workspace: {
+        name: 'Demo',
+        defaultAgentId: null,
+        agents: [],
+        internalRoles: [
           {
-            id: 'assistant-default',
             roleId: 'assistant',
-            preferredLogicalModelId: 'reasoning',
-            compatibleLogicalModelIds: [],
-            requiredLogicalModelCapabilities: ['chat-completions'],
-            limits: { maxModelTurns: 16, maxToolCalls: 48, deadlineMs: 120_000 },
+            profileId: 'assistant-default',
+            ...(preferredLogicalModelId ? { preferredLogicalModelId } : {}),
           },
         ],
+        assistant: { repositoryInspection: { enabled: true, excludedPaths: [] } },
+        roots: [],
       },
-      workspaceConfig: {
-        schemaVersion: 1,
-        workspace: {
-          name: 'Demo',
-          defaultAgentId: null,
-          agents: [],
-          internalRoles: [{ roleId: 'assistant', profileId: 'assistant-default' }],
-          assistant: { repositoryInspection: { enabled: true, excludedPaths: [] } },
-          roots: [],
+    });
+    const userWith = (logicalModelId?: string) => ({
+      schemaVersion: 1 as const,
+      workspaces: [
+        {
+          workspaceId: wsId,
+          internalRoles: [
+            {
+              roleId: 'assistant',
+              ...(logicalModelId ? { logicalModelId } : {}),
+            },
+          ],
         },
-      },
+      ],
     });
+    const resolve = (overrides: {
+      requestedLogicalModelId?: string;
+      userModel?: string;
+      workspaceModel?: string;
+      profileModel?: string;
+      serverDefault?: string;
+    }) =>
+      resolveInternalRoleProfile({
+        roleId: 'assistant',
+        workspaceId: wsId,
+        gatewayConfig: orderedGateway,
+        providerRegistry: providers,
+        ...(overrides.requestedLogicalModelId
+          ? { requestedLogicalModelId: overrides.requestedLogicalModelId }
+          : {}),
+        profilesConfig: {
+          schemaVersion: 1,
+          ...(overrides.serverDefault ? { defaultLogicalModelId: overrides.serverDefault } : {}),
+          profiles: [
+            {
+              ...baseProfile,
+              ...(overrides.profileModel
+                ? { preferredLogicalModelId: overrides.profileModel }
+                : {}),
+            },
+          ],
+        },
+        workspaceConfig: workspaceWith(overrides.workspaceModel),
+        userConfig: userWith(overrides.userModel),
+      });
 
-    expect(resolved).toMatchObject({
+    expect(
+      resolve({
+        requestedLogicalModelId: 'explicit-model',
+        userModel: 'user-model',
+        workspaceModel: 'workspace-model',
+        profileModel: 'profile-model',
+        serverDefault: 'server-default',
+      })
+    ).toMatchObject({
       profile: { id: 'assistant-default' },
-      logicalModel: { id: 'reasoning' },
-      logicalModels: [{ id: 'reasoning' }],
+      logicalModel: { id: 'explicit-model' },
     });
+    expect(
+      resolve({
+        userModel: 'user-model',
+        workspaceModel: 'workspace-model',
+        profileModel: 'profile-model',
+        serverDefault: 'server-default',
+      })?.logicalModel.id
+    ).toBe('user-model');
+    expect(
+      resolve({
+        workspaceModel: 'workspace-model',
+        profileModel: 'profile-model',
+        serverDefault: 'server-default',
+      })?.logicalModel.id
+    ).toBe('workspace-model');
+    expect(
+      resolve({
+        profileModel: 'profile-model',
+        serverDefault: 'server-default',
+      })?.logicalModel.id
+    ).toBe('profile-model');
+    expect(
+      resolve({
+        serverDefault: 'server-default',
+      })?.logicalModel.id
+    ).toBe('server-default');
+    expect(resolve({})?.logicalModel.id).toBe('gateway-default');
   });
 
   it('fails closed for a selected profile owned by another role', () => {
@@ -106,14 +195,51 @@ describe('internal role profile resolution', () => {
   });
 
   it('rejects an explicit logical model outside the selected profile allowlist', () => {
+    const catalogGateway = {
+      ...gatewayConfig,
+      logicalModels: [
+        gatewayConfig.logicalModels[0]!,
+        { ...gatewayConfig.logicalModels[0]!, id: 'catalog-other', displayName: 'Catalog Other' },
+      ],
+    };
+    const restrictedProfile = {
+      id: 'assistant-default',
+      roleId: 'assistant' as const,
+      preferredLogicalModelId: 'reasoning',
+      compatibleLogicalModelIds: [] as string[],
+      requiredLogicalModelCapabilities: ['chat-completions'],
+      limits: { maxModelTurns: 16, maxToolCalls: 48, deadlineMs: 120_000 },
+    };
+    const baseInput = {
+      roleId: 'assistant',
+      workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+      gatewayConfig: catalogGateway,
+      providerRegistry: providers,
+    };
+    // Confirm the extra catalog model is valid and selectable when admitted by the profile.
     expect(
       resolveInternalRoleProfile({
-        roleId: 'assistant',
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        ...baseInput,
+        requestedLogicalModelId: 'catalog-other',
+        profilesConfig: {
+          schemaVersion: 1,
+          profiles: [{ ...restrictedProfile, compatibleLogicalModelIds: ['catalog-other'] }],
+        },
+      })?.logicalModel.id
+    ).toBe('catalog-other');
+    // Without allowlist admission, the live catalog model is rejected.
+    expect(
+      resolveInternalRoleProfile({
+        ...baseInput,
+        requestedLogicalModelId: 'catalog-other',
+        profilesConfig: { schemaVersion: 1, profiles: [restrictedProfile] },
+      })
+    ).toBeNull();
+    expect(
+      resolveInternalRoleProfile({
+        ...baseInput,
         requestedLogicalModelId: 'unlisted',
-        gatewayConfig,
-        providerRegistry: providers,
-        profilesConfig: { schemaVersion: 1, profiles: [], defaultLogicalModelId: 'reasoning' },
+        profilesConfig: { schemaVersion: 1, profiles: [restrictedProfile] },
       })
     ).toBeNull();
   });

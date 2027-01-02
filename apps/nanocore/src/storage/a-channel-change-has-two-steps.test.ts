@@ -20,6 +20,7 @@ import {
   createStorageFixture,
   initializeFixturePolicy,
   type StorageFixture,
+  seedFixtureUsers,
 } from './test-support/storage-fixture.js';
 import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 
@@ -38,8 +39,7 @@ const as: OperationInvocationContext = {
 let fixture: StorageFixture;
 beforeEach(() => {
   fixture = createStorageFixture([OWNER, MEMBER]);
-  const user = fixture.core.prepare('INSERT INTO users (id, display_name, email) VALUES (?, ?, ?)');
-  for (const id of [OWNER, MEMBER]) user.run(id, 'Person', `${id}@example.test`);
+  seedFixtureUsers(fixture);
   initializeFixturePolicy(fixture);
 });
 afterEach(() => fixture.close());

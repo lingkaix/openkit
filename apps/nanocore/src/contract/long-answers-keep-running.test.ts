@@ -147,48 +147,65 @@ describe('long Core-answered turns return 202 and keep running', () => {
     const failRequestId = randomUUID();
 
     // Start all four held submissions (including the bundled CLI) at t=0 so they share one 50-second wait window.
-    const adminPending = patientCall(
-      'administration.conversation-submit',
-      { input: 'LONG-ADMIN-HOLD: prepare status report.' },
-      team.administrator.session,
-      adminRequestId
+    const timed = async <T>(promise: Promise<T>, startedAt: number) => ({
+      value: await promise,
+      elapsedMs: performance.now() - startedAt,
+    });
+    const heldStartedAt = performance.now();
+    const adminPending = timed(
+      patientCall(
+        'administration.conversation-submit',
+        { input: 'LONG-ADMIN-HOLD: prepare status report.' },
+        team.administrator.session,
+        adminRequestId
+      ),
+      heldStartedAt
     );
-    const cliPending = runProcess(
-      process.execPath,
-      [BUNDLED_CLI, 'ops', 'call', 'administration.conversation-submit', '--input', '-'],
-      {
-        env: {
-          ...process.env,
-          OPENKIT_NANOCORE_URL: core.baseUrl,
-          OPENKIT_NANOCORE_TOKEN: adminToken,
+    const cliPending = timed(
+      runProcess(
+        process.execPath,
+        [BUNDLED_CLI, 'ops', 'call', 'administration.conversation-submit', '--input', '-'],
+        {
+          env: {
+            ...process.env,
+            OPENKIT_NANOCORE_URL: core.baseUrl,
+            OPENKIT_NANOCORE_TOKEN: adminToken,
+          },
+          stdin: JSON.stringify({
+            input: 'LONG-CLI-HOLD: prepare CLI status report.',
+            requestId: cliRequestId,
+          }),
+        }
+      ),
+      heldStartedAt
+    );
+    const assistantPending = timed(
+      patientCall(
+        'conversation.submit',
+        {
+          workspaceId: team.workspaceId,
+          threadId: ownerThread,
+          targetRef: ASSISTANT,
+          input: 'LONG-ASSISTANT-HOLD: summarize the workspace.',
         },
-        stdin: JSON.stringify({
-          input: 'LONG-CLI-HOLD: prepare CLI status report.',
-          requestId: cliRequestId,
-        }),
-      }
+        team.owner.session,
+        assistantRequestId
+      ),
+      heldStartedAt
     );
-    const assistantPending = patientCall(
-      'conversation.submit',
-      {
-        workspaceId: team.workspaceId,
-        threadId: ownerThread,
-        targetRef: ASSISTANT,
-        input: 'LONG-ASSISTANT-HOLD: summarize the workspace.',
-      },
-      team.owner.session,
-      assistantRequestId
-    );
-    const failPending = patientCall(
-      'conversation.submit',
-      {
-        workspaceId: team.workspaceId,
-        threadId: memberThread,
-        targetRef: ASSISTANT,
-        input: 'LONG-FAIL-HOLD: trigger provider failure after 202.',
-      },
-      team.member.session,
-      failRequestId
+    const failPending = timed(
+      patientCall(
+        'conversation.submit',
+        {
+          workspaceId: team.workspaceId,
+          threadId: memberThread,
+          targetRef: ASSISTANT,
+          input: 'LONG-FAIL-HOLD: trigger provider failure after 202.',
+        },
+        team.member.session,
+        failRequestId
+      ),
+      heldStartedAt
     );
 
     // Wait until all four held requests have reached the model provider.
@@ -248,26 +265,38 @@ describe('long Core-answered turns return 202 and keep running', () => {
     expect(busyReply.body.code).toBe('thread_busy');
 
     const requestsBeforeReplay = provider.requests.length;
-    const inFlightReplay = patientCall(
-      'conversation.submit',
-      {
-        workspaceId: team.workspaceId,
-        threadId: ownerThread,
-        targetRef: ASSISTANT,
-        input: 'LONG-ASSISTANT-HOLD: summarize the workspace.',
-      },
-      team.owner.session,
-      assistantRequestId
+    const replayStartedAt = performance.now();
+    const inFlightReplay = timed(
+      patientCall(
+        'conversation.submit',
+        {
+          workspaceId: team.workspaceId,
+          threadId: ownerThread,
+          targetRef: ASSISTANT,
+          input: 'LONG-ASSISTANT-HOLD: summarize the workspace.',
+        },
+        team.owner.session,
+        assistantRequestId
+      ),
+      replayStartedAt
     );
 
     // All four held submissions and the in-flight replay return 202 Accepted after 50 seconds.
-    const [adminReply, cliResult, assistantReply, failReply, replayReply] = await Promise.all([
+    const [adminTimed, cliTimed, assistantTimed, failTimed, replayTimed] = await Promise.all([
       adminPending,
       cliPending,
       assistantPending,
       failPending,
       inFlightReplay,
     ]);
+    for (const settled of [adminTimed, cliTimed, assistantTimed, failTimed, replayTimed]) {
+      expect(settled.elapsedMs).toBeGreaterThanOrEqual(45_000);
+    }
+    const adminReply = adminTimed.value;
+    const cliResult = cliTimed.value;
+    const assistantReply = assistantTimed.value;
+    const failReply = failTimed.value;
+    const replayReply = replayTimed.value;
 
     expect(provider.requests).toHaveLength(requestsBeforeReplay);
 

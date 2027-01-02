@@ -512,6 +512,7 @@ describe('internal Agent loop', () => {
   it('discards a Provider result when the caller cancels before it settles', async () => {
     const controller = new AbortController();
     const initial = input();
+    const expectedMessages = structuredClone(initial.messages);
     const call = vi.fn(async () => {
       // Cancel after the dependency race settles, before the loop consumes its result.
       queueMicrotask(() => queueMicrotask(() => controller.abort()));
@@ -520,7 +521,8 @@ describe('internal Agent loop', () => {
 
     const result = await runInternalAgentLoop({ ...initial, signal: controller.signal }, call);
 
-    expect(result).toEqual({ kind: 'aborted', messages: initial.messages });
+    expect(result).toEqual({ kind: 'aborted', messages: expectedMessages });
+    expect(initial.messages).toEqual(expectedMessages);
     expect(call).toHaveBeenCalledTimes(1);
   });
 
@@ -636,7 +638,10 @@ describe('internal Agent loop', () => {
       input: z.object({}),
       execute: async () => ({
         content: [
-          { type: 'text', text: 'authorization: Bearer secret-value token=QUARTZ_TOKEN_9Z' },
+          {
+            type: 'text',
+            text: 'status=ready authorization: Bearer secret-value token=QUARTZ_TOKEN_9Z',
+          },
         ],
         details: { private: 'must stay server-side' },
       }),
@@ -652,11 +657,13 @@ describe('internal Agent loop', () => {
         };
       })
       .mockResolvedValueOnce({ message: assistantMessage([{ type: 'text', text: 'Done.' }]) });
+    let observerThrew = false;
 
     const result = await runInternalAgentLoop(
       {
         ...input([tool]),
         onTextIncrement: () => {
+          observerThrew = true;
           throw new Error('disconnected');
         },
       },
@@ -664,9 +671,18 @@ describe('internal Agent loop', () => {
     );
 
     expect(result.kind).toBe('quiescent');
-    expect(JSON.stringify(call.mock.calls[1]?.[0].messages)).not.toContain('secret-value');
-    expect(JSON.stringify(call.mock.calls[1]?.[0].messages)).not.toContain('QUARTZ_TOKEN_9Z');
-    expect(JSON.stringify(call.mock.calls[1]?.[0].messages)).not.toContain('must stay server-side');
+    expect(observerThrew).toBe(true);
+    const secondMessages = call.mock.calls[1]?.[0].messages;
+    const toolReply = secondMessages?.at(-1);
+    expect(toolReply).toMatchObject({ role: 'tool', callId: 'safe', isError: false });
+    const toolText =
+      toolReply?.role === 'tool' && toolReply.content[0]?.type === 'text'
+        ? toolReply.content[0].text
+        : '';
+    expect(toolText).toContain('status=ready');
+    expect(toolText).not.toContain('secret-value');
+    expect(toolText).not.toContain('QUARTZ_TOKEN_9Z');
+    expect(JSON.stringify(secondMessages)).not.toContain('must stay server-side');
   });
 });
 
@@ -909,14 +925,23 @@ describe('internal Agent assembled context', () => {
 
 describe('internal Agent context ownership', () => {
   it('accepts the complete private input without a compaction field', async () => {
+    const initial = input();
+    const expectedMessages = structuredClone(initial.messages);
+    const expectedReply = assistantMessage([{ type: 'text', text: 'Ready.' }]);
     const call = vi.fn(async (_request: InternalAgentProviderRequest) => ({
-      message: assistantMessage([{ type: 'text', text: 'Ready.' }]),
+      message: expectedReply,
     }));
 
-    const result = await runInternalAgentLoop(input(), call);
+    const result = await runInternalAgentLoop(initial, call);
 
-    expect(result.kind).toBe('quiescent');
+    expect(result).toEqual({ kind: 'quiescent', messages: [...expectedMessages, expectedReply] });
     expect(call).toHaveBeenCalledTimes(1);
+    expect(call.mock.calls[0]?.[0]).toMatchObject({
+      systemPrompt: initial.systemPrompt,
+      messages: expectedMessages,
+      tools: [],
+      model,
+    });
     expect(call.mock.calls[0]?.[0]).not.toHaveProperty('contextManagement');
   });
 });

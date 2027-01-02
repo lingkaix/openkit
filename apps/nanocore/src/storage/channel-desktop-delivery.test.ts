@@ -26,6 +26,7 @@ import {
   createStorageFixture,
   initializeFixturePolicy,
   type StorageFixture,
+  seedFixtureUsers,
 } from './test-support/storage-fixture.js';
 
 const OWNER = 'usr_00000000-0000-7000-8000-000000000001';
@@ -37,11 +38,7 @@ const tempDirs: string[] = [];
 
 beforeEach(() => {
   fixture = createStorageFixture([OWNER, PEER]);
-  const insertUser = fixture.core.prepare(
-    "INSERT INTO users (id, display_name, email, status, kind) VALUES (?, ?, ?, 'active', 'human')"
-  );
-  insertUser.run(OWNER, 'Owner', 'owner@example.test');
-  insertUser.run(PEER, 'Peer', 'peer@example.test');
+  seedFixtureUsers(fixture);
   initializeFixturePolicy(fixture);
 });
 
@@ -691,7 +688,7 @@ describe('desktop Channel delivery boundary guarantees (A-COM-8, A-STO-23)', () 
     expect(proposed.offer).toMatchObject({
       first: { user: OWNER, displayName: 'Owner', grant: grantA.tokenId },
       peerUser: PEER,
-      peerDisplayName: 'Peer',
+      peerDisplayName: 'Member 1',
       second: null,
     });
 
@@ -701,7 +698,7 @@ describe('desktop Channel delivery boundary guarantees (A-COM-8, A-STO-23)', () 
         id: proposed.offer.id,
         first: expect.objectContaining({ user: OWNER, displayName: 'Owner' }),
         peerUser: PEER,
-        peerDisplayName: 'Peer',
+        peerDisplayName: 'Member 1',
       })
     );
 
@@ -721,8 +718,8 @@ describe('desktop Channel delivery boundary guarantees (A-COM-8, A-STO-23)', () 
     expect(accepted.offer).toMatchObject({
       first: { user: OWNER, displayName: 'Owner' },
       peerUser: PEER,
-      peerDisplayName: 'Peer',
-      second: { user: PEER, displayName: 'Peer' },
+      peerDisplayName: 'Member 1',
+      second: { user: PEER, displayName: 'Member 1' },
     });
 
     const confirmed = await invoke(
@@ -740,7 +737,7 @@ describe('desktop Channel delivery boundary guarantees (A-COM-8, A-STO-23)', () 
     );
     expect(confirmed.pair.ends).toEqual([
       { user: OWNER, displayName: 'Owner', grant: grantA.tokenId },
-      { user: PEER, displayName: 'Peer', grant: grantB.tokenId },
+      { user: PEER, displayName: 'Member 1', grant: grantB.tokenId },
     ]);
 
     const paused = await invoke(
@@ -750,7 +747,7 @@ describe('desktop Channel delivery boundary guarantees (A-COM-8, A-STO-23)', () 
     );
     expect(paused.pair.ends).toEqual([
       { user: OWNER, displayName: 'Owner', grant: grantA.tokenId },
-      { user: PEER, displayName: 'Peer', grant: grantB.tokenId },
+      { user: PEER, displayName: 'Member 1', grant: grantB.tokenId },
     ]);
 
     // Removing the peer through the membership owner drops their display name from the remaining member's pair list.

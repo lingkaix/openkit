@@ -1,5 +1,6 @@
 // openkit-test-platform: posix
 
+import { randomUUID } from 'node:crypto';
 import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,8 +16,10 @@ import {
   readChannelMessageSources,
   stageChannelMessageSource,
 } from '../composition/channel-message-sources.js';
-import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
-import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
+import {
+  createWorkspaceFixture,
+  type WorkspaceFixture,
+} from '../test-support/workspace-fixture.js';
 import { makeVaultHistoryInert } from '../vault/vault-portable.js';
 import {
   DATA_ROOT_BACKUP_MANIFEST_FILE,
@@ -25,24 +28,25 @@ import {
 } from '../workspace/data-root-backup.js';
 import { captureDataRoot } from '../workspace/data-root-capture.js';
 import { restoreDataRootBackup } from '../workspace/data-root-restore.js';
-import { prepareDatabases } from './boot-preparation.js';
-import { controlStoreFor } from './control-store.js';
+import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
-import { openCoreDb, openWorkspaceDb } from './db.js';
 import { WorkerTaskError } from './file-worker-error.js';
 import { workspaceGenerationPath } from './fs-layout.js';
-import {
-  applyMigrations,
-  applyScopedMigrations,
-  snapshotSqliteToPortableCopy,
-  withStoppedSqliteInspection,
-} from './migrate.js';
+import { snapshotSqliteToPortableCopy, withStoppedSqliteInspection } from './migrate.js';
+import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
 
-const roots: string[] = [];
+const fixtures: WorkspaceFixture[] = [];
+const scratchDirs: string[] = [];
 afterEach(async () => {
-  for (const root of roots.splice(0)) {
-    await shutdownCoreStorageClient(join(root, 'data'), { drain: true }).catch(() => undefined);
-    await rm(root, { recursive: true, force: true });
+  for (const fixture of fixtures.splice(0)) {
+    await fixture.close().catch(() => undefined);
+    await rm(`${fixture.dataRoot}.backups`, { recursive: true, force: true });
+  }
+  for (const dir of scratchDirs.splice(0)) {
+    await shutdownCoreStorageClient(join(dir, 'target', 'restored'), { drain: true }).catch(
+      () => undefined
+    );
+    await rm(dir, { recursive: true, force: true });
   }
 });
 
@@ -50,76 +54,30 @@ const digestOf = (text: string) => `sha256:${sha256Hex(text)}`;
 const sourceIdOf = (label: string) => `sha256:${sha256CanonicalJson({ label })}`;
 
 async function seededWorkspace() {
-  const root = await mkdtemp(join(tmpdir(), 'channel-msg-sources-'));
-  roots.push(root);
-  const dataRoot = join(root, 'data');
-  await prepareDatabases(dataRoot, {
-    freshInitialization: true,
-    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-  });
-  const core = openCoreDb(dataRoot);
-  const workspaceId = allocateEntityId('ws');
   const ownerId = allocateEntityId('usr');
-  const now = new Date().toISOString();
-  try {
-    applyMigrations(core);
-    core.sqlite
-      .prepare(
-        `INSERT INTO users (id, display_name, email, email_verified, image, created_at, updated_at, kind, last_seen_at, status, disabled_at)
-         VALUES (?, 'Member', 'member@example.invalid', 1, NULL, ?, ?, 'human', ?, 'active', NULL)`
-      )
-      .run(ownerId, Date.now(), Date.now(), now);
-    core.sqlite
-      .prepare(
-        `INSERT INTO workspace_registry (
-           workspace_id, owner_user_id, status, lifecycle_state, active_db_generation,
-           delete_after, revision, created_at, updated_at
-         ) VALUES (?, ?, 'active', 'active', 1, 0, 1, ?, ?)`
-      )
-      .run(workspaceId, ownerId, now, now);
-    controlStoreFor(core.sqlite).write((tx) =>
-      ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
-    );
-  } finally {
-    core.sqlite.close();
-  }
-  const ws = openWorkspaceDb(dataRoot, workspaceId);
-  try {
-    applyScopedMigrations(ws);
-    ws.sqlite
-      .prepare(
-        `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
-         VALUES (?, 1, 1, '{"kind":"general"}')`
-      )
-      .run(workspaceId);
-    ws.sqlite
-      .prepare(
-        `INSERT INTO workspace_members (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
-         VALUES (?, ?, 'active', ?, 1, ?, ?)`
-      )
-      .run(workspaceId, ownerId, now, now, now);
-    controlStoreFor(ws.sqlite).write((tx) =>
-      ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId })
-    );
-  } finally {
-    ws.sqlite.close();
-  }
+  const fixture = await createWorkspaceFixture([ownerId]);
+  fixtures.push(fixture);
+  const root = await mkdtemp(join(tmpdir(), 'channel-msg-sources-'));
+  scratchDirs.push(root);
+  const { dataRoot, workspaceId } = fixture;
   const wsDbPath = workspaceGenerationPath(
     join(dataRoot, 'workspaces', workspaceId),
     workspaceId,
     1
   );
-  return { root, dataRoot, workspaceId, wsDbPath };
+  return { root, dataRoot, ownerId, workspaceId, wsDbPath };
 }
 
 describe('channel_message_sources storage and backup exclusion (A-STO-30, A-STO-123, A-STO-124)', () => {
   it('stages, verifies exact digest and generation, deletes identical occurrences independently, and prunes stale rows', async () => {
-    const { dataRoot, workspaceId } = await seededWorkspace();
+    const { dataRoot, workspaceId, wsDbPath } = await seededWorkspace();
     const identicalText = 'Exact identical message payload';
     const contentDigest = digestOf(identicalText);
     const id1 = sourceIdOf('occ-1');
     const id2 = sourceIdOf('occ-2');
     const idOther = sourceIdOf('occ-other');
+    const idTamperedDigest = sourceIdOf('occ-tampered-digest');
+    const idTamperedBody = sourceIdOf('occ-tampered-body');
 
     await stageChannelMessageSource(dataRoot, {
       workspaceId,
@@ -148,8 +106,36 @@ describe('channel_message_sources storage and backup exclusion (A-STO-30, A-STO-
       contentDigest: digestOf('Other pair'),
       bodyText: 'Other pair',
     });
+    await stageChannelMessageSource(dataRoot, {
+      workspaceId,
+      sourceId: idTamperedDigest,
+      channelId: 'ch-1',
+      bindingId: 'b-1',
+      generation: 1,
+      contentDigest,
+      bodyText: identicalText,
+    });
+    await stageChannelMessageSource(dataRoot, {
+      workspaceId,
+      sourceId: idTamperedBody,
+      channelId: 'ch-1',
+      bindingId: 'b-1',
+      generation: 1,
+      contentDigest,
+      bodyText: identicalText,
+    });
 
-    // Wrong digest or wrong binding fails verification.
+    // Wrong digest, wrong binding, or wrong generation fails verification.
+    const badDigest = await readChannelMessageSources(dataRoot, {
+      workspaceId,
+      channelId: 'ch-1',
+      bindingId: 'b-1',
+      generation: 1,
+      items: [{ sourceId: id1, contentDigest: digestOf('Wrong message payload') }],
+    });
+    expect(badDigest.items).toEqual([]);
+    expect(badDigest.missingOrInvalid).toEqual([id1]);
+
     const badBinding = await readChannelMessageSources(dataRoot, {
       workspaceId,
       channelId: 'ch-1',
@@ -170,6 +156,40 @@ describe('channel_message_sources storage and backup exclusion (A-STO-30, A-STO-
     expect(badGen.items).toEqual([]);
     expect(badGen.missingOrInvalid).toEqual([id1]);
 
+    // Tampering either the stored content_digest column or the stored body_text alone fails verification.
+    await shutdownCoreStorageClient(dataRoot, { drain: true });
+    const tamperDb = new Database(wsDbPath);
+    try {
+      tamperDb
+        .prepare('UPDATE channel_message_sources SET content_digest = ? WHERE source_id = ?')
+        .run(digestOf('Tampered digest column'), idTamperedDigest); // write-time-exception: corrupt only content_digest after valid staging; stageChannelMessageSource rejects mismatched digest and body
+      tamperDb
+        .prepare('UPDATE channel_message_sources SET body_text = ? WHERE source_id = ?')
+        .run('Tampered message payload', idTamperedBody); // write-time-exception: corrupt only body_text after valid staging; stageChannelMessageSource rejects mismatched digest and body
+    } finally {
+      tamperDb.close();
+    }
+
+    const tamperedDigest = await readChannelMessageSources(dataRoot, {
+      workspaceId,
+      channelId: 'ch-1',
+      bindingId: 'b-1',
+      generation: 1,
+      items: [{ sourceId: idTamperedDigest, contentDigest }],
+    });
+    expect(tamperedDigest.items).toEqual([]);
+    expect(tamperedDigest.missingOrInvalid).toEqual([idTamperedDigest]);
+
+    const tamperedBody = await readChannelMessageSources(dataRoot, {
+      workspaceId,
+      channelId: 'ch-1',
+      bindingId: 'b-1',
+      generation: 1,
+      items: [{ sourceId: idTamperedBody, contentDigest }],
+    });
+    expect(tamperedBody.items).toEqual([]);
+    expect(tamperedBody.missingOrInvalid).toEqual([idTamperedBody]);
+
     // Deleting id1 leaves identical id2 intact.
     expect(
       await deleteChannelMessageSources(dataRoot, {
@@ -189,7 +209,7 @@ describe('channel_message_sources storage and backup exclusion (A-STO-30, A-STO-
         { sourceId: id2, contentDigest },
       ],
     });
-    expect(readBoth.items.map((i) => i.sourceId)).toEqual([id2]);
+    expect(readBoth.items).toMatchObject([{ sourceId: id2, bodyText: identicalText }]);
     expect(readBoth.missingOrInvalid).toEqual([id1]);
 
     // Closing ch-2 removes only ch-2 rows; prune keeps only listed live source IDs.
@@ -301,31 +321,17 @@ describe('channel_message_sources storage and backup exclusion (A-STO-30, A-STO-
   });
 
   it('reports a damaged Workspace database as recovery_required during sealing without hiding it in capture', async () => {
-    const { dataRoot, workspaceId, wsDbPath } = await seededWorkspace();
-    const healthyWorkspaceId = allocateEntityId('ws');
-    const now = new Date().toISOString();
-    const core = openCoreDb(dataRoot);
-    try {
-      const ownerRow = core.sqlite.prepare('SELECT id FROM users LIMIT 1').get() as {
-        readonly id: string;
-      };
-      core.sqlite
-        .prepare(
-          `INSERT INTO workspace_registry (
-             workspace_id, owner_user_id, status, lifecycle_state, active_db_generation,
-             delete_after, revision, created_at, updated_at
-           ) VALUES (?, ?, 'active', 'active', 1, 0, 1, ?, ?)`
-        )
-        .run(healthyWorkspaceId, ownerRow.id, now, now);
-    } finally {
-      core.sqlite.close();
-    }
-    const healthyWs = openWorkspaceDb(dataRoot, healthyWorkspaceId);
-    try {
-      applyScopedMigrations(healthyWs);
-    } finally {
-      healthyWs.sqlite.close();
-    }
+    const { dataRoot, ownerId, workspaceId, wsDbPath } = await seededWorkspace();
+    const { id: healthyWorkspaceId } = await createWorkspaceOffMain(dataRoot, {
+      caller: {
+        kind: 'user',
+        userId: ownerId,
+        isDeploymentAdministrator: false,
+        closed: EMPTY_CLOSED_THREADS,
+      },
+      requestId: randomUUID(),
+      name: 'Healthy sibling',
+    });
     await stageChannelMessageSource(dataRoot, {
       workspaceId: healthyWorkspaceId,
       sourceId: sourceIdOf('healthy-sibling'),

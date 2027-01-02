@@ -3,29 +3,31 @@ import { WORKER_REPORTING_GUIDANCE } from './agent-reporting.js';
 
 import {
   createStructuredWorkerDelegationRequest,
+  type StructuredWorkerDelegationRequestInput,
   StructuredWorkerDelegationRequestSchema,
   serializeStructuredWorkerDelegationRequest,
 } from './delegation.js';
 
 describe('structured worker delegation requests', () => {
   it('retains exact typed Policy selectors separately from descriptive resources', () => {
+    const expectedResources = [
+      { kind: 'external', reference: 'sis/application.read', reason: 'Descriptive context' },
+      {
+        kind: 'policy',
+        resource: {
+          kind: 'mcp-tool',
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          serverId: 'sis',
+          toolName: 'application.read',
+        },
+        reason: 'Only this exact Tool is selected',
+      },
+    ] as const;
     const request = createStructuredWorkerDelegationRequest({
       objective: 'Read one application',
       acceptanceCriteria: ['The application is reviewed'],
       contextRefs: [{ kind: 'workspace', id: 'ws_00000000-0000-7000-8000-000000000001' }],
-      resources: [
-        { kind: 'external', reference: 'sis/application.read', reason: 'Descriptive context' },
-        {
-          kind: 'policy',
-          resource: {
-            kind: 'mcp-tool',
-            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-            serverId: 'sis',
-            toolName: 'application.read',
-          },
-          reason: 'Only this exact Tool is selected',
-        },
-      ],
+      resources: structuredClone(expectedResources),
       expectedArtifacts: [],
       constraints: { maxContextTokens: 12_000, maxWorkerIterations: 1 },
       verification: [{ kind: 'manual', description: 'Inspect the result' }],
@@ -33,12 +35,13 @@ describe('structured worker delegation requests', () => {
       escalationConditions: [],
       reviewContext: null,
     });
+    expect(request.resources).toEqual(expectedResources);
     expect(
       StructuredWorkerDelegationRequestSchema.parse(
         JSON.parse(serializeStructuredWorkerDelegationRequest(request))
       ).resources
-    ).toEqual(request.resources);
-    const typed = request.resources[1]!;
+    ).toEqual(expectedResources);
+    const typed = expectedResources[1];
     expect(
       StructuredWorkerDelegationRequestSchema.safeParse({
         ...request,
@@ -159,25 +162,42 @@ describe('structured worker delegation requests', () => {
   });
 
   it('rejects malformed or oversized structured worker delegation requests', () => {
+    const valid: StructuredWorkerDelegationRequestInput = {
+      objective: 'Inspect the current build.',
+      acceptanceCriteria: ['The check completes.'],
+      contextRefs: [{ kind: 'workspace', id: 'ws_00000000-0000-7000-8000-000000000001' }],
+      resources: [],
+      expectedArtifacts: [],
+      constraints: {
+        maxContextTokens: 240_000,
+        maxWorkerIterations: 1,
+      },
+      verification: [{ kind: 'manual', description: 'Inspect the result.' }],
+      reviewPolicy: {
+        required: true,
+        reviewers: ['human'],
+        instructions: 'Review the work.',
+      },
+      escalationConditions: [],
+      reviewContext: null,
+    };
+    expect(createStructuredWorkerDelegationRequest(valid).constraints.maxContextTokens).toBe(
+      240_000
+    );
     expect(() =>
       createStructuredWorkerDelegationRequest({
-        objective: 'x',
-        acceptanceCriteria: [],
-        contextRefs: [{ kind: 'workspace', id: 'ws_00000000-0000-7000-8000-000000000001' }],
-        resources: [],
-        expectedArtifacts: [],
-        constraints: {
-          maxContextTokens: 240_001,
-          maxWorkerIterations: 1,
-        },
-        verification: [],
-        reviewPolicy: {
-          required: true,
-          reviewers: [] as unknown as ['human'],
-          instructions: 'Review the work.',
-        },
-        escalationConditions: [],
-        reviewContext: null,
+        ...valid,
+        constraints: { ...valid.constraints, maxContextTokens: 240_001 },
+      })
+    ).toThrow();
+    expect(() =>
+      createStructuredWorkerDelegationRequest({ ...valid, acceptanceCriteria: [] })
+    ).toThrow();
+    expect(() => createStructuredWorkerDelegationRequest({ ...valid, verification: [] })).toThrow();
+    expect(() =>
+      createStructuredWorkerDelegationRequest({
+        ...valid,
+        reviewPolicy: { ...valid.reviewPolicy, reviewers: [] as unknown as ['human'] },
       })
     ).toThrow();
   });

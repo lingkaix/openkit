@@ -159,12 +159,13 @@ describe('a reply that the model provider did not finish', () => {
       },
       item: { type: 'status', level: 'warning' },
     });
-    await new Promise((resolve) => setTimeout(resolve, 2000));
     expect(await expectUnfinished(message)).toBe(turnId);
     expect(provider.requests).toHaveLength(sent);
 
     const next = 'Question after the crash';
     expect((await submit(next))?.status).toBe(200);
     expect((await turnOf(next)).answers).toHaveLength(1);
+    expect(await expectUnfinished(message)).toBe(turnId);
+    expect(provider.requests).toHaveLength(sent + 1);
   });
 });

@@ -15,6 +15,7 @@ import {
 import { expectPromptToolAgreement } from '../test-support/internal-agent-prompts.js';
 import {
   configureModelProvider,
+  lastToolResult,
   type ModelProvider,
   startModelProvider,
 } from '../test-support/model-provider-stub.js';
@@ -151,15 +152,41 @@ it('refuses each change of a message that was sent before', async () => {
 
 it('runs a Tool with what the person may do, and only the offered ones', async () => {
   const offered: string[] = [];
-  provider.answer = ({ body, raw }) => {
-    if (body.messages.at(-1).role === 'tool') return { text: raw.includes('Shared') ? 'S' : 'N' };
-    offered.push(...body.tools.map((tool: { function: { name: string } }) => tool.function.name));
+  let dashboardResult: Record<string, unknown> | null = null;
+  provider.answer = (request) => {
+    const toolResult = lastToolResult(request);
+    if (toolResult !== undefined) {
+      dashboardResult = toolResult as Record<string, unknown>;
+      const workspaceId = (dashboardResult?.workspace as { id?: string } | undefined)?.id ?? 'none';
+      return { text: `Saw ${workspaceId}` };
+    }
+    offered.push(
+      ...request.body.tools.map((tool: { function: { name: string } }) => tool.function.name)
+    );
     return { toolCalls: [{ name: 'workspace_dashboard', arguments: {} }] };
   };
-  ok(await submit({ input: 'How is the Workspace?' }));
+  const reply = ok(await submit({ input: 'How is the Workspace?' }));
+  expect(reply).toMatchObject({
+    outcome: 'answered',
+    item: { type: 'assistant-message', text: `Saw ${team.workspaceId}` },
+  });
+  expect(dashboardResult).toMatchObject({
+    workspace: { id: team.workspaceId },
+    recentThreads: expect.arrayContaining([
+      expect.objectContaining({ id: own.threadId, name: 'Mine' }),
+      expect.objectContaining({ id: shared.threadId, name: 'Ours' }),
+    ]),
+  });
   expect(offered).toEqual(expect.arrayContaining(['workspace_dashboard', 'memory_ask']));
   // The Assistant itself runs nothing on a machine.
   expect(offered.filter((name) => /shell/.test(name))).toEqual([]);
+
+  // Calling an unoffered Tool is refused before execution.
+  provider.answer = () => ({ toolCalls: [{ name: 'shell_exec', arguments: {} }] });
+  expect(ok(await submit({ input: 'Run a shell command.' }))).toMatchObject({
+    outcome: 'refused',
+    turn: { status: 'failed' },
+  });
 });
 
 it('offers the Assistant in the private conversation, and no new shared one', async () => {
