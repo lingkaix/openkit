@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../app.js';
 import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
 import { composeCore } from '../composition/compose.js';
-import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
 import {
   readBootReleaseIdentity,
   SOURCE_BUILD_WORKER_IMAGE,
@@ -202,7 +201,7 @@ describe('removed provider API-key reference refusal and hot-swap recovery', () 
     };
     const remove = async () => {
       const current = await client.operations['config.read']({ key: OPENAI_PROVIDER_KEY });
-      await client.operations['config.apply'](
+      return client.operations['config.apply'](
         await reviewConfigWrite(client.operations, {
           key: OPENAI_PROVIDER_KEY,
           expectedReadSet: current.readSet,
@@ -277,9 +276,9 @@ describe('removed provider API-key reference refusal and hot-swap recovery', () 
         });
         expect(await state()).toEqual(before);
         expect(await resolve(original)).toBe('original-value');
-        if (attempt === 'retry after an unknown result') {
-          expect(await resolve(replacement)).toBe('submitted-value');
-        }
+        expect(await resolve(replacement)).toBe(
+          attempt === 'first save' ? 'unused-replacement-key' : 'submitted-value'
+        );
       } finally {
         await stop();
       }
@@ -375,17 +374,16 @@ describe('removed provider API-key reference refusal and hot-swap recovery', () 
     }
   });
 
-  it('keeps the file on an unknown key outcome and completes the same removal on retry', async () => {
-    let interrupted = false;
+  it('reports an unknown key erasure and leaves the provider removed', async () => {
     const { save, remove, stop } = await removalFixture(async () => {
-      if (!interrupted) {
-        interrupted = true;
-        throw new VaultChangeUnknownError({});
-      }
+      throw new VaultChangeUnknownError({});
     });
     try {
       await save();
-      await remove();
+      await expect(remove()).resolves.toMatchObject({
+        removed: true,
+        externalErasure: { status: 'unknown' },
+      });
       expect(await readServerProviderKeyHeadOffMain(fixture.dataRoot, 'openai')).toBeNull();
       await expect(save()).rejects.toMatchObject({ status: 404, code: 'provider_not_found' });
     } finally {
@@ -507,6 +505,8 @@ describe('removed provider API-key reference refusal and hot-swap recovery', () 
 
       const newRef = await createUnusedProviderKey();
       await pointAt(newRef);
+      // The running Core takes the new reference without a restart or a reload.
+      expect(runtimeConfigManager.current().providerRegistry.get('openai')?.secretRef).toBe(newRef);
 
       await expect(
         vaultOps['vault.provider-api-key-set'](
@@ -514,10 +514,6 @@ describe('removed provider API-key reference refusal and hot-swap recovery', () 
           context
         )
       ).resolves.toEqual({ configured: true, providerId: 'openai' });
-
-      await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfigManager);
-      const reloadedProfile = runtimeConfigManager.current().providerRegistry.get('openai');
-      expect(reloadedProfile?.secretRef).toBe(newRef);
 
       const resolveCredential = createVaultProviderCredentialResolver({
         coreDb: { dataRoot },

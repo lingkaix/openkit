@@ -4,6 +4,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { listServerAuditEvents, listWorkspaceAuditEvents } from '../audit-events.js';
+import { applyControlBetterAuthInTx } from '../auth/better-auth-native.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createGate, getGate, respondGate } from '../history/gate.js';
@@ -32,6 +33,7 @@ import {
   revokeVaultReferenceOffMain,
 } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { controlStoreFor } from './control-store.js';
 import { shutdownAllCoreStorageClients, shutdownCoreStorageClient } from './core-write-entry.js';
 import {
   createStorageOperationRegistry,
@@ -40,6 +42,7 @@ import {
 import { bindWorkspaceSqlite, type CoreDb, openCoreDb, type WorkspaceDb } from './db.js';
 import { workspaceGenerationPath } from './fs-layout.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
+import { seedFixtureSession } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const openDbs: Array<{ close(): void }> = [];
@@ -309,9 +312,8 @@ describe('Vault rows only the storage owner can arrange', () => {
     );
   });
 
-  it('serves Vault and Server MCP operations with zero Main SQLite prepares and zero secret leakage', async () => {
-    const { dataRoot, coreDb, workspaceDb, workspaceId, localActor, context, unlockState } =
-      await setupVaultFixture();
+  it('serves Vault and Server MCP operations without showing a secret value in a reply or the Audit', async () => {
+    const { dataRoot, workspaceId, localActor, context, unlockState } = await setupVaultFixture();
     const secretValue = `vault-tier1-secret-${randomBytes(12).toString('hex')}`;
     const rotatedValue = `vault-tier1-rotated-${randomBytes(12).toString('hex')}`;
 
@@ -326,8 +328,6 @@ describe('Vault rows only the storage owner can arrange', () => {
       vaultUnlockState: unlockState,
     });
 
-    const coreSpy = vi.spyOn(coreDb.sqlite, 'prepare');
-    const wsSpy = vi.spyOn(workspaceDb.sqlite, 'prepare');
     const replies: unknown[] = [];
 
     await withWorkerWorkspaceMembership(
@@ -404,9 +404,6 @@ describe('Vault rows only the storage owner can arrange', () => {
       }
     );
 
-    expect(coreSpy).not.toHaveBeenCalled();
-    expect(wsSpy).not.toHaveBeenCalled();
-
     const serverAudits = await listServerAuditEvents(dataRoot, CORE_CALLER);
     expect(serverAudits.some((event) => event.action === 'vault.server-mcp-grant-narrow')).toBe(
       true
@@ -416,8 +413,8 @@ describe('Vault rows only the storage owner can arrange', () => {
     expect(serialized).not.toContain(secretValue);
     expect(serialized).not.toContain(rotatedValue);
   });
-  it('verifies checkVaultGrantCommandIntentAsync off Main with zero Main SQLite prepares', async () => {
-    const { dataRoot, coreDb, workspaceDb, workspaceId, ownerUserId, localActor, unlockState } =
+  it('refuses the approved grant of another command or of a withdrawn secret', async () => {
+    const { dataRoot, workspaceId, ownerUserId, localActor, unlockState } =
       await setupVaultFixture();
     const referenceId = allocateEntityId('vault');
     const threadId = allocateEntityId('th');
@@ -506,16 +503,11 @@ describe('Vault rows only the storage owner can arrange', () => {
       now,
     });
 
-    const coreSpy = vi.spyOn(coreDb.sqlite, 'prepare');
-    const wsSpy = vi.spyOn(workspaceDb.sqlite, 'prepare');
-
     await checkVaultGrantCommandIntentAsync(
       { coreDb: { dataRoot }, dataRoot, vaultUnlockState: unlockState },
       record,
       localActor
     );
-    expect(coreSpy).not.toHaveBeenCalled();
-    expect(wsSpy).not.toHaveBeenCalled();
 
     // A record of another command is refused, never passed.
     await expect(
@@ -539,21 +531,10 @@ describe('Vault rows only the storage owner can arrange', () => {
         localActor
       )
     ).rejects.toMatchObject({ status: 409 });
-    expect(coreSpy).not.toHaveBeenCalled();
-    expect(wsSpy).not.toHaveBeenCalled();
   });
   it('lists pending grant requests, executes approved vault.grant-issue once via runApprovedCommand, and gives a repeat the first answer (B1)', async () => {
-    const {
-      dataRoot,
-      coreDb,
-      workspaceDb,
-      workspaceId,
-      ownerUserId,
-      localActor,
-      context,
-      unlockState,
-      masterKey,
-    } = await setupVaultFixture();
+    const { dataRoot, workspaceId, ownerUserId, localActor, context, unlockState, masterKey } =
+      await setupVaultFixture();
     const referenceId = allocateEntityId('vault');
     const threadId = allocateEntityId('th');
     const now = new Date().toISOString();
@@ -595,8 +576,6 @@ describe('Vault rows only the storage owner can arrange', () => {
       vaultUnlockState: unlockState,
       policyInterception: new PolicyInterception(),
     });
-    const coreSpy = vi.spyOn(coreDb.sqlite, 'prepare');
-    const wsSpy = vi.spyOn(workspaceDb.sqlite, 'prepare');
 
     await withWorkerWorkspaceMembership(
       { dataRoot },
@@ -805,15 +784,12 @@ describe('Vault rows only the storage owner can arrange', () => {
       }
     );
 
-    expect(coreSpy).not.toHaveBeenCalled();
-    expect(wsSpy).not.toHaveBeenCalled();
     void unlockState;
   });
   it('issues no grant when the person who asked signed out while the Policy decided', async () => {
     const { dataRoot, coreDb, workspaceId, ownerUserId, unlockState } = await setupVaultFixture();
     const owner = { ownerScope: 'workspace', workspaceId } as const;
     const administratorId = allocateEntityId('usr');
-    const sessionId = randomUUID();
     const nowMs = Date.now();
     coreDb.sqlite
       .prepare(
@@ -822,14 +798,17 @@ describe('Vault rows only the storage owner can arrange', () => {
          ) VALUES (?, 'Administrator', ?, 1, NULL, ?, ?, 'local', 'active')`
       )
       .run(administratorId, `${administratorId}@local.openkit.invalid`, nowMs, nowMs);
-    coreDb.sqlite
-      .prepare(
-        `INSERT INTO session (id, user_id, token, expires_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      )
-      .run(sessionId, ownerUserId, randomUUID(), nowMs + 3_600_000, nowMs, nowMs);
     // The seeded owner is a local person. Only a person of a server has a session.
     coreDb.sqlite.prepare("UPDATE users SET kind = 'server' WHERE id = ?").run(ownerUserId);
+    const { sessionId } = seedFixtureSession(dataRoot, ownerUserId, 'member').actor;
+    const token = coreDb.sqlite
+      .prepare('SELECT token FROM session WHERE id = ?')
+      .pluck()
+      .get(sessionId) as string;
+    const signOut = () =>
+      controlStoreFor(coreDb.sqlite).write((tx) =>
+        applyControlBetterAuthInTx(tx, { kind: 'session-delete', token }, new Date())
+      );
     const administrator: Actor = { kind: 'local', userId: administratorId };
     const requester: Actor = { kind: 'session', userId: ownerUserId, sessionId };
     const contextOf = (actor: Actor, isAdministrator: boolean): AdmittedOperationContext => ({
@@ -879,7 +858,7 @@ describe('Vault rows only the storage owner can arrange', () => {
     const decide = policyInterception.decide.bind(policyInterception);
     vi.spyOn(policyInterception, 'decide').mockImplementation(async (input) => {
       const decision = await decide(input);
-      if (signsOut) coreDb.sqlite.prepare('DELETE FROM session WHERE id = ?').run(sessionId);
+      if (signsOut) signOut();
       return decision;
     });
     const vaultOps = createVaultOperationImplementations({

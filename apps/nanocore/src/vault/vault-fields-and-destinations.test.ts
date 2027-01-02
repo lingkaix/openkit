@@ -42,7 +42,7 @@ afterEach(() => {
 });
 
 describe('Vault multi-field material codec (A-VLT-32)', () => {
-  it('seals and opens multiple fields, encodes file and non-UTF-8 bytes in base64, and enforces field agreement', () => {
+  it('seals and opens multiple fields, returns file and non-UTF-8 bytes unchanged, and enforces field agreement', () => {
     const declarations = validateAuthoredVaultFieldDeclarations([
       { id: 'username', type: 'text' },
       { id: 'password', type: 'concealed' },
@@ -139,7 +139,9 @@ describe('Vault destination normalization and enforcement (A-VLT-33)', () => {
     ]) {
       expect(() => normalizeExactOrigin(bad), bad).toThrow();
     }
-    expect(() => normalizeDestination('api.example.com')).toThrow();
+    for (const bad of ['api.example.com', 'smtp.example.org:0', 'smtp.example.org:99999']) {
+      expect(() => normalizeDestination(bad), bad).toThrow();
+    }
   });
 
   it('distinguishes null (not stated) from [] (nowhere) and checks narrowing vs widening', () => {

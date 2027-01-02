@@ -63,6 +63,7 @@ import {
   listVaultGrantsOffMain,
   listVaultReferencesOffMain,
   readServerProviderKeyHeadOffMain,
+  revokeVaultReferenceOffMain,
   vaultStorageOperations,
 } from './vault-storage.js';
 import { createVaultUnlockState } from './vault-unlock-state.js';
@@ -195,10 +196,10 @@ function loseStorageAnswer(write: VaultWrite, isMade: boolean): void {
   const client = getCoreStorageClient(fixture.dataRoot);
   const real = client.write.bind(client) as (...input: unknown[]) => Promise<never>;
   let isLost = false;
-  if (write === 'serverRotationCommand')
-    onTestFinished(() => {
-      expect(isLost).toBe(true);
-    });
+  // A case whose change never made this write would prove nothing about a lost answer.
+  onTestFinished(() => {
+    expect(isLost).toBe(true);
+  });
   vi.spyOn(client, 'write').mockImplementation(async (...input: unknown[]) => {
     if (isLost || (input[1] as { readonly op: string }).op !== storageOp(write))
       return real(...input);
@@ -783,9 +784,18 @@ describe.each<[operation: VaultChangeCase, write: VaultWrite, effect: Effect, au
       else if (audited === 'paired') expect(recorded).toEqual(['unknown', 'unknown']);
       else expect(recorded).toEqual([audited === 'after' ? 'unknown' : 'succeeded']);
       // The commit also decides a use before the restart.
-      await expectMade(before, target);
+      const expectStored = async () => {
+        await expectMade(before, target);
+        if (operation.startsWith('login-')) {
+          const login = (await references()).find(
+            ({ secretKind }) => secretKind === 'codex-auth-json'
+          );
+          expect(login?.login?.quarantined).toBe(operation === 'login-quarantine');
+        }
+      };
+      await expectStored();
       await restart();
-      await expectMade(before, target);
+      await expectStored();
     }));
 });
 
@@ -830,6 +840,7 @@ describe.each<[asked: string, owner: 'workspace' | 'server' | 'user', inspect: s
           return created.reference;
         });
       const vaultOps = operations();
+      const approvalRequestId = allocateEntityId('ar');
       const terms =
         owner === 'user'
           ? await shareLogin(vaultOps, referenceId)
@@ -863,7 +874,7 @@ describe.each<[asked: string, owner: 'workspace' | 'server' | 'user', inspect: s
             {
               workspaceId,
               threadId,
-              requestId: allocateEntityId('ar'),
+              requestId: approvalRequestId,
               terms: {
                 referenceId,
                 ownerScope: owner === 'server' ? 'server' : 'workspace',
@@ -885,6 +896,13 @@ describe.each<[asked: string, owner: 'workspace' | 'server' | 'user', inspect: s
         ...(await listVaultGrantsOffMain(dataRoot, { ownerScope: 'workspace', workspaceId })),
       ];
       expect(grants).toHaveLength(code === null && asked !== 'vault.grant-request' ? 1 : 0);
+      if (asked === 'vault.grant-request') {
+        const { items } = await vaultOps['vault.grant-request-list'](
+          { workspaceId, threadId },
+          context
+        );
+        expect(items).toMatchObject(code === null ? [{ approvalRequestId, state: 'pending' }] : []);
+      }
       const succeeded = (await auditEvents()).filter(
         ({ action, outcome }) => /grant/.test(action) && outcome === 'succeeded'
       );
@@ -925,6 +943,7 @@ it('keeps both causes for the operator when an unknown change cannot be recorded
     expect(failure).toMatchObject({ code: 'recovery_required', status: 409 });
     const { errors } = (failure as Error).cause as AggregateError;
     expect(errors).toHaveLength(2);
+    expect(errors[0]).toMatchObject({ code: 'commit-unknown', commit: 'unknown' });
     expect(errors[1]).toBe(unrecorded);
   }));
 
@@ -1142,6 +1161,16 @@ describe('the key of a provider', () => {
       await setKey(SECOND);
       expect(await core.shown()).toBe('available');
       expect(await use(referenceId)).toBe(SECOND);
+      // The key is withdrawn while Core runs.
+      await revokeVaultReferenceOffMain(fixture.dataRoot, {
+        owner: { ownerScope: 'server' },
+        referenceId,
+        actor: { kind: 'user', id: userId },
+      });
+      const before = await references();
+      expect(await core.shown()).not.toBe('available');
+      expect(await use(referenceId)).toBe('reference-revoked');
+      expect(await references()).toEqual(before);
     }));
 
   it('takes over from another credential only when it can be used', () =>

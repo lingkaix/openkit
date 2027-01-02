@@ -155,14 +155,22 @@ describe('multi-field items, limits, and 512 KiB HTTP body cap (A-VLT-32)', () =
     );
     expect(wrongDest.status).toBe(400);
 
+    // This item has no destination list, so only its refusal to let a Worker hold it applies.
+    const unlisted = ok(
+      await core.call(
+        'vault.secret-create',
+        {
+          workspaceId,
+          secretKind: 'api-key',
+          material: `fixture-unheld-${randomUUID()}`,
+          workersMayHold: false,
+        },
+        administrator.session
+      )
+    );
     const workerHoldRefused = await core.call(
       'vault.grant-create',
-      {
-        workspaceId,
-        referenceId: created.referenceId,
-        field: 'token',
-        injectionPath: 'runtime-file',
-      },
+      { workspaceId, referenceId: unlisted.referenceId, injectionPath: 'runtime-file' },
       administrator.session
     );
     expect(workerHoldRefused.status).toBe(400);

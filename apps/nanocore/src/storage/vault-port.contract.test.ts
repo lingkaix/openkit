@@ -322,6 +322,15 @@ describe('Vault port: P9 access projection and M1 restore reset projection (A-PO
          VALUES (?, ?, ?, 'own-work', 0, 'mem-1', ?)`
       )
       .run(shareId, refKept, workspaceId, AT);
+    // A share that was made after the backup exists only in the replaced store.
+    const liveUser = makeUserVaultDb();
+    const laterShareId = 'share_00000000-0000-7000-8000-000000000002';
+    liveUser.sqlite
+      .prepare(
+        `INSERT INTO vault_shares (share_id, vault_reference_id, workspace_id, audience, workers_may_hold, membership_id, created_at)
+         VALUES (?, ?, ?, 'own-work', 0, 'mem-1', ?)`
+      )
+      .run(laterShareId, refKept, workspaceId, NOW); // write-time-exception: this database holds only the Vault tables, and the writer of shares needs the membership too
 
     const depProj = projectWholeDeploymentVaultRestoreReset({
       backupStartedAt: AT,
@@ -332,11 +341,11 @@ describe('Vault port: P9 access projection and M1 restore reset projection (A-PO
           copy: copyWs.tx,
           replaced: liveWs.tx,
         },
-        { owner: `user:${aliceId}`, kind: 'user', copy: copyUser.tx, replaced: copyUser.tx },
+        { owner: `user:${aliceId}`, kind: 'user', copy: copyUser.tx, replaced: liveUser.tx },
       ],
     });
     expect(depProj.status).toBe('ready');
-    expect(depProj.endedShareIds).toEqual([shareId]);
+    expect(depProj.endedShareIds).toEqual([shareId, laterShareId]);
     expect(depProj.endedGrantIds).toEqual([grantBackup, grantLive].sort());
 
     copyUser.store.write((tx) => keepShareHistory(tx, null, { restoreId: 'rest-1', now: NOW }));
@@ -446,12 +455,16 @@ describe('Vault port: P9 access projection and M1 restore reset projection (A-PO
       );
     const prior = select();
     expect(prior?.activeGrantCountToEnd).toBe(0);
+    const digest = expect.stringMatching(/^[a-f0-9]{64}$/);
+    expect([empty?.grantDigest, prior?.grantDigest]).toEqual([digest, digest]);
     expect(prior?.grantDigest).not.toBe(empty?.grantDigest);
-    expect(
-      projectWorkspaceGrantEndCount({ copy: current.tx, current: copy.tx })?.grantDigest
-    ).not.toBe(prior?.grantDigest);
+    const swapped = projectWorkspaceGrantEndCount({ copy: current.tx, current: copy.tx });
+    expect(swapped?.grantDigest).toEqual(digest);
+    expect(swapped?.grantDigest).not.toBe(prior?.grantDigest);
     current.sqlite.prepare('UPDATE vault_grants SET grant_id=?').run(allocateEntityId('grant'));
-    expect(select()?.grantDigest).not.toBe(prior?.grantDigest);
+    const renamed = select();
+    expect(renamed?.grantDigest).toEqual(digest);
+    expect(renamed?.grantDigest).not.toBe(prior?.grantDigest);
     current.sqlite.prepare("UPDATE vault_grants SET ended_by_json='{}'").run();
     expect(select()).toBeNull();
     expect(projectWorkspaceGrantEndCount({ copy: current.tx, current: copy.tx })).toBeNull();
@@ -755,6 +768,7 @@ describe('Vault port: P9 access projection and M1 restore reset projection (A-PO
         copy.tx.get('SELECT material_version FROM vault_material WHERE reference_id=?', id)
       ).toEqual({ material_version: version });
     }
+    expect(projection.status).toBe('ready');
     expect(projection.unboundReferenceIds).toEqual(unbound);
   });
 

@@ -127,8 +127,10 @@ it.each(['vault.grant-revoke', 'vault.secret-revoke'] as const)(
     await host.connect();
     const { turn, answers, everything } = await whatPeopleSee(next, host, task);
     expect(turn.status).not.toBe('completed');
-    expect(turn.error).toMatchObject({ code: expect.any(String), message: expect.any(String) });
-    expect(turn.error.code).not.toBe('worker_outcome_unknown');
+    expect(turn.error).toMatchObject({
+      code: 'worker_answer_unavailable',
+      message: expect.stringContaining('can no longer read a credential that the Worker had'),
+    });
     expect(answers).toEqual([]);
     expect(everything).not.toContain(SECRET);
   },

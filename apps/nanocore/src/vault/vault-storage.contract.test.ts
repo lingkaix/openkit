@@ -164,6 +164,27 @@ describe('Vault Tier 1 storage contracts', () => {
         owner: { ownerScope: 'workspace', workspaceId },
       })
     ).rejects.toMatchObject({ status: 400 });
+
+    // A narrowing whose Audit record cannot be written leaves the grant as it was. This record's
+    // identity is already taken, so the second write of it fails.
+    const expiresAt = new Date(Date.now() + 600_000).toISOString();
+    const replacementGrantId = allocateEntityId('grant');
+    const workspaceOwner = { ownerScope: 'workspace', workspaceId } as const;
+    const narrowAgain = (audit: typeof narrowAudit) =>
+      narrowVaultGrantOffMain(dataRoot, {
+        grantId: narrowGrantId,
+        replacementGrantId,
+        constraints: { expiresAt },
+        owner: { ownerScope: 'workspace', workspaceId },
+        audit,
+      });
+    await expect(narrowAgain(narrowAudit)).rejects.toMatchObject({ code: 'constraint' });
+    const kept = await getVaultGrantOffMain(dataRoot, workspaceOwner, narrowGrantId);
+    expect(kept?.status).toBe('active');
+    expect(await getVaultGrantOffMain(dataRoot, workspaceOwner, replacementGrantId)).toBeNull();
+    // The record was the only obstacle: the same replacement is written with a free identity.
+    const { grant } = await narrowAgain({ ...narrowAudit, id: allocateEntityId('aud') });
+    expect(grant).toMatchObject({ grantId: replacementGrantId, status: 'active', expiresAt });
   });
 
   it('binds Server MCP grant creation to one receipted grant and rejects grant-ID conflicts (A1)', async () => {
@@ -449,7 +470,9 @@ describe('Vault Tier 1 storage contracts', () => {
           expectedTurnRevision: 1,
         });
 
-        await new Promise((resolve) => setTimeout(resolve, 350));
+        await new Promise((resolve) =>
+          setTimeout(resolve, Math.max(0, Date.parse(shortExpiry) + 1 - Date.now()))
+        );
 
         await expect(
           vaultOps['vault.grant-issue'](

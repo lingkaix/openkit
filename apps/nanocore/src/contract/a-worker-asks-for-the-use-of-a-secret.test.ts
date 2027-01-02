@@ -234,6 +234,7 @@ it('gets one grant with the terms that an administrator approved, also after the
       vaultReferenceId: named.referenceId,
       ownerScope: 'workspace',
       allowedInjectionPaths: ['gateway-only'],
+      destination: terms.destination,
       approvalId: approvalRequestId,
     },
   ]);

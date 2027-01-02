@@ -674,32 +674,34 @@ describe('Vault core-connection secrets port and program-holder endings', () => 
       connectionId: 'conn_race_1',
       owner: serverOwner,
     });
-    const [concurrentClaim, revokeResult] = await Promise.all([
-      port.claimConnectionField({
+    // The withdrawal commits after the claim was recorded and before the claim returns its value.
+    let revoked: string | undefined;
+    client.write = (async (target, op, payload, options) => {
+      const answer = await originalWrite(target, op, payload, options);
+      if (op.op === 'vault.claim' && !revoked) {
+        revoked = (
+          await revokeVaultReferenceOffMain(fixture.dataRoot, {
+            owner: serverOwner,
+            actor: ADMIN_ACTOR,
+            referenceId: stored.referenceId,
+          })
+        ).status;
+      }
+      return answer;
+    }) as typeof client.write;
+    try {
+      const inFlight = await port.claimConnectionField({
         owner: serverOwner,
         sessionId: 'sess_concurrent',
         connectionId: 'conn_race_1',
         field: 'token',
         destination: 'https://race.example.com',
-      }),
-      revokeVaultReferenceOffMain(fixture.dataRoot, {
-        owner: serverOwner,
-        actor: ADMIN_ACTOR,
-        referenceId: stored.referenceId,
-      }),
-    ]);
-    expect(revokeResult.status).toBe('revoked');
-    if (concurrentClaim.ok) {
-      // If it claimed before the ending commit, its use record is recorded and the session is now stopped!
-      expect(port.isSessionStopped('sess_concurrent')).toBe(true);
-      const use = await getVaultUseRecordOffMain(
-        fixture.dataRoot,
-        serverOwner,
-        concurrentClaim.useId
-      );
-      expect(use?.holderId).toBe('sess_concurrent');
-    } else {
-      expect(['secret_ended', 'grant_ended', 'session_stopped']).toContain(concurrentClaim.code);
+      });
+      expect(revoked).toBe('revoked');
+      expect(inFlight).toMatchObject({ ok: false, code: 'session_stopped' });
+      expect(inFlight).not.toHaveProperty('value');
+    } finally {
+      client.write = originalWrite;
     }
 
     // Any claim strictly after the committed withdrawal is refused.
@@ -990,7 +992,8 @@ describe('Vault core-connection secrets port and program-holder endings', () => 
     expect(afterRestart.withValue.programs ?? []).toEqual([]);
   });
 
-  it('binds expected item/version on rotation vs destination/shape change, preserves createdBy, and ends expired grants (A-VLT-32)', async () => {
+  // A-VLT-32
+  it('binds expected item/version on rotation vs destination/shape change, and preserves createdBy', async () => {
     const { fixture, port } = await setup();
     const wsOwner = { ownerScope: 'workspace' as const, workspaceId: fixture.workspaceId };
     const secondActor = { kind: 'user' as const, id: SECOND_USER_ID };
@@ -1151,6 +1154,57 @@ describe('Vault core-connection secrets port and program-holder endings', () => 
     });
     expect(badSecond).toMatchObject({ ok: false, code: 'destination_mismatch' });
     expect('valuesByField' in badSecond).toBe(false);
+
+    // A stop that arrives while the last field is claimed hands off neither value.
+    const other = await port.storeConnectionSecret({
+      owner: wsOwner,
+      connectionId: 'conn_multi_stop',
+      displayName: 'Stopped Bot',
+      actor: ADMIN_ACTOR,
+      fields: [
+        { id: 'appToken', type: 'concealed', value: 'app-tok-2' },
+        { id: 'signingSecret', type: 'concealed', value: 'sign-sec-2' },
+      ],
+      destinationsByField: {
+        appToken: 'https://multi.example.org',
+        signingSecret: 'https://multi.example.org',
+      },
+    });
+    port.registerSession({
+      sessionId: 'sess_stop',
+      connectionId: 'conn_multi_stop',
+      owner: wsOwner,
+    });
+    const storage = getCoreStorageClient(fixture.dataRoot);
+    const realWrite = storage.write.bind(storage);
+    let claims = 0;
+    storage.write = (async (target, op, payload, options) => {
+      const answer = await realWrite(target, op, payload, options);
+      if (op.op === 'vault.claim' && ++claims === 2) {
+        await revokeVaultReferenceOffMain(fixture.dataRoot, {
+          owner: wsOwner,
+          actor: ADMIN_ACTOR,
+          referenceId: other.referenceId,
+        });
+      }
+      return answer;
+    }) as typeof storage.write;
+    try {
+      const stopped = await port.claimConnectionFields({
+        owner: wsOwner,
+        sessionId: 'sess_stop',
+        connectionId: 'conn_multi_stop',
+        destinationsByField: {
+          appToken: 'https://multi.example.org',
+          signingSecret: 'https://multi.example.org',
+        },
+      });
+      expect(claims).toBe(2);
+      expect(stopped).toMatchObject({ ok: false, code: 'session_stopped' });
+      expect(stopped).not.toHaveProperty('valuesByField');
+    } finally {
+      storage.write = realWrite;
+    }
 
     // 3. Ordinary ending leaves Worker holders untouched (stop_requested_at = null) while stopping
     // Core programs stop immediately even on an unknown commit outcome.
@@ -1315,13 +1369,33 @@ describe('Vault core-connection secrets port and program-holder endings', () => 
       connectionId: 'conn_cancel_1',
       owner: serverOwner,
     });
-    const claimed = await port.claimConnectionField({
-      owner: serverOwner,
-      sessionId: 'sess_claimed',
-      connectionId: 'conn_cancel_1',
-      field: 'token',
-      destination: 'https://cancel.example.org',
-    });
+    const client = getCoreStorageClient(fixture.dataRoot);
+    const write = client.write.bind(client);
+    let duringClaim: unknown;
+    client.write = (async (target, op, payload, options) => {
+      // The claim has started, and it has no use record yet.
+      if (op.op === 'vault.claim') {
+        try {
+          port.cancelUnstartedSession('sess_claimed');
+        } catch (error) {
+          duringClaim = error;
+        }
+      }
+      return write(target, op, payload, options);
+    }) as typeof client.write;
+    let claimed: Awaited<ReturnType<typeof port.claimConnectionField>>;
+    try {
+      claimed = await port.claimConnectionField({
+        owner: serverOwner,
+        sessionId: 'sess_claimed',
+        connectionId: 'conn_cancel_1',
+        field: 'token',
+        destination: 'https://cancel.example.org',
+      });
+    } finally {
+      client.write = write;
+    }
+    expect(String(duringClaim)).toMatch(/cannot be cancelled as unstarted/);
     expect(claimed.ok).toBe(true);
     expect(() => port.cancelUnstartedSession('sess_claimed')).toThrow(
       /cannot be cancelled as unstarted/
@@ -1612,13 +1686,16 @@ describe('Vault core-connection secrets port and program-holder endings', () => 
   it('evaluates live connection claimConnectionField and claimConnectionFields expiry at serialized storage decision time (A-VLT-14)', async () => {
     const { fixture, port } = await setup();
     const serverOwner = { ownerScope: 'server' as const };
-    const storeExpiringConnection = async (connectionId: string) =>
-      port.storeConnectionSecret({
+    let expiry = 0;
+    const reachedStorageLive: boolean[] = [];
+    const storeExpiringConnection = async (connectionId: string) => {
+      expiry = Date.now() + 1_000;
+      return port.storeConnectionSecret({
         owner: serverOwner,
         connectionId,
         displayName: `Delayed Expiry Bot ${connectionId}`,
         actor: ADMIN_ACTOR,
-        expiresAt: new Date(Date.now() + 120).toISOString(),
+        expiresAt: new Date(expiry).toISOString(),
         fields: [
           { id: 'token', type: 'concealed', value: 'exp-tok-1' },
           { id: 'signing_secret', type: 'concealed', value: 'exp-sig-2' },
@@ -1628,12 +1705,15 @@ describe('Vault core-connection secrets port and program-holder endings', () => 
           signing_secret: 'https://delay.example.org',
         },
       });
+    };
 
     const client = getCoreStorageClient(fixture.dataRoot);
     const origWrite = client.write.bind(client);
     client.write = (async (target, op, payload, options) => {
       if (op.op === 'vault.claim') {
-        await new Promise((resolve) => setTimeout(resolve, 300));
+        // Hold the claim, which comes while the secret is live, until the secret has expired.
+        reachedStorageLive.push(Date.now() < expiry);
+        await new Promise((resolve) => setTimeout(resolve, Math.max(0, expiry + 1 - Date.now())));
       }
       return origWrite(target, op, payload, options);
     }) as typeof client.write;
@@ -1671,6 +1751,7 @@ describe('Vault core-connection secrets port and program-holder endings', () => 
       });
       expect(multi.ok).toBe(false);
       if (!multi.ok) expect(multi.code).toBe('secret_expired');
+      expect(reachedStorageLive).toEqual([true, true]);
     } finally {
       client.write = origWrite;
     }

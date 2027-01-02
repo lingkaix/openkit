@@ -11,7 +11,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { Hono } from 'hono';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import {
   type SandboxIntegrationClient,
   WorkerHarness,
@@ -45,7 +45,11 @@ import { deadlineFromTimeoutMs } from './core-write-time.js';
 import { userDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { admitGoalWorker } from './test-support/goal-worker.js';
-import { createStorageFixture, initializeFixturePolicy } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  seedFixtureUsers,
+} from './test-support/storage-fixture.js';
 
 const ACCESS = 'access-token-of-the-login-owner';
 const REFRESH = 'refresh-token-that-never-leaves-core';
@@ -83,13 +87,7 @@ async function runningWorker(
   const fixture = createStorageFixture([ownerId]);
   cleanups.push(() => fixture.close());
   const { dataRoot, workspaceId } = fixture;
-  fixture.core
-    .prepare(
-      `INSERT INTO users (id, display_name, email, email_verified, kind, status)
-       VALUES (?, 'Owner', ?, 1, 'human', 'active')`
-    )
-    .run(ownerId, `${ownerId}@example.test`);
-
+  seedFixtureUsers(fixture);
   initializeFixturePolicy(fixture);
   const vault = createVaultUnlockState({
     dataRoot,
@@ -626,8 +624,17 @@ it('keeps the Worker running on ordinary withdrawal and stops it on quarantine',
     },
   ] as never);
 
+  const stopWorkersOf = vi.fn(async (ids: readonly string[]) => {
+    open.mockResolvedValue([]);
+    return new Map(ids.map((id) => [id, 'proved' as const]));
+  });
+
   // Ordinary withdrawal stops no Worker and names the open holder.
-  const ordinary = await closeRevokedCredentialBindings({ dataRoot }, { grantId, workspaceId });
+  const ordinary = await closeRevokedCredentialBindings(
+    { dataRoot, stopWorkersOf },
+    { grantId, workspaceId }
+  );
+  expect(stopWorkersOf).not.toHaveBeenCalled();
   expect(ordinary).toEqual({
     turns: [{ threadId, turnId }],
     hiddenCount: 0,
@@ -635,10 +642,6 @@ it('keeps the Worker running on ordinary withdrawal and stops it on quarantine',
   });
 
   // Quarantine is emergency: it stops the Worker and reports stoppedTurns/stillMayHave.
-  const stopWorkersOf = vi.fn(async (ids: readonly string[]) => {
-    open.mockResolvedValue([]);
-    return new Map(ids.map((id) => [id, 'proved' as const]));
-  });
   const ops = createVaultOperationImplementations({
     coreDb: { dataRoot },
     vaultUnlockState: vault,
@@ -875,6 +878,9 @@ it('captures a Sandbox launchId even when members does not list it during vault.
     policyInterception: new PolicyInterception(),
     stopWorkersOf,
   });
+  // The use is older than the uses that a quarantine marks without a known Sandbox.
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 5_000 });
+  onTestFinished(() => void vi.useRealTimers());
   const quarantined = await asOwner(dataRoot, ownerId, async () =>
     ops['vault.login-quarantine']({ referenceId }, personalContextOf(ownerId))
   );

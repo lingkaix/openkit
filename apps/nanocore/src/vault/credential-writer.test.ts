@@ -81,10 +81,10 @@ describe('delegated refresh configuration reads', () => {
     expect(readDelegatedRefreshShape({ providerAccessShapes: [shape] }, shape.id)).toBeUndefined();
     expect(readDelegatedRefreshShape(undefined, shape.id)).toBeUndefined();
     const configured = { ...shape, refresh };
-    expect(readDelegatedRefreshShape({ providerAccessShapes: [configured] }, shape.id)).toEqual({
-      shape: configured,
-      refresh,
-    });
+    const expected = structuredClone({ shape: configured, refresh });
+    expect(readDelegatedRefreshShape({ providerAccessShapes: [configured] }, shape.id)).toEqual(
+      expected
+    );
     expect(
       readDelegatedRefreshShape({ providerAccessShapes: [configured, configured] }, shape.id)
     ).toBeUndefined();

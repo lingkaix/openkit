@@ -38,6 +38,7 @@ import {
   createStorageFixture,
   initializeFixturePolicy,
   type StorageFixture,
+  seedFixtureUsers,
 } from './test-support/storage-fixture.js';
 import { type ReplacedWorkspace, restoreWorkspaceRecords } from './workspace-copy.js';
 
@@ -57,9 +58,7 @@ afterEach(async () => {
 async function setup(expiresAt?: string) {
   fixture = createStorageFixture([userId]);
   const { dataRoot, workspaceId } = fixture;
-  fixture.core
-    .prepare('INSERT OR IGNORE INTO users (id,display_name,email,status) VALUES (?,?,?,?)')
-    .run(userId, 'Member', randomUUID(), 'active');
+  seedFixtureUsers(fixture);
   initializeFixturePolicy(fixture);
   const vault = createVaultUnlockState({ dataRoot });
   const backend = await vault.unlock({ masterKey: randomBytes(32) });
@@ -99,7 +98,8 @@ async function setup(expiresAt?: string) {
     );
     return referenceId;
   };
-  const referenceId = await add(owner);
+  const material = randomUUID();
+  const referenceId = await add(owner, false, material);
   const share = () =>
     createVaultShareOffMain(dataRoot, {
       requestId: randomUUID(),
@@ -143,6 +143,7 @@ async function setup(expiresAt?: string) {
     owner,
     workspace,
     referenceId,
+    material,
     share,
     grant,
     claim,
@@ -195,9 +196,7 @@ it('requires new consent after restoring a Workspace to a capture where the memb
   const a = await share();
   const old = await grant(a.shareId);
   const ownerUserId = 'usr_00000000-0000-7000-8000-000000000002';
-  fixture.core
-    .prepare('INSERT OR IGNORE INTO users (id,display_name,email,status) VALUES (?,?,?,?)')
-    .run(ownerUserId, 'Owner', randomUUID(), 'active');
+  seedFixtureUsers(fixture, [ownerUserId]);
   fixture.core
     .prepare('UPDATE workspace_registry SET owner_user_id=? WHERE workspace_id=?')
     .run(ownerUserId, workspaceId);
@@ -247,9 +246,7 @@ async function checkRestoredShare(stay: 'same' | 'different' | 'unreadable') {
   const { workspaceId, dataRoot, workspace, share, grant, claim } = await setup();
   const ownerUserId = allocateEntityId('usr');
   const now = new Date().toISOString();
-  fixture.core
-    .prepare('INSERT INTO users (id,display_name,email,status) VALUES (?,?,?,?)')
-    .run(ownerUserId, 'Owner', randomUUID(), 'active');
+  seedFixtureUsers(fixture, [ownerUserId]);
   fixture.core
     .prepare('UPDATE workspace_registry SET owner_user_id=? WHERE workspace_id=?')
     .run(ownerUserId, workspaceId);
@@ -414,14 +411,22 @@ it('never shows Server items and checks the newest restore of each applicable sc
     "INSERT INTO vault_restores (restore_id,kind,workspace_id,backup_id,backup_started_at,restored_at,unreadable_owners_json) VALUES (?,?,?,'backup',?,?, '[]')"
   );
   const time = new Date().toISOString();
+  const confirm = (at: string) => {
+    fixture.core
+      .prepare('UPDATE vault_restores SET confirmed_at=?,confirmed_by_json=?')
+      .run(at, JSON.stringify(actor)); // write-time-exception: only a real restore makes this record, and the case needs several
+  };
+  // An earlier confirmed restore of each scope must not stand for the newest one.
+  const earlier = '2026-01-01T00:00:00.000Z';
+  restore.run('old-workspace', 'workspace', workspaceId, earlier, earlier);
+  restore.run('old-whole', 'whole', null, earlier, earlier);
+  confirm(earlier);
   restore.run('one', 'workspace', workspaceId, time, time);
   await expect(show(workspace, local)).rejects.toMatchObject({
     refusalCode: 'restore-confirmation-required',
   });
   await show(owner, referenceId);
-  fixture.core
-    .prepare('UPDATE vault_restores SET confirmed_at=?,confirmed_by_json=?')
-    .run(time, JSON.stringify(actor));
+  confirm(time);
   await show(workspace, local);
   restore.run('two', 'whole', null, time, time);
   await expect(show(owner, referenceId)).rejects.toMatchObject({
@@ -509,11 +514,12 @@ it.each(['workspace', 'user'] as const)(
   'delivers a %s item through the Workspace Worker package and records delivery with the item',
   async (scope) => {
     // A-VLT-9, A-VLT-13, A-VLT-34
-    const { owner, workspace, dataRoot, workspaceId, share, referenceId, add, vault } =
+    const { owner, workspace, dataRoot, workspaceId, share, referenceId, material, add, vault } =
       await setup();
     initializeFixturePolicy(fixture);
     const personal = scope === 'user';
-    const item = personal ? referenceId : await add(workspace);
+    const value = personal ? material : randomUUID();
+    const item = personal ? referenceId : await add(workspace, false, value);
     const issue = (shareId?: string) =>
       createVaultGrantOffMain(dataRoot, {
         ...workspace,
@@ -582,7 +588,7 @@ it.each(['workspace', 'user'] as const)(
     if (earlier) await expect(open(earlier.grantId).then(() => true)).rejects.toThrow();
     if (personal) await expect(supply(grantId, allocateEntityId('usr'))).rejects.toThrow();
     const delivery = await open(grantId);
-    expect(Boolean(delivery.environment.REPORT)).toBe(true);
+    expect(delivery.environment.REPORT === value).toBe(true);
     await delivery.delivered();
     const uses = await listVaultUseRecordsOffMain(dataRoot, personal ? owner : workspace, {
       grantId,
@@ -614,7 +620,7 @@ it.each(['worker', 'person'] as const)(
   'uses a default share through the %s gateway without giving the Worker a copy',
   async (caller) => {
     // A-VLT-9, A-VLT-33, A-VLT-34
-    const { owner, workspace, workspaceId, referenceId, dataRoot, vault } = await setup();
+    const { owner, workspace, workspaceId, referenceId, material, dataRoot, vault } = await setup();
     const { shareId } = await createVaultShareOffMain(dataRoot, {
       requestId: randomUUID(),
       caller: { kind: 'user', userId, isDeploymentAdministrator: false },
@@ -680,7 +686,7 @@ it.each(['worker', 'person'] as const)(
           });
     await expect(use(allocateEntityId('usr')).then(() => true)).rejects.toThrow();
     const opened = await use();
-    expect(Boolean(opened.material?.headers?.['X-Report'])).toBe(true);
+    expect(opened.material?.headers?.['X-Report'] === material).toBe(true);
     await opened.check();
     await opened.delivered();
     const uses = await listVaultUseRecordsOffMain(dataRoot, owner, {

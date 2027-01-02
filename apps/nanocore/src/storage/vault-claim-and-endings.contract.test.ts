@@ -87,6 +87,7 @@ import {
   createStorageFixture,
   initializeFixturePolicy,
   type StorageFixture,
+  seedFixtureUsers,
 } from './test-support/storage-fixture.js';
 import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 import { userTarget, workspaceTarget } from './workspace-target.js';
@@ -228,6 +229,24 @@ async function settleOpenStops(dataRoot: string) {
   });
 }
 
+/** Lets an item end one second from now. */
+async function expireSoon(
+  dataRoot: string,
+  owner: Parameters<typeof editVaultReferenceOffMain>[1]['owner'],
+  referenceId: string
+): Promise<string> {
+  const expiresAt = new Date(Date.now() + 1_000).toISOString();
+  await editVaultReferenceOffMain(dataRoot, { owner, actor: ADMIN_ACTOR, referenceId, expiresAt });
+  expect(Date.now(), 'The item must be live before its use.').toBeLessThan(Date.parse(expiresAt));
+  return expiresAt;
+}
+
+/** Holds a use on its way to the storage until the item has ended. */
+async function waitInTheQueue(expiresAt: string): Promise<void> {
+  const left = Date.parse(expiresAt) - Date.now();
+  if (left >= 0) await new Promise((resolve) => setTimeout(resolve, left + 5));
+}
+
 describe('Vault single-step claim, one-commit endings and holder proofs', () => {
   const fixtures: StorageFixture[] = [];
 
@@ -241,12 +260,7 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
   async function setupFixture() {
     const fixture = createStorageFixture([ADMIN_ACTOR.id]);
     fixtures.push(fixture);
-    fixture.core
-      .prepare(
-        `INSERT OR IGNORE INTO users (id, display_name, email, status)
-         VALUES (?, 'Ada', 'ada@example.com', 'active')`
-      )
-      .run(ADMIN_ACTOR.id);
+    seedFixtureUsers(fixture);
     initializeFixturePolicy(fixture);
     const unlock = createVaultUnlockState({ dataRoot: fixture.dataRoot });
     const backend = await unlock.unlock({ masterKey: randomBytes(32) });
@@ -545,10 +559,8 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
       shareId,
     });
 
-    // Race 6 concurrent claims against a withdrawal of the User item in the User DB.
     const launchBase = 'launch_00000000-0000-7000-8000-00000000000';
-    let revokingAt = '';
-    const results = await Promise.allSettled([
+    const claimFor = (launchId: string, at: string) =>
       claimVaultValue({
         dataRoot: fixture.dataRoot,
         backend: unlock.backend(),
@@ -560,13 +572,20 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
         grantId,
         injectionPath: 'runtime-file',
         target: '/run/secrets/s',
-        launchId: `${launchBase}1`,
+        launchId,
         responsibleUserId: ADMIN_ACTOR.id,
         holderKind: 'worker',
-        holderId: `${launchBase}1`,
+        holderId: launchId,
         holderPlace: WORKER_PLACE,
-        now: () => '2026-12-26T00:01:00.000Z',
-      }),
+        now: () => at,
+      });
+    const before = await claimFor(`${launchBase}0`, '2026-12-26T00:00:30.000Z');
+    expect(before.value.toString('utf8')).toBe('user-shared-secret');
+
+    // A withdrawal of the User item meets one claim that was sent before it and one that was sent after it.
+    let revokingAt = '';
+    const results = await Promise.allSettled([
+      claimFor(`${launchBase}1`, '2026-12-26T00:01:00.000Z'),
       (async () => {
         revokingAt = '2026-12-26T00:01:00.001Z';
         return revokeVaultReferenceOffMain(fixture.dataRoot, {
@@ -576,24 +595,7 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
           now: revokingAt,
         });
       })(),
-      claimVaultValue({
-        dataRoot: fixture.dataRoot,
-        backend: unlock.backend(),
-        owner: userOwner,
-        consumerWorkspaceId: fixture.workspaceId,
-        grantOwnerScope: 'workspace',
-        referenceId: refId,
-        resolvingPath: 'grant',
-        grantId,
-        injectionPath: 'runtime-file',
-        target: '/run/secrets/s',
-        launchId: `${launchBase}2`,
-        responsibleUserId: ADMIN_ACTOR.id,
-        holderKind: 'worker',
-        holderId: `${launchBase}2`,
-        holderPlace: WORKER_PLACE,
-        now: () => '2026-12-26T00:01:00.002Z',
-      }),
+      claimFor(`${launchBase}2`, '2026-12-26T00:01:00.002Z'),
     ]);
 
     expect(results[1]!.status).toBe('fulfilled');
@@ -601,6 +603,13 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
       vaultReferenceId: refId,
     });
     const succeeded = uses.filter((u) => u.outcome === 'succeeded');
+    const [raced] = results;
+    if (raced.status === 'rejected')
+      expect(raced.reason).toMatchObject({ refusalCode: 'reference-revoked' });
+    expect(succeeded.map(({ launchId }) => launchId).sort()).toEqual([
+      `${launchBase}0`,
+      ...(raced.status === 'fulfilled' ? [`${launchBase}1`] : []),
+    ]);
     // Every succeeded claim wrote its use record in the User DB BEFORE the revocation; no claim after revocation succeeded.
     for (const use of succeeded) {
       expect(use.ownerScope).toBe('user');
@@ -1078,26 +1087,32 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
     );
   });
 
-  it('bounds onEnding listener wait, keeps stored end intact, and marks program holders unproved on listener timeout or failure (A-VLT-10)', async () => {
+  // A-VLT-10
+  it('ends the wait for a listener that never answers, and names a program holder as unproved when a listener is late or fails', async () => {
     const { fixture } = await setupFixture();
-    setVaultEndingWaitMs(fixture.dataRoot, 30);
-    const unsubSlow = registerVaultEndingListener(fixture.dataRoot, async () => {
-      await new Promise((resolve) => setTimeout(resolve, 200));
-    });
-    const unsubThrow = registerVaultEndingListener(fixture.dataRoot, () => {
-      throw new Error('listener boom');
-    });
-    try {
-      const dispatch = await notifyVaultEnding(fixture.dataRoot, {
+    const notify = () =>
+      notifyVaultEnding(fixture.dataRoot, {
         kind: 'reference-ended',
         owner: { ownerScope: 'workspace', workspaceId: fixture.workspaceId },
         referenceId: allocateEntityId('vault'),
         outcome: 'stored',
       });
-      expect(dispatch).toEqual({ allConfirmed: false, failedOrTimedOut: true });
+    setVaultEndingWaitMs(fixture.dataRoot, 30);
+    try {
+      for (const listener of [
+        () => new Promise<void>(() => {}),
+        () => {
+          throw new Error('listener boom');
+        },
+      ]) {
+        const unsubscribe = registerVaultEndingListener(fixture.dataRoot, listener);
+        try {
+          expect(await notify()).toEqual({ allConfirmed: false, failedOrTimedOut: true });
+        } finally {
+          unsubscribe();
+        }
+      }
     } finally {
-      unsubSlow();
-      unsubThrow();
       setVaultEndingWaitMs(fixture.dataRoot, null);
     }
 
@@ -1376,6 +1391,25 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
     const emptyDestRef = await storeServerItem({
       destinations: [],
     });
+    // Nothing can open these values. An answer that opens one is a failure.
+    fixture.core
+      .prepare('UPDATE vault_material SET ciphertext = zeroblob(length(ciphertext))')
+      .run(); // write-time-exception: damage, no stored value can be opened
+    const missingRef = await storeServerItem({});
+    fixture.core
+      .prepare('DELETE FROM vault_material WHERE reference_id = ?')
+      .run(missingRef.slice('vault://'.length)); // write-time-exception: damage, a stored value is lost
+    await expect(
+      claimVaultValue({
+        dataRoot: fixture.dataRoot,
+        backend,
+        owner: serverOwner,
+        referenceId: validRef.slice('vault://'.length),
+        resolvingPath: 'provider',
+        destination: 'https://api.allowed.example',
+        now: () => nowIso,
+      })
+    ).rejects.toBeInstanceOf(VaultBackendError);
 
     // 1. Matching destination on active non-expired item passes.
     expect(await checker(validRef, { destination: 'https://api.allowed.example' })).toEqual({
@@ -1402,6 +1436,12 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
     expect(await checker(expiredRef)).toEqual({
       authorized: false,
       code: 'reference-expired',
+    });
+
+    // An item whose value is lost is refused, although its record is still active.
+    expect(await checker(missingRef)).toEqual({
+      authorized: false,
+      code: 'backend-unavailable',
     });
 
     // 5. Unconfirmed whole-deployment restore refuses with restore-confirmation-required until confirmed.
@@ -1869,9 +1909,7 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
     const controlRefId = allocateEntityId('vault');
     const controlGrantId = allocateEntityId('grant');
 
-    // Expiring item expires 150ms from now; control item expires 30s from now.
-    const soonExpiry = new Date(Date.now() + 150).toISOString();
-    const laterExpiry = new Date(Date.now() + 30_000).toISOString();
+    const laterExpiry = new Date(Date.now() + 600_000).toISOString();
 
     await backend.store(
       { referenceId: expiringRefId, material: 'soon-expiring-val', metadata: wsOwner },
@@ -1883,7 +1921,7 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
             referenceId: expiringRefId,
             displayName: 'Soon Expiring Key',
             secretKind: 'api-key',
-            expiresAt: soonExpiry,
+            expiresAt: laterExpiry,
             sealed,
           })
         ).reference
@@ -1921,13 +1959,12 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
       lifetime: 'workspace',
     });
 
-    // Delay the serialized storage write by 300ms after claimVaultValue begins, crossing soonExpiry.
+    // The item is live when its claim is sent, and its time is over when the claim reaches the storage.
+    const soonExpiry = await expireSoon(fixture.dataRoot, wsOwner, expiringRefId);
     const client = getCoreStorageClient(fixture.dataRoot);
     const origWrite = client.write.bind(client);
     client.write = (async (target, op, payload, options) => {
-      if (op.op === 'vault.claim') {
-        await new Promise((resolve) => setTimeout(resolve, 300));
-      }
+      if (op.op === 'vault.claim') await waitInTheQueue(soonExpiry);
       return origWrite(target, op, payload, options);
     }) as typeof client.write;
     try {
@@ -2069,7 +2106,6 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
 
     // 3. Delayed live metadata check crossing expiresAt evaluates inside the storage handler.
     const expiringRefId = allocateEntityId('vault');
-    const soonExpiry = new Date(Date.now() + 120).toISOString();
     await backend.store(
       { referenceId: expiringRefId, material: 'expiring-provider-key', metadata: serverOwner },
       async (_v, sealed) =>
@@ -2080,18 +2116,16 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
             referenceId: expiringRefId,
             displayName: 'Expiring Server Key',
             secretKind: 'api-key',
-            expiresAt: soonExpiry,
             sealed,
           })
         ).reference
     );
 
+    const soonExpiry = await expireSoon(fixture.dataRoot, serverOwner, expiringRefId);
     const client = getCoreStorageClient(fixture.dataRoot);
     const origRead = client.read.bind(client);
     client.read = (async (target, op, payload, options) => {
-      if (op.op === 'vault.provider.metadata-check') {
-        await new Promise((resolve) => setTimeout(resolve, 300));
-      }
+      if (op.op === 'vault.provider.metadata-check') await waitInTheQueue(soonExpiry);
       return origRead(target, op, payload, options);
     }) as typeof client.read;
     try {

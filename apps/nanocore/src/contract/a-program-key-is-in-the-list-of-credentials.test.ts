@@ -61,7 +61,7 @@ it('ends there at once and stays ended after a restart, and a new key starts the
   });
   expect(named.status).toBe(401);
   const program = await startProgram(core, key);
-  expect((await keysOf(core, member))[0]?.lastUsedAt).not.toBeNull();
+  expect(await keysOf(core, member)).toMatchObject([{ id: ended, lastUsedAt: expect.any(String) }]);
 
   expect(ok(await end(core, member, ended))).toEqual({ status: 'revoked' });
   const refused = async () => (await program.ask('next', { after: 0, outcome: null })).status;

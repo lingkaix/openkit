@@ -474,9 +474,17 @@ it('combines arrivals, stop requests and proved endings from both histories', as
 it('ends every backed-up grant even when the replaced Vault is unreadable', async () => {
   const live = await item();
   const target = capture();
+  // The replaced Vault says something else, and nothing of it may be used.
+  await revokeVaultReferenceOffMain(fixture.dataRoot, {
+    actor,
+    owner: live.owner,
+    referenceId: live.referenceId,
+    now,
+  });
   const db = restore(target, false);
   try {
     expect(readFileSync(target).includes(live.bytes)).toBe(true);
+    expect(db.prepare('SELECT status FROM vault_references').get()).toEqual({ status: 'active' });
     expect(db.prepare('SELECT status,ended_reason FROM vault_grants').get()).toEqual({
       status: 'revoked',
       ended_reason: 'restore',

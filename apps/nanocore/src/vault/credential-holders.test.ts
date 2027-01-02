@@ -84,13 +84,27 @@ describe('reconcileEmergencyHolders visibility transitions (A-VLT-13)', () => {
 
   it('counts a Turn as stopped only when absent from both groups after proof or a complete reading', () => {
     const proved = new Map<string, 'proved' | 'unproved'>([[LAUNCH_ID, 'proved']]);
-    const result = reconcileEmergencyHolders(
-      inspection({ visible: true }),
-      inspection({ visible: false, hidden: false, complete: true }),
-      proved,
-      opts
-    );
-    expect(result.stoppedTurns).toEqual({ turns: [TURN], hiddenCount: 0, complete: true });
-    expect(result.stillMayHave).toEqual({ turns: [], hiddenCount: 0, complete: true });
+    const unread = new Map<string, 'proved' | 'unproved'>();
+    const reconcile = (complete: boolean, outcomes: typeof proved) =>
+      reconcileEmergencyHolders(
+        inspection({ visible: true }),
+        inspection({ complete }),
+        outcomes,
+        opts
+      );
+    // Either a complete reading or a proved stop is enough. Each report says when it is not complete.
+    for (const [complete, outcomes] of [
+      [true, proved],
+      [true, unread],
+      [false, proved],
+    ] as const)
+      expect(reconcile(complete, outcomes)).toEqual({
+        stoppedTurns: { turns: [TURN], hiddenCount: 0, complete },
+        stillMayHave: { turns: [], hiddenCount: 0, complete },
+      });
+    expect(reconcile(false, unread)).toEqual({
+      stoppedTurns: { turns: [], hiddenCount: 0, complete: false },
+      stillMayHave: { turns: [TURN], hiddenCount: 0, complete: false },
+    });
   });
 });

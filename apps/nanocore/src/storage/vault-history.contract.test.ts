@@ -136,7 +136,9 @@ it('gives a returning member a fresh membership without changing the owner membe
         expectedRevision: invitation.value.revision,
       },
     });
-    expect(membership(member)).not.toEqual(first);
+    const returned = membership(member);
+    expect(returned).toEqual(expect.any(String));
+    expect(returned).not.toEqual(first);
     expect(membership(owner)).toEqual(unchanged);
   } finally {
     await fixture.close();

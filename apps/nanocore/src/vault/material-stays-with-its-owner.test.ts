@@ -6,6 +6,7 @@ it('opens arbitrary bytes only for the original scope, owner, reference and vers
   // A-VLT-2
   const key = randomBytes(32);
   const input = randomBytes(1024);
+  const expected = Buffer.from(input);
   const item = {
     ownerScope: 'workspace',
     workspaceId: 'first',
@@ -13,7 +14,7 @@ it('opens arbitrary bytes only for the original scope, owner, reference and vers
     version: 1,
   } as const;
   const sealed = sealMaterial(key, item, input);
-  expect(openMaterial(key, item, sealed).equals(input)).toBe(true);
+  expect(openMaterial(key, item, sealed).equals(expected)).toBe(true);
   for (const other of [
     { ...item, workspaceId: 'other' },
     { ...item, referenceId: 'other' },
@@ -33,11 +34,11 @@ it('binds the provider and account slot to the saved bytes', () => {
   const key = randomBytes(32);
   const identity = { ownerScope: 'server', referenceId: 'account', version: 1 } as const;
   const pair = { subscriptionProviderId: 'openai-codex', accountSlotId: 'primary' } as const;
-  const saved = sealMaterial(
-    key,
-    { ...identity, providerSubscriptionAccount: pair },
-    randomBytes(147)
-  );
+  const value = randomBytes(147);
+  const expected = Buffer.from(value);
+  const saved = sealMaterial(key, { ...identity, providerSubscriptionAccount: pair }, value);
+  const own = openMaterial(key, { ...identity, providerSubscriptionAccount: pair }, saved);
+  expect(own.equals(expected)).toBe(true);
   for (const other of [
     { ...pair, accountSlotId: 'second' },
     { ...pair, subscriptionProviderId: 'xai' },
