@@ -2,10 +2,11 @@
 
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, open, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import Database from 'better-sqlite3';
-import { afterAll, describe, expect, it } from 'vitest';
+import { zstdDecompressSync } from 'node:zlib';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { recordWorkspaceEvidenceBundle } from '../files/evidence-bundle-records.js';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   type Core,
@@ -18,6 +19,14 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import { contentDigest, importFile } from '../test-support/workspace-content.js';
+import { openWorkspaceDb } from './db.js';
+import { workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
+
+let seededTeam: Awaited<ReturnType<typeof seedTeam>>;
+
+beforeAll(async () => {
+  seededTeam = await seedTeam();
+});
 
 afterAll(disposeCores);
 
@@ -66,10 +75,10 @@ async function seedWorkspaceWithContent(
 }
 
 describe('Workspace W-3 lifecycle, backup/restore, legal holds, and deployment backup', () => {
-  it('enforces archive/unarchive/delete authority (SUP-WS-DELETE-RIGHTS-1222), legal holds (RG-A3), crash closure, and exact replay', async () => {
-    const team = await seedTeam();
-    let core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
-    const { workspaceId, owner, member, administrator } = team;
+  it('enforces archive, unarchive, and delete authority, legal holds, crash closure, and exact replay', async () => {
+    const dataRoot = await copyRoot(seededTeam.dataRoot);
+    let core = await startCore({ dataRoot, mode: 'server', identified: true });
+    const { workspaceId, owner, member, administrator } = seededTeam;
     const content = await seedWorkspaceWithContent(core, workspaceId, owner.session);
 
     // Archive -> unarchive -> archive round-trip.
@@ -122,29 +131,32 @@ describe('Workspace W-3 lifecycle, backup/restore, legal holds, and deployment b
     );
     expect(staleRev.status).toBe(409);
 
-    // RG-A3: active legal hold in evidence_bundles blocks deletion.
+    // Active legal hold recorded through the evidence owner blocks deletion.
     await core.stop();
-    const heldRoot = await copyRoot(team.dataRoot);
-    const wsDbFile = join(
-      heldRoot,
-      'workspaces',
-      workspaceId,
-      'db',
-      `ws_${workspaceId}.gen_1.sqlite`
-    );
-    const wsDb = new Database(wsDbFile);
+    const heldRoot = await copyRoot(dataRoot);
+    const hold = openWorkspaceDb(heldRoot, workspaceId);
     try {
-      wsDb
-        .prepare(
-          `INSERT INTO evidence_bundles (
-             evidence_bundle_id, workspace_id, source_kind, summary,
-             raw_evidence_refs_json, redacted_evidence_refs_json, content_digests_json,
-             retention_class, sensitivity_class, import_status, required_features_json, created_at
-           ) VALUES (?, ?, 'operator', 'Hold', '[]', '[]', '{}', 'legal-hold', 'internal', 'native', '[]', ?)`
-        )
-        .run('evb_01a29bf6-0000-7000-8000-000000000099', workspaceId, new Date().toISOString());
+      recordWorkspaceEvidenceBundle(hold, {
+        id: 'evb_01a29bf6-0000-7000-8000-000000000099',
+        workspaceId,
+        threadId: null,
+        goalId: null,
+        turnId: null,
+        launchId: null,
+        backendType: null,
+        sourceKind: 'operator',
+        summary: 'Hold',
+        rawEvidenceRefs: [],
+        redactedEvidenceRefs: [],
+        contentDigests: [],
+        retentionClass: 'legal-hold',
+        sensitivityClass: 'restricted',
+        importStatus: 'verified',
+        requiredFeatures: [],
+        createdAt: new Date().toISOString(),
+      });
     } finally {
-      wsDb.close();
+      hold.sqlite.close();
     }
     const heldCore = await startCore({ dataRoot: heldRoot, mode: 'server', identified: true });
     const heldDelete = await heldCore.call(
@@ -161,7 +173,7 @@ describe('Workspace W-3 lifecycle, backup/restore, legal holds, and deployment b
     await heldCore.stop();
 
     // Unheld Workspace deletes cleanly for owner, stays closed across crash/restart, and replays identically.
-    core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+    core = await startCore({ dataRoot, mode: 'server', identified: true });
     const deleteReqId = randomUUID();
     const deleted = ok(
       await core.call(
@@ -201,10 +213,10 @@ describe('Workspace W-3 lifecycle, backup/restore, legal holds, and deployment b
     expect(replayed.deletion).toMatchObject({ workspaceId, status: 'deleted' });
   });
 
-  it('captures, verifies, downloads, restores Workspace backup with captured membership, rejects damaged bundles, and recovers from interrupted capture staging (RG-TA-6)', async () => {
-    const team = await seedTeam();
-    let core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
-    const { workspaceId, owner, member, administrator } = team;
+  it('captures, verifies, downloads, restores a Workspace backup with captured membership, rejects damaged bundles, and recovers from interrupted capture staging', async () => {
+    const dataRoot = await copyRoot(seededTeam.dataRoot);
+    let core = await startCore({ dataRoot, mode: 'server', identified: true });
+    const { workspaceId, owner, member, administrator } = seededTeam;
     const content = await seedWorkspaceWithContent(core, workspaceId, owner.session);
     const backupId = 'wsbak_01a29bf6-0000-7000-8000-000000000010';
 
@@ -233,13 +245,21 @@ describe('Workspace W-3 lifecycle, backup/restore, legal holds, and deployment b
     );
     expect(verified.disposition).toBe('verified');
 
-    const download = await core.call(
-      'workspace.backup-download',
-      { workspaceId, backupId },
+    const downloadResponse = await core.send(
+      '/api/app/operations/workspace.backup-download',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ workspaceId, backupId }),
+      },
       administrator.session
     );
-    expect(download.status).toBe(200);
-    expect(download.raw.length).toBeGreaterThan(200);
+    expect(downloadResponse.status).toBe(200);
+    const compressedArchive = Buffer.from(await downloadResponse.arrayBuffer());
+    const tarBytes = zstdDecompressSync(compressedArchive);
+    expect(tarBytes.includes(Buffer.from('manifest.json'))).toBe(true);
+    expect(tarBytes.includes(Buffer.from(backupId))).toBe(true);
+    expect(tarBytes.includes(Buffer.from('db/workspace.sqlite'))).toBe(true);
     expect(
       (await core.call('workspace.backup-download', { workspaceId, backupId }, owner.session))
         .status
@@ -275,7 +295,7 @@ describe('Workspace W-3 lifecycle, backup/restore, legal holds, and deployment b
     const input = await reviewedRestore(core, workspaceId, backupId, administrator.session);
     await core.stop();
 
-    const damagedRoot = await copyRoot(team.dataRoot);
+    const damagedRoot = await copyRoot(dataRoot);
     const bundleDbPath = join(
       damagedRoot,
       'server',
@@ -302,18 +322,22 @@ describe('Workspace W-3 lifecycle, backup/restore, legal holds, and deployment b
       mode: 'server',
       identified: true,
     });
-    expect(
-      (
-        await damagedCore.call(
-          'workspace.backup-verify',
-          { workspaceId, backupId },
-          administrator.session
-        )
-      ).status
-    ).toBeGreaterThanOrEqual(400);
-    expect(
-      (await damagedCore.call('workspace.backup-restore', input, administrator.session)).status
-    ).toBeGreaterThanOrEqual(400);
+    const damagedVerify = await damagedCore.call(
+      'workspace.backup-verify',
+      { workspaceId, backupId },
+      administrator.session
+    );
+    expect(damagedVerify.status, damagedVerify.raw).toBe(400);
+    expect(damagedVerify.body.code).toBe('invalid_request');
+    expect(damagedVerify.body.message).toMatch(/integrity/i);
+    const damagedRestore = await damagedCore.call(
+      'workspace.backup-restore',
+      input,
+      administrator.session
+    );
+    expect(damagedRestore.status, damagedRestore.raw).toBe(400);
+    expect(damagedRestore.body.code).toBe('invalid_request');
+    expect(damagedRestore.body.message).toMatch(/integrity/i);
     // Archived Workspace remained untouched after refused restore.
     ok(await damagedCore.call('workspace.unarchive', { workspaceId }, owner.session));
     const untouchedThreads = ok(
@@ -324,32 +348,32 @@ describe('Workspace W-3 lifecycle, backup/restore, legal holds, and deployment b
     );
     await damagedCore.stop();
 
-    // RG-TA-6: simulate interrupted capture staging dir with workspace.sqlite, confirm Core boots and reaps it.
-    const crashStageDbDir = join(
-      team.dataRoot,
+    // Simulate interrupted capture staging in both the private staging directory and legacy capture prefix; confirm Core boots and reaps both without touching the sealed backup.
+    const activeStageDir = join(
+      dataRoot,
+      'server',
+      'backups',
+      '.staging',
+      'workspaces',
+      workspaceId,
+      'stage-crashed123'
+    );
+    await mkdir(join(activeStageDir, 'db'), { recursive: true });
+    await writeFile(join(activeStageDir, 'db', 'workspace.sqlite'), 'partial-crash-bytes');
+    const legacyStageDir = join(
+      dataRoot,
       'server',
       'backups',
       'workspaces',
       workspaceId,
-      'workspace-capture-crashed123',
-      'db'
+      'workspace-capture-crashed123'
     );
-    await mkdir(crashStageDbDir, { recursive: true });
-    await writeFile(join(crashStageDbDir, 'workspace.sqlite'), 'partial-crash-bytes');
+    await mkdir(join(legacyStageDir, 'db'), { recursive: true });
+    await writeFile(join(legacyStageDir, 'db', 'workspace.sqlite'), 'partial-crash-bytes');
 
-    core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
-    expect(
-      existsSync(
-        join(
-          team.dataRoot,
-          'server',
-          'backups',
-          'workspaces',
-          workspaceId,
-          'workspace-capture-crashed123'
-        )
-      )
-    ).toBe(false);
+    core = await startCore({ dataRoot, mode: 'server', identified: true });
+    expect(existsSync(activeStageDir)).toBe(false);
+    expect(existsSync(legacyStageDir)).toBe(false);
 
     // Restore intact backup, crash/restart, verify content restored, post-backup thread gone, captured membership restored.
     const restoredReply = await core.call(
@@ -373,10 +397,10 @@ describe('Workspace W-3 lifecycle, backup/restore, legal holds, and deployment b
     ).toBe(200);
   });
 
-  it('creates, verifies, and restores a whole-deployment backup (RG-TA-10) and isolates damaged Workspace storage', async () => {
-    const team = await seedTeam();
-    let core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
-    const { workspaceId, owner, administrator } = team;
+  it('creates, verifies, and restores a whole-deployment backup and isolates damaged Workspace storage', async () => {
+    const dataRoot = await copyRoot(seededTeam.dataRoot);
+    let core = await startCore({ dataRoot, mode: 'server' });
+    const { workspaceId, owner, administrator } = seededTeam;
     const content = await seedWorkspaceWithContent(core, workspaceId, owner.session);
     const otherId = ok(
       await core.call('workspace.create', { name: 'Other Healthy' }, owner.session)
@@ -388,15 +412,15 @@ describe('Workspace W-3 lifecycle, backup/restore, legal holds, and deployment b
     await core.stop();
 
     // Restore whole deployment backup onto an empty target using openkit-restore CLI.
-    const backupRoot = join(`${team.dataRoot}.backups`, backupId);
-    const restoredTarget = join(dirname(team.dataRoot), `restored-${randomUUID()}`);
+    const backupRoot = join(`${dataRoot}.backups`, backupId);
+    const restoredTarget = join(dirname(dataRoot), `restored-${randomUUID()}`);
     const cli = await runRestoreCommand(
       '--backup-root',
       backupRoot,
       '--data-root',
       restoredTarget,
       '--replaces',
-      team.dataRoot
+      dataRoot
     );
     expect(cli.code, cli.output).toBe(0);
 
@@ -416,25 +440,28 @@ describe('Workspace W-3 lifecycle, backup/restore, legal holds, and deployment b
     ).toBe('Accepted W3 Material payload');
     await restoredCore.stop();
 
-    // Storage-damage isolation: damaging one Workspace DB keeps Core booting and otherId listable.
-    const damagedRoot = await copyRoot(team.dataRoot);
-    const dbDir = join(damagedRoot, 'workspaces', workspaceId, 'db');
-    for (const entry of await readdir(dbDir)) {
-      const fullPath = join(dbDir, entry);
-      if ((await readFile(fullPath)).subarray(0, 15).toString() === 'SQLite format 3') {
-        const file = await open(fullPath, 'r+');
-        try {
-          await file.write(Buffer.alloc(4096, 0xa5), 0, 4096, 0);
-        } finally {
-          await file.close();
-        }
-      }
+    // Storage-damage isolation: damaging the exact Workspace database refuses reads with recovery_required while keeping Core booting and otherId listable.
+    const damagedRoot = await copyRoot(dataRoot);
+    const targetDbPath = workspaceGenerationPath(
+      workspaceLiveDir(damagedRoot, workspaceId),
+      workspaceId,
+      1
+    );
+    expect((await readFile(targetDbPath)).subarray(0, 15).toString()).toBe('SQLite format 3');
+    const file = await open(targetDbPath, 'r+');
+    try {
+      await file.write(Buffer.alloc(4096, 0xa5), 0, 4096, 0);
+    } finally {
+      await file.close();
     }
     core = await startCore({ dataRoot: damagedRoot, mode: 'server' });
-    expect(
-      (await core.call('thread.read', { workspaceId, threadId: content.threadId }, owner.session))
-        .status
-    ).toBeGreaterThanOrEqual(400);
+    const damagedRead = await core.call(
+      'thread.read',
+      { workspaceId, threadId: content.threadId },
+      owner.session
+    );
+    expect(damagedRead.status, damagedRead.raw).toBe(409);
+    expect(damagedRead.body.code).toBe('recovery_required');
     const listedHealthy = await core.call('workspace.list', {}, owner.session);
     expect(ok(listedHealthy).items.length).toBeGreaterThan(0);
     expect(listedHealthy.raw).toContain(otherId);

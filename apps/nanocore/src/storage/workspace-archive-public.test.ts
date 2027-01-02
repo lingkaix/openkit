@@ -4,9 +4,10 @@ import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, expect, it } from 'vitest';
+import { recordWorkspaceEvidenceBundle } from '../files/evidence-bundle-records.js';
 import { disposeCores, joinWorkspace, ok, startCore } from '../test-support/core-process.js';
 import { copyTeam } from '../test-support/stopped-team.js';
-import { openCoreDb } from './db.js';
+import { openCoreDb, openWorkspaceDb } from './db.js';
 import { workspaceGenerationPath } from './fs-layout.js';
 
 afterAll(disposeCores);
@@ -102,15 +103,30 @@ it('Deleted discloses only the initiating person’s archive outcome', async () 
 it('pending deletion is visible to the current owner and administrator, never to a former owner or another member', async () => {
   const { dataRoot, workspaceId, owner, member, administrator, outsider } = await copyTeam();
   const file = workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1);
-  const hold = new Database(file);
+  const hold = openWorkspaceDb(dataRoot, workspaceId);
   const id = `evb_${randomUUID()}`;
   try {
-    hold
-      .prepare(`INSERT INTO evidence_bundles (evidence_bundle_id,workspace_id,source_kind,summary,raw_evidence_refs_json,redacted_evidence_refs_json,content_digests_json,retention_class,sensitivity_class,import_status,required_features_json,created_at)
-      VALUES (?,?,'operator','Active hold','[]','[]','{}','legal-hold','internal','native','[]',?)`)
-      .run(id, workspaceId, new Date().toISOString());
+    recordWorkspaceEvidenceBundle(hold, {
+      id,
+      workspaceId,
+      threadId: null,
+      goalId: null,
+      turnId: null,
+      launchId: null,
+      backendType: null,
+      sourceKind: 'operator',
+      summary: 'Active hold',
+      rawEvidenceRefs: [],
+      redactedEvidenceRefs: [],
+      contentDigests: [],
+      retentionClass: 'legal-hold',
+      sensitivityClass: 'restricted',
+      importStatus: 'promoted',
+      requiredFeatures: [],
+      createdAt: new Date().toISOString(),
+    });
   } finally {
-    hold.close();
+    hold.sqlite.close();
   }
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
   await joinWorkspace(core, workspaceId, owner, outsider);

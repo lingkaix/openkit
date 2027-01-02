@@ -1,25 +1,43 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { chmod, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import {
   OPERATION_DEFINITIONS,
   type WorkspaceRestorePreview,
   type WorkspaceRestoreResult,
 } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
-import { afterAll, describe, expect, it, vi } from 'vitest';
+import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { applyAccessTokenLifecycleOffMain } from '../auth/identity-storage.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { OperationError } from '../operation-error.js';
 import { createOperationEngine } from '../operation-invocation.js';
-import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
+import {
+  getCoreStorageClient,
+  shutdownAllCoreStorageClients,
+} from '../storage/core-write-entry.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
-import { workspaceGenerationPath, workspaceLiveDir } from '../storage/fs-layout.js';
+import {
+  workspaceGenerationPath,
+  workspaceLiveDir,
+  workspaceRestoreCandidateDir,
+  workspaceRestorePredecessorDir,
+} from '../storage/fs-layout.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { coreTarget } from '../storage/workspace-target.js';
+import {
+  workspaceRestoreCommand,
+  workspaceRestoreServerPolicyNarrowingDigest,
+  workspaceRestoreW7OriginalKey,
+  workspaceStorageOperations,
+} from '../storage-operations/workspace.js';
 import { runCliOp } from '../test-support/administrator-cli.js';
 import {
   type Caller,
   type Core,
+  copyRoot,
   disposeCores,
   joinWorkspace,
   ok,
@@ -33,8 +51,9 @@ import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { placeVaultKey } from '../test-support/stored-credentials.js';
 import { page } from '../test-support/workspace-content.js';
 import { createWorkspaceOperations } from './workspace-operations.js';
-import * as recovery from './workspace-recovery-service.js';
 import * as evidence from './workspace-restore-evidence.js';
+import { admittedServerPolicyWithHead } from './workspace-restore-steps.js';
+import { captureWorkspaceBackupOffMain } from './workspace-snapshot-service.js';
 
 const BUSY = ['workspace_frozen', 'capacity-exceeded'];
 
@@ -77,13 +96,89 @@ async function administratorOperations(
   return { invoke, entry, runtimeConfig };
 }
 
+let seededTeam: Awaited<ReturnType<typeof seedTeam>>;
+
+beforeAll(async () => {
+  seededTeam = await seedTeam();
+});
+
 afterAll(disposeCores);
+
+/** Commits a real stopped W7 restore attempt through the Workspace storage owner. */
+async function commitStoppedLegacyRestore(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly administratorUserId: string;
+  readonly tokenId: string;
+  readonly backupId: string;
+  readonly sourceManifestDigest: string;
+  readonly requestId: string;
+  readonly expectedRegistryRevision: number;
+}): Promise<number> {
+  const policyAtStart = await admittedServerPolicyWithHead(input.dataRoot);
+  if (!policyAtStart.headRevisionId) {
+    throw new Error('Expected admitted Server Policy head revision id.');
+  }
+  const narrowingDigest = workspaceRestoreServerPolicyNarrowingDigest(
+    { finite: [], writes: [] },
+    { removed: [], blocked: [] }
+  );
+  const preservationBackupId = allocateEntityId('wsbak');
+  const command = workspaceRestoreCommand({
+    workspaceId: input.workspaceId,
+    backupId: input.backupId,
+    acknowledgeLostSafety: true,
+  });
+  const capturedPreservation = await captureWorkspaceBackupOffMain(input.dataRoot, {
+    caller: CORE_CALLER,
+    workspaceId: input.workspaceId,
+    backupId: preservationBackupId,
+    purpose: 'preservation',
+    requestBinding: {
+      command: 'workspace.backup-restore',
+      requestId: input.requestId,
+      actorId: input.administratorUserId,
+      inputHash: sha256CanonicalJson(command),
+    },
+    signal: new AbortController().signal,
+  });
+  if (!capturedPreservation.capture) {
+    throw new Error('Expected preservation backup capture before stopped legacy restore.');
+  }
+  const committed = await getCoreStorageClient(input.dataRoot).write(
+    coreTarget(input.dataRoot),
+    workspaceStorageOperations.ops.restoreStartCommit,
+    {
+      caller: { kind: 'user', userId: input.administratorUserId, isDeploymentAdministrator: true },
+      actor: {
+        kind: 'token',
+        userId: input.administratorUserId,
+        tokenId: input.tokenId,
+        tokenScope: 'server-admin',
+      },
+      start: {
+        workspaceId: input.workspaceId,
+        backupId: input.backupId,
+        acknowledgeLostSafety: true,
+        dataRoot: input.dataRoot,
+        expectedRegistryRevision: input.expectedRegistryRevision,
+        requestId: input.requestId,
+        sourceManifestDigest: input.sourceManifestDigest,
+        preservationBackupId,
+        preservationManifestDigest: capturedPreservation.capture.manifestDigest,
+        expectedServerPolicyHeadRevisionId: policyAtStart.headRevisionId,
+        serverPolicyNarrowingDigest: narrowingDigest,
+      },
+    }
+  );
+  return committed.value.registryRevision;
+}
 
 describe('Workspace restore through the App API and administrator command', () => {
   it('previews named losses including equal-length edits, refuses bare boolean and stale choice, restores via CLI, and matches App API and CLI results after source removal', async () => {
-    const team = await seedTeam();
-    const core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
-    const { workspaceId, owner, member, administrator } = team;
+    const dataRoot = await copyRoot(seededTeam.dataRoot);
+    const core = await startCore({ dataRoot, mode: 'server', identified: true });
+    const { workspaceId, owner, member, administrator } = seededTeam;
 
     // Issue a server-admin bearer token for the administrator CLI.
     const { token: adminToken } = ok(
@@ -384,11 +479,19 @@ describe('Workspace restore through the App API and administrator command', () =
     expect(JSON.stringify(apiInspect)).not.toContain('Private planting record');
     expect(JSON.stringify(apiInspect)).not.toContain(restricted.id);
 
-    // Verify restored content: Seed plan is back, Later task is gone, guide.md reverted to 1000 ml.
+    // Verify restored content: Seed plan is back, Later task is gone, and guide.md reverted its equal-length edit to 1000 ml.
     const threadsAfter = ok(await call(core, 'thread.list', { workspaceId }, owner.session));
     const threadNamesAfter = threadsAfter.items.map((t: { name: string }) => t.name);
     expect(threadNamesAfter).toContain('Seed plan');
     expect(threadNamesAfter).not.toContain('Later task');
+    const notebookAfter = ok(
+      await call(core, 'knowledge.notebook.list', { workspaceId }, owner.session)
+    );
+    const restoredGuide = (
+      notebookAfter.pages as ReadonlyArray<{ readonly path: string; readonly content: string }>
+    ).find((item) => item.path === 'guide.md');
+    expect(restoredGuide?.content).toContain('Planting dose: 1000 ml');
+    expect(restoredGuide?.content).not.toContain('Planting dose: 9999 ml');
 
     // Remove the source backup -> exact retry AND exact inspect still return proved outcome!
     ok(
@@ -442,7 +545,7 @@ describe('Workspace restore through the App API and administrator command', () =
 
     await core.stop();
     const restarted = await startCore({
-      dataRoot: team.dataRoot,
+      dataRoot,
       mode: 'server',
       identified: true,
     });
@@ -466,7 +569,8 @@ describe('Workspace restore through the App API and administrator command', () =
 
   // ENG-RESTORE-WORDS-FP-1227, example 2; A-STO-31, A-VLT-30.
   it('keeps losses unknown, requires separate consent and reports secret review after restart', async () => {
-    const { dataRoot, administrator, owner, setup } = await seedTeam();
+    const dataRoot = await copyRoot(seededTeam.dataRoot);
+    const { administrator, owner, setup } = seededTeam;
     await placeVaultKey(dataRoot);
     const start = () => startCore({ dataRoot, mode: 'server', identified: true });
     let core = await start();
@@ -656,91 +760,94 @@ describe('Workspace restore through the App API and administrator command', () =
     await core.stop();
   }, 90_000);
 
-  // The storage owner tests old hashes. Exercise only the translation of its typed verdict here.
+  // Real legacy stopped W7 restore across unchanged, moved, and quarantined slot layouts through both evidence and recovery owners.
   it('offers a new review for an older stop only if the original can be kept or put back', async () => {
-    const { dataRoot, workspaceId, administrator, setup } = await seedTeam();
+    const dataRoot = await copyRoot(seededTeam.dataRoot);
+    const { workspaceId, owner, administrator, setup } = seededTeam;
+    const backupId = allocateEntityId('wsbak');
+    const core = await startCore({ dataRoot, mode: 'server', identified: true });
+    const captured = ok(
+      await call(
+        core,
+        'workspace.backup-capture',
+        { workspaceId, backupId, purpose: 'backup' },
+        administrator.session
+      )
+    );
+    ok(await call(core, 'workspace.archive', { workspaceId }, owner.session));
+    const listed = ok(await call(core, 'workspace.list', {}, administrator.session));
+    const archivedRev = listed.items.find(
+      (entry: { workspace: { id: string } }) => entry.workspace.id === workspaceId
+    ).registryRevision as number;
+    await core.stop();
+
+    const requestId = randomUUID();
+    const selection = { kind: 'admission' as const, requestId };
+    const read = 'workspace.recovery-inspect';
     const { invoke, entry } = await administratorOperations(
       dataRoot,
       administrator.userId,
       setup.record.tokenId
     );
-    const read = 'workspace.recovery-inspect';
-    const requestId = randomUUID();
-    const selection = { kind: 'admission' as const, requestId };
-    const stopped = vi.spyOn(evidence, 'inspectWorkspaceRestoreAttempt');
-    const diagnose = vi.spyOn(recovery, 'inspectWorkspaceRecovery');
     try {
-      for (const condition of ['unchanged', 'moved', 'quarantined']) {
-        const safe = condition !== 'quarantined';
-        stopped.mockResolvedValueOnce({
-          workspaceId,
-          savedSecrets: 'unknown',
-          state: 'stopped',
-          attempt: {
-            restoreOriginalKey: `workspace-w7:${workspaceId}:${administrator.userId}:${requestId}`,
-            w7Revision: 4,
-            requestId,
-            requestedBy: administrator.userId,
-            finishedBy: null,
-          },
-          source: {
-            backupId: null,
-            manifestDigest: null,
-            capturedAt: null,
-            capturedRevision: null,
-            currentlyAvailable: false,
-          },
-          predecessor: {
-            fromGeneration: 1,
-            preservationBackupId: null,
-            preservationManifestDigest: null,
-            kind: 'unknown',
-          },
-          outcome: {
-            kind: 'stopped',
-            reason: 'Internal stop',
-            hasCandidateStage: true,
-            hasPredecessorStage: condition === 'moved',
-            needsNewReview: { required: true, reason: 'legacy_choice_less' },
-          },
-        });
-        diagnose.mockResolvedValueOnce({
-          command: 'inspect',
-          workspaceId,
-          currentRevision: 4,
-          selection,
-          droppedSourceMemberIds: [],
-          restrictedRecovery: false,
-          disposition: safe ? 'pending' : 'quarantined',
-          nextAction: safe ? 'finish' : 'inspect',
-          reason: safe ? 'Finish the restore.' : 'Repair the storage.',
-        });
-        const result = OPERATION_DEFINITIONS[read].outputSchema.parse(
-          await invoke(read, { workspaceId, selection }, entry)
-        );
-        expect(result.nextAction).toBe(safe ? 'abandon' : 'inspect');
-        expect(result.nextStep.actor).toBe('administrator');
-        expect(result.presentation.nextStep).toContain(
-          condition === 'moved'
-            ? 'puts the original Workspace back'
-            : safe
-              ? 'leaves the Workspace as it was'
-              : 'repair the storage'
-        );
-        expect(result.outcome).not.toHaveProperty('needsNewReview');
-        expect(JSON.stringify(result)).not.toContain('Finish the restore.');
-        if (!safe) expect(result.presentation.nextStep).not.toMatch(/abandon/i);
-      }
+      const w7Revision = await commitStoppedLegacyRestore({
+        dataRoot,
+        workspaceId,
+        administratorUserId: administrator.userId,
+        tokenId: setup.record.tokenId,
+        backupId,
+        sourceManifestDigest: captured.capture.manifestDigest as string,
+        requestId,
+        expectedRegistryRevision: archivedRev,
+      });
+      const liveDir = workspaceLiveDir(dataRoot, workspaceId);
+      const candidateDir = workspaceRestoreCandidateDir(dataRoot, workspaceId, w7Revision);
+      const predecessorDir = workspaceRestorePredecessorDir(dataRoot, workspaceId, w7Revision);
+
+      // 1. Unchanged: live directory intact with staged candidate only -> offers abandon leaving Workspace as it was.
+      await mkdir(candidateDir, { recursive: true });
+      const unchanged = OPERATION_DEFINITIONS[read].outputSchema.parse(
+        await invoke(read, { workspaceId, selection }, entry)
+      );
+      expect(unchanged.nextAction).toBe('abandon');
+      expect(unchanged.nextStep.actor).toBe('administrator');
+      expect(unchanged.presentation.nextStep).toContain('leaves the Workspace as it was');
+      expect(unchanged.outcome).not.toHaveProperty('needsNewReview');
+      expect(JSON.stringify(unchanged)).not.toContain('Finish the restore.');
+
+      // 2. Moved: live directory moved into predecessor slot with candidate staged -> offers abandon putting original back.
+      await rename(liveDir, predecessorDir);
+      const moved = OPERATION_DEFINITIONS[read].outputSchema.parse(
+        await invoke(read, { workspaceId, selection }, entry)
+      );
+      expect(moved.nextAction).toBe('abandon');
+      expect(moved.nextStep.actor).toBe('administrator');
+      expect(moved.presentation.nextStep).toContain('puts the original Workspace back');
+      expect(moved.outcome).not.toHaveProperty('needsNewReview');
+      expect(JSON.stringify(moved)).not.toContain('Finish the restore.');
+
+      // 3. Quarantined: contradictory layout with both live and predecessor trees present -> offers inspect only, never abandon.
+      await mkdir(liveDir, { recursive: true });
+      const quarantined = OPERATION_DEFINITIONS[read].outputSchema.parse(
+        await invoke(read, { workspaceId, selection }, entry)
+      );
+      expect(quarantined.disposition).toBe('quarantined');
+      expect(quarantined.nextAction).toBe('inspect');
+      expect(quarantined.nextStep.actor).toBe('administrator');
+      expect(quarantined.presentation.nextStep).toContain('repair the storage');
+      expect(quarantined.presentation.nextStep).not.toMatch(/abandon/i);
+      expect(quarantined.outcome).not.toHaveProperty('needsNewReview');
+      await rm(liveDir, { recursive: true, force: true });
     } finally {
-      vi.restoreAllMocks();
       await shutdownAllCoreStorageClients({ drain: true });
       await shutdownFileWorker();
     }
-  });
+  }, 90_000);
 
   // A-PRT-105: an exact retry reports publication separately from the failed refresh.
   it('reports the same completed replacement while a failed reload keeps the Workspace closed', async () => {
-    const { dataRoot, workspaceId, owner, administrator, setup } = await seedTeam();
+    const dataRoot = await copyRoot(seededTeam.dataRoot);
+    const { workspaceId, owner, administrator, setup } = seededTeam;
     const core = await startCore({ dataRoot, mode: 'server' });
     const target = { workspaceId, backupId: allocateEntityId('wsbak') };
     ok(
@@ -763,6 +870,9 @@ describe('Workspace restore through the App API and administrator command', () =
       .spyOn(runtimeConfig, 'reloadRecoveredWorkspaceFromSql')
       .mockImplementationOnce(() => {
         throw new Error('Reload failed after publication');
+      })
+      .mockImplementation(() => {
+        throw new Error('Reload must not run again on completed replay');
       });
     try {
       const { selected } = await invoke('workspace.backup-restore-preview', target, entry);
@@ -772,7 +882,6 @@ describe('Workspace restore through the App API and administrator command', () =
       const replace = () =>
         invoke('workspace.backup-restore', input, { ...entry, publicRequestId: requestId });
       await expect(replace()).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
-      expect(reload).toHaveBeenCalledOnce();
       const replay = await replace();
       expect(replay).toMatchObject({
         state: 'completed',
@@ -793,7 +902,6 @@ describe('Workspace restore through the App API and administrator command', () =
       expect(inspected.outcome).toEqual(replay.outcome);
       expect(inspected.currentState.scopeAdmitted).toBe(false);
       expect(inspected.nextAction).toBe(replay.nextAction);
-      expect(reload).toHaveBeenCalledOnce();
     } finally {
       reload.mockRestore();
       await shutdownAllCoreStorageClients({ drain: true });
@@ -803,7 +911,8 @@ describe('Workspace restore through the App API and administrator command', () =
 
   // A-POL-65: a different administrator Token of the same User cannot authorize this call.
   it('stops replacement when the acting credential is withdrawn after admission', async () => {
-    const { dataRoot, workspaceId, owner, administrator } = await seedTeam();
+    const dataRoot = await copyRoot(seededTeam.dataRoot);
+    const { workspaceId, owner, administrator } = seededTeam;
     const start = () => startCore({ dataRoot, mode: 'server' });
     const core = await start();
     const target = { workspaceId, backupId: allocateEntityId('wsbak') };
@@ -842,35 +951,35 @@ describe('Workspace restore through the App API and administrator command', () =
     expect(session?.id).toBeTruthy();
     await core.stop();
 
+    let recheckCount = 0;
+    let withdrawn = false;
     const { invoke, entry } = await administratorOperations(
       dataRoot,
       administrator.userId,
-      record.tokenId
-    );
-    const restore = evidence.restoreWorkspaceWithChoice;
-    let withdrawn = false;
-    try {
-      vi.spyOn(evidence, 'restoreWorkspaceWithChoice').mockImplementationOnce(
-        async (root, request) => {
-          const revoked = await applyAccessTokenLifecycleOffMain(root, {
+      record.tokenId,
+      async () => {
+        recheckCount += 1;
+        // Calls 1 and 2 belong to initial admission; call 3 is the post-admission recheck before replacement writes anything.
+        if (recheckCount === 3 && !withdrawn) {
+          const revoked = await applyAccessTokenLifecycleOffMain(dataRoot, {
             kind: 'revoke',
             actor: { kind: 'session', userId: administrator.userId, sessionId: session.id },
-            tokenId: entry.actor.tokenId,
+            tokenId: record.tokenId,
           });
           expect(revoked).toMatchObject({
             kind: 'revoke',
-            record: { tokenId: entry.actor.tokenId },
+            record: { tokenId: record.tokenId },
           });
           withdrawn = true;
-          return restore(root, request);
         }
-      );
+      }
+    );
+    try {
       await expect(
         invoke(replace, input, { ...entry, publicRequestId: requestId })
       ).rejects.toMatchObject({ status: expect.toBeOneOf([401, 403]) });
       expect(withdrawn).toBe(true);
     } finally {
-      vi.restoreAllMocks();
       await shutdownAllCoreStorageClients({ drain: true });
       await shutdownFileWorker();
     }
@@ -897,76 +1006,115 @@ describe('Workspace restore through the App API and administrator command', () =
 
   // A-POL-75: revoke authority after the last storage read, before the operation returns.
   it('withholds both the backup list and the stopped request identifier after late denial', async () => {
+    const dataRoot = await copyRoot(seededTeam.dataRoot);
     const {
-      dataRoot,
       workspaceId,
-      administrator: { userId },
+      owner,
+      administrator: { userId, session: adminSession },
       setup,
-    } = await seedTeam();
-    let revoked = false;
+    } = seededTeam;
+    const backupId = allocateEntityId('wsbak');
+    const core = await startCore({ dataRoot, mode: 'server', identified: true });
+    const captured = ok(
+      await call(
+        core,
+        'workspace.backup-capture',
+        { workspaceId, backupId, purpose: 'backup' },
+        adminSession
+      )
+    );
+    ok(await call(core, 'workspace.archive', { workspaceId }, owner.session));
+    const listed = ok(await call(core, 'workspace.list', {}, adminSession));
+    const archivedRev = listed.items.find(
+      (entry: { workspace: { id: string } }) => entry.workspace.id === workspaceId
+    ).registryRevision as number;
+    await core.stop();
+
+    const stoppedRequest = randomUUID();
     const denial = new OperationError(
       'deployment_admin_required',
       'Administrator access required.',
       403
     );
+    let denyAtCheck = Number.POSITIVE_INFINITY;
+    let recheckCount = 0;
     const { invoke, entry } = await administratorOperations(
       dataRoot,
       userId,
       setup.record.tokenId,
       async () => {
-        if (revoked) throw denial;
+        recheckCount += 1;
+        if (recheckCount >= denyAtCheck) throw denial;
       }
     );
-    const list = evidence.listWorkspaceRestoreCandidates;
-    const inspectAttempt = evidence.inspectWorkspaceRestoreAttempt;
-    const stoppedRequest = randomUUID();
     try {
-      vi.spyOn(evidence, 'listWorkspaceRestoreCandidates').mockImplementationOnce(
-        async (...args) => {
-          const answer = await list(...args);
-          revoked = true;
-          return answer;
-        }
+      const stoppedRev = await commitStoppedLegacyRestore({
+        dataRoot,
+        workspaceId,
+        administratorUserId: userId,
+        tokenId: setup.record.tokenId,
+        backupId,
+        sourceManifestDigest: captured.capture.manifestDigest as string,
+        requestId: stoppedRequest,
+        expectedRegistryRevision: archivedRev,
+      });
+
+      // Authorized preview returns the real backup candidate and gives the exact final check index.
+      recheckCount = 0;
+      const authorizedPreview = (await invoke(
+        'workspace.backup-restore-preview',
+        { workspaceId },
+        entry
+      )) as WorkspaceRestorePreview;
+      expect(authorizedPreview.candidates.restorable.map((item) => item.backupId)).toContain(
+        backupId
       );
-      await expect(invoke('workspace.backup-restore-preview', { workspaceId }, entry)).rejects.toBe(
-        denial
-      );
-      expect(revoked).toBe(true);
-      revoked = false;
-      let detailedFailureReady = false;
-      vi.spyOn(evidence, 'inspectWorkspaceRestoreAttempt').mockImplementationOnce(
-        async (...args) => {
-          let lookupError: unknown;
-          try {
-            await inspectAttempt(...args);
-          } catch (error) {
-            lookupError = error;
-          }
-          expect(lookupError).toBeInstanceOf(OperationError);
-          expect((lookupError as OperationError).status).toBe(404);
-          const detailed = new OperationError(
-            'not_found',
-            `No restore of this Workspace has this request or backup. The restore that is stopped has the request ${stoppedRequest}.`,
-            404
-          );
-          detailedFailureReady = true;
-          revoked = true;
-          throw detailed;
-        }
-      );
-      await expect(
-        invoke(
-          'workspace.recovery-inspect',
-          { workspaceId, selection: { kind: 'admission', requestId: randomUUID() } },
-          entry
-        )
-      ).rejects.toBe(denial);
-      expect(detailedFailureReady).toBe(true);
-      expect(revoked).toBe(true);
+      const previewChecks = recheckCount;
+      expect(previewChecks).toBeGreaterThanOrEqual(2);
+
+      // Late denial at the last recheck withholds the candidate list.
+      recheckCount = 0;
+      denyAtCheck = previewChecks;
+      const deniedPreview = await invoke(
+        'workspace.backup-restore-preview',
+        { workspaceId },
+        entry
+      ).catch((error: unknown) => error);
+      expect(deniedPreview).toBe(denial);
+      expect(JSON.stringify(deniedPreview)).not.toContain(backupId);
+
+      // Authorized stale-revision lookup of the stopped attempt returns the real 404 naming stoppedRequest.
+      const staleAttemptSelection = {
+        kind: 'attempt' as const,
+        restoreOriginalKey: workspaceRestoreW7OriginalKey(workspaceId, userId, stoppedRequest),
+        w7Revision: stoppedRev - 1,
+      };
+      recheckCount = 0;
+      denyAtCheck = Number.POSITIVE_INFINITY;
+      const authorizedMiss = await invoke(
+        'workspace.recovery-inspect',
+        { workspaceId, selection: staleAttemptSelection },
+        entry
+      ).catch((error: unknown) => error);
+      expect(authorizedMiss).toBeInstanceOf(OperationError);
+      expect((authorizedMiss as OperationError).status).toBe(404);
+      expect((authorizedMiss as OperationError).message).toContain(stoppedRequest);
+      const inspectChecks = recheckCount;
+      expect(inspectChecks).toBeGreaterThanOrEqual(2);
+
+      // Late denial at the last recheck suppresses the detailed 404 naming stoppedRequest.
+      recheckCount = 0;
+      denyAtCheck = inspectChecks;
+      const deniedInspect = await invoke(
+        'workspace.recovery-inspect',
+        { workspaceId, selection: staleAttemptSelection },
+        entry
+      ).catch((error: unknown) => error);
+      expect(deniedInspect).toBe(denial);
+      expect((deniedInspect as Error).message).not.toContain(stoppedRequest);
     } finally {
-      vi.restoreAllMocks();
       await shutdownAllCoreStorageClients({ drain: true });
       await shutdownFileWorker();
     }
-  });
+  }, 90_000);
 });

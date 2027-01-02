@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { MessageChannel, type MessagePort, type Worker } from 'node:worker_threads';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { auditStorageOperations } from '../audit-events.js';
+import { auditStorageOperations, prepareAuditEvent } from '../audit-events.js';
 import {
   declareShutdownRejection,
   finishDeclaredShutdown,
@@ -23,6 +23,7 @@ import {
   addUserDatabase,
   createStorageFixture,
   type StorageFixture,
+  seedFixtureUsers,
 } from './test-support/storage-fixture.js';
 import {
   coreTarget,
@@ -208,7 +209,8 @@ it('lets a change that no person can repeat wait for the end of a freeze', async
   const stop = new AbortController();
   await client.withWorkspaceFreeze(fixture.workspaceId, async () => {
     changes = [change('changed'), change('stopped', stop.signal).catch(() => order.push('left'))];
-    await delay(30);
+    await delay(10);
+    expect(order).toEqual([]);
     stop.abort();
     await changes[1];
     order.push('frozen');
@@ -219,17 +221,17 @@ it('lets a change that no person can repeat wait for the end of a freeze', async
 
 it('A-STO-34: a copy of the deployment waits for every writer of files, and lets no new one begin', async () => {
   const order: string[] = [];
-  let finish = () => {};
-  const mayFinish = new Promise<void>((resolve) => {
-    finish = resolve;
-  });
+  const mayFinish = Promise.withResolvers<void>();
+  const nestedStarted = Promise.withResolvers<void>();
+  const mayFinishNested = Promise.withResolvers<void>();
   const leave = client.enterWorkspace(fixture.workspaceId);
   const change = client.asFileWriter(async () => {
-    await mayFinish;
+    await mayFinish.promise;
     // Work that the copy waits for goes on: it enters a Workspace and starts work that outlasts it.
     client.enterWorkspace(fixture.workspaceId)();
     void client.asFileWriter(async () => {
-      await delay(50);
+      nestedStarted.resolve();
+      await mayFinishNested.promise;
       order.push('its last part ended');
     });
     order.push('change ended');
@@ -244,9 +246,13 @@ it('A-STO-34: a copy of the deployment waits for every writer of files, and lets
   });
   // The writers inside can still finish their work in the database.
   expect(await read(workspace())).toEqual([]);
-  finish();
+  mayFinish.resolve();
   await change;
   leave();
+  await nestedStarted.promise;
+  await delay(10);
+  expect(order).toEqual(['change ended']);
+  mayFinishNested.resolve();
   await Promise.all([copy, next]);
   expect(order).toEqual(['change ended', 'its last part ended', 'copied', 'next change']);
   client.enterWorkspace(fixture.workspaceId)();
@@ -257,7 +263,7 @@ it('A-STO-34: a change that begins at the same moment as a copy ends before the 
     let writing = 0;
     const change = client.asFileWriter(async () => {
       writing += 1;
-      await delay(20);
+      await delay(5);
       writing -= 1;
     });
     for (let tick = 0; tick < ticks; tick += 1) await Promise.resolve();
@@ -271,13 +277,27 @@ it('A-STO-34: a change that begins at the same moment as a copy ends before the 
   }
   // Two copies that overlap: the waiting change must not begin between their ends.
   let isCopied = false;
-  const first = client.withoutFileWriters(() => delay(20));
+  const firstEntered = Promise.withResolvers<void>();
+  const releaseFirst = Promise.withResolvers<void>();
+  const secondEntered = Promise.withResolvers<void>();
+  const releaseSecond = Promise.withResolvers<void>();
+  const first = client.withoutFileWriters(async () => {
+    firstEntered.resolve();
+    await releaseFirst.promise;
+  });
+  await firstEntered.promise;
   const waiting = client.asFileWriter(async () => isCopied);
   const second = client.withoutFileWriters(async () => {
-    await delay(60);
+    secondEntered.resolve();
+    await releaseSecond.promise;
     isCopied = true;
   });
-  await Promise.all([first, second]);
+  await secondEntered.promise;
+  releaseFirst.resolve();
+  await first;
+  await delay(10);
+  releaseSecond.resolve();
+  await second;
   expect(await waiting).toBe(true);
 });
 
@@ -548,9 +568,7 @@ it('Correction A4: yields undefined ownerTx when the held Workspace has no activ
 it('Correction A4: never reports not-committed if clean close of the held Workspace fails after Core committed', async () => {
   const { reader, decideWithOwner } = ownDecisions();
   const wsPath = workspace().dbPath;
-  fixture.core
-    .prepare(`INSERT INTO users (id, display_name, email) VALUES (?, 'Ada', 'ada@example.com')`)
-    .run(MEMBER);
+  seedFixtureUsers(fixture);
   await reader.withWorkspaceFreeze(fixture.workspaceId, async () => {
     const pinnedReader = new Database(wsPath);
     pinnedReader.pragma('journal_mode = WAL');
@@ -699,8 +717,19 @@ describe('a restore, which replaces the files itself (A1)', () => {
     const path = appWithWal();
     await read(app());
     await freeze();
-    swap(path);
     copyFileSync(workspace().dbPath, workspace(2).dbPath);
+    await client.write(workspace(), auditStorageOperations.ops.record, {
+      dbKey: workspace().dbKey,
+      event: prepareAuditEvent({
+        action: 'gen1',
+        outcome: 'succeeded',
+        summary: 'Generation 1 only.',
+        workspaceId: fixture.workspaceId,
+      }),
+    });
+    expect((await read(workspace())).map((event) => event.action)).toEqual(['gen1']);
+    await freeze();
+    swap(path);
     select('active_db_generation = 2');
     expect(await read(workspace(2))).toEqual([]);
     expect(await read(app(2))).toEqual([]);

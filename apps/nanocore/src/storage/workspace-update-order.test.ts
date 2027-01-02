@@ -1,8 +1,5 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { ExistingConfigReadSetSchema } from '@openkit/config-schema/config-identity';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
@@ -16,50 +13,21 @@ import { configStorageOperations } from '../storage-operations/config.js';
 import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { leaveChannelRefusalUnresolved } from '../test-support/unresolved-channel-refusal.js';
+import {
+  createWorkspaceFixture,
+  type WorkspaceFixture,
+} from '../test-support/workspace-fixture.js';
 import { getChannelRefusalShutdownFence } from '../workspace/channel-refusal.js';
 import { blockOpenChannelRefusals } from '../workspace/channel-refusal-at-start.js';
 import { createWorkspaceOperations } from '../workspace/workspace-operations.js';
-import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
-import { prepareDatabases } from './boot-preparation.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { storageIdempotencyKey } from './core-write-operation-table.js';
-import { openCoreDb } from './db.js';
 import { shutdownFileWorker } from './file-worker-client.js';
-import { ensureLayout, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
+import { workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
 import type { UserStorageCaller } from './storage-caller.js';
 import { workspaceTarget } from './workspace-target.js';
 
-const tempRoots: string[] = [];
-
-async function createTestRoot(): Promise<{
-  readonly dataRoot: string;
-  readonly seedUser: (userId: string, email: string) => void;
-}> {
-  const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-ws-update-order-'));
-  tempRoots.push(dataRoot);
-  ensureLayout(dataRoot);
-  await prepareDatabases(dataRoot, {
-    freshInitialization: true,
-    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-  });
-  return {
-    dataRoot,
-    seedUser(userId: string, email: string) {
-      const coreDb = openCoreDb(dataRoot);
-      try {
-        const now = Date.now();
-        coreDb.sqlite
-          .prepare(
-            `INSERT INTO users (id, display_name, email, email_verified, kind, status, created_at, updated_at)
-             VALUES (?, ?, ?, 1, 'human', 'active', ?, ?)`
-          )
-          .run(userId, email, email, now, now);
-      } finally {
-        coreDb.sqlite.close();
-      }
-    },
-  };
-}
+const fixtures: WorkspaceFixture[] = [];
 
 function makeAdminCaller(userId: string): UserStorageCaller {
   return {
@@ -90,16 +58,12 @@ function makeAdminContext(
 }
 
 async function setupWorkspaceFixture() {
-  const { dataRoot, seedUser } = await createTestRoot();
   const adminId = allocateEntityId('usr');
-  seedUser(adminId, 'ws-update-a1@example.com');
+  const fixture = await createWorkspaceFixture([adminId]);
+  fixtures.push(fixture);
+  const { dataRoot, workspaceId } = fixture;
   const admin = makeAdminCaller(adminId);
-
-  const ws = await createWorkspaceOffMain(dataRoot, {
-    caller: admin,
-    requestId: randomUUID(),
-    name: 'Original Name',
-  });
+  const ws = { id: workspaceId };
   const wsRoot = workspaceLiveDir(dataRoot, ws.id);
   return { dataRoot, adminId, admin, ws, wsRoot, ...(await openUpdates(dataRoot, ws, adminId)) };
 }
@@ -123,7 +87,7 @@ async function openUpdates(dataRoot: string, ws: { id: string }, adminId: string
       },
       () => ops['workspace.update']!(input, makeAdminContext(adminId, ws.id, input.requestId))
     );
-  const readName = async (): Promise<string> => {
+  const readMetadata = async () => {
     const readTarget = await workspaceTarget(dataRoot, ws.id, { access: 'read' });
     const proj = await getCoreStorageClient(dataRoot).read(
       readTarget,
@@ -139,9 +103,10 @@ async function openUpdates(dataRoot: string, ws: { id: string }, adminId: string
       }
     );
     if (proj.kind !== 'ready') throw new Error('Workspace metadata missing.');
-    return proj.metadata.name;
+    return proj.metadata;
   };
-  return { runtimeConfig, ops, runUpdate, readName };
+  const readName = async (): Promise<string> => (await readMetadata()).name;
+  return { runtimeConfig, ops, runUpdate, readMetadata, readName };
 }
 
 async function reviewedAllow(dataRoot: string, workspaceId: string) {
@@ -203,8 +168,8 @@ afterEach(async () => {
   vi.restoreAllMocks();
   await shutdownAllCoreStorageClients();
   await shutdownFileWorker();
-  for (const root of tempRoots.splice(0, tempRoots.length)) {
-    rmSync(root, { recursive: true, force: true });
+  for (const fixture of fixtures.splice(0, fixtures.length)) {
+    await fixture.close();
   }
 });
 
@@ -398,10 +363,10 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
   });
 
   it('completes an update without a name in its commit', async () => {
-    const { ws, wsRoot, runUpdate, readName } = await setupWorkspaceFixture();
+    const { ws, wsRoot, runUpdate, readMetadata } = await setupWorkspaceFixture();
     const req = randomUUID();
     await runUpdate({ workspaceId: ws.id, requestId: req, kind: 'research' });
-    expect(await readName()).toBe('Original Name');
+    expect(await readMetadata()).toMatchObject({ name: 'Fixture Workspace', kind: 'research' });
 
     // A changed input conflicts: no file work can be unproved here.
     await expect(
@@ -419,8 +384,7 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
     const { dataRoot, adminId, ws, ops, runUpdate, readName } = await setupWorkspaceFixture();
     const client = getCoreStorageClient(dataRoot);
 
-    // 1. Holding withWorkspaceFreeze causes workspace.update to fail closed with 409 workspace_frozen
-    //    even after admission has already resolved membership.
+    // 1. Holding withWorkspaceFreeze causes workspace.update to fail closed with 409 workspace_frozen even after admission has already resolved membership.
     await withWorkerWorkspaceMembership(
       { dataRoot },
       { mode: 'workspace', workspaceId: ws.id, actor: { kind: 'local', userId: adminId } },
@@ -436,10 +400,9 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
         });
       }
     );
-    expect(await readName()).toBe('Original Name');
+    expect(await readName()).toBe('Fixture Workspace');
 
-    // 2. Pausing delivery of recordUpdate's result keeps withWorkspaceFreeze waiting until file
-    //    publication and confirmation settle (never overlapping with the held freeze).
+    // 2. Pausing delivery of recordUpdate's result keeps withWorkspaceFreeze waiting until file publication and confirmation settle (never overlapping with the held freeze).
     let signalRecordUpdateCommitted!: () => void;
     const recordUpdateCommitted = new Promise<void>((resolve) => {
       signalRecordUpdateCommitted = resolve;
@@ -472,7 +435,7 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
     });
 
     // Give the event loop several ticks: freeze MUST stay queued while update holds enterWorkspace.
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    await new Promise((resolve) => setTimeout(resolve, 20));
     expect(freezeEntered).toBe(false);
 
     releaseRecordUpdateResult();

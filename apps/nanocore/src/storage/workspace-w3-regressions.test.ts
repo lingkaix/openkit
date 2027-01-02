@@ -28,6 +28,7 @@ import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { applyControlBetterAuthInTx } from '../auth/better-auth-native.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
 import {
@@ -145,12 +146,33 @@ function createTestRoot(_options?: { readonly currentRoot?: boolean }): {
   const seedUser = (userId: string, email: string) => {
     const db = openCoreDb(dataRoot);
     try {
-      db.sqlite
-        .prepare(
-          `INSERT INTO users (id, display_name, email, email_verified, kind, status, created_at, updated_at)
-           VALUES (?, ?, ?, 1, 'human', 'active', 1734825600000, 1734825600000)`
-        )
-        .run(userId, email.split('@')[0]!, email);
+      const createdAt = new Date(1734825600000);
+      controlStoreFor(db.sqlite).write((tx) => {
+        const created = applyControlBetterAuthInTx(
+          tx,
+          {
+            kind: 'human-create',
+            requireBootstrap: false,
+            record: {
+              id: userId,
+              displayName: email.split('@')[0]!,
+              email,
+              emailVerified: true,
+              image: null,
+              createdAt,
+              updatedAt: createdAt,
+              kind: 'human',
+              lastSeenAt: null,
+              status: 'active',
+              disabledAt: null,
+            },
+          },
+          createdAt
+        );
+        if (!created.ok) {
+          throw new Error(`Fixture User creation refused: ${created.refusal}`);
+        }
+      });
     } finally {
       db.sqlite.close();
     }
@@ -2340,7 +2362,8 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     // Pad manifest.json with > 4 MiB trailing whitespace (< 16 MiB) without changing canonical digest.
     const backupParent = join(dataRoot, 'server', 'backups', 'workspaces', ws.id);
     const manifestPath = join(backupParent, bak1, WORKSPACE_BACKUP_MANIFEST_FILE);
-    const padded = `${readFileSync(manifestPath, 'utf8')}${' '.repeat(4_300_000)}\n`;
+    const origManifestText = readFileSync(manifestPath, 'utf8');
+    const padded = `${origManifestText}${' '.repeat(4_300_000)}\n`;
     writeFileSync(manifestPath, padded);
     const verifiedPadded = await verifyWorkspaceBackupOffMain(dataRoot, {
       caller: admin,
@@ -2374,6 +2397,27 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         requestId: req1,
       })
     ).rejects.toMatchObject({ status: 409, code: 'idempotency_key_conflict' });
+    expect(readdirSync(backupParent)).toEqual([bak1]);
+
+    // Padding valid manifest JSON past the 16 MiB metadata bound must fail verification and recovery.
+    const oversizedSpaces = 16 * 1024 * 1024 + 1 - Buffer.byteLength(origManifestText, 'utf8');
+    writeFileSync(manifestPath, `${origManifestText}${' '.repeat(oversizedSpaces)}`);
+    await expect(
+      verifyWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId: bak1,
+      })
+    ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
+    await expect(
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: admin,
+        workspaceId: ws.id,
+        backupId: bak2,
+        purpose: 'backup',
+        requestId: randomUUID(),
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
     expect(readdirSync(backupParent)).toEqual([bak1]);
 
     // Corrupting the manifest makes inspection uncertain -> fail closed with 409 recovery_required, never skip.
@@ -3141,7 +3185,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const slowStageSpy = vi
       .spyOn(fileWorkerClient, 'fileWorkerStageWorkspaceRestoreTree')
       .mockImplementationOnce(async (req, signal) => {
-        await new Promise((resolve) => setTimeout(resolve, 60));
+        if (signal && !signal.aborted) {
+          await new Promise<void>((resolve) =>
+            signal.addEventListener('abort', () => resolve(), { once: true })
+          );
+        }
         return origStage(req, signal);
       });
     try {
@@ -3171,15 +3219,36 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     expect(regAfterBudget.kind === 'registry' && regAfterBudget.record?.activeDbGeneration).toBe(1);
     expect(readFileSync(join(wsRoot, 'files', 'note.txt'), 'utf8')).toBe('predecessor-v2');
 
-    // review2-n1-5f8803c28 B1: delaying ONLY the forwarded W1 activation write past a shortened
-    // monotonic budget causes W1 itself to refuse and reverse live back to Archived gen 1.
+    // review2-n1-5f8803c28 B1: an expired monotonic deadline at the forwarded W1 activation write causes W1 itself to refuse and reverse live back to Archived gen 1.
     let delayedW1 = false;
+    const budgetStartNs = process.hrtime.bigint();
+    const w1BudgetMs = 10_000;
     const w1DelaySpy = vi
       .spyOn(client, 'write')
       .mockImplementation(async (target, op, payload, opts) => {
         if (op.op === workspaceStorageOperations.ops.restoreActivateCommit.op && !delayedW1) {
           delayedW1 = true;
-          await new Promise((resolve) => setTimeout(resolve, 2_600));
+          const req = payload as {
+            activate: { deadlineMonotonicNs?: string } & Record<string, unknown>;
+          } & Record<string, unknown>;
+          expect(req.activate.deadlineMonotonicNs).toBeDefined();
+          const forwardedDeadlineNs = BigInt(req.activate.deadlineMonotonicNs!);
+          expect(forwardedDeadlineNs).toBeGreaterThan(budgetStartNs);
+          expect(forwardedDeadlineNs).toBeLessThanOrEqual(
+            process.hrtime.bigint() + BigInt(w1BudgetMs) * 1_000_000n
+          );
+          return origWrite(
+            target,
+            op,
+            {
+              ...req,
+              activate: {
+                ...req.activate,
+                deadlineMonotonicNs: (process.hrtime.bigint() - 1n).toString(),
+              },
+            },
+            opts
+          );
         }
         return origWrite(target, op, payload, opts);
       });
@@ -3194,7 +3263,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
             backupId: bakId,
           })),
           requestId: randomUUID(),
-          restoreBudgetMs: 2_500,
+          restoreBudgetMs: w1BudgetMs,
         })
       ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
       expect(delayedW1).toBe(true);
@@ -3235,6 +3304,17 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       purpose: 'backup',
       requestId: randomUUID(),
     });
+    const bigPayloadPath = join(wsRoot, 'files', 'staging-capacity-payload.bin');
+    writeFileSync(bigPayloadPath, Buffer.alloc(6 * 1024 * 1024, 0x5a));
+    const bigBakId = allocateEntityId('wsbak');
+    await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: admin,
+      workspaceId: ws.id,
+      backupId: bigBakId,
+      purpose: 'backup',
+      requestId: randomUUID(),
+    });
+    unlinkSync(bigPayloadPath);
     writeFileSync(join(wsRoot, 'files', 'shared.txt'), 'newer-predecessor-bytes');
     await archiveWorkspaceOffMain(dataRoot, {
       modelRole: null,
@@ -3326,7 +3406,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
           })),
           requestId: randomUUID(),
         })
-      ).rejects.toMatchObject({ code: 'recovery_required' });
+      ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
       expect(tamperedProofAtW1).toBe(true);
     } finally {
       w1Probe.mockRestore();
@@ -3342,11 +3422,13 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       'archived'
     );
 
-    // B1: fileAdmission refuses staging when destination space cannot hold backup + DB copy.
-    const tinyAdmission = new FileStorageAdmission(
+    // B1: fileAdmission fits the small preservation backup and commits W7, then refuses staging when 20 MiB cannot cover both staging and publication bytes of the 6+ MiB backup.
+    const backupsDir = join(dataRoot, 'server', 'backups', 'workspaces', ws.id);
+    const backupsBeforeCapacity = new Set(readdirSync(backupsDir));
+    const stagingTightAdmission = new FileStorageAdmission(
       dataRoot,
       () => 0n,
-      () => 64n
+      () => 20n * 1024n * 1024n
     );
     await expect(
       restoreWorkspaceWithChoice(dataRoot, {
@@ -3355,12 +3437,26 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
           actor,
           recheck: async () => {},
           workspaceId: ws.id,
-          backupId: bakId,
+          backupId: bigBakId,
         })),
         requestId: randomUUID(),
-        fileAdmission: tinyAdmission,
+        fileAdmission: stagingTightAdmission,
       })
     ).rejects.toMatchObject({ status: 507, code: 'storage_capacity_unavailable' });
+    const backupsAfterCapacity = readdirSync(backupsDir).filter(
+      (name) => !name.startsWith('.') && !backupsBeforeCapacity.has(name)
+    );
+    expect(backupsAfterCapacity.length).toBeGreaterThanOrEqual(1);
+    const regAfterCapacity = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: ws.id,
+    });
+    expect(regAfterCapacity.kind === 'registry' && regAfterCapacity.record?.lifecycleState).toBe(
+      'archived'
+    );
+    expect(
+      regAfterCapacity.kind === 'registry' && regAfterCapacity.record?.activeDbGeneration
+    ).toBe(1);
     expect(readFileSync(join(wsRoot, 'files', 'shared.txt'), 'utf8')).toBe(
       'newer-predecessor-bytes'
     );
@@ -3382,8 +3478,14 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       requestId: randomUUID(),
       name: 'Two-Admin Restore Scope',
     });
+    const ws2 = await createWorkspaceOffMain(dataRoot, {
+      caller: adminA,
+      requestId: randomUUID(),
+      name: 'Second Workspace Restore Scope',
+    });
     const bak1 = allocateEntityId('wsbak');
     const bak2 = allocateEntityId('wsbak');
+    const ws2Bak = allocateEntityId('wsbak');
     await captureWorkspaceBackupOffMain(dataRoot, {
       caller: adminA,
       workspaceId: ws.id,
@@ -3395,6 +3497,13 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       caller: adminA,
       workspaceId: ws.id,
       backupId: bak2,
+      purpose: 'backup',
+      requestId: randomUUID(),
+    });
+    await captureWorkspaceBackupOffMain(dataRoot, {
+      caller: adminA,
+      workspaceId: ws2.id,
+      backupId: ws2Bak,
       purpose: 'backup',
       requestId: randomUUID(),
     });
@@ -3418,6 +3527,34 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       requestId: sharedReqId,
     });
     expect(resA.disposition).toBe('restored');
+
+    // Same Admin A restores a second Workspace with the EXACT SAME requestId -> Workspace scoping prevents collision.
+    await archiveWorkspaceOffMain(dataRoot, {
+      modelRole: null,
+      caller: adminA,
+      workspaceId: ws2.id,
+      requestId: randomUUID(),
+    });
+    const choiceAWs2 = await reviewedStorageRestore(dataRoot, {
+      caller: adminA,
+      actor: actorA,
+      recheck: async () => {},
+      workspaceId: ws2.id,
+      backupId: ws2Bak,
+    });
+    const { report: resAWs2 } = await restoreWorkspaceWithChoice(dataRoot, {
+      ...choiceAWs2,
+      requestId: sharedReqId,
+    });
+    expect(resAWs2.disposition).toBe('restored');
+    const regWs2 = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+      kind: 'registry',
+      workspaceId: ws2.id,
+    });
+    expect(regWs2.kind === 'registry' && regWs2.record?.activeDbGeneration).toBe(2);
+    expect(workspaceRestoreW7OriginalKey(ws.id, adminAId, sharedReqId)).not.toBe(
+      workspaceRestoreW7OriginalKey(ws2.id, adminAId, sharedReqId)
+    );
 
     // Re-archive, then Admin B restores with the EXACT SAME caller-local requestId -> no collision!
     await archiveWorkspaceOffMain(dataRoot, {
@@ -3494,6 +3631,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       requestId: sharedReqId,
     });
     expect(replayBStillValid.disposition).toBe('restored');
+    const { report: replayAWs2StillValid } = await restoreWorkspaceWithChoice(dataRoot, {
+      ...choiceAWs2,
+      requestId: sharedReqId,
+    });
+    expect(replayAWs2StillValid.disposition).toBe('restored');
   });
 
   it('review2-n1-8e7dd44fa A1: refuses 1-byte same-length tampering of Artifact payloads, file-backed work bodies, and Knowledge raw sources at capture and resealed verify', async () => {
@@ -4315,7 +4457,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const rewrittenManifestText = `${JSON.stringify(rewrittenManifest, null, 2)}\n`;
     writeFileSync(sealedManifestPath, rewrittenManifestText, 'utf8');
     const rewrittenSeal = JSON.parse(origSealText) as { manifestDigest: string };
-    rewrittenSeal.manifestDigest = `sha256:${sha256Hex(Buffer.from(rewrittenManifestText, 'utf8'))}`;
+    rewrittenSeal.manifestDigest = `sha256:${sha256CanonicalJson(rewrittenManifest)}`;
     writeFileSync(sealedSealPath, `${JSON.stringify(rewrittenSeal, null, 2)}\n`, 'utf8');
 
     await expect(
@@ -4324,7 +4466,10 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         workspaceId: ws.id,
         backupId: cleanBakId,
       })
-    ).rejects.toThrow();
+    ).rejects.toMatchObject({
+      status: 409,
+      code: 'recovery_required',
+    });
 
     // Restore sealed backup and confirm verify passes again.
     chmodSync(sealedEventsPath, 0o600);
@@ -4534,6 +4679,30 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const rev1FinalBackupId = backupsAfterFail.find((id) => id !== preplacedLegacyId)!;
     expect(rev1FinalBackupId).toBeTruthy();
 
+    // Capture a sealed final backup at rev1 bound to the upcoming rev2 delete request so the W8 check reaches the capturedRevision check past seal verification.
+    const staleRevW8ReqId = randomUUID();
+    const staleRev1FinalId = allocateEntityId('wsbak');
+    const expectedRev2 = rev1 + 3;
+    const staleRev1Capture = await client.withWorkspaceFreeze(ws.id, (withinFreeze) =>
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: CORE_CALLER,
+        workspaceId: ws.id,
+        backupId: staleRev1FinalId,
+        purpose: 'final',
+        requestBinding: {
+          command: 'workspace.delete',
+          requestId: staleRevW8ReqId,
+          actorId: adminId,
+          inputHash: sha256CanonicalJson({
+            workspaceId: ws.id,
+            expectedRegistryRevision: expectedRev2,
+          }),
+        },
+        withinFreeze,
+      })
+    );
+    expect(staleRev1Capture.capture?.manifestDigest).toBeTruthy();
+
     // Unarchive, advance catalog revision, rearchive -> rev2, AND edit a user file at rev2.
     await unarchiveWorkspaceOffMain(dataRoot, {
       requestId: randomUUID(),
@@ -4556,14 +4725,34 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       workspaceId: ws.id,
     });
     const rev2 = reg2.kind === 'registry' ? reg2.record!.registryRevision : 0;
-    expect(rev2).toBeGreaterThan(rev1);
+    expect(rev2).toBe(expectedRev2);
 
     // Mutate a file at the SAME archived revision rev2 before deletion.
     mkdirSync(join(wsRoot, 'files'), { recursive: true });
     writeFileSync(join(wsRoot, 'files', 'same-rev-edit.txt'), 'latest-bytes-at-rev2\n');
     const latestCatalog = await readSeededCatalog(dataRoot, ws.id, admin, latestSkill);
 
-    // Direct W8 pointing at the stale rev1 backup MUST be refused (revision mismatch).
+    // Direct W8 pointing at the stale rev1 backup with valid seal and closure MUST be refused for revision mismatch.
+    const staleClosureId = `wsc_${randomUUID()}`;
+    const staleClosureRecords = await client.read(
+      core,
+      workspaceStorageOperations.ops.deletionClosureRecords,
+      { caller: CORE_CALLER, workspaceId: ws.id }
+    );
+    const { manifestDigest: staleClosureDigest } =
+      await fileWorkerClient.fileWorkerSealWorkspaceDeletionClosure({
+        dataRoot,
+        workspaceId: ws.id,
+        requestId: staleRevW8ReqId,
+        originalOwnerUserId: reg2.kind === 'registry' ? reg2.record!.ownerUserId : adminId,
+        sourceRegistryRevision: rev2,
+        sourceGeneration: 1,
+        closureId: staleClosureId,
+        cutoffTimestamp: new Date().toISOString(),
+        recoveryBackupId: staleRev1FinalId,
+        recoveryBackupManifestDigest: staleRev1Capture.capture!.manifestDigest,
+        core: staleClosureRecords,
+      });
     await expect(
       client.withWorkspaceFreeze(ws.id, () =>
         client.write(core, workspaceStorageOperations.ops.lifecycleDeleteCommit, {
@@ -4572,11 +4761,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
             dataRoot,
             workspaceId: ws.id,
             expectedRegistryRevision: rev2,
-            requestId: deleteReqId,
-            recoveryBackupId: rev1FinalBackupId,
-            closureId: `wsc_${randomUUID()}`,
-            recoveryBackupManifestDigest: `sha256:${'0'.repeat(64)}`,
-            closureDigest: `sha256:${'0'.repeat(64)}`,
+            requestId: staleRevW8ReqId,
+            recoveryBackupId: staleRev1FinalId,
+            closureId: staleClosureId,
+            recoveryBackupManifestDigest: staleRev1Capture.capture!.manifestDigest,
+            closureDigest: staleClosureDigest,
             evidence: {
               kind: 'closed',
               workspaceId: ws.id,
@@ -4586,7 +4775,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
           },
         })
       )
-    ).rejects.toMatchObject({ code: 'recovery_required' });
+    ).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
 
     // Newly authorized delete request at rev2 (also with a preplaced backup at its old deterministic ID)
     // allocates brand-new fresh backup + closure capturing rev2 catalog + latest file bytes.
@@ -4709,7 +4898,47 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     const rev = reg.kind === 'registry' ? reg.record!.registryRevision : 0;
 
-    // 1. W8 outside a freeze is refused.
+    // 1. W8 outside a freeze is refused even when the final backup and closure are valid.
+    const unfrozenReqId = randomUUID();
+    const unfrozenBackupId = allocateEntityId('wsbak');
+    const unfrozenClosureId = `wsc_${randomUUID()}`;
+    const unfrozenBackup = await client.withWorkspaceFreeze(ws.id, (withinFreeze) =>
+      captureWorkspaceBackupOffMain(dataRoot, {
+        caller: CORE_CALLER,
+        workspaceId: ws.id,
+        backupId: unfrozenBackupId,
+        purpose: 'final',
+        requestBinding: {
+          command: 'workspace.delete',
+          requestId: unfrozenReqId,
+          actorId: adminId,
+          inputHash: sha256CanonicalJson({
+            workspaceId: ws.id,
+            expectedRegistryRevision: rev,
+          }),
+        },
+        withinFreeze,
+      })
+    );
+    const unfrozenClosureRecords = await client.read(
+      core,
+      workspaceStorageOperations.ops.deletionClosureRecords,
+      { caller: CORE_CALLER, workspaceId: ws.id }
+    );
+    const { manifestDigest: unfrozenClosureDigest } =
+      await fileWorkerClient.fileWorkerSealWorkspaceDeletionClosure({
+        dataRoot,
+        workspaceId: ws.id,
+        requestId: unfrozenReqId,
+        originalOwnerUserId: reg.kind === 'registry' ? reg.record!.ownerUserId : adminId,
+        sourceRegistryRevision: rev,
+        sourceGeneration: 1,
+        closureId: unfrozenClosureId,
+        cutoffTimestamp: new Date().toISOString(),
+        recoveryBackupId: unfrozenBackupId,
+        recoveryBackupManifestDigest: unfrozenBackup.capture!.manifestDigest,
+        core: unfrozenClosureRecords,
+      });
     await expect(
       client.write(core, workspaceStorageOperations.ops.lifecycleDeleteCommit, {
         caller: admin,
@@ -4717,15 +4946,19 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
           dataRoot,
           workspaceId: ws.id,
           expectedRegistryRevision: rev,
-          requestId: randomUUID(),
-          recoveryBackupId: allocateEntityId('wsbak'),
-          closureId: `wsc_${randomUUID()}`,
-          recoveryBackupManifestDigest: `sha256:${'0'.repeat(64)}`,
-          closureDigest: `sha256:${'0'.repeat(64)}`,
+          requestId: unfrozenReqId,
+          recoveryBackupId: unfrozenBackupId,
+          closureId: unfrozenClosureId,
+          recoveryBackupManifestDigest: unfrozenBackup.capture!.manifestDigest,
+          closureDigest: unfrozenClosureDigest,
           evidence: { kind: 'closed', workspaceId: ws.id, registryRevision: rev, generation: 1 },
         },
       })
-    ).rejects.toThrow();
+    ).rejects.toMatchObject({
+      name: 'ControlStoreWorkerError',
+      code: 'precondition',
+      commit: 'not-committed',
+    });
 
     // 3. Low-space fileAdmission refuses deletion BEFORE sealing or committing W8, keeping live root intact.
     const tinyAdmission = new FileStorageAdmission(

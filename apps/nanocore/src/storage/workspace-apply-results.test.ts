@@ -1,8 +1,6 @@
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { GetWorkspaceApplyResultResponseSchema } from '@openkit/app-api-schemas';
-import { describe, expect, it, onTestFinished } from 'vitest';
+import { allocateEntityId } from '@openkit/protocol';
+import { describe, expect, it } from 'vitest';
 import {
   getWorkspaceApplyResult,
   listExportableWorkspaceApplyResults,
@@ -10,17 +8,24 @@ import {
   recordWorkspaceApplyResult,
 } from '../files/workspace-apply-result-records.js';
 import { openWorkspaceDb } from './db.js';
-import { applyScopedMigrations } from './migrate.js';
+import { createStorageFixture } from './test-support/storage-fixture.js';
+
+function openFixtureWorkspaceDb() {
+  const fixture = createStorageFixture([allocateEntityId('usr')]);
+  fixture.workspace.close();
+  return { fixture, db: openWorkspaceDb(fixture.dataRoot, fixture.workspaceId) };
+}
 
 describe('workspace apply results', () => {
-  it('writes v1 and normalizes retained verification additions without changing replay bytes', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-apply-result-extensions-'));
-    let db = openWorkspaceDb(dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
+  it('writes v1 and normalizes retained verification additions without changing replay bytes', async () => {
+    const { fixture, db: initialDb } = openFixtureWorkspaceDb();
+    let db = initialDb;
+    const workspaceId = fixture.workspaceId;
     const input: RecordWorkspaceApplyResultInput = {
       requestId: 'request_apply_extensions',
       result: {
         id: 'war_extensions',
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        workspaceId,
         reviewId: 'swr_extensions',
         changeSetId: 'wcs_extensions',
         status: 'conflicted',
@@ -33,13 +38,6 @@ describe('workspace apply results', () => {
       },
     };
     try {
-      applyScopedMigrations(db);
-      db.sqlite
-        .prepare(
-          `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
-           VALUES (?, 1, 1, '{"kind":"general"}')`
-        )
-        .run(db.workspaceId);
       recordWorkspaceApplyResult(db, input);
       expect(
         db.sqlite
@@ -58,15 +56,15 @@ describe('workspace apply results', () => {
         .prepare('UPDATE workspace_apply_results SET verification_json = ?')
         .run(verification);
       db.sqlite.close();
-      db = openWorkspaceDb(dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
+      db = openWorkspaceDb(fixture.dataRoot, workspaceId);
       expect(
         GetWorkspaceApplyResultResponseSchema.parse(
-          getWorkspaceApplyResult(db, 'ws_00000000-0000-7000-8000-000000000001', input.result.id)
+          getWorkspaceApplyResult(db, workspaceId, input.result.id)
         )
       ).toEqual(input.result);
-      expect(
-        listExportableWorkspaceApplyResults(db, 'ws_00000000-0000-7000-8000-000000000001')
-      ).toEqual([{ ...input.result, requestId: input.requestId }]);
+      expect(listExportableWorkspaceApplyResults(db, workspaceId)).toEqual([
+        { ...input.result, requestId: input.requestId },
+      ]);
       expect(recordWorkspaceApplyResult(db, input)).toEqual(input.result);
       expect(
         db.sqlite.prepare('SELECT verification_json FROM workspace_apply_results').get()
@@ -74,10 +72,10 @@ describe('workspace apply results', () => {
         verification_json: verification,
       });
       db.sqlite.close();
-      db = openWorkspaceDb(dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
+      db = openWorkspaceDb(fixture.dataRoot, workspaceId);
       expect(
         GetWorkspaceApplyResultResponseSchema.parse(
-          getWorkspaceApplyResult(db, 'ws_00000000-0000-7000-8000-000000000001', input.result.id)
+          getWorkspaceApplyResult(db, workspaceId, input.result.id)
         )
       ).toEqual(input.result);
       for (const invalid of [
@@ -87,43 +85,28 @@ describe('workspace apply results', () => {
         db.sqlite
           .prepare('UPDATE workspace_apply_results SET verification_json = ?')
           .run(JSON.stringify(invalid));
-        expect(() =>
-          getWorkspaceApplyResult(db, 'ws_00000000-0000-7000-8000-000000000001', input.result.id)
-        ).toThrow();
+        expect(() => getWorkspaceApplyResult(db, workspaceId, input.result.id)).toThrow();
       }
       db.sqlite
         .prepare('UPDATE workspace_apply_results SET verification_json = ?, status = ?')
         .run(verification, 'future');
-      expect(() =>
-        getWorkspaceApplyResult(db, 'ws_00000000-0000-7000-8000-000000000001', input.result.id)
-      ).toThrow();
+      expect(() => getWorkspaceApplyResult(db, workspaceId, input.result.id)).toThrow();
       db.sqlite
         .prepare('UPDATE workspace_apply_results SET status = ?, conflict_records_json = ?')
         .run(
           'conflicted',
           JSON.stringify([{ message: 'not a known conflict string', futureAnnotation: true }])
         );
-      expect(() =>
-        getWorkspaceApplyResult(db, 'ws_00000000-0000-7000-8000-000000000001', input.result.id)
-      ).toThrow();
+      expect(() => getWorkspaceApplyResult(db, workspaceId, input.result.id)).toThrow();
     } finally {
       db.sqlite.close();
-      rmSync(dataRoot, { recursive: true, force: true });
+      await fixture.close();
     }
   });
 
-  it('refuses an unknown result version before malformed JSON, effects or replay', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-apply-result-version-'));
-    onTestFinished(() => rmSync(dataRoot, { recursive: true, force: true }));
-    const db = openWorkspaceDb(dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
+  it('refuses an unknown result version before malformed JSON, effects or replay', async () => {
+    const { fixture, db } = openFixtureWorkspaceDb();
     try {
-      applyScopedMigrations(db);
-      db.sqlite
-        .prepare(
-          `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
-           VALUES (?, 1, 1, '{"kind":"general"}')`
-        )
-        .run(db.workspaceId);
       const input: RecordWorkspaceApplyResultInput = {
         requestId: 'request_apply_version',
         result: {
@@ -167,22 +150,15 @@ describe('workspace apply results', () => {
       );
     } finally {
       db.sqlite.close();
+      await fixture.close();
     }
   });
 
-  it('records one linked audit event when an apply result is stored', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-workspace-apply-result-'));
-    const workspaceDb = openWorkspaceDb(dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
+  it('records one linked audit event when an apply result is stored', async () => {
+    const { fixture, db: workspaceDb } = openFixtureWorkspaceDb();
+    const workspaceId = fixture.workspaceId;
 
     try {
-      applyScopedMigrations(workspaceDb);
-      workspaceDb.sqlite
-        .prepare(
-          `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
-           VALUES (?, 1, 1, '{"kind":"general"}')`
-        )
-        .run(workspaceDb.workspaceId);
-
       recordWorkspaceApplyResult(workspaceDb, {
         actor: { kind: 'user', id: 'usr_00000000-0000-7000-8000-000000000001' },
         requestId: '00000000-0000-4000-8000-000000000021',
@@ -197,7 +173,7 @@ describe('workspace apply results', () => {
           skippedPaths: [],
           status: 'applied',
           verification: [],
-          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          workspaceId,
         },
       });
       recordWorkspaceApplyResult(workspaceDb, {
@@ -213,7 +189,7 @@ describe('workspace apply results', () => {
           skippedPaths: [],
           status: 'applied',
           verification: [],
-          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          workspaceId,
         },
       });
 
@@ -253,13 +229,13 @@ describe('workspace apply results', () => {
           resource: 'workspace-review:swr_1',
           severity: 'info',
           summary: 'Workspace apply result applied: 1 applied path, 0 skipped paths, 0 conflicts',
-          workspace_id: 'ws_00000000-0000-7000-8000-000000000001',
+          workspace_id: workspaceId,
         }),
       ]);
       expect(evidenceBundles).toEqual([
         expect.objectContaining({
           evidence_bundle_id: 'evb_workspace_apply_war_1',
-          workspace_id: 'ws_00000000-0000-7000-8000-000000000001',
+          workspace_id: workspaceId,
           source_kind: 'workspace-apply-result',
           summary: 'Workspace apply result applied: 1 applied path, 0 skipped paths, 0 conflicts',
           redacted_evidence_refs_json: JSON.stringify([
@@ -276,12 +252,12 @@ describe('workspace apply results', () => {
       ]);
     } finally {
       workspaceDb.sqlite.close();
+      await fixture.close();
     }
   });
 
-  it('rejects a replay when an existing apply result id has any different payload', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-workspace-apply-result-conflict-'));
-    const workspaceDb = openWorkspaceDb(dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
+  it('rejects a replay when an existing apply result id has any different payload', async () => {
+    const { fixture, db: workspaceDb } = openFixtureWorkspaceDb();
     const baseline = {
       requestId: '00000000-0000-4000-8000-000000000021',
       result: {
@@ -295,18 +271,11 @@ describe('workspace apply results', () => {
         skippedPaths: [],
         status: 'applied',
         verification: [],
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        workspaceId: fixture.workspaceId,
       },
     } satisfies RecordWorkspaceApplyResultInput;
 
     try {
-      applyScopedMigrations(workspaceDb);
-      workspaceDb.sqlite
-        .prepare(
-          `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
-           VALUES (?, 1, 1, '{"kind":"general"}')`
-        )
-        .run(workspaceDb.workspaceId);
       recordWorkspaceApplyResult(workspaceDb, baseline);
 
       const conflicts: readonly RecordWorkspaceApplyResultInput[] = [
@@ -333,6 +302,7 @@ describe('workspace apply results', () => {
       }
     } finally {
       workspaceDb.sqlite.close();
+      await fixture.close();
     }
   });
 });

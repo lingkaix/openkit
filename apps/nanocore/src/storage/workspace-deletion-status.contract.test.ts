@@ -1,27 +1,38 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { join } from 'node:path';
-import Database from 'better-sqlite3';
 import { afterAll, expect, it } from 'vitest';
+import { recordWorkspaceEvidenceBundle } from '../files/evidence-bundle-records.js';
 import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { copyTeam } from '../test-support/stopped-team.js';
-import { workspaceGenerationPath } from './fs-layout.js';
+import { openWorkspaceDb } from './db.js';
 
 afterAll(disposeCores);
 
 it('A-IDN-22, A-POL-74/75: a pending Workspace shows its status, not content, and checks current administrator authority after restart', async () => {
   const { dataRoot, workspaceId, administrator, owner, member, setup } = await copyTeam();
-  const file = workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1);
-  const db = new Database(file);
+  const db = openWorkspaceDb(dataRoot, workspaceId);
   try {
-    db.prepare(`INSERT INTO evidence_bundles (evidence_bundle_id,workspace_id,source_kind,summary,raw_evidence_refs_json,redacted_evidence_refs_json,content_digests_json,retention_class,sensitivity_class,import_status,required_features_json,created_at)
-      VALUES (?,?,'operator','Active hold','[]','[]','{}','legal-hold','internal','native','[]',?)`).run(
-      `evb_${randomUUID()}`,
+    recordWorkspaceEvidenceBundle(db, {
+      id: `evb_${randomUUID()}`,
       workspaceId,
-      new Date().toISOString()
-    );
+      threadId: null,
+      goalId: null,
+      turnId: null,
+      launchId: null,
+      backendType: null,
+      sourceKind: 'operator',
+      summary: 'Active hold',
+      rawEvidenceRefs: [],
+      redactedEvidenceRefs: [],
+      contentDigests: [],
+      retentionClass: 'legal-hold',
+      sensitivityClass: 'restricted',
+      importStatus: 'promoted',
+      requiredFeatures: [],
+      createdAt: new Date().toISOString(),
+    });
   } finally {
-    db.close();
+    db.sqlite.close();
   }
   const start = () => startCore({ dataRoot, mode: 'server', identified: true });
   const core = await start();

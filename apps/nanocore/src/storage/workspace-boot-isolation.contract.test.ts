@@ -1,10 +1,11 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { allocateEntityId, RETAINED_FORMAT_VERSION, readRetainedV1 } from '@openkit/protocol';
+import { allocateEntityId, RETAINED_FORMAT_VERSION } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { listWorkspaceAuditEvents, recordWorkspaceAuditEvent } from '../audit-events.js';
+import { applyControlBetterAuthInTx } from '../auth/better-auth-native.js';
 import {
   computeBootReadinessSnapshot,
   createBootId,
@@ -14,25 +15,17 @@ import {
 } from '../bootstrap/readiness.js';
 import { BootConfigError } from '../config/mode.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
-import { StoredWorkspaceV1Schema } from '../history/retained-work-metadata-v1.js';
-import {
-  ensureInitialPolicyRevisionInTx,
-  readActiveCompiledPolicyInTx,
-} from '../policy/policy-revision-kind.js';
+import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
+import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import { recoverRestoringWorkspaces } from '../workspace/workspace-provisioning.js';
 import { prepareDatabases } from './boot-preparation.js';
-import { controlStoreFor, type StorageReadTx } from './control-store.js';
-import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { controlStoreFor } from './control-store.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { coreDbPath, ensureLayout, workspaceGenerationPath } from './fs-layout.js';
-import {
-  applyNativeScopeMigrations,
-  IncompleteWorkspaceGenerationError,
-  inspectExistingWorkspaceGeneration,
-  migrateWorkspaceGenerationFile,
-  type WorkspaceGenerationVerifyContext,
-} from './migrate.js';
+import { applyNativeScopeMigrations, migrateWorkspaceGenerationFile } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { rewindSqliteDatabaseToMigration } from './test-support/drizzle-rewind.js';
+import { coreTarget } from './workspace-target.js';
 
 const roots: string[] = [];
 
@@ -124,78 +117,6 @@ function createCurrentWorkspaceDb(
     sqlite.pragma('journal_mode = DELETE');
   } finally {
     if (sqlite.open) sqlite.close();
-  }
-}
-
-/** Matches storage-operations/workspace.ts seeded-row reservation verifier (ID, schema, kind, owner). */
-function verifyReservedCandidateRows(
-  wsReadTx: StorageReadTx,
-  context: WorkspaceGenerationVerifyContext,
-  expected: {
-    readonly workspaceId: string;
-    readonly ownerUserId: string;
-    readonly reservedPersonal: boolean;
-  }
-): void {
-  if (!context.prePolicyLedger) {
-    readActiveCompiledPolicyInTx(wsReadTx, {
-      kind: 'workspace',
-      workspaceId: expected.workspaceId,
-    });
-  }
-  const wsRow = wsReadTx.get<{
-    readonly schemaVersion: unknown;
-    readonly record_json: string;
-  }>(
-    'SELECT schema_version AS schemaVersion, record_json FROM control_workspaces WHERE id = ?',
-    expected.workspaceId
-  );
-  if (!wsRow) {
-    throw new IncompleteWorkspaceGenerationError(
-      'Staged Workspace generation is missing control_workspaces row.'
-    );
-  }
-  if (
-    typeof wsRow.schemaVersion === 'number' &&
-    Number.isInteger(wsRow.schemaVersion) &&
-    wsRow.schemaVersion > RETAINED_FORMAT_VERSION
-  ) {
-    throw new BootConfigError(
-      'migration_unsupported_workspace',
-      'Staged Workspace record uses a newer schemaVersion.'
-    );
-  }
-  let decodedJson: unknown;
-  try {
-    decodedJson = JSON.parse(wsRow.record_json);
-  } catch (error) {
-    throw new IncompleteWorkspaceGenerationError(
-      'Staged Workspace control_workspaces record_json is invalid JSON.',
-      { cause: error }
-    );
-  }
-  const parsedWsResult = readRetainedV1(wsRow, () =>
-    StoredWorkspaceV1Schema.safeParse(decodedJson)
-  );
-  if (!parsedWsResult.success || parsedWsResult.data.id !== expected.workspaceId) {
-    throw new IncompleteWorkspaceGenerationError(
-      'Staged Workspace control_workspaces record failed v1 validation.'
-    );
-  }
-  if ((parsedWsResult.data.kind === 'personal') !== expected.reservedPersonal) {
-    throw new IncompleteWorkspaceGenerationError(
-      'Staged Workspace control_workspaces kind disagrees with reservation.'
-    );
-  }
-  const memberRow = wsReadTx.get<{ readonly status: string }>(
-    'SELECT status FROM workspace_members WHERE workspace_id = ? AND user_id = ?',
-    expected.workspaceId,
-    expected.ownerUserId
-  );
-  if (memberRow?.status !== 'active') {
-    throw new IncompleteWorkspaceGenerationError(
-      'Staged Workspace generation is missing active owner membership.'
-    );
   }
 }
 
@@ -462,13 +383,12 @@ describe('Workspace startup isolation and A-STO-58 pre-Policy candidate preserva
       releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     });
 
+    const candidatePath = (workspaceId: string) =>
+      workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1);
+
     // 1) Intact pre-0012 creation candidate matching ID, schema, active owner, and kind -> unverifiable/unsupported, bytes unchanged.
     const prePolicyWsId = allocateEntityId('ws');
-    const prePolicyDbPath = workspaceGenerationPath(
-      join(dataRoot, 'workspaces', prePolicyWsId),
-      prePolicyWsId,
-      1
-    );
+    const prePolicyDbPath = candidatePath(prePolicyWsId);
     createPrePolicyBaselineWorkspaceDb(prePolicyDbPath, {
       workspaceId: prePolicyWsId,
       ownerUserId,
@@ -476,127 +396,110 @@ describe('Workspace startup isolation and A-STO-58 pre-Policy candidate preserva
       kind: 'general',
     });
     const prePolicyBefore = readFileSync(prePolicyDbPath);
-
-    const prePolicyInspection = inspectExistingWorkspaceGeneration(
-      prePolicyDbPath,
-      (wsReadTx, context) => {
-        expect(context.prePolicyLedger).toBe(true);
-        verifyReservedCandidateRows(wsReadTx, context, {
-          workspaceId: prePolicyWsId,
-          ownerUserId,
-          reservedPersonal: false,
-        });
-      }
-    );
-    expect(prePolicyInspection).toMatchObject({
-      status: 'unverifiable',
-      reasonCategory: 'unsupported',
+    registerWorkspaceInCore(dataRoot, {
+      workspaceId: prePolicyWsId,
+      ownerUserId,
+      lifecycleState: 'restoring',
+      activeDbGeneration: null,
     });
-    expect(readFileSync(prePolicyDbPath).equals(prePolicyBefore)).toBe(true);
 
     // 2) Ledger with 0012_policy_revisions applied and policy_heads table dropped -> incomplete (NOT unsupported).
     const droppedTableCandidateId = allocateEntityId('ws');
-    const droppedTableCandidatePath = join(dataRoot, 'dropped-policy-table-candidate.sqlite');
+    const droppedTableCandidatePath = candidatePath(droppedTableCandidateId);
     createCurrentWorkspaceDb(droppedTableCandidatePath, {
       workspaceId: droppedTableCandidateId,
       ownerUserId,
       seedPolicyHead: false,
       dropPolicyHeadsTable: true,
     });
-    expect(
-      inspectExistingWorkspaceGeneration(droppedTableCandidatePath, (wsReadTx, context) => {
-        verifyReservedCandidateRows(wsReadTx, context, {
-          workspaceId: droppedTableCandidateId,
-          ownerUserId,
-          reservedPersonal: false,
-        });
-      })
-    ).toEqual({ status: 'incomplete' });
+    registerWorkspaceInCore(dataRoot, {
+      workspaceId: droppedTableCandidateId,
+      ownerUserId,
+      lifecycleState: 'restoring',
+      activeDbGeneration: null,
+    });
 
     // 3) Genuine pre-0012 candidate with opposite kind (general in personal reservation) -> incomplete.
-    const oppositeKindWsId = allocateEntityId('ws');
-    const oppositeKindPath = join(dataRoot, 'pre-policy-opposite-kind.sqlite');
-    createPrePolicyBaselineWorkspaceDb(oppositeKindPath, {
-      workspaceId: oppositeKindWsId,
-      ownerUserId,
-      seedRows: true,
-      kind: 'general',
-    });
-    expect(
-      inspectExistingWorkspaceGeneration(oppositeKindPath, (wsReadTx, context) => {
-        expect(context.prePolicyLedger).toBe(true);
-        verifyReservedCandidateRows(wsReadTx, context, {
-          workspaceId: oppositeKindWsId,
-          ownerUserId,
-          reservedPersonal: true,
-        });
-      })
-    ).toEqual({ status: 'incomplete' });
+    const seedCore = new Database(coreDbPath(dataRoot));
+    try {
+      const createdAt = new Date('2026-12-22T00:00:00.000Z');
+      controlStoreFor(seedCore).write((tx) => {
+        applyControlBetterAuthInTx(
+          tx,
+          {
+            kind: 'human-create',
+            requireBootstrap: false,
+            record: {
+              id: ownerUserId,
+              displayName: 'Owner',
+              email: `${ownerUserId.toLowerCase()}@example.test`,
+              emailVerified: false,
+              image: null,
+              createdAt,
+              updatedAt: createdAt,
+              kind: 'human',
+              lastSeenAt: null,
+              status: 'active',
+              disabledAt: null,
+            },
+          },
+          createdAt
+        );
+      });
+    } finally {
+      seedCore.close();
+    }
 
     // 4) Genuine pre-0012 candidate with another owner (different active member) -> incomplete.
     const otherOwnerWsId = allocateEntityId('ws');
-    const otherOwnerPath = join(dataRoot, 'pre-policy-other-owner.sqlite');
-    createPrePolicyBaselineWorkspaceDb(otherOwnerPath, {
+    createPrePolicyBaselineWorkspaceDb(candidatePath(otherOwnerWsId), {
       workspaceId: otherOwnerWsId,
       ownerUserId,
       memberUserId: otherUserId,
       seedRows: true,
       kind: 'general',
     });
-    expect(
-      inspectExistingWorkspaceGeneration(otherOwnerPath, (wsReadTx, context) => {
-        expect(context.prePolicyLedger).toBe(true);
-        verifyReservedCandidateRows(wsReadTx, context, {
-          workspaceId: otherOwnerWsId,
-          ownerUserId,
-          reservedPersonal: false,
-        });
-      })
-    ).toEqual({ status: 'incomplete' });
+    registerWorkspaceInCore(dataRoot, {
+      workspaceId: otherOwnerWsId,
+      ownerUserId,
+      lifecycleState: 'restoring',
+      activeDbGeneration: null,
+    });
 
     // 5) Genuine pre-0012 candidate holding a different Workspace ID -> incomplete.
     const wrongIdExpected = allocateEntityId('ws');
     const wrongIdStored = allocateEntityId('ws');
-    const wrongIdPath = join(dataRoot, 'pre-policy-wrong-id.sqlite');
-    createPrePolicyBaselineWorkspaceDb(wrongIdPath, {
+    createPrePolicyBaselineWorkspaceDb(candidatePath(wrongIdExpected), {
       workspaceId: wrongIdExpected,
       recordWorkspaceId: wrongIdStored,
       ownerUserId,
       seedRows: true,
       kind: 'general',
     });
-    expect(
-      inspectExistingWorkspaceGeneration(wrongIdPath, (wsReadTx, context) => {
-        expect(context.prePolicyLedger).toBe(true);
-        verifyReservedCandidateRows(wsReadTx, context, {
-          workspaceId: wrongIdExpected,
-          ownerUserId,
-          reservedPersonal: false,
-        });
-      })
-    ).toEqual({ status: 'incomplete' });
+    registerWorkspaceInCore(dataRoot, {
+      workspaceId: wrongIdExpected,
+      ownerUserId,
+      lifecycleState: 'restoring',
+      activeDbGeneration: null,
+    });
 
     // 6) Proven incomplete pre-0012 candidate (no control_workspaces / workspace_members rows) -> incomplete.
     const emptyPrePolicyWsId = allocateEntityId('ws');
-    const emptyPrePolicyPath = join(dataRoot, 'empty-pre-policy.sqlite');
-    createPrePolicyBaselineWorkspaceDb(emptyPrePolicyPath, {
+    createPrePolicyBaselineWorkspaceDb(candidatePath(emptyPrePolicyWsId), {
       workspaceId: emptyPrePolicyWsId,
       ownerUserId,
       seedRows: false,
     });
-    expect(
-      inspectExistingWorkspaceGeneration(emptyPrePolicyPath, (wsReadTx, context) => {
-        verifyReservedCandidateRows(wsReadTx, context, {
-          workspaceId: emptyPrePolicyWsId,
-          ownerUserId,
-          reservedPersonal: false,
-        });
-      })
-    ).toEqual({ status: 'incomplete' });
+    registerWorkspaceInCore(dataRoot, {
+      workspaceId: emptyPrePolicyWsId,
+      ownerUserId,
+      lifecycleState: 'restoring',
+      activeDbGeneration: null,
+    });
 
     // 7) Proven incomplete current-schema candidate (valid Policy head, missing control_workspaces) -> incomplete.
     const incompleteCurrentWsId = allocateEntityId('ws');
-    const incompleteCurrentPath = join(dataRoot, 'incomplete-current.sqlite');
+    const incompleteCurrentPath = candidatePath(incompleteCurrentWsId);
     createCurrentWorkspaceDb(incompleteCurrentPath, {
       workspaceId: incompleteCurrentWsId,
       ownerUserId,
@@ -611,16 +514,71 @@ describe('Workspace startup isolation and A-STO-58 pre-Policy candidate preserva
     } finally {
       stripControlRow.close();
     }
-    expect(
-      inspectExistingWorkspaceGeneration(incompleteCurrentPath, (wsReadTx, context) => {
-        expect(context.prePolicyLedger).toBe(false);
-        verifyReservedCandidateRows(wsReadTx, context, {
-          workspaceId: incompleteCurrentWsId,
-          ownerUserId,
-          reservedPersonal: false,
-        });
-      })
-    ).toEqual({ status: 'incomplete' });
+    registerWorkspaceInCore(dataRoot, {
+      workspaceId: incompleteCurrentWsId,
+      ownerUserId,
+      lifecycleState: 'restoring',
+      activeDbGeneration: null,
+    });
+
+    const oppositeKindWsId = (
+      await getCoreStorageClient(dataRoot).write(
+        coreTarget(dataRoot),
+        workspaceStorageOperations.ops.personalWorkspaceReserve,
+        {
+          caller: CORE_CALLER,
+          reserve: { userId: ownerUserId, dataRoot },
+        }
+      )
+    ).value.workspaceId;
+    createPrePolicyBaselineWorkspaceDb(candidatePath(oppositeKindWsId), {
+      workspaceId: oppositeKindWsId,
+      ownerUserId,
+      seedRows: true,
+      kind: 'general',
+    });
+
+    const verifyStagedCandidate = async (workspaceId: string) =>
+      (
+        await getCoreStorageClient(dataRoot).write(
+          coreTarget(dataRoot),
+          workspaceStorageOperations.ops.generationStage,
+          {
+            caller: CORE_CALLER,
+            stage: {
+              workspaceId,
+              ownerUserId,
+              generation: 1,
+              name: 'Candidate',
+              verifyOnly: true,
+              dataRoot,
+            },
+          }
+        )
+      ).value;
+
+    expect(await verifyStagedCandidate(prePolicyWsId)).toMatchObject({
+      workspaceId: prePolicyWsId,
+      verified: false,
+      outcome: 'unverifiable',
+      reasonCategory: 'unsupported',
+    });
+    expect(readFileSync(prePolicyDbPath).equals(prePolicyBefore)).toBe(true);
+
+    for (const incompleteId of [
+      droppedTableCandidateId,
+      oppositeKindWsId,
+      otherOwnerWsId,
+      wrongIdExpected,
+      emptyPrePolicyWsId,
+      incompleteCurrentWsId,
+    ]) {
+      expect(await verifyStagedCandidate(incompleteId), incompleteId).toMatchObject({
+        workspaceId: incompleteId,
+        verified: false,
+        outcome: 'incomplete',
+      });
+    }
 
     // 8) Returned / activated generation guard (`migrateWorkspaceGenerationFile`, NC11 #531):
     //    requires caller-supplied workspaceId, refuses pre-0012, post-0012 missing table/head, and

@@ -478,12 +478,21 @@ describe('a directory whose accepted files the Host no longer has', () => {
     });
     expect((await readTurn(nonEmptyTurnId)).isDirectoryEmpty).toBeUndefined();
 
-    // 2. Files accepted earlier, base lost, directory now empty (`acceptedBase = EMPTY` AND `lastCaptured = EMPTY`).
+    // 2. Files accepted earlier, base lost: a non-empty lastCaptured stays unchanged, while an empty lastCaptured reports deleted paths.
     loseBase();
     const acceptedFirst = await collect('first', 'acc_first');
     decide(acceptedFirst, 'accepted');
     decide(await collect('second', 'acc_second'), 'accepted');
     loseBase();
+    const postAcceptNonEmptyTurnId = await recordNoNewHead('post_accept_unchanged_with_files', {
+      acceptedBase: EMPTY_DIRECTORY,
+      lastCaptured: hostStep('first').head,
+    });
+    expect(await readTurn(postAcceptNonEmptyTurnId)).toMatchObject({
+      status: 'unchanged',
+      changedPaths: [],
+    });
+    expect((await readTurn(postAcceptNonEmptyTurnId)).isDirectoryEmpty).toBeUndefined();
     const emptiedTurnId = await recordNoNewHead('emptied_dir', {
       acceptedBase: EMPTY_DIRECTORY,
       lastCaptured: EMPTY_DIRECTORY,
@@ -740,7 +749,26 @@ describe('a directory whose accepted files the Host no longer has', () => {
         );
     };
 
+    // While the cursor still matches the request pairs, cursor-recovery causes must NOT be skipped.
+    setBase(oldPair, oldPair);
+    for (const cause of ['accepted_base_unknown', 'snapshot_unavailable'] as const) {
+      writeStatus(cause);
+      const matching = await readSandboxCaptureStateOffMain(fixture.dataRoot, {
+        workspaceId: fixture.workspaceId,
+        storageRef: place.storageRef,
+        workSlot: place.workSlot,
+        worker,
+      });
+      expect(matching.capture?.request.transferId).toBe(req1.transferId);
+      expect(
+        matching.capture?.request.transfer?.lastStatus?.phase === 'succeeded'
+          ? matching.capture.request.transfer.lastStatus.result.cause
+          : null
+      ).toBe(cause);
+    }
+
     // Non-cursor final cause must NOT be skipped when the cursor later moves.
+    setBase(movedPair, movedPair);
     writeStatus('unsafe_path');
     const kept = await readSandboxCaptureStateOffMain(fixture.dataRoot, {
       workspaceId: fixture.workspaceId,

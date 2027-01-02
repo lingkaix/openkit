@@ -171,6 +171,7 @@ it('shows server audit events only to Core and administrators', async () => {
   core.close();
   const event = { action: 'probe', outcome: 'succeeded', summary: 'Probe.' } as const;
   const { id } = await recordServerAuditEvent(dataRoot, event);
+  expect((await listServerAuditEvents(dataRoot, CORE_CALLER)).map((row) => row.id)).toEqual([id]);
   const user = { kind: 'user', userId: 'us_a' } as const;
   expect(
     (await listServerAuditEvents(dataRoot, { ...user, isDeploymentAdministrator: true })).map(

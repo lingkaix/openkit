@@ -20,9 +20,10 @@ import {
   WorkspaceSettingsConfigV2Schema,
 } from '@openkit/config-schema';
 import { allocateEntityId, LifecycleGateError, writeRetainedV1 } from '@openkit/protocol';
-import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
+import { applyControlBetterAuthInTx } from '../auth/better-auth-native.js';
 import {
   computeBootReadinessSnapshot,
   createBootId,
@@ -43,7 +44,7 @@ import {
   loadStartupBootAndConfig,
 } from '../config/runtime-config.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
-import { getTurn, listTurnItems, workspaceHistory } from '../history/work-history.js';
+import { getThread, getTurn, listTurnItems, workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn, endTurn, recordTurn } from '../history/work-history-writes.js';
 import { previewCascadeImpact } from '../history/work-lineage.js';
 import { OperationError } from '../operation-error.js';
@@ -167,12 +168,33 @@ function createTestRoot(): {
   const seedUser = (userId: string, email: string) => {
     const db = openCoreDb(dataRoot);
     try {
-      db.sqlite
-        .prepare(
-          `INSERT INTO users (id, display_name, email, email_verified, kind, status, created_at, updated_at)
-           VALUES (?, ?, ?, 1, 'human', 'active', 1734825600000, 1734825600000)`
-        )
-        .run(userId, email.split('@')[0]!, email);
+      const createdAt = new Date(1734825600000);
+      controlStoreFor(db.sqlite).write((tx) => {
+        const created = applyControlBetterAuthInTx(
+          tx,
+          {
+            kind: 'human-create',
+            requireBootstrap: false,
+            record: {
+              id: userId,
+              displayName: email.split('@')[0]!,
+              email,
+              emailVerified: true,
+              image: null,
+              createdAt,
+              updatedAt: createdAt,
+              kind: 'human',
+              lastSeenAt: null,
+              status: 'active',
+              disabledAt: null,
+            },
+          },
+          createdAt
+        );
+        if (!created.ok) {
+          throw new Error(`Fixture User creation refused: ${created.refusal}`);
+        }
+      });
     } finally {
       db.sqlite.close();
     }
@@ -1315,6 +1337,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       2
     );
     const gen1SizeBefore = statSync(gen1Path).size;
+    const gen1DigestBefore = sha256Hex(readFileSync(gen1Path));
     expect(gen1SizeBefore).toBeGreaterThan(0);
 
     // A2: repeating identical workspace.create during W7 must refuse 409 without staging or activating gen 2.
@@ -1369,6 +1392,19 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     expect(aborted.value.activeDbGeneration).toBe(1);
     expect(existsSync(gen1Path)).toBe(true);
     expect(statSync(gen1Path).size).toBe(gen1SizeBefore);
+    expect(sha256Hex(readFileSync(gen1Path))).toBe(gen1DigestBefore);
+
+    await unarchiveWorkspaceOffMain(dataRoot, {
+      requestId: randomUUID(),
+      caller: ownerCaller,
+      workspaceId: created.id,
+    });
+    const retainedThread = await getThread(
+      workspaceHistory(dataRoot, created.id, CORE_CALLER),
+      threadId
+    );
+    expect(retainedThread.id).toBe(threadId);
+    expect(retainedThread.name).toBe('Retained Thread');
   });
 
   it('removes second W1 decider (A3), blocks W5 with a running Turn (A4), and preserves recovery create audit (B1)', async () => {

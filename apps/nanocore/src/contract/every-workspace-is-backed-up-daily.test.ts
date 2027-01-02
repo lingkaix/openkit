@@ -200,7 +200,10 @@ describe('a Workspace that nobody backs up', () => {
       .toEqual([...removed].reverse());
     for (const backupId of removed) expect((await verify(day, backupId)).status).toBe(404);
     const [damaged] = kept.splice(4, 1);
-    expect((await verify(day, damaged!)).status).toBeGreaterThanOrEqual(400);
+    const damagedReply = await verify(day, damaged!);
+    expect(damagedReply.status, damagedReply.raw).toBe(400);
+    expect(damagedReply.body.code).toBe('invalid_request');
+    expect(damagedReply.body.message).toMatch(/integrity/i);
     for (const backupId of [ofPerson, ...kept])
       expect(ok(await verify(day, backupId)).disposition).toBe('verified');
   });

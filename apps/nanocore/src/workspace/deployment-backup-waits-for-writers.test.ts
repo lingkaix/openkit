@@ -35,17 +35,30 @@ it('A-STO-34: a deployment backup holds the whole change of a notebook that bega
   const mayFinish = new Promise<void>((resolve) => {
     finish = resolve;
   });
-  const changes = places.map(({ scope, directory }) =>
-    withNotebookGate(dataRoot, scope, async () => {
+  const firstStepReady: Promise<void>[] = [];
+  const changes = places.map(({ scope, directory }) => {
+    let markFirstWritten!: () => void;
+    firstStepReady.push(
+      new Promise<void>((resolve) => {
+        markFirstWritten = resolve;
+      })
+    );
+    return withNotebookGate(dataRoot, scope, async () => {
       await mkdir(join(dataRoot, directory), { recursive: true });
       await writeFile(join(dataRoot, directory, steps[0]!), 'written');
+      markFirstWritten();
       await mayFinish;
       await writeFile(join(dataRoot, directory, steps[1]!), 'written');
-    })
-  );
-  await delay(100);
-  const backup = operations['backup.create']();
-  await Promise.race([backup, delay(3_000)]);
+    });
+  });
+  await Promise.all(firstStepReady);
+  let backupFinishedBeforeRelease = false;
+  const backup = operations['backup.create']().then((result) => {
+    backupFinishedBeforeRelease = true;
+    return result;
+  });
+  await Promise.race([backup, delay(2_500)]);
+  expect(backupFinishedBeforeRelease).toBe(false);
   finish();
   const { backupId } = await backup;
   await Promise.all(changes);

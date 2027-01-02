@@ -1127,21 +1127,41 @@ describe('accepting a review never loses files that can still arrive (A-STO-122)
     const storageB = allocateEntityId('wst');
     const workSlotB = 'slot_clean_legacy_b';
     const sbxStoppedB = allocateEntityId('sbxi');
+    const bLaunch2 = allocateEntityId('launch');
     seedVolume(core.dataRoot, {
       workspaceId,
       storageRef: storageB,
       targetId,
       workSlot: workSlotB,
-      state: 'idle',
-      sandboxBindingRef: null,
+      state: 'attached',
+      sandboxBindingRef: 'bind_stopped_b',
     });
+    seedSandbox(core.dataRoot, {
+      sandboxRuntimeId: sbxStoppedB,
+      sandboxBindingRef: 'bind_stopped_b',
+      targetId,
+      lifecycleState: 'stopped',
+    });
+    const nhDbB = new Database(serverStoragePath(core.dataRoot, 'nanohost'));
+    try {
+      nhDbB
+        .prepare(
+          `INSERT OR REPLACE INTO worker_storage_contributors (
+             contributor_ref, storage_ref, attachment_generation, workspace_id,
+             responsible_user_id, thread_id, reservation_launch_id, purpose, work_slot_ref, created_at
+           ) VALUES ('contrib_leg_b2', ?, 1, ?, ?, ?, ?, 'work', ?, ?)`
+        )
+        .run(storageB, workspaceId, owner.userId, slotB.threadId, bLaunch2, workSlotB, NOW); // write-time-exception: simulates legacy v0.1.1 contributor row without sandbox_participants; current owner cannot produce a participantless stopped-sandbox member
+    } finally {
+      nhDbB.close();
+    }
     seedAttemptAndMember(core.dataRoot, {
       workspaceId,
       userId: owner.userId,
       threadId: slotB.threadId,
       turnId: bTurn2,
       attemptId: 'att_leg_b2',
-      launchId: allocateEntityId('launch'),
+      launchId: bLaunch2,
       packageSnapshotId: 'pkg_leg_b2',
       storageRef: storageB,
       workSlot: workSlotB,
@@ -1149,7 +1169,7 @@ describe('accepting a review never loses files that can still arrive (A-STO-122)
       sandboxRuntimeId: sbxStoppedB,
       sandboxBindingRef: 'bind_stopped_b',
       includeParticipant: false,
-      includeBackend: false,
+      includeBackend: true,
     });
     const { reviewId: reviewB } = await publishReviewForTurn(
       core,

@@ -7,7 +7,7 @@ import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import type { StorageReadTx } from './control-store.js';
 import { ensureWorkspaceLayoutRoot } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
-import { ownersOf, WorkspaceCopy, withoutOwner } from './workspace-copy.js';
+import { ownersOf, verifyWorkspaceCopy, WorkspaceCopy, withoutOwner } from './workspace-copy.js';
 
 const cleanup: Array<() => void> = [];
 afterEach(() => {
@@ -74,10 +74,10 @@ it('says for every table and path of a Workspace once what an export does with i
   }
 });
 
-it('refuses a copy with records that no owner reads', () => {
+it('refuses a copy with records that no owner reads', async () => {
   const { sqlite, copyWith } = newWorkspaceDatabase();
   for (const file of ['new-feature/state.json', 'evidence/new.json', 'evidence/backend/new/1'])
-    expect(String(withoutOwner(WORKSPACE_RECORDS, copyWith(file)))).toContain(file);
+    await expect(verifyWorkspaceCopy(WORKSPACE_RECORDS, copyWith(file))).rejects.toThrow(file);
   sqlite.exec('CREATE TABLE new_feature (id TEXT PRIMARY KEY)');
-  expect(String(withoutOwner(WORKSPACE_RECORDS, copyWith()))).toContain('new_feature');
+  await expect(verifyWorkspaceCopy(WORKSPACE_RECORDS, copyWith())).rejects.toThrow('new_feature');
 });

@@ -261,6 +261,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     const privateMatId = 'wmr_private_rec_01';
     const privateSnapId = 'wis_private_rec_01';
     const privateChangeSetId = 'wcs_private_rec_01';
+    const privateQuarantineId = 'wqr_private_rec_01';
     const quarantineId = 'wqr_orphan_unknown_01';
 
     const wsDb = openWorkspaceDbBesideCore(core.dataRoot, workspaceId);
@@ -390,7 +391,33 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
           now,
           now
         );
-      // 4. Orphan quarantine record with no determinable Thread (must fail closed for everyone).
+      // 4. Private-Thread quarantine record (linked to privateChangeSetId) and orphan quarantine record (unknown Thread).
+      wsDb.sqlite
+        .prepare(
+          `INSERT INTO workspace_quarantine_records (
+             quarantine_record_id, workspace_id, failure_kind, resolution, payload_json,
+             created_at, updated_at, resolved_at, schema_version
+           ) VALUES (?, ?, 'lineage_mismatch', 'pending', ?, ?, ?, NULL, 1)`
+        )
+        .run(
+          privateQuarantineId,
+          workspaceId,
+          JSON.stringify({
+            id: privateQuarantineId,
+            workspaceId,
+            lifecycleRecordIds: [privateChangeSetId],
+            failureKind: 'lineage_mismatch',
+            storageRef: 'quarantine/private-item.bin',
+            retentionClass: 'restricted-evidence',
+            requiredHumanDecision: 'Inspect private quarantine.',
+            resolution: 'pending',
+            createdAt: now,
+            updatedAt: now,
+            resolvedAt: null,
+          }),
+          now,
+          now
+        ); // write-time-exception: no owner writer exists for workspace_quarantine_records; simulates a persisted private-Thread quarantine row
       wsDb.sqlite
         .prepare(
           `INSERT INTO workspace_quarantine_records (
@@ -468,8 +495,10 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     ).toEqual([privateRecId]);
 
     expect(
-      ok(await core.call('sync.quarantine-list', { workspaceId }, owner.session)).items
-    ).toEqual([]);
+      ok(await core.call('sync.quarantine-list', { workspaceId }, owner.session)).items.map(
+        (q: { id: string }) => q.id
+      )
+    ).toEqual([privateQuarantineId]);
 
     const ownerOrphanReq = randomUUID();
     const ownerOrphanDecide = await core.call(
@@ -485,12 +514,17 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     );
     expect(ownerOrphanDecide.status).toBe(404);
 
-    // Administrator sees the private Thread's reconciliation (and NOT the orphan).
+    // Administrator sees the private Thread's reconciliation and quarantine (and NOT the orphans).
     expect(
       ok(
         await core.call('sync.reconciliation-list', { workspaceId }, administrator.session)
       ).items.map((r: { id: string }) => r.id)
     ).toEqual([privateRecId]);
+    expect(
+      ok(await core.call('sync.quarantine-list', { workspaceId }, administrator.session)).items.map(
+        (q: { id: string }) => q.id
+      )
+    ).toEqual([privateQuarantineId]);
 
     // Owner abandons their own private recovery record -> succeeds cleanly.
     const ownerAbandonReq = randomUUID();

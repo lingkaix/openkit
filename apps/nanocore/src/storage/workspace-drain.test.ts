@@ -528,22 +528,33 @@ it('boot verifies a lost W8 answer and retires without another capture', async (
   const client = getCoreStorageClient(dataRoot);
   const write = client.write.bind(client);
   let lost = 0;
+  let commitBeforeLoss = false;
   const attempt = vi
     .spyOn(client, 'write')
     .mockImplementation(async (target, operation, input, options) => {
-      const reply = await write(target, operation, input, options);
       if (operation === workspaceStorageOperations.ops.lifecycleArchiveDelete) {
+        if (commitBeforeLoss) {
+          await write(target, operation, input, options);
+        }
         lost++;
         throw new ControlStoreWorkerError('unavailable', 'unknown');
       }
-      return reply;
+      return write(target, operation, input, options);
     });
   try {
+    // An unknown W8 answer without a committed cut must never retire or remove the Workspace.
+    await recoverWorkspaceLifecyclesOffMain(dataRoot);
+    expect(lost).toBe(1);
+    expect(await lifecycleState()).toBe('archived');
+    expect(existsSync(join(dataRoot, 'workspaces', workspaceId))).toBe(true);
+
+    // An unknown W8 answer after a real commit is verified against the recorded cut and retires without another capture.
+    commitBeforeLoss = true;
     await recoverWorkspaceLifecyclesOffMain(dataRoot);
   } finally {
     attempt.mockRestore();
   }
-  expect(lost).toBe(1);
+  expect(lost).toBe(2);
   expect(await lifecycleState()).toBe('deleted');
   expect(existsSync(join(dataRoot, 'workspaces', workspaceId))).toBe(false);
   const kept = readdirSync(join(dataRoot, 'server', 'backups', 'workspaces', workspaceId));
@@ -967,7 +978,7 @@ describe('the stop of Core', () => {
     const stopped = stopWorkspaceLifecycles(dataRoot).then(() => {
       hasStopped = true;
     });
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await new Promise((resolve) => setTimeout(resolve, 10));
     const waited = !hasStopped;
     pass.release();
     await stopped;

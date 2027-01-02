@@ -4,6 +4,7 @@ import {
   type Core,
   copyRoot,
   disposeCores,
+  joinWorkspace,
   ok,
   type Person,
   type Reply,
@@ -154,9 +155,63 @@ describe('every Workspace', () => {
       removeMember(member, membership),
     ]);
     expect(replies.filter(({ status }) => status === 200)).toHaveLength(1);
-    const [transferred] = replies;
+    const [transferred, removed] = replies;
+    const transferWon = transferred.status === 200;
+    if (transferWon) {
+      expect(removed.status, removed.raw).toBe(409);
+      expect(removed.body.code).toBe('owner_transfer_required');
+    } else {
+      expect(transferred.status, transferred.raw).toBe(403);
+      expect(transferred.body.code).toBe('workspace_access_denied');
+    }
     expect(await ownerOf(workspaceId, administrator)).toBe(
-      transferred.status === 200 ? member.userId : owner.userId
+      transferWon ? member.userId : owner.userId
     );
+
+    // Exercise the opposite serialization order on a second Workspace so both guards run every time.
+    const secondId = ok(await core.call('workspace.create', { name: 'Second' }, owner.session))
+      .id as string;
+    await joinWorkspace(core, secondId, owner, member);
+    const secondRev = await registryRevision(secondId);
+    const secondMemberRev = (await members(secondId, administrator)).find(
+      (item) => item.userId === member.userId
+    )!.revision;
+    if (transferWon) {
+      ok(
+        await core.call(
+          'workspace.member-remove',
+          { workspaceId: secondId, targetUserId: member.userId, expectedRevision: secondMemberRev },
+          administrator.session
+        )
+      );
+      const lateTransfer = await core.call(
+        'workspace.ownership-transfer',
+        { workspaceId: secondId, targetUserId: member.userId, expectedRegistryRevision: secondRev },
+        owner.session
+      );
+      expect(lateTransfer.status, lateTransfer.raw).toBe(403);
+      expect(lateTransfer.body.code).toBe('workspace_access_denied');
+      expect(await ownerOf(secondId, administrator)).toBe(owner.userId);
+    } else {
+      ok(
+        await core.call(
+          'workspace.ownership-transfer',
+          {
+            workspaceId: secondId,
+            targetUserId: member.userId,
+            expectedRegistryRevision: secondRev,
+          },
+          owner.session
+        )
+      );
+      const lateRemove = await core.call(
+        'workspace.member-remove',
+        { workspaceId: secondId, targetUserId: member.userId, expectedRevision: secondMemberRev },
+        administrator.session
+      );
+      expect(lateRemove.status, lateRemove.raw).toBe(409);
+      expect(lateRemove.body.code).toBe('owner_transfer_required');
+      expect(await ownerOf(secondId, administrator)).toBe(member.userId);
+    }
   });
 });
