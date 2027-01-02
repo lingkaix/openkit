@@ -630,35 +630,6 @@ def _crossing_held(
     return True
 
 
-def _series_from_identity_file(path: str) -> Optional[Tuple[int, int]]:
-    """Return the series embedded in one image, or None when the file does not prove it."""
-    try:
-        metadata = os.lstat(path)
-    except OSError:
-        return None
-    if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISREG(metadata.st_mode):
-        return None
-    if not 0 < metadata.st_size <= RELEASE_IDENTITY_LIMIT_BYTES:
-        return None
-    try:
-        with open(path, "rb") as handle:
-            raw = handle.read(RELEASE_IDENTITY_LIMIT_BYTES + 1)
-    except OSError:
-        return None
-    if len(raw) > RELEASE_IDENTITY_LIMIT_BYTES:
-        return None
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    commit = data.get("sourceCommit")
-    if not isinstance(commit, str) or COMMIT_RE.match(commit) is None:
-        return None
-    return _release_series(data.get("releaseTag"))
-
-
 def _tag_from_identity_file(path: str) -> Optional[str]:
     """Return the release tag embedded in one image, or None when the file does not prove it."""
     try:
