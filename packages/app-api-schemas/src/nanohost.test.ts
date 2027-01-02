@@ -230,33 +230,25 @@ describe('NanoHost safe-sink App API schemas', () => {
 
     expect(() => DecommissionNanoHostRequestSchema.parse({})).toThrow();
 
-    expect(() =>
-      EnrollNanoHostRequestSchema.parse({
-        hostId: 'integration_nanohost_primary',
-        identityId: 'integration_attacker_selected',
-        deploymentId: 'dep_00000000-0000-7abc-85fb-9d6031c8c952',
-        targetSlot: 'A',
-        expiresAt: '2026-09-08T00:00:00.000Z',
-        sink: {
-          secretPath: '/tmp/attacker-selected.token',
-          companionPath: '/tmp/attacker-selected.meta',
-        },
-      })
-    ).toThrow();
-
-    expect(() =>
-      IssueNanoHostTransportTokenRequestSchema.parse({
-        hostId: 'integration_nanohost_primary',
-        ownerNanoHostIdentityId: 'integration_attacker_selected',
-        deploymentId: 'dep_00000000-0000-7abc-85fb-9d6031c8c952',
-        targetSlot: 'B',
-        expiresAt: '2026-09-08T00:00:00.000Z',
-        sink: {
-          secretPath: '/tmp/attacker-selected.token',
-          companionPath: '/tmp/attacker-selected.meta',
-        },
-      })
-    ).toThrow();
+    const request = {
+      hostId: 'integration_nanohost_primary',
+      targetSlot: 'A',
+      expiresAt: '2026-09-08T00:00:00.000Z',
+    };
+    const foreign = {
+      identityId: 'integration_attacker_selected',
+      ownerNanoHostIdentityId: 'integration_attacker_selected',
+      deploymentId: 'dep_00000000-0000-7abc-85fb-9d6031c8c952',
+      sink: {
+        secretPath: '/tmp/attacker-selected.token',
+        companionPath: '/tmp/attacker-selected.meta',
+      },
+    };
+    for (const schema of [EnrollNanoHostRequestSchema, IssueNanoHostTransportTokenRequestSchema])
+      for (const [key, value] of Object.entries(foreign))
+        expect(schema.safeParse({ ...request, [key]: value }).error?.issues).toEqual([
+          expect.objectContaining({ code: 'unrecognized_keys', keys: [key], path: [] }),
+        ]);
 
     expect(() =>
       RotateNanoHostTransportTokenRequestSchema.parse({
@@ -267,63 +259,42 @@ describe('NanoHost safe-sink App API schemas', () => {
   });
 
   it('rejects raw okt_ fields on enroll, issue, and rotate responses', () => {
-    const slotResult = { slot: 'A' as const, status: 'written' as const, issuanceGeneration: 1 };
-
-    const enroll = EnrollNanoHostResponseSchema.parse({
+    const issued = {
+      credentialRef: 'nanohost-token:tok_00000000-0000-70cb-ad22-0520ba748398',
+      targetSlot: 'A',
+      slotResult: { slot: 'A', status: 'written', issuanceGeneration: 1 },
+      record: redactedRecord,
+    };
+    const enrolled = {
+      ...issued,
       identityId: 'integration_nanohost_primary',
       deploymentId: 'dep_00000000-0000-7bdd-bdc3-910a52eaec87',
-      credentialRef: 'nanohost-token:tok_00000000-0000-70cb-ad22-0520ba748398',
-      targetSlot: 'A',
-      slotResult,
-      record: redactedRecord,
-    });
-    expect(enroll.slotResult).toEqual(slotResult);
-    expect(enroll).not.toHaveProperty('token');
-
-    const issued = IssueNanoHostTransportTokenResponseSchema.parse({
-      credentialRef: 'nanohost-token:tok_00000000-0000-70cb-ad22-0520ba748398',
-      targetSlot: 'A',
-      slotResult,
-      record: redactedRecord,
-    });
-    expect(issued).not.toHaveProperty('token');
-    expect(JSON.stringify(issued)).not.toContain('okt_');
-
-    const rotated = RotateNanoHostTransportTokenResponseSchema.parse({
+    };
+    const predecessorTokenId = 'nhtok_00000000-0000-772a-932b-2071399fdc10';
+    const rotated = {
       credentialRef: 'nanohost-token:tok_00000000-0000-7c09-b269-c276b58022d7',
       targetSlot: 'B',
       slotResult: { slot: 'B', status: 'written', issuanceGeneration: 2 },
       record: {
         ...redactedRecord,
         tokenId: 'nhtok_00000000-0000-7c09-b269-c276b58022d7',
-        predecessorTokenId: 'nhtok_00000000-0000-772a-932b-2071399fdc10',
+        predecessorTokenId,
       },
-      rotatedRecord: {
-        ...redactedRecord,
-        status: 'rotated',
-        tokenId: 'nhtok_00000000-0000-772a-932b-2071399fdc10',
-      },
-    });
-    expect(rotated).not.toHaveProperty('token');
-    expect(JSON.stringify(rotated)).not.toContain('okt_');
-
-    expect(() =>
-      IssueNanoHostTransportTokenResponseSchema.parse({
-        token: 'okt_FAKE_ce30',
-        targetSlot: 'A',
-        slotResult,
-        record: redactedRecord,
-      })
-    ).toThrow();
-
-    expect(() =>
-      RotateNanoHostTransportTokenResponseSchema.parse({
-        token: 'okt_FAKE_89a4',
-        targetSlot: 'B',
-        slotResult: { slot: 'B', status: 'written', issuanceGeneration: 2 },
-        record: redactedRecord,
-        rotatedRecord: redactedRecord,
-      })
-    ).toThrow();
+      rotatedRecord: { ...redactedRecord, status: 'rotated', tokenId: predecessorTokenId },
+    };
+    for (const [schema, response] of [
+      [EnrollNanoHostResponseSchema, enrolled],
+      [IssueNanoHostTransportTokenResponseSchema, issued],
+      [RotateNanoHostTransportTokenResponseSchema, rotated],
+    ] as const) {
+      expect(schema.parse(response)).toEqual(response);
+      // The name alone is refused, and the value is refused in a field that exists.
+      expect(schema.safeParse({ ...response, token: 'public' }).error?.issues).toEqual([
+        expect.objectContaining({ code: 'unrecognized_keys', keys: ['token'], path: [] }),
+      ]);
+      expect(
+        schema.safeParse({ ...response, credentialRef: 'okt_FAKE_ce30' }).error?.issues
+      ).toEqual([expect.objectContaining({ path: ['credentialRef'] })]);
+    }
   });
 });

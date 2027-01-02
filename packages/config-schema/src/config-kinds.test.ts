@@ -27,14 +27,14 @@ describe('S2 config kind schemas and keys', () => {
       }).kind
     ).toBe('server.runtime');
 
-    expect(() =>
-      ConfigEntityKeySchema.parse({
+    expect(
+      ConfigEntityKeySchema.safeParse({
         scopeKind: 'workspace',
-        ownerId: 'ws_alpha',
+        ownerId: 'ws_00000000-0000-7000-8000-000000000001',
         kind: 'server.runtime',
         instanceId: 'default',
-      })
-    ).toThrow();
+      }).error?.issues
+    ).toEqual([expect.objectContaining({ path: ['scopeKind'] })]);
 
     expect(() =>
       ConfigEntityKeySchema.parse({

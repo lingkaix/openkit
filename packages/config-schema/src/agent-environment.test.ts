@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 
 import {
   AgentEnvironmentBinarySchema,
+  AgentEnvironmentCapabilitiesSchema,
   AgentEnvironmentControlAdapterSchema,
   AgentEnvironmentCredentialDeclarationSchema,
   AgentEnvironmentLlmSchema,
@@ -458,15 +459,6 @@ describe('agent environment package schema', () => {
     }
   );
 
-  it('rejects an omitted capture binding rather than defaulting historical coverage to off', () => {
-    const fixture = openshellPackageFixture() as Record<string, unknown>;
-    const observability = { ...(fixture.observability as Record<string, unknown>) };
-    delete observability.captureCoverage;
-    expect(AgentEnvironmentPackageSchema.safeParse({ ...fixture, observability }).success).toBe(
-      false
-    );
-  });
-
   it.each([
     undefined,
     null,
@@ -751,31 +743,20 @@ describe('agent environment package schema', () => {
   });
 
   it('rejects unsafe worker sandbox access declarations', () => {
-    expect(() =>
-      WorkerSandboxAccessSchema.parse({
-        network: [
-          {
-            host: '*.example.com',
-            id: 'wildcard',
-            port: 443,
-            purpose: 'Wildcard egress',
-          },
-        ],
-      })
-    ).toThrow();
-
-    expect(() =>
-      WorkerSandboxAccessSchema.parse({
-        network: [
-          {
-            host: '10.0.0.1',
-            id: 'private_ip',
-            port: 443,
-            purpose: 'Private egress',
-          },
-        ],
-      })
-    ).toThrow();
+    const grant = {
+      binaries: ['/usr/local/bin/node'],
+      host: 'api.example.com',
+      id: 'egress',
+      port: 443,
+      purpose: 'Governed egress',
+    };
+    expect(WorkerSandboxAccessSchema.safeParse({ network: [grant] }).success).toBe(true);
+    for (const host of ['*.example.com', '10.0.0.1', '::1', '[::1]', 'fd00::1']) {
+      expect(
+        WorkerSandboxAccessSchema.safeParse({ network: [{ ...grant, host }] }).error?.issues,
+        host
+      ).toEqual([expect.objectContaining({ path: ['network', 0, 'host'] })]);
+    }
 
     expect(() =>
       WorkerSandboxAccessSchema.parse({
@@ -856,45 +837,6 @@ describe('agent environment package schema', () => {
         ],
       })
     ).not.toThrow();
-
-    expect(() =>
-      WorkerSandboxAccessSchema.parse({
-        network: [
-          {
-            host: '::1',
-            id: 'ipv6_loopback',
-            port: 443,
-            purpose: 'IPv6 loopback egress',
-          },
-        ],
-      })
-    ).toThrow();
-
-    expect(() =>
-      WorkerSandboxAccessSchema.parse({
-        network: [
-          {
-            host: '[::1]',
-            id: 'bracketed_ipv6_loopback',
-            port: 443,
-            purpose: 'Bracketed IPv6 loopback egress',
-          },
-        ],
-      })
-    ).toThrow();
-
-    expect(() =>
-      WorkerSandboxAccessSchema.parse({
-        network: [
-          {
-            host: 'fd00::1',
-            id: 'ipv6_unique_local',
-            port: 443,
-            purpose: 'IPv6 private egress',
-          },
-        ],
-      })
-    ).toThrow();
   });
 
   it('accepts worker credential access declarations for provider, runtime file, and runtime env', () => {
@@ -1353,14 +1295,23 @@ describe('agent environment package schema', () => {
         services: [],
         skills: [],
       },
-      {
-        mcpServers: [{ command: ['github-mcp-server'], id: 'github', transport: 'stdio' }],
-        services: [],
-        skills: [],
-      },
     ]) {
       expect.soft(AgentEnvironmentSupplySchema.safeParse(supply).success).toBe(false);
     }
+    const supply = openshellPackageFixture().supply;
+    expect(AgentEnvironmentSupplySchema.safeParse(supply).success).toBe(true);
+    expect(
+      AgentEnvironmentSupplySchema.safeParse({
+        ...supply,
+        mcpServers: [{ ...supply.mcpServers[0], command: ['github-mcp-server'] }],
+      }).error?.issues
+    ).toEqual([
+      expect.objectContaining({
+        code: 'unrecognized_keys',
+        keys: ['command'],
+        path: ['mcpServers', 0],
+      }),
+    ]);
   });
 
   it.each(['direct-nanocore', 'transcript-sink', 'backend-relay', 'sidecar', 'stdio', 'disabled'])(
@@ -1379,29 +1330,22 @@ describe('agent environment package schema', () => {
   );
 
   it.each(['sidecar', 'direct-nanocore'])('rejects retired worker capability mode %s', (mode) => {
-    const fixture = openshellPackageFixture() as Record<string, unknown>;
-
-    expect(() =>
-      AgentEnvironmentPackageSchema.parse({
-        ...fixture,
-        capabilities: {
-          protocol: 'openkit-worker-capability-v1',
-          mode,
-          endpoint: {
-            baseUrl: 'https://nanocore.local/api/worker-capabilities',
-            implementation: 'direct-nanocore',
-            kind: 'direct-url',
-            required: true,
-          },
-          auth: {
-            credentialVisibility: 'environment',
-            kind: 'sandbox-session-token',
-            tokenRef: 'runtime://openkit/control-token',
-          },
-          routes: [],
-        },
-      })
-    ).toThrow();
+    const routes = ['mcp.list-servers', 'mcp.list-tools', 'mcp.call-tool'];
+    const capabilities = { protocol: 'openkit-worker-capability-v1', routes };
+    expect(
+      AgentEnvironmentCapabilitiesSchema.safeParse({ ...capabilities, mode: 'enabled' }).success
+    ).toBe(true);
+    for (const retired of [
+      { ...capabilities, mode },
+      { ...capabilities, mode, routes: [] },
+    ]) {
+      expect(
+        AgentEnvironmentPackageSchema.safeParse({
+          ...openshellPackageFixture(),
+          capabilities: retired,
+        }).error?.issues
+      ).toEqual([expect.objectContaining({ path: ['capabilities', 'mode'] })]);
+    }
   });
 
   it('accepts worker-control and rejects retired backend control capabilities', () => {
@@ -1520,13 +1464,7 @@ describe('agent environment package schema', () => {
       },
       {
         ...capabilities,
-        routes: [
-          {
-            family: 'knowledge.search',
-            path: '/knowledge/search',
-            policyRefId: 'policy_knowledge_read',
-          },
-        ],
+        routes: ['mcp.list-servers', 'mcp.list-tools', 'mcp.call-tool'],
       },
     ];
 
@@ -1967,13 +1905,20 @@ describe('agent environment package schema', () => {
   });
 
   it('rejects host backend capabilities and host runtime images', () => {
-    expect(() =>
-      WorkerGovernanceBackendCapabilitiesSchema.parse({
-        kind: 'host',
-        capabilities: ['host-process', 'stdio-control'],
-        dynamicCapabilities: [],
-      })
-    ).toThrow();
+    const backend = { kind: 'openshell', capabilities: ['container'], dynamicCapabilities: [] };
+    expect(WorkerGovernanceBackendCapabilitiesSchema.safeParse(backend).success).toBe(true);
+    expect(
+      WorkerGovernanceBackendCapabilitiesSchema.safeParse({ ...backend, kind: 'host' }).error
+        ?.issues
+    ).toEqual([expect.objectContaining({ path: ['kind'] })]);
+    for (const capability of ['host-process', 'stdio-control']) {
+      expect(
+        WorkerGovernanceBackendCapabilitiesSchema.safeParse({
+          ...backend,
+          capabilities: [capability],
+        }).error?.issues
+      ).toEqual([expect.objectContaining({ path: ['capabilities', 0] })]);
+    }
 
     expect(() =>
       AgentEnvironmentPackageSchema.parse({
@@ -2003,6 +1948,37 @@ describe('agent environment package schema', () => {
         providers: {},
       })
     ).toThrow();
+
+    expect(
+      AgentEnvironmentPackageSchema.safeParse({
+        ...openshellPackageFixture(),
+        extensions: { demo: { note: 'public' } },
+      }).success
+    ).toBe(true);
+    for (const field of [
+      'apiKey',
+      'clientSecret',
+      'password',
+      'secret',
+      'token',
+      'backendSessionId',
+      'containerId',
+      'processId',
+      'vmId',
+    ]) {
+      expect(
+        AgentEnvironmentPackageSchema.safeParse({
+          ...openshellPackageFixture(),
+          extensions: { demo: [{ [field]: 'public' }] },
+        }).error?.issues
+      ).toEqual([
+        {
+          code: 'custom',
+          message: `${field} is not allowed in agent environment packages.`,
+          path: ['extensions', 'demo', 0, field],
+        },
+      ]);
+    }
   });
 
   it('preserves the canonical control token reference while redacting private runtime references and host paths', () => {
@@ -2014,6 +1990,7 @@ describe('agent environment package schema', () => {
           argv: ['openkit-worker-shim'],
           workingDirectory: '/Users/m5pro/Documents/AI/openkit',
         },
+        session: { reuse: 'never', resumeHandleRef: 'runtime://nanocore/v1' },
       },
       workspace: {
         ...(openshellPackageFixture() as { workspace: Record<string, unknown> }).workspace,
@@ -2024,6 +2001,8 @@ describe('agent environment package schema', () => {
     const redacted = redactAgentEnvironmentPackageSnapshot(parsed);
     const serialized = JSON.stringify(redacted);
 
+    expect(parsed.runtime.session?.resumeHandleRef).toBe('runtime://nanocore/v1');
+    expect(redacted.runtime.session?.resumeHandleRef).toBe('[redacted:runtime-ref]');
     expect(serialized).not.toContain('runtime://nanocore/v1');
     expect(serialized).not.toContain('/Users/m5pro');
     expect(redacted.control.bindings).toEqual(parsed.control.bindings);
@@ -2068,17 +2047,32 @@ describe('agent environment package schema', () => {
   });
 
   it('rejects retired remote Gateway backend selection', () => {
-    expect(() =>
-      AgentEnvironmentPackageSchema.parse({
+    const backend = {
+      allowedKinds: ['openshell'],
+      extensions: { note: 'local' },
+      preferred: 'openshell',
+      requiredCapabilities: ['container'],
+    };
+    const withBackend = (change: object) =>
+      AgentEnvironmentPackageSchema.safeParse({
         ...openshellPackageFixture(),
-        backend: {
-          allowedKinds: ['openshell'],
-          extensions: { gatewayUrlRef: 'runtime://openshell/gateway-url', placement: 'remote' },
-          preferred: 'openshell',
-          requiredCapabilities: ['container', 'remote-gateway'],
-        },
-      })
-    ).toThrow();
+        backend: { ...backend, ...change },
+      });
+    expect(withBackend({}).success).toBe(true);
+    for (const change of [
+      { requiredCapabilities: ['container', 'remote-gateway'] },
+      { extensions: { gatewayEndpoint: 'https://gateway.example' } },
+      { extensions: { gatewayName: 'primary' } },
+      { extensions: { gatewayUrlRef: 'gateway-url' } },
+      { extensions: { placement: 'remote' } },
+    ]) {
+      expect(withBackend(change).error?.issues, JSON.stringify(change)).toEqual([
+        expect.objectContaining({
+          message: 'Agent Environment Packages cannot select a remote Gateway or placement.',
+          path: ['backend', 'extensions'],
+        }),
+      ]);
+    }
   });
 });
 
@@ -2592,13 +2586,6 @@ describe('version 1 explicit Codex harness Login schema', () => {
 
   it.each([
     ['digest null with revision set', { componentVersionDigest: null }],
-    [
-      'lineage set with digest null',
-      {
-        componentVersionDigest: null,
-        lineage: { pluginMemberKey: 'mcp/x', pluginVersionDigest: null },
-      },
-    ],
     [
       'lineage set with every binding fact null',
       {

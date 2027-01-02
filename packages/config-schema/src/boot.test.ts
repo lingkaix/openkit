@@ -76,5 +76,25 @@ describe('BootV1Schema', () => {
         },
       })
     ).toThrow(/distinct/i);
+
+    const nanohost = (credentialRef: string) =>
+      BootV1Schema.safeParse({
+        schemaVersion: 1,
+        nanohost: {
+          bind: { host: '127.0.0.1', port: 4443 },
+          rendezvousUrl: 'https://core.example.com',
+          identityId: 'host-primary',
+          credentialRef,
+          credentialSlots: {
+            A: { secretPath: '/etc/openkit/a.sec', companionPath: '/etc/openkit/a.env' },
+            B: { secretPath: '/etc/openkit/b.sec', companionPath: '/etc/openkit/b.env' },
+          },
+        },
+      });
+    expect(nanohost('nh_cred_1').success).toBe(true);
+    expect(nanohost('okt_FAKE_2da1').error?.issues[0]?.path).toEqual(['nanohost', 'credentialRef']);
+    expect(BootV1Schema.safeParse({ schemaVersion: 1, policy: {} }).error?.issues).toEqual([
+      expect.objectContaining({ code: 'unrecognized_keys', keys: ['policy'] }),
+    ]);
   });
 });

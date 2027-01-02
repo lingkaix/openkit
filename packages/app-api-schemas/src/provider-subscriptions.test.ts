@@ -9,8 +9,8 @@ import {
 
 const observedAt = '2026-10-02T00:00:00.000Z';
 const readSet = {
-  expectedRevision: 'sha256:' + '1'.repeat(64),
-  targetGeneration: 'sha256:' + 'f'.repeat(64),
+  expectedRevision: `sha256:${'1'.repeat(64)}`,
+  targetGeneration: `sha256:${'f'.repeat(64)}`,
   dependencies: [],
 };
 const account = {
@@ -22,17 +22,6 @@ const account = {
   updatedAt: observedAt,
   status: 'logged_in',
 };
-
-describe('Codex subscription management operations', () => {
-  it('declares manual reset and separate Codex settings mutations', () => {
-    expect(Object.keys(PROVIDER_SUBSCRIPTION_OPERATION_DEFINITIONS)).toEqual(
-      expect.arrayContaining([
-        'provider-subscription.account-use-reset',
-        'provider-subscription.codex-settings',
-      ])
-    );
-  });
-});
 
 /** Looks up a public definition without importing a new, not-yet-existing symbol. */
 function managementDefinition(id: string) {

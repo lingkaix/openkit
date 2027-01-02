@@ -43,6 +43,13 @@ describe('CapabilityUsageCallSchema system-prompt digest', () => {
     expect(
       CapabilityUsageCallSchema.safeParse({
         ...usageCall(),
+        family: 'mcp',
+        systemPromptDigest: SYSTEM_PROMPT_DIGEST,
+      }).error?.issues
+    ).toEqual([expect.objectContaining({ path: ['systemPromptDigest'] })]);
+    expect(
+      CapabilityUsageCallSchema.safeParse({
+        ...usageCall(),
         capabilityId: 'mcp.call-tool',
         family: 'mcp',
         operation: 'call_tool',

@@ -59,12 +59,24 @@ describe('evaluateAccess', () => {
   });
 
   it('requires every access right needed by an operation', () => {
+    const review = {
+      user: 'user:alice',
+      operation: 'artifact.review',
+      target: 'object:report',
+    };
+    const readOnly: PolicyState = {
+      ...baselinePolicy,
+      operations: [{ id: 'artifact.review', accessRights: ['read', 'annotate'] }],
+    };
+    const partly = evaluateAccess(readOnly, review);
+    expect(partly.effect).toBe('deny');
+    expect(partly.reasons).toEqual([{ code: 'missing-privilege', accessRight: 'annotate' }]);
+
     const decision = evaluateAccess(
       {
-        ...baselinePolicy,
-        operations: [{ id: 'artifact.review', accessRights: ['read', 'annotate'] }],
+        ...readOnly,
         associations: [
-          ...baselinePolicy.associations,
+          ...readOnly.associations,
           {
             id: 'assoc:artifact-annotate',
             userAttribute: 'ua:workspace-member',
@@ -73,11 +85,7 @@ describe('evaluateAccess', () => {
           },
         ],
       },
-      {
-        user: 'user:alice',
-        operation: 'artifact.review',
-        target: 'object:report',
-      }
+      review
     );
 
     expect(decision.effect).toBe('allow');

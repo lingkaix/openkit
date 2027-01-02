@@ -361,15 +361,28 @@ describe('AuthoredAgentConfigSchema', () => {
   it.each([
     [
       'an image without a pull policy',
-      { ...config, runtime: { ...config.runtime, image: { ref: config.runtime.image.ref } } },
+      {
+        ...config,
+        runtime: {
+          ...config.runtime,
+          image: { kind: 'reference', ref: config.runtime.image.ref },
+        },
+      },
+      ['runtime', 'image', 'pullPolicy'],
     ],
-    ['an empty runtime binary list', { ...config, runtime: { ...config.runtime, binaries: [] } }],
+    [
+      'an empty runtime binary list',
+      { ...config, runtime: { ...config.runtime, binaries: [] }, sandbox: { network: [] } },
+      ['runtime', 'binaries'],
+    ],
     [
       'a relative runtime binary path',
       {
         ...config,
         runtime: { ...config.runtime, binaries: [{ id: 'runtime', path: 'bin/runtime' }] },
+        sandbox: { network: [] },
       },
+      ['runtime', 'binaries', 0, 'path'],
     ],
     [
       'a network binary absent from runtime.binaries',
@@ -381,6 +394,7 @@ describe('AuthoredAgentConfigSchema', () => {
           ],
         },
       },
+      ['sandbox', 'network', 0, 'binaries', 0],
     ],
     [
       'an omitted network binary list',
@@ -390,6 +404,7 @@ describe('AuthoredAgentConfigSchema', () => {
           network: [{ ...config.sandbox.network[0], binaries: undefined }],
         },
       },
+      ['sandbox', 'network', 0],
     ],
     [
       'an empty network binary list',
@@ -399,9 +414,16 @@ describe('AuthoredAgentConfigSchema', () => {
           network: [{ ...config.sandbox.network[0], binaries: [] }],
         },
       },
+      ['sandbox', 'network', 0, 'binaries'],
     ],
-  ])('rejects %s', (_name, candidate) => {
-    expect(AuthoredAgentConfigSchema.safeParse(candidate).success).toBe(false);
+  ])('rejects %s', (_name, candidate, path) => {
+    expect(
+      AuthoredAgentConfigSchema.safeParse({ ...config, sandbox: { network: [] } }).success
+    ).toBe(true);
+    expect(AuthoredAgentConfigSchema.safeParse(config).success).toBe(true);
+    expect(AuthoredAgentConfigSchema.safeParse(candidate).error?.issues).toEqual([
+      expect.objectContaining({ path }),
+    ]);
   });
 
   it.each([

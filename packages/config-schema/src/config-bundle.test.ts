@@ -88,6 +88,42 @@ describe('ConfigBundleManifestV1Schema', () => {
       })
     ).toThrow(/Duplicate bundle configuration key/i);
 
+    const member = { path: 'a.json', byteLength: 10, digest };
+    const gateway = { ...member, kind: 'gateway', instanceId: 'default', documentVersion: 1 };
+    const provider = { ...gateway, kind: 'provider', instanceId: 'openai' };
+    const bundle = (documents: object[], content: object[] = []) =>
+      ConfigBundleManifestV1Schema.safeParse({
+        schemaVersion: 1,
+        scopeKind: 'server',
+        documents,
+        content,
+      });
+    const other = { path: 'b.json' };
+    expect(bundle([gateway, { ...provider, ...other }], [{ ...member, path: 'c' }]).success).toBe(
+      true
+    );
+    for (const [refused, path] of [
+      [bundle([gateway, provider]), ['documents', 1, 'path']],
+      [bundle([gateway], [member]), ['content', 0, 'path']],
+      [
+        bundle(
+          [gateway],
+          [
+            { ...member, ...other },
+            { ...member, ...other },
+          ]
+        ),
+        ['content', 1, 'path'],
+      ],
+    ] as const) {
+      expect(refused.error?.issues).toEqual([
+        expect.objectContaining({
+          message: expect.stringMatching(/Duplicate bundle member path/),
+          path,
+        }),
+      ]);
+    }
+
     expect(() =>
       ConfigBundleManifestV1Schema.parse({
         schemaVersion: 1,

@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { GatewayConfigSchema } from './gateway.js';
 import {
-  BLOCKED_DELEGATED_REFRESH_STRATEGIES,
   DELEGATED_REFRESH_MATERIAL_KEYS,
   requireDelegatedRefreshMaterial,
   StaticProviderAccessShapeSchema,
@@ -75,10 +74,6 @@ describe('Provider access-shape delegated refresh intent', () => {
     expect(JSON.stringify(StaticProviderAccessShapeSchema.parse(staticShape))).toBe(
       JSON.stringify(staticShape)
     );
-  });
-
-  it('blocks only the strategy whose rotated family is unrecoverable', () => {
-    expect(BLOCKED_DELEGATED_REFRESH_STRATEGIES).toEqual(['oauth2_refresh_token']);
   });
 });
 

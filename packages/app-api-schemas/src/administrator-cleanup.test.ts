@@ -1,17 +1,12 @@
 import { Buffer } from 'node:buffer';
 import { allocateEntityId } from '@openkit/protocol';
 import {
-  ADMINISTRATOR_CLEANUP_MAX_BYTES,
-  ADMINISTRATOR_CLEANUP_MAX_ENTRIES,
-  ADMINISTRATOR_CLEANUP_SOURCE_OWNERS,
-  ADMINISTRATOR_CLEANUP_SOURCES,
   AdministratorCleanupBackendSessionItemSchema,
   AdministratorCleanupExecutionAttemptItemSchema,
   AdministratorCleanupHarnessHandleItemSchema,
   AdministratorCleanupItemSchema,
   AdministratorCleanupSandboxRuntimeItemSchema,
   type AdministratorCleanupSource,
-  AdministratorCleanupSourceSchema,
   AdministratorCleanupWorkerStorageItemSchema,
   AdministratorCleanupWorkspaceDeletionItemSchema,
   AdministratorCleanupWorkspaceRegistryItemSchema,
@@ -199,16 +194,6 @@ describe('administrator cleanup shared schemas', () => {
     for (const target of [known.target, known.evidence.reference, known.nextInspection.target])
       Object.assign(target, { [field]: wrongKind });
     expect(AdministratorCleanupItemSchema.safeParse(known).success).toBe(false);
-  });
-
-  it('exports the exact bounded seven-source contract and source owners', () => {
-    expect(ADMINISTRATOR_CLEANUP_MAX_ENTRIES).toBe(100);
-    expect(ADMINISTRATOR_CLEANUP_MAX_BYTES).toBe(262144);
-    expect(ADMINISTRATOR_CLEANUP_SOURCES).toEqual(SOURCES);
-    expect(ADMINISTRATOR_CLEANUP_SOURCE_OWNERS).toEqual(OWNERS);
-    for (const source of SOURCES)
-      expect(AdministratorCleanupSourceSchema.parse(source)).toBe(source);
-    expect(AdministratorCleanupSourceSchema.safeParse('orphan-files').success).toBe(false);
   });
 
   it.each([

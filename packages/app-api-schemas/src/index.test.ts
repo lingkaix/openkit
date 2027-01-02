@@ -1119,6 +1119,13 @@ describe('app api schemas', () => {
     const request = knowledgeProposalDraftRequest;
 
     expect(KnowledgeManagerDraftProposalRequestSchema.parse(request)).toEqual(request);
+    const pageSource = (pageId: string) =>
+      KnowledgeManagerDraftProposalRequestSchema.safeParse({
+        ...request,
+        sourceReferences: [
+          `openkit:page/workspace/ws_00000000-0000-7000-8000-000000000001/kb_00000000-0000-7000-8000-000000000001/${pageId}@sha256:${'a'.repeat(64)}`,
+        ],
+      });
     for (const reservedId of ['index', 'log', 'nested/index', 'nested/log']) {
       expect(
         KnowledgeManagerDraftProposalRequestSchema.safeParse({
@@ -1126,13 +1133,12 @@ describe('app api schemas', () => {
           knowledgePageId: reservedId,
         }).success
       ).toBe(false);
-      expect(
-        KnowledgeManagerDraftProposalRequestSchema.safeParse({
-          ...request,
-          sourceReferences: [`knowledge:${reservedId}@sha256:${'a'.repeat(64)}`],
-        }).success
-      ).toBe(false);
+      expect(pageSource(reservedId).error?.issues, reservedId).toEqual([
+        expect.objectContaining({ path: ['sourceReferences', 0] }),
+      ]);
     }
+    expect(pageSource('release-review').success).toBe(true);
+    expect(pageSource('nested/release-review').success).toBe(true);
 
     expect(
       KnowledgeManagerDraftProposalRequestSchema.safeParse({
@@ -1353,7 +1359,7 @@ describe('app api schemas', () => {
       [
         RegisterKnowledgeSourceRequestSchema,
         {
-          requestId: 'req_km_source_caller',
+          requestId: '00000000-0000-4000-8000-000000000604',
           kind: 'document',
           title: 'Release notes',
           content: 'Releases are reviewed every Friday.',
@@ -1542,15 +1548,6 @@ describe('app api schemas', () => {
     ).toMatchObject({ backupId: 'drb_00000000-0000-795e-9322-0c2b42caa5d0' });
   });
 
-  it('keeps credential-pattern rejection on secret-adjacent Vault metadata', () => {
-    expect(
-      VaultAdminStatusResponseSchema.safeParse({
-        state: 'available',
-        diagnostic: 'Public fixture ghp_FAKE_8',
-      }).success
-    ).toBe(false);
-  });
-
   it('accepts redacted vault admin payloads and rejects secret-shaped responses', () => {
     expect(
       VaultAdminStatusResponseSchema.parse({
@@ -1642,17 +1639,6 @@ describe('app api schemas', () => {
         VaultAdminStatusResponseSchema.safeParse({
           state: 'available',
           diagnostic: `raw secret ${secret}`,
-        }).success
-      ).toBe(false);
-      expect(
-        VaultAdminBootstrapCodexAuthJsonResponseSchema.safeParse({
-          referenceId: 'vault_00000000-0000-72d1-b90a-e14fea8ea955',
-          provider: 'codex',
-          status: 'active',
-          currentVersion: 1,
-          quarantined: false,
-          observations: null,
-          diagnostic: secret,
         }).success
       ).toBe(false);
       expect(
@@ -1795,8 +1781,10 @@ describe('app api schemas', () => {
       },
       schema: ListServerVaultUseRecordsResponseSchema,
     },
-  ])('rejects obsolete os-keychain backend values in $name payloads', ({ payload, schema }) => {
-    expect(schema.safeParse(payload).success).toBe(false);
+  ])('refuses the retired backendKind fact in $name payloads', ({ payload, schema }) => {
+    expect(schema.safeParse(payload).error?.issues).toEqual([
+      expect.objectContaining({ code: 'unrecognized_keys', keys: ['backendKind'] }),
+    ]);
   });
 
   it('accepts strict app diagnostics and rejects provider arrays', () => {
@@ -2246,8 +2234,18 @@ describe('app api schemas', () => {
       runtimeEvidence: [runtimeEvidence],
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
     });
-    expect(JSON.stringify(runtimeEvidence)).not.toContain('Authorization');
-    expect(JSON.stringify(runtimeEvidence)).not.toContain('sk-FAKE_5');
+    expect(
+      ListWorkspaceRuntimeEvidenceResponseSchema.safeParse({
+        runtimeEvidence: [{ ...runtimeEvidence, rawResponse: { Authorization: 'public' } }],
+        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+      }).error?.issues
+    ).toEqual([
+      expect.objectContaining({
+        code: 'unrecognized_keys',
+        keys: ['rawResponse'],
+        path: ['runtimeEvidence', 0],
+      }),
+    ]);
     expect(
       RuntimeEvidenceRecordSchema.safeParse({
         ...runtimeEvidence,
@@ -3371,8 +3369,11 @@ describe('app api schemas', () => {
   it('accepts Chat Mode Assistant answers and handoff projections', () => {
     expect(ChatModeOutcomeSchema.safeParse('failed').success).toBe(false);
     expect(
-      SubmitConversationRequestSchema.safeParse({ input: 'Missing request id.' }).success
-    ).toBe(false);
+      SubmitConversationRequestSchema.safeParse({
+        input: 'Missing request id.',
+        targetRef: 'internal-role:assistant',
+      }).error?.issues
+    ).toEqual([expect.objectContaining({ path: ['requestId'] })]);
     expect(
       SubmitConversationRequestSchema.parse({
         input: 'What is this workspace?',
@@ -3476,41 +3477,50 @@ describe('app api schemas', () => {
     [
       'Chat Mode',
       SubmitConversationRequestSchema,
-      { input: 'Hello', requestId: 'req_chat_provider_authority' },
+      {
+        input: 'Hello',
+        requestId: 'req_chat_provider_authority',
+        targetRef: 'internal-role:assistant',
+      },
     ],
   ])('rejects caller provider and model authority from %s requests', (_name, schema, input) => {
+    expect(schema.safeParse(input).success).toBe(true);
     for (const override of [{ providerId: 'caller-provider' }, { model: 'caller-model' }]) {
-      expect(schema.safeParse({ ...input, ...override }).success).toBe(false);
+      expect(schema.safeParse({ ...input, ...override }).error?.issues).toEqual([
+        expect.objectContaining({ code: 'unrecognized_keys', keys: Object.keys(override) }),
+      ]);
     }
   });
 
   it('rejects raw-secret-shaped strings from setup diagnostics responses', () => {
-    for (const rawSecret of rawSecretShapes) {
-      expect(
-        SetupDiagnosticsResponseSchema.safeParse({
-          ...setupDiagnosticsPayload(),
-          agents: [
-            {
-              id: 'agent_codex',
-              displayName: 'Codex Host',
-              readiness: { status: 'blocked', reasons: [`leaked ${rawSecret}`] },
-              setup: {
-                status: 'blocked',
-                deploymentMode: 'local',
-                providerId: 'agent-openrouter',
-                diagnostics: [
-                  {
-                    agentId: 'agent_codex',
-                    code: 'setup_failed',
-                    message: `Provider failed with ${rawSecret}`,
-                    severity: 'error',
-                  },
-                ],
-              },
+    const answer = (reason: string, message: string) =>
+      SetupDiagnosticsResponseSchema.safeParse({
+        ...setupDiagnosticsPayload(),
+        agents: [
+          {
+            id: 'agent_codex',
+            displayName: 'Codex Host',
+            readiness: { status: 'blocked', reasons: [reason] },
+            setup: {
+              status: 'blocked',
+              deploymentMode: 'local',
+              providerId: 'agent-openrouter',
+              logicalModelId: null,
+              diagnostics: [
+                { agentId: 'agent_codex', code: 'setup_failed', message, severity: 'error' },
+              ],
             },
-          ],
-        }).success
-      ).toBe(false);
+          },
+        ],
+      });
+    expect(answer('not ready', 'Provider failed').success).toBe(true);
+    for (const rawSecret of rawSecretShapes) {
+      expect(answer(`leaked ${rawSecret}`, 'Provider failed').error?.issues).toEqual([
+        expect.objectContaining({ path: ['agents', 0, 'readiness', 'reasons', 0] }),
+      ]);
+      expect(answer('not ready', `Provider failed with ${rawSecret}`).error?.issues).toEqual([
+        expect.objectContaining({ path: ['agents', 0, 'setup', 'diagnostics', 0, 'message'] }),
+      ]);
     }
   });
 

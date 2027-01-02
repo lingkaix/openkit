@@ -156,16 +156,23 @@ describe('workspace config schema', () => {
     expect(() =>
       WorkspaceConfigSchema.parse({ schemaVersion: RETAINED_FORMAT_VERSION, workspace: {} })
     ).toThrow();
-    expect(() =>
-      WorkspaceConfigSchema.parse({
-        schemaVersion: RETAINED_FORMAT_VERSION,
-        workspace: {
-          name: 'Retired defaults workspace',
-          defaultModelId: 'reasoning',
-          defaultSkillIds: ['skill_protocol'],
-        },
-      })
-    ).toThrow();
+    for (const retired of [
+      { defaultModelId: 'reasoning' },
+      { defaultSkillIds: ['skill_protocol'] },
+    ]) {
+      expect(
+        WorkspaceConfigSchema.safeParse({
+          schemaVersion: RETAINED_FORMAT_VERSION,
+          workspace: { name: 'Retired defaults workspace', ...retired },
+        }).error?.issues
+      ).toEqual([
+        expect.objectContaining({
+          code: 'unrecognized_keys',
+          keys: Object.keys(retired),
+          path: ['workspace'],
+        }),
+      ]);
+    }
   });
 
   it('binds reusable Agent credential requirements and rejects direct Workspace grants', () => {

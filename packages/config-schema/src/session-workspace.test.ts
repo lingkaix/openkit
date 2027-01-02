@@ -227,52 +227,54 @@ describe('session workspace layout schema', () => {
         }),
       })
     ).toThrow('safe Worker storage workSlotRef');
-    expect(() =>
-      SessionWorkspaceLayoutSchema.parse({
-        ...planned.layout,
-        slots: [
-          {
-            id: 'wide-write',
-            kind: 'scratch',
-            path: '/workspace',
-            access: 'read-write',
-            allowedSourceKinds: ['generated'],
-            allowedMaterializationModes: ['create-empty'],
-            writeBack: 'discard',
-            retention: 'session',
-            lineageRequired: false,
-          },
-          {
-            id: 'readonly-child',
-            kind: 'input',
-            path: '/workspace/inputs',
-            access: 'read-only',
-            allowedSourceKinds: ['generated'],
-            allowedMaterializationModes: ['copy'],
-            writeBack: 'discard',
-            retention: 'turn',
-            lineageRequired: true,
-          },
-        ],
-      })
-    ).toThrow();
-    expect(() =>
-      SessionWorkspaceLayoutSchema.parse({
-        ...planned.layout,
-        slots: [
-          {
-            ...planned.layout.slots[0],
-            path: '/Users/m5pro/private-host-path',
-          },
-        ],
-      })
-    ).toThrow();
-    expect(() =>
-      SessionWorkspaceLayoutSchema.parse({
-        ...planned.layout,
-        slots: [planned.layout.slots[0]!, planned.layout.slots[0]!],
-      })
-    ).toThrow();
+    const layout = (slots: object[]) =>
+      SessionWorkspaceLayoutSchema.safeParse({ ...planned.layout, slots });
+    const writable = {
+      id: 'wide-write',
+      kind: 'scratch',
+      path: '/workspace/area',
+      access: 'read-write',
+      allowedSourceKinds: ['generated'],
+      allowedMaterializationModes: ['create-empty'],
+      writeBack: 'discard',
+      retention: 'session',
+      lineageRequired: false,
+    };
+    const readOnly = {
+      ...writable,
+      id: 'readonly-child',
+      kind: 'input',
+      path: '/workspace/inputs',
+      access: 'read-only',
+      allowedMaterializationModes: ['copy'],
+    };
+    expect(layout([writable, readOnly]).success).toBe(true);
+    for (const [slots, message, path] of [
+      [
+        [writable, { ...readOnly, path: '/workspace/area/inputs' }],
+        /must not contain read-only slot/,
+        ['slots', 0, 'path'],
+      ],
+      [
+        [writable, { ...readOnly, id: writable.id }],
+        /Duplicate workspace slot id/,
+        ['slots', 1, 'id'],
+      ],
+      [
+        [writable, { ...writable, id: 'second-write' }],
+        /Duplicate workspace slot path/,
+        ['slots', 1, 'path'],
+      ],
+      [
+        [{ ...writable, path: '/Users/m5pro/private-host-path' }],
+        /must stay inside the worker layout envelope/,
+        ['slots', 0, 'path'],
+      ],
+    ] as const) {
+      expect(layout([...slots]).error?.issues).toEqual([
+        expect.objectContaining({ message: expect.stringMatching(message), path }),
+      ]);
+    }
   });
 });
 
@@ -625,55 +627,28 @@ describe('session workspace planner', () => {
           kind: 'reuse',
           launchId: existingSession.launchId,
         });
-        const replacement = planSessionWorkspaceMaterialization({
-          environmentPackage: packageFixture({
-            policy: AgentEnvironmentPolicySchema.parse({
-              snapshotId: 'policy_1',
-              resources: { labels: { ...labels, z: 'changed' } },
-            }),
-          }),
-          existingSession,
-        });
-        expect(replacement.compatibilityKey.digest).not.toBe(initial.compatibilityKey.digest);
-        expect(replacement.decision).toEqual({
-          kind: 'replace',
-          reason: 'session-compatibility-key-mismatch',
-        });
+        for (const changed of [
+          { snapshotId: 'policy_1', resources: { labels: { ...labels, z: 'changed' } } },
+          { snapshotId: 'policy_2', resources: { labels } },
+        ]) {
+          const environmentPackage = packageFixture({
+            policy: AgentEnvironmentPolicySchema.parse(changed),
+          });
+          const replacement = planSessionWorkspaceMaterialization({
+            environmentPackage,
+            existingSession,
+          });
+          expect(replacement.compatibilityKey).toEqual(
+            computeSessionCompatibilityKey(replacement.layout, environmentPackage)
+          );
+          expect(replacement.decision, changed.snapshotId).toEqual({
+            kind: 'replace',
+            reason: 'session-compatibility-key-mismatch',
+          });
+        }
       } finally {
         comparison.mockRestore();
       }
     }
   );
-
-  it('uses strict compatibility key equality for V1 session reuse', () => {
-    const planned = planSessionWorkspaceMaterialization({ environmentPackage: packageFixture() });
-    const reusable = planSessionWorkspaceMaterialization({
-      environmentPackage: packageFixture(),
-      existingSession: {
-        launchId: 'launch_00000000-0000-754f-9277-4058a2a883d1',
-        compatibilityKey: planned.compatibilityKey.digest,
-        status: 'idle',
-      },
-    });
-    const replacement = planSessionWorkspaceMaterialization({
-      environmentPackage: packageFixture({ policy: { snapshotId: 'policy_2' } }),
-      existingSession: {
-        launchId: 'launch_00000000-0000-754f-9277-4058a2a883d1',
-        compatibilityKey: planned.compatibilityKey.digest,
-        status: 'idle',
-      },
-    });
-
-    expect(reusable.decision).toEqual({
-      kind: 'reuse',
-      launchId: 'launch_00000000-0000-754f-9277-4058a2a883d1',
-    });
-    expect(replacement.decision).toEqual({
-      kind: 'replace',
-      reason: 'session-compatibility-key-mismatch',
-    });
-    expect(computeSessionCompatibilityKey(planned.layout, packageFixture()).digest).toBe(
-      planned.compatibilityKey.digest
-    );
-  });
 });

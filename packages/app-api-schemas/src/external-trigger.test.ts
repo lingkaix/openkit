@@ -42,7 +42,7 @@ describe('external event admission contract', () => {
   });
 
   it('projects the retained join and existing target references without an event lifecycle', () => {
-    const response = AdmitExternalTriggerResponseSchema.parse({
+    const join = {
       scheduleId: 'auto_00000000-0000-7000-8000-000000000001',
       eventKey: 'source/message-1',
       sourceTurnId: turnId,
@@ -50,10 +50,8 @@ describe('external event admission contract', () => {
       threadId,
       turnId,
       duplicate: true,
-    });
-    expect(response.duplicate).toBe(true);
-    expect(response).not.toHaveProperty('status');
-    expect(response).not.toHaveProperty('attempts');
-    expect(response).not.toHaveProperty('payload');
+    };
+    const lifecycle = { status: 'running', attempts: 2, payload: 'raw event' };
+    expect(AdmitExternalTriggerResponseSchema.parse({ ...join, ...lifecycle })).toEqual(join);
   });
 });

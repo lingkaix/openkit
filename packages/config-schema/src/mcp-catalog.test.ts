@@ -374,7 +374,7 @@ describe('workspace MCP server catalog', () => {
               credentialBindings: sinks.map((sink, index) => ({
                 sink,
                 slot: `token-${index}`,
-                vaultGrantId: `grant_${index}`,
+                vaultGrantId: `grant_00000000-0000-7b98-9098-fc1b5de5d7a${index}`,
               })),
               enabled: true,
               id: 'search',
@@ -383,7 +383,7 @@ describe('workspace MCP server catalog', () => {
             },
           ],
         })
-      ).toThrow();
+      ).toThrow(/Duplicate/);
     }
 
     for (const server of [

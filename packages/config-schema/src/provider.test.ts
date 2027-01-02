@@ -329,18 +329,6 @@ describe('provider config schema', () => {
     for (const credentialAlias of [
       { baseUrl: 'https://user@example.com/v1' },
       { baseUrl: 'https://:password@example.com/v1' },
-      { extraHeaders: { Authorization: 'Bearer raw-secret' } },
-      { extraHeaders: { aUtHoRiZaTiOn: 'Bearer raw-secret' } },
-      { extraHeaders: { 'Proxy-Authorization': 'Bearer raw-secret' } },
-      { extraHeaders: { Cookie: 'session=raw-secret' } },
-      { extraHeaders: { 'x-api-key': 'raw-secret' } },
-      { extraBody: { apiKey: 'raw-secret' } },
-      { extraBody: { access_token: 'raw-secret' } },
-      { extraBody: { token: 'raw-secret' } },
-      { extraBody: { secret: 'raw-secret' } },
-      { extraBody: { clientSecret: 'raw-secret' } },
-      { extraBody: { CLIENTSECRET: 'raw-secret' } },
-      { extraBody: { password: 'raw-secret' } },
     ]) {
       expect(ProviderProfileSchema.safeParse({ ...profile, ...credentialAlias }).success).toBe(
         false

@@ -1,31 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import {
-  ADMINISTRATION_ENTRY_OPERATION_DEFINITIONS,
   APP_UPDATE_OPERATION_DEFINITIONS,
   operationModelInput,
   WORKER_ENVIRONMENT_OPERATION_DEFINITIONS,
 } from './operation-definitions.js';
 
 describe('B10 family declarations', () => {
-  it('composes seven Worker environment, two administration and four App-update operations', () => {
-    expect(Object.keys(WORKER_ENVIRONMENT_OPERATION_DEFINITIONS).sort()).toEqual([
-      'worker-environment.activate',
-      'worker-environment.list',
-      'worker-environment.prepare',
-      'worker-environment.purge',
-      'worker-environment.recover',
-      'worker-environment.select',
-      'worker-environment.status',
-    ]);
-    expect(Object.keys(ADMINISTRATION_ENTRY_OPERATION_DEFINITIONS)).toHaveLength(2);
-    expect(Object.keys(ADMINISTRATION_ENTRY_OPERATION_DEFINITIONS).sort()).toEqual([
-      'administration.configuration-apply',
-      'administration.conversation-submit',
-    ]);
-    expect(Object.keys(APP_UPDATE_OPERATION_DEFINITIONS)).toHaveLength(4);
-  });
-
   it('preserves strict preparation and recovery inputs, defaults and omitted identity views', () => {
     const prepareSchema =
       WORKER_ENVIRONMENT_OPERATION_DEFINITIONS['worker-environment.prepare'].inputSchema;

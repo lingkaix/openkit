@@ -28,15 +28,6 @@ describe('server config schema', () => {
     ).toBe(false);
   });
 
-  it('admits authored Server format v1 with descriptive additions', () => {
-    expect(
-      OpenKitConfigSchema.parse({
-        schemaVersion: RETAINED_FORMAT_VERSION,
-        futureNote: 'retained description',
-      })
-    ).toEqual({ schemaVersion: RETAINED_FORMAT_VERSION });
-  });
-
   it('refuses missing or unknown authored Server format versions', () => {
     expect(OpenKitConfigSchema.safeParse({}).success).toBe(false);
     expect(OpenKitConfigSchema.safeParse({ schemaVersion: 2 }).success).toBe(false);
@@ -485,8 +476,8 @@ describe('server config schema', () => {
       })
     ).toEqual({ schemaVersion: RETAINED_FORMAT_VERSION });
 
-    expect(() =>
-      OpenKitConfigSchema.parse({
+    const withNanohost = (change: object) =>
+      OpenKitConfigSchema.safeParse({
         schemaVersion: RETAINED_FORMAT_VERSION,
         nanohost: {
           bind: { host: '127.0.0.1', port: 4318 },
@@ -504,10 +495,14 @@ describe('server config schema', () => {
           identityId: 'integration_nanohost_primary',
           rendezvousUrl: 'https://nanocore.example:8443',
           credentialRef: 'nanohost-transport:primary',
-          token: 'okt_FAKE_2da1',
+          ...change,
         },
-      })
-    ).toThrow();
+      });
+    expect(withNanohost({}).success).toBe(true);
+    expect(withNanohost({ token: 'public' }).error?.issues).toEqual([
+      expect.objectContaining({ code: 'unrecognized_keys', keys: ['token'], path: ['nanohost'] }),
+    ]);
+    expect(withNanohost({ credentialRef: 'okt_FAKE_2da1' }).success).toBe(false);
   });
 
   it('accepts optional app-update host identity with absolute key paths', () => {

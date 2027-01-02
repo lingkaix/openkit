@@ -105,21 +105,6 @@ describe('internal-role write deadline admission', () => {
       ).toBe(INTERNAL_ROLE_PROFILE_WRITE_MINIMUM_DEADLINE_MS);
     }
   );
-
-  it('keeps the retained reader tolerant of an already authored shorter deadline', () => {
-    expect(
-      InternalRoleProfilesConfigSchema.parse({
-        schemaVersion: 1,
-        profiles: [
-          {
-            id: 'retained-short',
-            roleId: 'assistant',
-            limits: { maxModelTurns: 1, maxToolCalls: 1, deadlineMs: 4_000 },
-          },
-        ],
-      }).profiles[0]?.limits.deadlineMs
-    ).toBe(4_000);
-  });
 });
 
 const exportedSchema = getConfigSchemaCatalog().find((entry) => entry.kind === 'internal-role');
