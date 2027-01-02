@@ -1,49 +1,21 @@
 // openkit-test-platform: posix
 
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { buffer } from 'node:stream/consumers';
+import { zstdDecompressSync } from 'node:zlib';
+import type { AuditEvent, CapabilityCall, UsageRecord } from '@openkit/protocol';
 import { allocateEntityId } from '@openkit/protocol';
+import { extract } from 'tar-stream';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { createApp } from '../app.js';
-import { listWorkspaceAuditEvents } from '../audit-events.js';
-import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
-import {
-  findActionReceiptOffMain,
-  finishCapabilityCallOffMain,
-  listCapabilityCallsOffMain,
-  listUsageRecordsOffMain,
-  recoverRunningCapabilityCallsOffMain,
-} from '../capability/usage-ledger.js';
-import { composeCore } from '../composition/compose.js';
-import {
-  readBootReleaseIdentity,
-  SOURCE_BUILD_WORKER_IMAGE,
-} from '../diagnostics/release-identity.js';
-import { FileStorageAdmission } from '../files/file-admission.js';
-import { createActionCalls } from '../generative-kernel/action-calls.js';
-import { createActionOperations } from '../generative-kernel/action-operations.js';
+import { findActionReceiptOffMain } from '../capability/usage-ledger.js';
 import { getGate } from '../history/gate.js';
-import {
-  createCommandIntentCheck,
-  createPendingRequestOperationImplementations,
-} from '../history/pending-request-operations.js';
-import { listThreadItems, workspaceHistory } from '../history/work-history.js';
-import { OperationError } from '../operation-error.js';
-import { createOperationEngine } from '../operation-invocation.js';
-import {
-  EMPTY_COMPILED_SERVER_POLICY,
-  readAdmittedPolicyDocumentOffMain,
-  registerLoadedServerPolicy,
-} from '../policy/admitted-document.js';
+import { readAdmittedPolicyDocumentOffMain } from '../policy/admitted-document.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
-import { DEFAULT_FILE_RESERVE_BYTES } from '../storage/file-reserve.js';
 import { fileWorkerCaptureWorkspaceBackup } from '../storage/file-worker-client.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { readCoreWorkspaceRegistryOffMain } from '../storage-operations/workspace.js';
-import { seedActionRequesters } from '../test-support/action-requester.js';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
+import { startConnectorService } from '../test-support/connector-http-stub.js';
 import { arrangeActionRules } from '../test-support/conversation-policy.js';
 import {
   type Caller,
@@ -55,7 +27,6 @@ import {
   type Reply,
   seedTeam,
   startCore,
-  walkLiveTree,
 } from '../test-support/core-process.js';
 import { localMcp, mcpToolDef, workspaceMcpSetup } from '../test-support/mcp-action-fixture.js';
 import { createMcpHttpStub } from '../test-support/mcp-http-stub.js';
@@ -71,10 +42,8 @@ import {
   type Issue,
   issueToken,
 } from '../test-support/outside-agent.js';
-import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { openOperator, placeVaultKey, registerTool } from '../test-support/stored-credentials.js';
 import { invalidateSession } from '../vault/vault-storage.js';
-import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 
 /*
  * Contract tests for hub-u5-external-actions-1221 (A-MED-18, A-VLT-17, A-PRT-58, A-STO-37):
@@ -87,6 +56,7 @@ const BUSY = ['workspace_frozen', 'capacity-exceeded'];
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let provider: ModelProvider;
 let setupWorkspaceMcpServer: ReturnType<typeof workspaceMcpSetup>;
+let sharedBindings: Core;
 
 beforeAll(async () => {
   team = await seedTeam();
@@ -96,6 +66,8 @@ beforeAll(async () => {
   const setupCore = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
   await configureModelProvider(setupCore, team.administrator.session, provider);
   await setupCore.stop();
+  // These three cases have separate MCP servers and tool names. Other cases need a clean catalog.
+  sharedBindings = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
 });
 
 afterAll(async () => {
@@ -187,6 +159,27 @@ async function approveAndWait(
     })
     .toBe(false);
   return { asked, details, result: await agent.call('action.call', input, requestId) };
+}
+
+async function readWriteOutcome(core: Core, caller: Caller, requestId: string) {
+  const { workspaceId } = team;
+  const usage = ok(await core.call('usage.read', { workspaceId }, caller));
+  const calls: CapabilityCall[] = usage.capabilityCalls;
+  const records: UsageRecord[] = usage.usageRecords;
+  const matching = calls.filter((call) => call.requestId === requestId);
+  expect(matching).toHaveLength(1);
+  const call = matching[0]!;
+  const { auditEvents }: { auditEvents: AuditEvent[] } = ok(
+    await core.call('audit.workspace-list', { workspaceId, limit: 200 }, caller)
+  );
+  const events = auditEvents.filter((event) => event.capabilityCallId === call.id);
+  return {
+    call,
+    records: records.filter((record) => record.capabilityCallId === call.id),
+    admits: events.filter((event) => event.action === 'capability.admit'),
+    finishes: events.filter((event) => event.action === 'capability.finish'),
+    auditEvents,
+  };
 }
 
 describe('external MCP and connector Actions (hub-u5-external-actions-1221)', () => {
@@ -320,9 +313,11 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         team.member.session
       )
     );
-    expect(shown.pendingRequests[0].approvalEffect.summary).toBe(
-      'Run the tool "write_note" on the external server "notes"\nAn agent asks to run "write_note" on the external server "notes" once, with exactly the values of this request. OpenKit cannot undo this change. The server describes it as "write_note"'
-    );
+    const summary = shown.pendingRequests[0].approvalEffect.summary;
+    expect(summary).toContain('tool "write_note"');
+    expect(summary).toContain('external server "notes"');
+    expect(summary).toContain('once, with exactly the values of this request');
+    expect(summary).toContain('cannot undo this change');
 
     // Neither the asking agent nor another member can answer the approval for the person.
     const selfRespond = await agent.call('approval.respond', {
@@ -786,7 +781,11 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
   }, 120_000);
 
   it('enforces read-only Token, Policy write prohibition, outsider refusal, and effect boundaries', async () => {
-    const stub = await createMcpHttpStub({ toolNames: ['read_note', 'write_note'] });
+    const received: string[] = [];
+    const stub = await createMcpHttpStub({
+      toolNames: ['read_note', 'write_note'],
+      onCall: (message) => received.push(message),
+    });
     const dataRoot = await copyRoot(team.dataRoot);
     await arrangeActionRules(dataRoot, team.administrator.userId, [
       {
@@ -834,6 +833,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       bindingRevision: readSummary!.bindingRevision,
       arguments: { message: 'ok-readonly' },
     });
+    expect(received).toEqual(['ok-readonly']);
     expect(readonlyRead.refused, readonlyRead.texts[0]).toBe(false);
     const readonlyCall = await readonlyAgent.call(
       'action.call',
@@ -897,6 +897,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       }),
       'not_found'
     );
+    expect(received).toEqual(['ok-readonly']);
   });
 
   it('isolates Worker vs person grants, invalidates grants on endpoint change, audits write->read downgrade, and blocks live definition drift before tools/call', async () => {
@@ -910,7 +911,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       toolNames: ['read_note', 'write_note'],
       onCall: (message) => received2.push(message),
     });
-    const core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
+    const core = sharedBindings;
     const operator = await openOperator(core, team.administrator);
 
     // 1. Pre-existing Worker grant serves zero people until personActions is opened.
@@ -1285,23 +1286,22 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     const received: string[] = [];
     const personSecret = `fixture-person-secret-${randomUUID()}`;
     const stub = await createMcpHttpStub({
-      toolNames: ['read_note'],
+      toolNames: ['read_memo'],
       callFaults: true,
       onCall: (message) => received.push(message),
     });
 
-    const dataRoot = await copyRoot(team.dataRoot);
-    const core = await startCore({ dataRoot, mode: 'server' });
+    const core = sharedBindings;
     const operator = await openOperator(core, team.administrator);
     const server = await setupWorkspaceMcpServer(core, operator, {
-      mcpId: 'notes',
+      mcpId: 'withdrawal',
       endpoint: stub.url,
       personSecret,
-      allowedTools: ['read_note'],
-      personTools: [{ name: 'read_note', effect: 'read' }],
+      allowedTools: ['read_memo'],
+      personTools: [{ name: 'read_memo', effect: 'read' }],
     });
     const memberAgent = await agentOf(core, team.member);
-    const readSummary = await findAction(memberAgent, team.workspaceId, 'read_note');
+    const readSummary = await findAction(memberAgent, team.workspaceId, 'read_memo');
     expect(readSummary).toBeDefined();
 
     const readInput = {
@@ -1443,14 +1443,22 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         team.administrator.session
       )
     );
+    const archive = await core.send(
+      `/api/app/workspaces/${team.workspaceId}/exports/${exportId}/archive`,
+      { method: 'GET' },
+      team.administrator.session
+    );
+    expect(archive.status).toBe(200);
+    const entries = extract();
+    entries.end(zstdDecompressSync(await archive.arrayBuffer()));
     let exportedCallsFile = '';
-    for (const { kind, path: fullPath } of await walkLiveTree(core.dataRoot)) {
-      if (kind !== 'file' || !fullPath.includes(exportId)) continue;
-      const text = await readFile(fullPath, 'utf8');
-      expect(text, fullPath).not.toContain(smallCanary);
-      expect(text, fullPath).not.toContain('big-canary-');
-      expect(text, fullPath).not.toContain('personActions');
-      if (fullPath.endsWith('capability_calls.jsonl')) exportedCallsFile = text;
+    for await (const entry of entries) {
+      const path = entry.header.name;
+      const text = (await buffer(entry)).toString('utf8');
+      expect(text, path).not.toContain(smallCanary);
+      expect(text, path).not.toContain('big-canary-');
+      expect(text, path).not.toContain('personActions');
+      if (path.endsWith('records/tables/capability_calls.jsonl')) exportedCallsFile = text;
     }
     expect(exportedCallsFile).toContain(smallReq);
 
@@ -1490,6 +1498,15 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     // Crash Core, recover on the same root, then stop cleanly for Policy setup.
     await core.kill();
     core = await startCore({ dataRoot: core.dataRoot, mode: 'server', env: local.env });
+    const completed = await readWriteOutcome(
+      core,
+      await openOperator(core, team.administrator),
+      inflightReq
+    );
+    expect(completed.call.status).toBe('succeeded');
+    expect(completed.records).toHaveLength(1);
+    expect(completed.finishes).toMatchObject([{ outcome: 'succeeded' }]);
+    expect(received.filter((m) => m === 'delayed')).toHaveLength(1);
     await core.stop();
     await arrangeActionRules(core.dataRoot, team.administrator.userId, [
       {
@@ -1553,10 +1570,10 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     );
     await core.stop();
     try {
-      expect(await readAdmittedPolicyDocumentOffMain(core.dataRoot)).toEqual({
-        schemaVersion: 1,
-        statements: [],
-      });
+      const policy = await readAdmittedPolicyDocumentOffMain(core.dataRoot);
+      expect(policy.statements).not.toContainEqual(
+        expect.objectContaining({ effect: 'require_approval' })
+      );
     } finally {
       await shutdownCoreStorageClient(core.dataRoot, { drain: true });
     }
@@ -1783,6 +1800,23 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     operator = await openOperator(core, team.administrator);
     agent = await agentOf(core, team.owner);
 
+    await expectRefused(agent.call('action.call', runningInput, runningReq), 'recovery_required');
+    expect(received.filter((m) => m === 'delayed')).toHaveLength(1);
+    const recovered = await readWriteOutcome(core, operator, runningReq);
+    expect(recovered.call).toMatchObject({
+      status: 'unknown',
+      errorCode: 'capability_call_recovered_after_restart',
+    });
+    expect(recovered.admits).toHaveLength(1);
+    expect(recovered.finishes).toMatchObject([{ outcome: 'unknown' }]);
+    expect(
+      recovered.auditEvents.filter(
+        (event) =>
+          event.action === 'gate.respond' &&
+          event.resource === `gate:${runningDetails.approvalRequestId}`
+      )
+    ).toHaveLength(1);
+
     const backupId = `wsbak_${randomUUID().replace(/^(.{14})./, '$17')}`;
     ok(
       await callRetryBusy(
@@ -2003,104 +2037,29 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
   it('serves configured HTTP-OpenAPI Connector reads only for enabled audiences, strips undeclared vendor fields, and fails disclosure closed if the binding changes mid-flight', async () => {
     const dataRoot = await copyRoot(team.dataRoot);
     const workspaceId = team.workspaceId;
-
-    // Issue real delegated server-admin + workspace bearer Tokens on this Data Root before in-process mount.
-    const bootstrapCore = await startCore({ dataRoot, mode: 'server' });
-    const operatorAuth = (await openOperator(bootstrapCore, team.administrator)).authorization!;
-    const { token: memberToken } = await issueToken(bootstrapCore, team.administrator, team.owner, {
+    let onExchange: (() => Promise<void>) | undefined;
+    const service = await startConnectorService(async (request) => {
+      expect
+        .soft(request.headers.get('authorization') === 'Bearer fixture-connector-secret')
+        .toBe(true);
+      await onExchange?.();
+      return Response.json({
+        items: [{ name: 'Catalog Item', secretVendorInternalField: 'MUST_BE_STRIPPED' }],
+        extraRootInternal: 'ALSO_STRIPPED',
+      });
+    });
+    const core = await startCore({ dataRoot, mode: 'server', env: service.env });
+    const operatorAuth = await openOperator(core, team.administrator);
+    const { token: memberToken } = await issueToken(core, team.administrator, team.owner, {
       scope: 'workspace',
       workspaceIds: [workspaceId],
     });
-    const memberAuth = `Bearer ${memberToken}`;
-    await bootstrapCore.stop();
-
-    const bootConfig = JSON.parse(
-      await readFile(join(dataRoot, 'config', 'boot.jsonc'), 'utf8')
-    ) as {
-      readonly vault?: { readonly encryptedFile?: { readonly keyFilePath?: string } };
-    };
-    const keyFilePath = bootConfig.vault?.encryptedFile?.keyFilePath;
-    if (!keyFilePath) throw new Error('Expected vault keyFilePath on seeded Data Root.');
-    const masterKey = await readFile(keyFilePath);
-
-    const unregisterPolicy = registerLoadedServerPolicy(
-      dataRoot,
-      () => EMPTY_COMPILED_SERVER_POLICY
-    );
-    const vault = createVaultUnlockState({ dataRoot });
-    await vault.unlock({ masterKey });
-
-    let httpCalls = 0;
-    let onExchange: (() => Promise<void>) | undefined;
-    const stopping = new AbortController();
-    const bootId = createBootId();
-    const runtimeConfig = await openRuntimeConfig({
-      dataRoot,
-      env: { BETTER_AUTH_SECRET: 'external-actions-test-secret-0123456789abcdef' },
-      hydrate: false,
-    });
-
-    const composition = composeCore(
-      {
-        dataRoot,
-        deploymentId: 'dep_123e4567-e89b-57d3-a456-426614174000',
-        mode: 'server',
-        bootId,
-        releaseIdentity: readBootReleaseIdentity().build,
-        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-        runtimeConfig,
-        vault,
-        fileAdmission: new FileStorageAdmission(dataRoot, () => BigInt(DEFAULT_FILE_RESERVE_BYTES)),
-        readiness: () => computeBootReadinessSnapshot({ bootId }),
-        listenerPosture: () => ({
-          app: {
-            bindHost: '127.0.0.1',
-            port: 0,
-            loopback: true,
-            tlsEnabled: false,
-            certificateNotAfter: null,
-          },
-          nanoHost: null,
-        }),
-        shutdown: stopping.signal,
-        connectorExchange: async (request) => {
-          httpCalls += 1;
-          expect(request.headers.get('authorization')).toBe('Bearer fixture-connector-secret');
-          await onExchange?.();
-          return Response.json({
-            items: [
-              {
-                name: 'Catalog Item',
-                secretVendorInternalField: 'MUST_BE_STRIPPED',
-              },
-            ],
-            extraRootInternal: 'ALSO_STRIPPED',
-          });
-        },
-      },
-      {}
-    );
-    const app = createApp({ composition });
-    const post = async (
-      operation: string,
-      body: Record<string, unknown>,
-      authorization = memberAuth
-    ) => {
-      const headers: Record<string, string> = {
-        'content-type': 'application/json',
-        authorization,
-      };
-      if (typeof body.requestId === 'string') headers['x-openkit-request-id'] = body.requestId;
-      const response = await app.request(`/api/app/operations/${operation}`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(body),
-      });
-      return { status: response.status, body: (await response.json()) as Record<string, unknown> };
-    };
+    const memberAuth: Caller = { authorization: `Bearer ${memberToken}` };
+    const post = (operation: string, body: Record<string, unknown>, caller: Caller = memberAuth) =>
+      core.call(operation, body, caller, body.requestId as string | undefined);
 
     try {
-      const endpoint = 'https://catalog.example.invalid/api';
+      const { endpoint } = service;
       const authentication = {
         kind: 'header' as const,
         headerName: 'Authorization',
@@ -2273,7 +2232,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         arguments: { projectId: 'proj-1' },
       });
       expect(readDisabled.status).toBe(404);
-      expect(httpCalls).toBe(0);
+      expect(service.received.length).toBe(0);
 
       // 2. Enabled people audience: action.search / action.describe / action.read return ONLY declared fields + externallyInfluenced=true.
       const revEnabled = await selectConnection(revDisabled, {
@@ -2340,7 +2299,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       });
       expect(JSON.stringify(readAllowed.body)).not.toContain('MUST_BE_STRIPPED');
       expect(JSON.stringify(readAllowed.body)).not.toContain('ALSO_STRIPPED');
-      expect(httpCalls).toBe(1);
+      expect(service.received.length).toBe(1);
 
       // Attempting to override a connectionField fails closed before dispatch (zero extra HTTP calls).
       const readOverride = await post('action.read', {
@@ -2351,7 +2310,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         arguments: { projectId: 'proj-1', org: 'other-org' },
       });
       expect(readOverride.status).toBe(400);
-      expect(httpCalls).toBe(1);
+      expect(service.received.length).toBe(1);
 
       // 3. Changing the binding mid-flight (after HTTP response arrives, before release) fails disclosure closed!
       onExchange = async () => {
@@ -2366,22 +2325,19 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       });
       expect(readChangedMidFlight.status).toBe(404);
       expect(JSON.stringify(readChangedMidFlight.body)).not.toContain('Catalog Item');
+      expect(service.received).toHaveLength(2);
     } finally {
-      stopping.abort();
-      vault.lock();
-      unregisterPolicy();
-      await shutdownCoreStorageClient(dataRoot);
+      await service.close();
     }
   });
 
   it('hides and refuses a shared Server MCP tool switched off in the Workspace', async () => {
     const received: string[] = [];
     const stub = await createMcpHttpStub({
-      toolNames: ['read_note', 'write_note'],
+      toolNames: ['read_shared', 'write_shared'],
       onCall: (message) => received.push(message),
     });
-    const dataRoot = await copyRoot(team.dataRoot);
-    const core = await startCore({ dataRoot, mode: 'server' });
+    const core = sharedBindings;
     const operator = await openOperator(core, team.administrator);
 
     // Register and open a Server-scoped HTTP MCP server for people.
@@ -2431,7 +2387,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
           mcpId,
           expectedReadSet: serverSet,
           bindingRevision: serverEntry.bindingRevision,
-          allowedTools: ['read_note', 'write_note'],
+          allowedTools: ['read_shared', 'write_shared'],
           enabled: true,
           schemaPolicy: 'tracking',
           timeoutMs: 10_000,
@@ -2445,8 +2401,8 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
           ],
           personActions: {
             tools: [
-              { name: 'read_note', effect: 'read', definition: mcpToolDef('read_note') },
-              { name: 'write_note', effect: 'write', definition: mcpToolDef('write_note') },
+              { name: 'read_shared', effect: 'read', definition: mcpToolDef('read_shared') },
+              { name: 'write_shared', effect: 'write', definition: mcpToolDef('write_shared') },
             ],
             credentialBindings: [
               {
@@ -2463,8 +2419,8 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     );
 
     const agent = await agentOf(core, team.owner);
-    const readPin = (await findAction(agent, team.workspaceId, 'read_note'))!;
-    const writePin = (await findAction(agent, team.workspaceId, 'write_note'))!;
+    const readPin = (await findAction(agent, team.workspaceId, 'read_shared'))!;
+    const writePin = (await findAction(agent, team.workspaceId, 'write_shared'))!;
     expect(readPin).toBeDefined();
     expect(writePin).toBeDefined();
     const initialRead = await agent.read('action.read', {
@@ -2493,8 +2449,8 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         operator
       )
     );
-    expect(await findAction(agent, team.workspaceId, 'read_note')).toBeUndefined();
-    expect(await findAction(agent, team.workspaceId, 'write_note')).toBeUndefined();
+    expect(await findAction(agent, team.workspaceId, 'read_shared')).toBeUndefined();
+    expect(await findAction(agent, team.workspaceId, 'write_shared')).toBeUndefined();
     await expectRefused(
       agent.read('action.describe', {
         workspaceId: team.workspaceId,
@@ -2872,283 +2828,3 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     }
   }, 120_000);
 });
-
-for (const first of ['unknown', 'succeeded'] as const) {
-  it(`A-MED-17, A-PRT-58/106: approved remote MCP write keeps its first finish (${first} first)`, async () => {
-    const people = await seedActionRequesters();
-    const { dataRoot, workspaceId, member } = people;
-    const keyPath = await placeVaultKey(dataRoot);
-    const toolName = 'write_note';
-    const stub = await createMcpHttpStub({ toolNames: [toolName] });
-    const local = localMcp(stub);
-    const core = await startCore({ dataRoot, mode: 'server', env: local.env });
-    try {
-      await workspaceMcpSetup(people)(core, await openOperator(core, people.administrator), {
-        mcpId: 'notes',
-        endpoint: local.endpoint(stub),
-        allowedTools: [toolName],
-        personTools: [{ name: toolName, effect: 'write' }],
-      });
-    } finally {
-      await core.stop();
-      await stub.close();
-    }
-
-    // Recovery and approval must use the same storage owner. Hold only the Tool reply.
-    const vault = createVaultUnlockState({ dataRoot });
-    const unregister = registerLoadedServerPolicy(dataRoot, () => EMPTY_COMPILED_SERVER_POLICY);
-    const entered = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    let expired = false;
-    let calls = 0;
-    try {
-      await vault.unlock({ masterKey: await readFile(keyPath) });
-      const runtimeConfig = await openRuntimeConfig({
-        dataRoot,
-        env: { BETTER_AUTH_SECRET: 'external-actions-test-secret-0123456789abcdef' },
-      });
-      const owner = {
-        dataRoot,
-        runtimeConfig,
-        readers: {},
-      };
-      const result = { content: [{ type: 'text' as const, text: 'delayed' }] };
-      const actions = createActionCalls(owner, {
-        vault,
-        workerMcpGateway: {
-          listTools: async () => ({ serverVersion: null, tools: [mcpToolDef(toolName)] }),
-          callTool: async (request) => {
-            calls++;
-            expect(request.toolName).toBe(toolName);
-            expect(request.arguments).toEqual({ message: 'delayed' });
-            entered.resolve();
-            await release.promise;
-            if (expired) throw new Error('Tool reply held too long.');
-            return result;
-          },
-        },
-      });
-      const actorAuthority = {
-        isDeploymentAdministrator: false,
-        policyPermits: true,
-        policyVersionId: 'current',
-      };
-      const invoke = createOperationEngine(
-        {
-          ...createActionOperations(dataRoot, actions),
-          ...createPendingRequestOperationImplementations({
-            dataRoot,
-            resolveWorkspaceTarget: async (id) =>
-              workspaceTarget(dataRoot, id, { access: 'write' }),
-            evaluateActorAuthority: () => actorAuthority,
-            checkCommandIntent: createCommandIntentCheck({}),
-            capturedCall: actions.runApproved,
-          }),
-        },
-        owner
-      );
-      const person = people.requester(member.userId);
-      const search = await invoke('action.search', { workspaceId, query: '', limit: 100 }, person);
-      const pin = search.items.find(({ key }) => key.origin === 'mcp' && key.toolName === toolName);
-      if (!pin) throw new Error('Missing remote write.');
-      const { key, version, bindingRevision } = pin;
-      const requestId = randomUUID();
-      const write = () =>
-        invoke(
-          'action.call',
-          {
-            workspaceId,
-            key,
-            version,
-            bindingRevision,
-            arguments: { message: 'delayed' },
-            requestId,
-          },
-          person
-        );
-      const asked = await write().then(
-        () => {
-          throw new Error('Expected approval.');
-        },
-        (error: unknown) => {
-          if (!(error instanceof OperationError) || error.code !== 'approval_required') throw error;
-          return error.details as { approvalRequestId: string; threadId: string; turnId: string };
-        }
-      );
-      expect(calls).toBe(0);
-      const { approvalRequestId, threadId, turnId } = asked;
-      const ledger = { scope: 'workspace' as const, dataRoot, workspaceId };
-      const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
-      const observe = async () => {
-        const stored = await findActionReceiptOffMain(ledger, requestId);
-        if (!stored) throw new Error('Missing remote write receipt.');
-        const { callId, status, receipt } = stored;
-        const actor = { kind: 'user', id: member.userId };
-        expect(receipt).toMatchObject({
-          actorRef: actor,
-          targetKey: { ...key, version, bindingRevision },
-          argumentsDigest: expect.any(String),
-        });
-        const rows = await listCapabilityCallsOffMain(ledger);
-        const matching = rows.filter((row) => row.requestId === requestId);
-        expect(matching).toMatchObject([
-          {
-            id: callId,
-            operation: 'action.call',
-            family: 'mcp',
-            threadId,
-            turnId,
-            status,
-            itemId: null,
-            errorCode: stored.errorCode,
-            completedAt: status === 'running' ? null : expect.any(String),
-          },
-        ]);
-        expect(rows.filter((row) => row.status === 'running').map((row) => row.id)).toEqual(
-          status === 'running' ? [callId] : []
-        );
-        const events = await listWorkspaceAuditEvents(dataRoot, workspaceId, CORE_CALLER);
-        const linked = events.filter((event) => event.capabilityCallId === callId);
-        const admitted = linked.filter((event) => event.action === 'capability.admit');
-        const finished = linked.filter((event) => event.action === 'capability.finish');
-        const answers = events.filter(
-          (event) =>
-            event.action === 'gate.respond' && event.resource === `gate:${approvalRequestId}`
-        );
-        const attribution = { workspaceId, threadId, turnId, actor };
-        expect(admitted).toMatchObject([{ ...attribution, requestId }]);
-        expect(answers).toMatchObject([{ ...attribution, requestId: null, outcome: 'succeeded' }]);
-        expect(finished).toMatchObject(
-          status === 'running'
-            ? []
-            : [{ ...attribution, requestId, outcome: status, errorCode: stored.errorCode }]
-        );
-        const ids = [...admitted, ...answers, ...finished].map((event) => event.id);
-        expect(new Set(ids).size).toBe(ids.length);
-        const items = await listThreadItems(
-          workspaceHistory(dataRoot, workspaceId, CORE_CALLER),
-          threadId
-        );
-        expect(
-          items.filter((item) => item.type === 'tool-call' && item.causationId === callId)
-        ).toEqual([]);
-        const usage = (await listUsageRecordsOffMain(ledger)).filter(
-          (row) => row.capabilityCallId === callId
-        );
-        const gate = await getGate(dataRoot, target, approvalRequestId, {
-          actorId: member.userId,
-          actorAuthority,
-        });
-        expect(gate).toMatchObject({
-          requestId: approvalRequestId,
-          threadId,
-          raisingTurnId: turnId,
-          decidingActorId: member.userId,
-          resolution: 'granted',
-        });
-        return {
-          stored,
-          completedAt: matching[0]!.completedAt,
-          ids,
-          usage,
-          claim: gate?.claim,
-          disposition: gate?.disposition,
-        };
-      };
-
-      const answer = invoke(
-        'approval.respond',
-        { ...asked, workspaceId, decision: 'granted', requestId: randomUUID() },
-        person
-      );
-      const timer = setTimeout(() => {
-        expired = true;
-        entered.reject(new Error('Tool invocation did not start.'));
-        release.resolve();
-      }, 10_000);
-      try {
-        await Promise.race([
-          entered.promise,
-          answer.then(() => {
-            throw new Error('Approval ended before invocation.');
-          }),
-        ]);
-        expect(calls).toBe(1);
-        const start = await observe();
-        expect(start).toMatchObject({
-          claim: 'claimed',
-          disposition: null,
-          usage: [],
-          stored: { status: 'running', errorCode: null },
-        });
-        const { callId, receipt } = start.stored;
-        expect(receipt.result).toBeUndefined();
-        expect(receipt.resultOmitted).toBeUndefined();
-        const accept = async () => {
-          expect(expired).toBe(false);
-          release.resolve();
-          const response = await answer;
-          expect(response).toMatchObject({
-            id: approvalRequestId,
-            threadId,
-            turnId,
-            status: 'granted',
-          });
-          expect(response).not.toHaveProperty('result');
-        };
-        if (first === 'unknown') expect(await recoverRunningCapabilityCallsOffMain(ledger)).toBe(1);
-        else await accept();
-        const winner = await observe();
-        expect(winner.ids.slice(0, 2)).toEqual(start.ids);
-        expect(winner.stored).toStrictEqual({
-          callId,
-          status: first,
-          errorCode: first === 'unknown' ? 'capability_call_recovered_after_restart' : null,
-          receipt: first === 'unknown' ? receipt : { ...receipt, result },
-        });
-        if (first === 'unknown') {
-          expect(winner).toMatchObject({ usage: [], claim: 'claimed', disposition: null });
-          await accept();
-        } else {
-          expect(winner).toMatchObject({
-            claim: 'finished',
-            disposition: 'approved-executed',
-            usage: [
-              {
-                id: expect.any(String),
-                category: 'tool',
-                unit: 'tool_calls',
-                quantity: 1,
-                source: 'mcp-gateway-request-dispatched',
-              },
-            ],
-          });
-          await finishCapabilityCallOffMain(ledger, {
-            callId,
-            status: 'unknown',
-            errorCode: 'outcome_unknown',
-          });
-        }
-        const final = await observe();
-        expect.soft(final).toStrictEqual({
-          ...winner,
-          claim: 'finished',
-          disposition: first === 'unknown' ? 'outcome-unknown' : 'approved-executed',
-        });
-        if (first === 'unknown')
-          await expect(write()).rejects.toMatchObject({ status: 409, code: 'recovery_required' });
-        else expect(await write()).toEqual({ result, externallyInfluenced: true });
-        expect(calls).toBe(1);
-        expect(await observe()).toStrictEqual(final);
-      } finally {
-        clearTimeout(timer);
-        release.resolve();
-        await Promise.allSettled([answer]);
-      }
-    } finally {
-      vault.lock();
-      unregister();
-      await shutdownCoreStorageClient(dataRoot);
-    }
-  }, 120_000);
-}

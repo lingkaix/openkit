@@ -8,6 +8,39 @@ const ECHO_SCHEMA = {
   required: ['message'],
 };
 
+/** One public address that a test configures, and the loopback stand-in that answers for it. */
+interface LocalRoute {
+  readonly endpoint: string;
+  readonly url: string;
+}
+
+/**
+ * The environment of a Core whose requests to these addresses reach their stand-ins.
+ * Only the process of that Core sees the stand-ins. Every other destination outside this machine is refused.
+ */
+export function localRouteEnv(routes: readonly LocalRoute[]): Readonly<Record<string, string>> {
+  const source = `const fetchLocal = globalThis.fetch;
+  const routes = ${JSON.stringify(routes)};
+  globalThis.fetch = async (input, init) => {
+    const request = new Request(input, init);
+    const url = new URL(request.url);
+    const route = routes.find(({endpoint}) => request.url === endpoint || request.url.startsWith(endpoint + '/'));
+    if (!route) {
+      if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1') throw new Error('Unexpected fixture destination.');
+      return fetchLocal(request, {redirect: 'error'});
+    }
+    if (request.redirect !== 'error') throw new Error('An outside call must refuse redirects.');
+    const target = route.url + request.url.slice(route.endpoint.length);
+    const response = await fetchLocal(new Request(target, request), {redirect: 'error'});
+    if (response.redirected || response.url !== target || (response.status >= 300 && response.status < 400)) {
+      throw new Error('Unexpected fixture redirect.');
+    }
+    // The answer must not carry the loopback address of the stand-in.
+    return new Response(response.body, response);
+  };`;
+  return { NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(source)}` };
+}
+
 // Keep the selected destination stable across Core restarts. Only the child transport sees the stub.
 export function localMcp(...stubs: { readonly url: string }[]) {
   const routes = stubs.map(({ url }) => {
@@ -17,25 +50,8 @@ export function localMcp(...stubs: { readonly url: string }[]) {
     }
     return { endpoint: `https://mcp-${randomUUID()}.test/mcp`, url };
   });
-  const source = `const fetchLocal = globalThis.fetch;
-  const routes = ${JSON.stringify(routes)};
-  globalThis.fetch = async (input, init) => {
-    const request = new Request(input, init);
-    const url = new URL(request.url);
-    const route = routes.find(({endpoint}) => endpoint === request.url);
-    if (!route) {
-      if (url.protocol !== 'http:' || url.hostname !== '127.0.0.1') throw new Error('Unexpected MCP fixture destination.');
-      return fetchLocal(request, {redirect: 'error'});
-    }
-    if (request.redirect !== 'error') throw new Error('MCP must refuse redirects.');
-    const response = await fetchLocal(new Request(route.url, request), {redirect: 'error'});
-    if (response.redirected || response.url !== route.url || (response.status >= 300 && response.status < 400)) {
-      throw new Error('Unexpected MCP redirect.');
-    }
-    return response;
-  };`;
   return {
-    env: { NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(source)}` },
+    env: localRouteEnv(routes),
     endpoint(stub: { readonly url: string }) {
       const route = routes.find(({ url }) => url === stub.url);
       if (!route) throw new Error('Missing MCP stub mapping.');
