@@ -1,9 +1,15 @@
-import type { AgentEnvironmentPackage, ResolvedWorkspaceMcpServer } from '@openkit/config-schema';
+import type {
+  AgentEnvironmentPackage,
+  ResolvedWorkspaceMcpServer,
+  WorkspaceMcpServerCatalog,
+} from '@openkit/config-schema';
 import { resolveWorkspaceMcpServer } from '@openkit/config-schema';
 import { McpDiscoveryToolsSchema } from '@openkit/config-schema/mcp-credentials';
-import { allocateEntityId, deriveEntityId } from '@openkit/protocol';
+import { allocateEntityId, compareCodeUnits, deriveEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { Ajv2020 } from 'ajv/dist/2020.js';
+import { z } from 'zod';
+import { agentToolServers } from '../agents/setup-resolver.js';
 import {
   canonicalMcpToolSchemas,
   finishCapabilityCallOffMain,
@@ -20,11 +26,18 @@ import {
 } from '../capability/worker-mcp-gateway.js';
 import { readToolServersOffMain } from '../catalog/supply-storage.js';
 import type { CoreServices } from '../composition/core-module.js';
+import { projectedWorkspaceSettings } from '../config/workspace-config-lookup.js';
 import { OperationError } from '../operation-error.js';
+import { storageGaveNoAnswer } from '../storage/control-store-errors.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { boundErrorText } from '../tool-input.js';
+import {
+  AgentEnvironmentSnapshotReadError,
+  findAgentEnvironmentPackageSnapshotOffMain,
+} from './aep-snapshot-store.js';
+import { readEffectiveLaunchOffMain } from './execution-turn-storage-ops.js';
 import { connectWorker } from './openkit-work-tools.js';
 import { openToolCredentials, type ToolServerOperation } from './team-tool-credentials.js';
 import {
@@ -58,15 +71,84 @@ export type ReadToolGrant = (
 type SuppliedServer = AgentEnvironmentPackage['supply']['mcpServers'][number];
 type Snapshot = Pick<McpToolDefinitionAdmission, 'schemaSnapshotId' | 'tools'>;
 
+/** What the team's tool servers give one Turn, and which of them its Agent does not name. */
+export interface TeamToolSupply {
+  readonly supplied: SuppliedServer[];
+  /**
+   * The servers that are on in the Workspace and that this Agent does not name; null when that is
+   * unknown.
+   */
+  readonly notSupplied: readonly string[] | null;
+}
+
 /** Resolves the tool servers that an Agent names into what its package fixes for one Turn. */
 export async function readTeamToolSupply(
   dataRoot: string,
   workspaceId: string,
   serverIds: readonly string[],
   signal: AbortSignal
-): Promise<SuppliedServer[]> {
-  if (serverIds.length === 0) return [];
-  const catalog = await readToolServersOffMain(dataRoot, workspaceId, CORE_CALLER, signal);
+): Promise<TeamToolSupply> {
+  let catalog: WorkspaceMcpServerCatalog;
+  try {
+    catalog = await readToolServersOffMain(dataRoot, workspaceId, CORE_CALLER, signal);
+  } catch (error) {
+    // A catalog that cannot be proved stops only a Turn that needs something of it.
+    if (serverIds.length > 0 || signal.aborted || storageGaveNoAnswer(error)) throw error;
+    return { supplied: [], notSupplied: null };
+  }
+  const supplied = supplyOf(catalog, serverIds);
+  const notSupplied = catalog.servers
+    .filter(({ id, enabled }) => enabled && !serverIds.includes(id))
+    .map(({ id }) => id)
+    .sort(compareCodeUnits);
+  return { supplied, notSupplied };
+}
+
+const NotSuppliedSchema = z.array(z.string().min(1));
+
+/** Reads back what a package says about the servers that its Agent did not name; null when it does not say. */
+export function toolServersNotSupplied({
+  extensions,
+}: Pick<AgentEnvironmentPackage, 'extensions'>): string[] | null {
+  const { openkit } = extensions;
+  if (typeof openkit !== 'object' || openkit === null || !('toolServersNotSupplied' in openkit))
+    return null;
+  return NotSuppliedSchema.safeParse(openkit.toolServersNotSupplied).data ?? null;
+}
+
+/**
+ * Reads from the package of a Turn which servers its Agent did not have. Null when no Worker started,
+ * and when its package does not say it or cannot be read.
+ */
+export async function readToolServersNotSupplied(
+  dataRoot: string,
+  turn: { readonly workspaceId: string; readonly threadId: string; readonly turnId: string },
+  signal?: AbortSignal
+): Promise<string[] | null> {
+  const launch = await readEffectiveLaunchOffMain(dataRoot, turn, signal);
+  if (!launch?.launchId || !launch.inputRef) return null;
+  const { workspaceId } = turn;
+  const { dbPath: databasePath } = await workspaceTarget(dataRoot, workspaceId, {
+    access: 'read',
+    signal,
+  });
+  const kept = await findAgentEnvironmentPackageSnapshotOffMain(
+    { workspaceId, databasePath },
+    { launchId: launch.launchId, snapshotId: launch.inputRef },
+    signal
+  ).catch((error: unknown) => {
+    if (error instanceof AgentEnvironmentSnapshotReadError) return null;
+    throw error;
+  });
+  return kept?.turnId === turn.turnId && kept.threadId === turn.threadId
+    ? toolServersNotSupplied(kept.snapshot)
+    : null;
+}
+
+function supplyOf(
+  catalog: WorkspaceMcpServerCatalog,
+  serverIds: readonly string[]
+): SuppliedServer[] {
   return serverIds.map((serverId) => {
     const server = catalog.servers.find(({ id }) => id === serverId);
     if (
@@ -141,10 +223,21 @@ export function createTeamToolServers(
 ): (environment: AgentEnvironmentPackage, supplied: SuppliedServer) => ToolServer {
   return (environment, supplied) => {
     const { workspaceId, threadId, turnId, launchId, triggerActor } = environment.scope;
-    const { agentId } = environment.agent;
+    const { agentId, profileId } = environment.agent;
     const { id: serverId, schemaPolicy, pinnedSchemaSnapshotId } = supplied;
     const owner = { scope: 'workspace', dataRoot, workspaceId } as const;
     const place = { workspaceId, catalogEntryId: serverId };
+
+    /** Whether the Agent still has the server, with the profile that its Turn was started with. */
+    const isNamed = () => {
+      const snapshot = runtimeConfig.current();
+      const agent = snapshot.agentManifests.find(({ id }) => id === agentId);
+      const workspaceConfig = projectedWorkspaceSettings(snapshot, workspaceId)?.config;
+      return (
+        agent !== undefined &&
+        agentToolServers(agent, profileId, workspaceConfig).some(({ id }) => id === serverId)
+      );
+    };
 
     /** The server as the catalog has it now. The Turn keeps what it was given, or it gets nothing. */
     const requireCurrent = async ({
@@ -152,14 +245,9 @@ export function createTeamToolServers(
       approvedBy,
     }: ToolUse): Promise<ResolvedWorkspaceMcpServer> => {
       const catalog = await readToolServersOffMain(dataRoot, workspaceId, CORE_CALLER, signal);
-      const isNamed =
-        // A running Turn keeps its servers. A call that runs later needs an Agent that still has it.
-        !approvedBy ||
-        runtimeConfig
-          .current()
-          .agentManifests.find(({ id }) => id === agentId)
-          ?.mcp?.some(({ id }) => id === serverId);
-      if (!isNamed || !catalog.servers.some(({ id, enabled }) => id === serverId && enabled))
+      // A running Turn keeps its servers. A call that runs later needs an Agent that still has it.
+      const has = !approvedBy || isNamed();
+      if (!has || !catalog.servers.some(({ id, enabled }) => id === serverId && enabled))
         throw new OperationError(
           approvedBy ? 'tool-left-supply' : 'mcp-server-unavailable',
           'This tool server is not available any more.',

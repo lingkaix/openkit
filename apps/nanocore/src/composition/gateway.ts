@@ -11,6 +11,7 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
+import { defaultToolServerUsers } from '../agents/setup-resolver.js';
 import {
   readUsagePageOffMain,
   recoverRunningCapabilityCallsOffMain,
@@ -392,6 +393,8 @@ export function createGatewayModule(services: CoreServices): GatewayModule {
         vaultUnlockState: vault,
         openBoundMcpCredentials,
         closeServerMcpSessions,
+        toolServerUsers: (workspaceId) =>
+          defaultToolServerUsers(runtimeConfig.current(), workspaceId),
       }),
       ...createProviderSubscriptionOperationImplementations({
         accountManager: providerSubscriptionAccountManager,

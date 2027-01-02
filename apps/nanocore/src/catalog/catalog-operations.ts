@@ -79,6 +79,11 @@ import {
   withdrawSkillCandidateOffMain,
 } from './supply-storage.js';
 
+/** Gives for one Workspace the Agents that use a tool server by default. */
+export type ToolServerUsers = (
+  workspaceId: string
+) => (serverId: string) => { agentId: string; name: string }[];
+
 /** Narrow dependencies needed by Workspace resource catalog operations. */
 export interface SupplyOperationDependencies {
   readonly dataRoot: string;
@@ -92,6 +97,8 @@ export interface SupplyOperationDependencies {
         >)
     | undefined;
   readonly vaultUnlockState?: VaultUnlockState | undefined;
+  /** Without it, the catalog does not say who uses a server. */
+  readonly toolServerUsers?: ToolServerUsers | undefined;
 }
 
 /** Carry the actual credential and its Audit attribution through the same command. */
@@ -108,7 +115,7 @@ export function commandSender(context: AdmittedOperationContext): SupplyCommandS
 
 /** Joins catalog definitions to immutable supply and off-Main Workspace storage operations. */
 export function createCatalogOperationImplementations(dependencies: SupplyOperationDependencies) {
-  const { dataRoot, runtimeConfig, vaultUnlockState } = dependencies;
+  const { dataRoot, runtimeConfig, toolServerUsers, vaultUnlockState } = dependencies;
   const afterMutation = async (workspaceId: string, signal?: AbortSignal) => {
     if (runtimeConfig?.publishCommittedConfigRevision) {
       await refreshWorkspaceSupplyCatalogFromS2Storage(
@@ -262,7 +269,7 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
           context.caller,
           context.signal
         );
-        return summarizeCatalog(catalog);
+        return summarizeCatalog(catalog, toolServerUsers?.(input.workspaceId));
       } catch (error) {
         catalogFailure(error, 'catalog_read_failed');
       }
@@ -1013,10 +1020,16 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
 }
 
 /** Builds the redacted catalog summary. */
-function summarizeCatalog(catalog: Awaited<ReturnType<typeof readWorkspaceCatalogOffMain>>) {
+function summarizeCatalog(
+  catalog: Awaited<ReturnType<typeof readWorkspaceCatalogOffMain>>,
+  usersOf: ReturnType<ToolServerUsers> | undefined
+) {
   return {
     candidates: catalog.skills.candidates.map(publicSkillCandidate),
-    mcp: mcpEntries(catalog),
+    mcp: mcpEntries(catalog).map((entry) => ({
+      ...entry,
+      ...(usersOf && entry.enabled ? { usedByAgents: usersOf(entry.id) } : {}),
+    })),
     plugins: pluginEntries(catalog),
     revision: catalog.revision,
     readSet: catalog.readSet,

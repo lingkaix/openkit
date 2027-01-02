@@ -122,6 +122,7 @@ import {
   createOpenkitWorkTools,
   pendingResult,
 } from './openkit-work-tools.js';
+import { toolServersNotSupplied } from './team-tools.js';
 import { toolDefinitionDigest } from './tool-definition-review.js';
 import type { WorkerControlGateway } from './worker-control-gateway.js';
 import { createSecretCheck } from './worker-file-secrets.js';
@@ -191,6 +192,9 @@ interface PolicyWorker extends CallingWorker {
   /** Human author IDs verified as current Server administrators in this authority snapshot (A-POL-93). */
   readonly currentServerPolicyAuthors: ReadonlySet<string>;
 }
+/** Why a server of the Workspace is missing here. The Agent repeats it to the person who asked. */
+const NOT_GIVEN =
+  "This server was on in this Workspace when this Turn started, but was not given to this Agent. A person who may configure the Workspace can add it under the Workspace's connections; the Agent then has it from its next Turn.";
 type AuthorizeWorker = (operation?: ToolOperation) => Promise<PolicyWorker>;
 /** What a person, or the Goal of a Worker, says about one Tool. No condition means that it is free. */
 type ToolCondition = 'prohibit' | ReturnType<typeof selectHumanToolConditions>[number]['effect'];
@@ -1863,6 +1867,19 @@ export function createWorkerTools(
   function createDiscovery(connection: Connection): Server {
     const { worker, authorize, signal } = connection;
     const { environment } = worker;
+    /** The servers of the Workspace that this Agent does not have, while its person may read the Workspace. */
+    const notAvailable = async () => {
+      const ids = toolServersNotSupplied(environment);
+      if (!ids?.length) return {};
+      const mayRead = await authorize('workspace.read').then(
+        () => true,
+        (error: unknown) => {
+          if (error instanceof OperationError && error.status === 403) return false;
+          throw error;
+        }
+      );
+      return mayRead ? { notAvailable: ids.map((id) => ({ id, reason: NOT_GIVEN })) } : {};
+    };
     const listServers = async () => {
       const limits = await readToolLimits(worker);
       const servers = await Promise.all(
@@ -1880,7 +1897,7 @@ export function createWorkerTools(
           return [{ id, transport, health, toolNames: names }];
         })
       );
-      return { servers: servers.flat() };
+      return { servers: servers.flat(), ...(await notAvailable()) };
     };
     const answer = async (name: string, input: unknown, id: string | number) => {
       /** Refuses a request. A refused call is recorded like every other call. */

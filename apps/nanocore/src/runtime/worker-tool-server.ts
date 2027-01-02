@@ -16,8 +16,11 @@ export interface CallingWorker {
   readonly caller: StorageCaller;
 }
 
-/** What a Worker does with a server: it uses a Tool, submits an Artifact, or uses a credential that the server needs. */
-export type ToolOperation = 'tool.use' | 'vault.use' | 'artifact.write';
+/**
+ * What a Worker does with a server: it uses a Tool, submits an Artifact, uses a credential that the
+ * server needs, or learns what its person may see of the Workspace.
+ */
+export type ToolOperation = 'tool.use' | 'vault.use' | 'artifact.write' | 'workspace.read';
 
 /** Who uses a server now, and until when. */
 export interface ToolUse {

@@ -196,7 +196,7 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
       true
     );
     const suppliedEcho = await readTeamToolSupply(dataRoot, workspaceId, ['mcp-echo'], signal);
-    expect(suppliedEcho.map((s) => s.id)).toEqual(['mcp-echo']);
+    expect(suppliedEcho.supplied.map((s) => s.id)).toEqual(['mcp-echo']);
     await expect(
       readTeamToolSupply(dataRoot, workspaceId, ['mcp-beta'], signal)
     ).rejects.toMatchObject({ status: 409, code: 'mcp-server-unavailable' });

@@ -7,6 +7,7 @@ import { readCapabilityAdmissionProofOffMain } from '../capability/usage-ledger.
 import { readActiveServerPolicyOffMain } from '../policy/policy-storage.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
+import { restrictionOf } from '../test-support/conversation-policy.js';
 import {
   applyStandingConfig,
   type Core,
@@ -30,6 +31,7 @@ import {
   endOfTask,
   eventually,
   openBeforeTheHost,
+  openWorkers,
   readTask,
   seedWorkers,
   startTask,
@@ -42,6 +44,7 @@ import {
 import { openOperator, registerTool } from '../test-support/stored-credentials.js';
 import { openWorkersWithSecrets, SECRET_FILE } from '../test-support/worker-secret.js';
 import { restrictTool, runWorker, sharedWorkers } from '../test-support/worker-tools.js';
+import { toolServersNotSupplied } from './team-tools.js';
 
 /*
  * What a Worker can do with a tool server that an administrator registered for the team.
@@ -108,8 +111,12 @@ async function workspaceEchoRead(core: Core, workspaceId: string, administrator:
   return echoRead(grantId);
 }
 
-/** Grants the shipped Worker Agent access to `SERVER` via public `config.read`/`config.apply`. */
-async function attachServerMcpToAgent(core: Core, administrator: Person): Promise<void> {
+/** Sets the servers that the shipped Worker Agent names, `SERVER` by default, via public `config.read`/`config.apply`. */
+async function attachServerMcpToAgent(
+  core: Core,
+  administrator: Person,
+  mcp: readonly { readonly id: string }[] = [{ id: SERVER }]
+): Promise<void> {
   const key = {
     scopeKind: 'server' as const,
     ownerId: 'server',
@@ -124,7 +131,7 @@ async function attachServerMcpToAgent(core: Core, administrator: Person): Promis
     core,
     administrator.session,
     key,
-    { ...current.document, mcp: [{ id: SERVER }] },
+    { ...current.document, mcp },
     current,
     `Attach MCP server ${SERVER} to ${WORKER_AGENT}`
   );
@@ -1303,11 +1310,11 @@ it('stops a running Worker from using a server that an administrator turned off,
   });
 });
 
-/** Registers a server for one Workspace alone, with its credential, and gives it to the Agent. */
-async function prepareWorkspaceServer(own: WorkerSeed) {
+/** Registers a server for one Workspace alone, with its credential, and gives it to the Agent unless the case does not want that. */
+async function prepareWorkspaceServer(own: WorkerSeed, isNamed = true) {
   const { dataRoot, workspaceId, administrator } = own.team;
   const setup = await startCore({ dataRoot, mode: 'server', identified: true });
-  await attachServerMcpToAgent(setup, administrator);
+  if (isNamed) await attachServerMcpToAgent(setup, administrator);
   const operator = await openOperator(setup, administrator);
   const { readSet } = await registerTool(
     setup,
@@ -1452,5 +1459,305 @@ describe('a server of one Workspace', () => {
       stillMayHave: { turns: [], hiddenCount: 0, complete: true },
     });
     await stopCores();
+  });
+});
+
+/** Sets the servers that the Workspace adds to the Agent, as a person who may configure it does. */
+async function addInWorkspace(
+  core: Core,
+  { workspaceId, owner }: WorkerSeed['team'],
+  mcp: readonly { readonly id: string }[]
+) {
+  const key = {
+    scopeKind: 'workspace' as const,
+    ownerId: workspaceId,
+    kind: 'workspace.settings',
+    instanceId: 'default',
+  };
+  const current = await readStandingConfig(core, owner.session, key);
+  const document = current.document ?? { schemaVersion: 2 };
+  const agents = (document.agents ?? []) as readonly { readonly agentId: string }[];
+  const entry = agents.find(({ agentId }) => agentId === WORKER_AGENT);
+  const others = agents.filter(({ agentId }) => agentId !== WORKER_AGENT);
+  await applyStandingConfig(
+    core,
+    owner.session,
+    key,
+    { ...document, agents: [...others, { ...entry, agentId: WORKER_AGENT, mcp }] },
+    current,
+    `Set the tool servers of ${WORKER_AGENT} in this Workspace`
+  );
+}
+
+describe('a server that is on but that the Agent does not have', () => {
+  let own: WorkerSeed;
+  let server: Awaited<ReturnType<typeof prepareWorkspaceServer>>;
+  beforeAll(async () => {
+    own = await seedWorkers(provider);
+    server = await prepareWorkspaceServer(own, false);
+  });
+
+  /** What the record of a Turn says about servers that its Agent did not have. */
+  const missingIn = async (core: Core, task: WorkerTask, person: Person) =>
+    ok(await core.call('turn.read', { ...task }, person.session)).toolServersNotSupplied;
+  const notAvailableTo = async (worker: WorkerTurn) =>
+    factsOf(await discover(worker, 'mcp.list-servers')).notAvailable;
+  const finish = async ({
+    core,
+    host,
+    task,
+    worker,
+    owner,
+  }: Awaited<ReturnType<typeof running>>) => {
+    accepted(await worker.finish());
+    expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
+  };
+  const switchServer = async (core: Core, enabled: boolean) => {
+    const { workspaceId, administrator } = own.team;
+    const operator = await openOperator(core, administrator);
+    const catalog = ok(await core.call('catalog.read', { workspaceId }, operator));
+    const { bindingRevision } = catalog.mcp.find(({ id }: { id: string }) => id === SERVER);
+    const { readSet: expectedReadSet } = catalog;
+    const binding = { ...server.binding, expectedReadSet, bindingRevision, enabled };
+    ok(await core.call('catalog.mcp-binding', binding, operator));
+  };
+
+  it('is named to the person and to the Worker, and cannot be used', async () => {
+    const turn = await running(own);
+    const { core, task, worker, owner } = turn;
+    expect(await missingIn(core, task, owner)).toEqual([SERVER]);
+    expect(await notAvailableTo(worker)).toEqual([
+      {
+        id: SERVER,
+        reason: expect.stringContaining(
+          'was on in this Workspace when this Turn started, but was not given to this Agent'
+        ),
+      },
+    ]);
+    const { workspaceId } = own.team;
+    const [listed] = ok(await core.call('worker.list', { workspaceId }, owner.session)).items;
+    expect(listed.packageDetails.toolServersNotSupplied).toEqual([SERVER]);
+    received.length = 0;
+    const echo = { serverId: SERVER, toolName: 'echo', arguments: { message: 'hello' } };
+    expect(await discover(worker, 'mcp.call-tool', echo)).toMatchObject({
+      isError: true,
+      structuredContent: { code: 'mcp-server-unavailable' },
+    });
+    expect(received).toEqual([]);
+    await finish(turn);
+    // The record stays when the Turn is over.
+    expect(await missingIn(core, task, owner)).toEqual([SERVER]);
+  });
+
+  it('is not called missing in the record of a Turn from before this was recorded', () => {
+    expect(toolServersNotSupplied({ extensions: {} })).toBeNull();
+    expect(toolServersNotSupplied({ extensions: { openkit: {} } })).toBeNull();
+  });
+
+  it('reaches the next Turn once the Workspace adds it to the Agent', async () => {
+    const turn = await running(own);
+    const { core, task, owner, start } = turn;
+    await addInWorkspace(core, own.team, [{ id: SERVER }]);
+    await finish(turn);
+    const next = await start();
+    expect(await missingIn(core, next.task, owner)).toEqual([]);
+    expect(await notAvailableTo(next.worker)).toBeUndefined();
+    received.length = 0;
+    expect(await call(next.worker, 'hello')).toMatchObject({ content: [{ text: 'hello' }] });
+    expect(received).toEqual(['hello']);
+    // What an earlier Turn had does not change.
+    expect(await missingIn(core, task, owner)).toEqual([SERVER]);
+    await stopCores();
+  });
+
+  it('is not named once it is switched off', async () => {
+    const turn = await running(own);
+    const { core, owner, start } = turn;
+    await switchServer(core, false);
+    await finish(turn);
+    const next = await start();
+    expect(await missingIn(core, next.task, owner)).toEqual([]);
+    expect(await notAvailableTo(next.worker)).toBeUndefined();
+    await stopCores();
+  });
+
+  it('a shared server is named until this Workspace disables it', async () => {
+    const { workspaceId, administrator } = seed.team;
+    const turn = await running();
+    const { core, owner, start } = turn;
+    await attachServerMcpToAgent(core, administrator, []);
+    await finish(turn);
+    const next = await start();
+    expect(await missingIn(core, next.task, owner)).toEqual([SERVER]);
+    const operator = await openOperator(core, administrator);
+    const { readSet } = ok(await core.call('catalog.shared-mcp-list', { workspaceId }, operator));
+    const input = { workspaceId, mcpId: SERVER, disabled: true, expectedReadSet: readSet };
+    ok(await core.call('catalog.shared-mcp-set-disabled', input, operator));
+    accepted(await next.worker.finish());
+    await endOfTask(core, turn.host, next.task, owner);
+    const last = await start();
+    expect(await missingIn(core, last.task, owner)).toEqual([]);
+    await stopCores();
+  });
+
+  it('is not named to a person who may not read the Workspace now, nor to their Worker', async () => {
+    const { core, task, worker, owner } = await running(own);
+    const { administrator } = own.team;
+    expect(await missingIn(core, task, owner)).toEqual([SERVER]);
+    const proposal = await proposePolicy(core, provider, administrator, (document) => ({
+      ...document,
+      statements: [
+        ...document.statements,
+        {
+          ...restrictionOf(owner.userId, ['workspace.read']),
+          kind: 'permission',
+          state: 'active',
+          grant: { kind: 'ordinary' },
+          author: { kind: 'human', id: administrator.userId },
+          authority: { kind: 'human', userId: administrator.userId },
+          authoredAt: '2026-12-22T00:00:00.000Z',
+        },
+      ],
+    }));
+    ok(await core.call('administration.configuration-apply', proposal, administrator.session));
+    // The Turn itself stays readable.
+    expect(await missingIn(core, task, owner)).toBeUndefined();
+    expect(await notAvailableTo(worker)).toBeUndefined();
+    await stopCores();
+  });
+
+  /** The Agents that one person sees beside the server, in the supply of the Workspace or the shared one. */
+  const usersOf = async (
+    core: Core,
+    workspaceId: string,
+    person: Person,
+    supply: 'catalog.read' | 'catalog.shared-mcp-list' = 'catalog.read'
+  ) => {
+    const answer = ok(await core.call(supply, { workspaceId }, person.session));
+    const rows = supply === 'catalog.read' ? answer.mcp : answer.items;
+    return rows.find(({ id }: { id: string }) => id === SERVER).usedByAgents;
+  };
+  const worker = { agentId: WORKER_AGENT, name: expect.any(String) };
+
+  it('shows who uses it by default, which a personal profile does not change', async () => {
+    const { workspaceId, administrator } = own.team;
+    const turn = await running(own);
+    const { core, host, owner, start } = turn;
+    const shown = async () => [
+      await usersOf(core, workspaceId, owner),
+      await usersOf(core, workspaceId, administrator),
+    ];
+    expect(await shown()).toEqual([[], []]);
+    const change = async (
+      person: Person,
+      key: Parameters<typeof readStandingConfig>[2],
+      fields: object
+    ) => {
+      const current = await readStandingConfig(core, person.session, key);
+      const document = { ...(current.document ?? { schemaVersion: 1 }), ...fields };
+      await applyStandingConfig(core, person.session, key, document, current, 'Set a profile');
+    };
+    await change(
+      administrator,
+      { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: WORKER_AGENT },
+      {
+        defaultProfileId: 'shop',
+        profiles: [{ id: 'shop', mcp: [{ id: SERVER }] }, { id: 'plain' }],
+      }
+    );
+    expect(await shown()).toEqual([[worker], [worker]]);
+    await change(
+      owner,
+      { scopeKind: 'user', ownerId: owner.userId, kind: 'user.preferences', instanceId: 'default' },
+      { workspaces: [{ workspaceId, profileId: 'plain' }] }
+    );
+    expect(await shown()).toEqual([[worker], [worker]]);
+    await finish(turn);
+    // This person's Turn goes by their own profile.
+    const next = await start();
+    expect(await missingIn(core, next.task, owner)).toEqual([SERVER]);
+    await addInWorkspace(core, own.team, [{ id: SERVER }]);
+    accepted(await next.worker.finish());
+    await endOfTask(core, host, next.task, owner);
+    // What the Workspace adds holds for every profile.
+    const last = await start();
+    expect(await missingIn(core, last.task, owner)).toEqual([]);
+    await switchServer(core, false);
+    expect(await shown()).toEqual([undefined, undefined]);
+    await stopCores();
+  });
+
+  it('a shared server shows who uses it only where it supplies the Workspace', async () => {
+    const { workspaceId, administrator } = seed.team;
+    const { core } = await openWorkers(seed);
+    const operator = await openOperator(core, administrator);
+    const shared = () => usersOf(core, workspaceId, administrator, 'catalog.shared-mcp-list');
+    expect(await shared()).toEqual([worker]);
+    for (const [disabled, users] of [
+      [true, undefined],
+      [false, [worker]],
+    ] as const) {
+      const { readSet } = ok(await core.call('catalog.shared-mcp-list', { workspaceId }, operator));
+      const input = { workspaceId, mcpId: SERVER, disabled, expectedReadSet: readSet };
+      ok(await core.call('catalog.shared-mcp-set-disabled', input, operator));
+      expect(await shared()).toEqual(users);
+    }
+    // A server of the Workspace with the same name takes its place, and is not on yet.
+    await registerTool(core, operator, { kind: 'workspace', workspaceId }, upstream.url);
+    expect(await shared()).toBeUndefined();
+    expect(await usersOf(core, workspaceId, administrator)).toBeUndefined();
+    await stopCores();
+  });
+
+  describe('when the Workspace adds it and its Tool needs approval', () => {
+    /** A call that waits for a person, of a Turn that is over. */
+    const waiting = async () => {
+      const turn = await running(await restrictTool(own, 'echo', 'require_approval', SERVER));
+      await addInWorkspace(turn.core, own.team, [{ id: SERVER }]);
+      await finish(turn);
+      const { core, host, owner, start } = turn;
+      const { task, worker } = await start();
+      const { workspaceId, threadId } = task;
+      expect(await namesOf(worker)).toEqual(['echo']);
+      received.length = 0;
+      await call(worker, 'approved');
+      const { items } = ok(
+        await core.call('thread.items', { workspaceId, threadId }, owner.session)
+      );
+      const { approvalRequestId } = items.find(
+        ({ type }: { type: string }) => type === 'approval-request'
+      );
+      accepted(await worker.finish());
+      await endOfTask(core, host, task, owner);
+      expect(received).toEqual([]);
+      const decide = async () =>
+        ok(await respond(core, { source: { ...task, approvalRequestId } }, owner.session));
+      const endOfCall = () =>
+        eventually('the end of the approved call', async () => {
+          const shown = ok(
+            await core.call('thread.items', { workspaceId, threadId }, owner.session)
+          ).items;
+          const { status } = shown.find(({ type }: { type: string }) => type === 'tool-call') ?? {};
+          return status === 'completed' || status === 'failed' ? status : undefined;
+        });
+      return { core, decide, endOfCall };
+    };
+
+    it('runs the approved call once', async () => {
+      const { decide, endOfCall } = await waiting();
+      await decide();
+      expect(await endOfCall()).toBe('completed');
+      expect(received).toEqual(['approved']);
+      await stopCores();
+    });
+
+    it('does not run the approved call when the Workspace took the server away before', async () => {
+      const { core, decide, endOfCall } = await waiting();
+      await addInWorkspace(core, own.team, []);
+      await decide();
+      expect(await endOfCall()).toBe('failed');
+      expect(received).toEqual([]);
+      await stopCores();
+    });
   });
 });

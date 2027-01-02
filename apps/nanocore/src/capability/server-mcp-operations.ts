@@ -9,7 +9,7 @@ import {
   authorityActorFromActor,
   withWorkerWorkspaceMembership,
 } from '../auth/workspace-membership-worker-read.js';
-import { commandSender } from '../catalog/catalog-operations.js';
+import { commandSender, type ToolServerUsers } from '../catalog/catalog-operations.js';
 import {
   connectorGrants,
   readSupplyPolicy,
@@ -90,6 +90,8 @@ type ServerMcpAdminOperationDefinitions = Omit<
 /** Dependencies for off-Main Server MCP administration and connector catalog operations. */
 export interface ServerMcpOperationDependencies extends McpDiscoveryPreviewDependencies {
   readonly runtimeConfig?: Pick<RuntimeConfigManager, 'current'>;
+  /** Without it, the shared list does not say who uses a server. */
+  readonly toolServerUsers?: ToolServerUsers | undefined;
   readonly closeServerMcpSessions?:
     | ((workspaceId?: string, serverId?: string) => Promise<void>)
     | undefined;
@@ -707,14 +709,21 @@ export function createServerMcpOperationImplementations(
         }),
         readServerCatalog(context, { confirmedTargetKinds: ['mcp'] }),
       ]);
+      const usersOf = dependencies.toolServerUsers?.(input.workspaceId);
       return {
         revision: local.revision,
         readSet: local.readSet,
-        items: mcpEntries(serverCatalog).map((item) => ({
-          ...item,
-          disabled: local.mcp.disabledServerIds.includes(item.id),
-          shadowed: local.mcp.entries.some((candidate) => candidate.id === item.id),
-        })),
+        items: mcpEntries(serverCatalog).map((item) => {
+          const disabled = local.mcp.disabledServerIds.includes(item.id);
+          const shadowed = local.mcp.entries.some((candidate) => candidate.id === item.id);
+          const supplies = item.enabled && !disabled && !shadowed;
+          return {
+            ...item,
+            disabled,
+            shadowed,
+            ...(usersOf && supplies ? { usedByAgents: usersOf(item.id) } : {}),
+          };
+        }),
       };
     },
     'catalog.shared-mcp-set-disabled': (input, context) =>

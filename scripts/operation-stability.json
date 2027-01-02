@@ -361,12 +361,12 @@
     "catalog.read": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:b0499c7a556d85d6dc1dfdfef58f94e3129b94b0e23240a1f445f10eef7e7b53"
+      "digest": "sha256:1e00761c21d8105bd0f605bd03921e27b570bf5270e7a34f7108099c4c891d9d"
     },
     "catalog.shared-mcp-list": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:77bad2d6d04436d6f7c3fb8e4b21a1fb5ac96789bca614b0b5ab048db1f7a5e9"
+      "digest": "sha256:d2815ad50459f5121adbe0a0f4bde2ced71c406d7a704d86d5f0e38aae6a1db6"
     },
     "catalog.shared-mcp-set-disabled": {
       "stability": "settled",
@@ -1807,7 +1807,7 @@
     "worker.list": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:5fae8bb59da600fc383099446a631fff45ec65a0e3a5f52b9bb4aa5f4a067a79"
+      "digest": "sha256:8c882d644f39e64e56e786ab34397680a58cee91fb6bd6949a5fd6ccfb223db5"
     },
     "workspace.access-recover": {
       "stability": "release-coupled",

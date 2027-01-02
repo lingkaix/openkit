@@ -83,6 +83,11 @@ export const AppTurnReadProjectionSchema = z.intersection(
      * `cutoffAt` is `null` when Core is draining the Sandbox and has no recorded cutoff.
      */
     sandboxDrain: TurnSandboxDrainSchema.optional(),
+    /**
+     * Tool servers that were on in the Workspace when the Worker of this Turn started and that its
+     * Agent did not name. Absent for a reader without current `workspace.read` and when unknown.
+     */
+    toolServersNotSupplied: z.array(z.string().min(1)).optional(),
     /** The Worker is done, and Core repeats the write of its result until the storage takes it. */
     resultStorage: z
       .object({ state: z.literal('waiting'), endedAt: z.string().datetime() })

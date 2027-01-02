@@ -516,7 +516,7 @@ function composeManifest(
       ? { requiredFeatures: [...new Set([...base.requiredFeatures, 'worker.harness-login.v1'])] }
       : {}),
     ...(profileId ? { defaultProfileId: profileId } : {}),
-    mcp: mergeById(config.mcp ?? [], profile?.mcp ?? [], workspaceBinding?.mcp ?? []),
+    mcp: joinToolServers(config, profile, workspaceBinding),
     models: {
       preferredLogicalModelId,
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
@@ -534,6 +534,55 @@ function composeManifest(
       network: resolveAgentSandboxNetwork(baseSandbox, workspaceSandbox),
     },
   };
+}
+
+type NamesToolServers = Pick<AgentManifest, 'id' | 'mcp' | 'profiles' | 'defaultProfileId'>;
+
+function joinToolServers(
+  agent: Pick<AgentManifest, 'mcp'>,
+  profile: NonNullable<AgentManifest['profiles']>[number] | undefined,
+  workspaceBinding: WorkspaceConfig['workspace']['agents'][number] | undefined
+) {
+  return mergeById(agent.mcp ?? [], profile?.mcp ?? [], workspaceBinding?.mcp ?? []);
+}
+
+/**
+ * The tool servers that one Agent names in a Workspace, by its own file, one of its profiles and the
+ * entry of the Workspace. A profile that the Agent does not have any more adds nothing.
+ */
+export function agentToolServers(
+  agent: NamesToolServers,
+  profileId: string | null,
+  workspaceConfig: WorkspaceConfig | undefined
+) {
+  return joinToolServers(
+    agent,
+    agent.profiles?.find(({ id }) => id === profileId),
+    workspaceConfig?.workspace.agents.find(({ agentId }) => agentId === agent.id)
+  );
+}
+
+/**
+ * Tells which Agents use a tool server by default in one Workspace, so with the profile that the
+ * Workspace gives them. It is no answer about a person, whose own profile wins over the default.
+ */
+export function defaultToolServerUsers(
+  snapshot: WorkspaceSettingsView & {
+    readonly agentManifests: readonly (NamesToolServers & Pick<AgentManifest, 'displayName'>)[];
+  },
+  workspaceId: string
+): (serverId: string) => { agentId: string; name: string }[] {
+  const workspaceConfig = projectedWorkspaceSettings(snapshot, workspaceId)?.config;
+  const agents = snapshot.agentManifests.map((agent) => {
+    const entry = workspaceConfig?.workspace.agents.find(({ agentId }) => agentId === agent.id);
+    const profileId = entry?.profileId ?? agent.defaultProfileId ?? null;
+    const servers = agentToolServers(agent, profileId, workspaceConfig);
+    return { agentId: agent.id, name: agent.displayName, servers };
+  });
+  return (serverId) =>
+    agents
+      .filter(({ servers }) => servers.some(({ id }) => id === serverId))
+      .map(({ agentId, name }) => ({ agentId, name }));
 }
 
 /** Applies the same Workspace grant overrides for setup and Git-read preflight. */

@@ -140977,6 +140977,13 @@
             ],
             "additionalProperties": false
           },
+          "toolServersNotSupplied": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
           "resultStorage": {
             "type": "object",
             "properties": {
@@ -220939,6 +220946,27 @@
                     ],
                     "additionalProperties": false
                   }
+                },
+                "usedByAgents": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "agentId": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "name": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "required": [
+                      "agentId",
+                      "name"
+                    ],
+                    "additionalProperties": false
+                  }
                 }
               },
               "required": [
@@ -236878,6 +236906,27 @@
                 },
                 "shadowed": {
                   "type": "boolean"
+                },
+                "usedByAgents": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "agentId": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "name": {
+                        "type": "string",
+                        "minLength": 1
+                      }
+                    },
+                    "required": [
+                      "agentId",
+                      "name"
+                    ],
+                    "additionalProperties": false
+                  }
                 }
               },
               "required": [
@@ -248253,6 +248302,13 @@
                               "allowedTools"
                             ],
                             "additionalProperties": false
+                          }
+                        },
+                        "toolServersNotSupplied": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "minLength": 1
                           }
                         },
                         "filesystem": {
@@ -297951,5 +298007,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:7fb99bcca1ba3efc0576de9584af3d5ed3f7a65b9f135e994d5bc58e302bdaac"
+  "x-openkit-source-digest": "sha256:a6a935a969df8174b220801eb7c963be40a67fa42785fb2786ef2497aee5cf4f"
 }

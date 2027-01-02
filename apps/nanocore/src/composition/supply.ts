@@ -1,3 +1,4 @@
+import { defaultToolServerUsers } from '../agents/setup-resolver.js';
 import { createCatalogOperationImplementations } from '../catalog/catalog-operations.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
@@ -11,6 +12,8 @@ export function createSupplyModule(
       dataRoot: services.dataRoot,
       runtimeConfig: services.runtimeConfig,
       vaultUnlockState: services.vault,
+      toolServerUsers: (workspaceId) =>
+        defaultToolServerUsers(services.runtimeConfig.current(), workspaceId),
     }),
   };
 }

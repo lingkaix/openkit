@@ -194,12 +194,9 @@ async function arrangeEcho(
   expect(binding?.personActions?.tools ?? []).toEqual(
     classifiedRead ? [{ name: 'echo', effect: 'read', definition: echo }] : []
   );
-  const [server] = await readTeamToolSupply(
-    dataRoot,
-    workspaceId,
-    [SERVER_ID],
-    new AbortController().signal
-  );
+  const {
+    supplied: [server],
+  } = await readTeamToolSupply(dataRoot, workspaceId, [SERVER_ID], new AbortController().signal);
   if (!server) throw new Error('Missing team server.');
   return server;
 }

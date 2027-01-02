@@ -69,7 +69,11 @@ import { SHARED_SANDBOX_PARITY_UNAVAILABLE_MESSAGE } from '../runtime/sandbox-sh
 import { createSchedulerAdmissionOperationImplementations } from '../runtime/scheduler-admission-operations.js';
 import { createStoppedWorkOperations } from '../runtime/stopped-work.js';
 import { submissionIdOf } from '../runtime/submission-mark.js';
-import { createTeamToolServers, requireCurrentDefinitionReview } from '../runtime/team-tools.js';
+import {
+  createTeamToolServers,
+  readToolServersNotSupplied,
+  requireCurrentDefinitionReview,
+} from '../runtime/team-tools.js';
 import { DEFINITION_REVIEW } from '../runtime/tool-definition-review.js';
 import type { TurnExecution, TurnStart } from '../runtime/turn-execution.js';
 import { concludeInstruction } from '../runtime/turn-steer-obligations.js';
@@ -1345,7 +1349,15 @@ export function createExecutionModule(
     );
 
   const readTurnFacts: ReadTurnExecutionFacts = async (input, context, found) => {
-    const [contextPackageDigest, prepared] = await Promise.all([
+    // Membership is enough to read the Turn. What the Workspace has needs its own right at this moment.
+    const mayReadWorkspace =
+      found?.agentId &&
+      !found.internalExecution &&
+      authorizeWorkspace(admission, publicOperationActor(context), input.workspaceId, {
+        mutating: false,
+        policyOperation: 'workspace.read',
+      }) !== null;
+    const [contextPackageDigest, toolServersNotSupplied, prepared] = await Promise.all([
       readTakenContext(
         {
           ...workspaceHistory(dataRoot, input.workspaceId, context.caller),
@@ -1353,6 +1365,7 @@ export function createExecutionModule(
         },
         input
       ),
+      mayReadWorkspace ? readToolServersNotSupplied(dataRoot, input, context.signal) : null,
       workerEnvironmentPreparation
         .observe(
           {
@@ -1386,6 +1399,7 @@ export function createExecutionModule(
     );
     return {
       contextPackageDigest,
+      ...(toolServersNotSupplied ? { toolServersNotSupplied } : {}),
       ...(prepared ? { prepared } : {}),
       ...(startWait ? { startWait } : {}),
       ...(sandboxDrain ? { sandboxDrain } : {}),

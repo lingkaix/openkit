@@ -46,6 +46,8 @@ export interface WorkerSupply {
   readonly environment: ImageEnvironment;
   readonly skills: WorkerSkills;
   readonly teamServers: AgentEnvironmentPackage['supply']['mcpServers'];
+  /** The servers that are on in the Workspace and that the Agent does not name, when that is known. */
+  readonly toolServersNotSupplied?: readonly string[];
   /** Exact Server connector bindings enabled for Workers in this Workspace (`Design §11`). */
   readonly connectors?: AgentEnvironmentPackage['supply']['connectors'];
   readonly secrets: WorkerSecretSupply;
@@ -236,7 +238,12 @@ export async function readWorkerSupply(
     );
 
   const selected = (manifest.mcp ?? []).map(({ id }) => id);
-  const teamServers = await readTeamToolSupply(dataRoot, workspaceId, selected, signal);
+  const { supplied: teamServers, notSupplied } = await readTeamToolSupply(
+    dataRoot,
+    workspaceId,
+    selected,
+    signal
+  );
   const connectors = await readWorkerConnectorSupply(
     dataRoot,
     workspaceId,
@@ -276,6 +283,7 @@ export async function readWorkerSupply(
     environment,
     policy,
     teamServers,
+    ...(notSupplied ? { toolServersNotSupplied: notSupplied } : {}),
     ...(connectors.length > 0 ? { connectors } : {}),
     skills: await readWorkerSkills(
       dataRoot,

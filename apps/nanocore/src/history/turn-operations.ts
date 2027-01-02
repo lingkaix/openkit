@@ -24,6 +24,8 @@ export interface TurnExecutionFacts {
   readonly startWait?: OperationOutput<'turn.read'>['startWait'];
   readonly sandboxDrain?: OperationOutput<'turn.read'>['sandboxDrain'];
   readonly resultStorage?: OperationOutput<'turn.read'>['resultStorage'];
+  /** Present only for a caller who may read the Workspace now. */
+  readonly toolServersNotSupplied?: OperationOutput<'turn.read'>['toolServersNotSupplied'];
 }
 
 export type ReadTurnExecutionFacts = (
@@ -68,8 +70,14 @@ export function createTurnOperations(
       const found = await foundRecord(getTurn(scope, input.turnId));
       if (found.threadId !== input.threadId)
         throw new OperationError('not_found', `Turn not found: ${input.turnId}`, 404);
-      const { contextPackageDigest, prepared, startWait, sandboxDrain, resultStorage } =
-        await readExecutionFacts(input, context, found);
+      const {
+        contextPackageDigest,
+        prepared,
+        startWait,
+        sandboxDrain,
+        resultStorage,
+        toolServersNotSupplied,
+      } = await readExecutionFacts(input, context, found);
       // The Turn can end after the first read. The one that belongs to the preparation is the answer.
       const turn = prepared?.turn ?? found;
       const childActivity =
@@ -82,6 +90,7 @@ export function createTurnOperations(
         ...(startWait && !turn.completedAt && turn.status === 'pending' ? { startWait } : {}),
         ...(sandboxDrain && !turn.completedAt ? { sandboxDrain } : {}),
         ...(resultStorage && !turn.completedAt ? { resultStorage } : {}),
+        ...(toolServersNotSupplied ? { toolServersNotSupplied } : {}),
       };
     },
     'evidence.bundle-list': async ({ workspaceId }, context) => ({

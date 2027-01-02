@@ -26,6 +26,7 @@ import {
   CreateMcpConfigResponseSchema,
   McpBindingMutationResponseSchema,
   McpCatalogEntrySchema,
+  McpCatalogUsageShape,
   SelectMcpVersionRequestSchema,
   UpdateMcpBindingRequestSchema,
 } from './resource-catalog.js';
@@ -325,7 +326,11 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = defineApiOperations({
         revision: z.number().int().nonnegative(),
         readSet: ConfigReadSetSchema,
         items: z.array(
-          McpCatalogEntrySchema.safeExtend({ disabled: z.boolean(), shadowed: z.boolean() })
+          McpCatalogEntrySchema.safeExtend({
+            disabled: z.boolean(),
+            shadowed: z.boolean(),
+            ...McpCatalogUsageShape,
+          })
         ),
       })
       .strict(),

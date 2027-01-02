@@ -143,6 +143,16 @@ export const McpCatalogEntrySchema = z
   })
   .strict();
 
+/**
+ * The Agents that use a server by default in one Workspace. Absent when the server supplies nothing
+ * there. The profile that one person chose can differ from the default.
+ */
+export const McpCatalogUsageShape = {
+  usedByAgents: z
+    .array(z.object({ agentId: z.string().min(1), name: z.string().min(1) }).strict())
+    .optional(),
+};
+
 /** Redacted plugin entry. */
 export const PluginCatalogEntrySchema = z
   .object({
@@ -160,7 +170,7 @@ export const WorkspaceCatalogSummarySchema = z
   .object({
     readSet: ConfigReadSetSchema,
     candidates: z.array(SkillCatalogCandidateSchema),
-    mcp: z.array(McpCatalogEntrySchema),
+    mcp: z.array(McpCatalogEntrySchema.safeExtend(McpCatalogUsageShape)),
     plugins: z.array(PluginCatalogEntrySchema),
     revision: z.number().int().nonnegative(),
     skills: z.array(WorkspaceCatalogSkillSummarySchema),

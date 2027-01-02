@@ -64,6 +64,8 @@ export const WorkspaceWorkerPackageDetailsSchema = z.discriminatedUnion('kind', 
       kind: z.literal('available'),
       preferredLogicalModelId: z.string().min(1),
       mcpServers: z.array(WorkspaceWorkerMcpServerSchema),
+      /** Servers that were on in the Workspace at the start and that the Agent did not name. Absent when unknown. */
+      toolServersNotSupplied: z.array(z.string().min(1)).optional(),
       filesystem: WorkspaceWorkerPolicyDimensionSchema.nullable(),
       network: WorkspaceWorkerPolicyDimensionSchema.nullable(),
       process: WorkspaceWorkerPolicyDimensionSchema.nullable(),

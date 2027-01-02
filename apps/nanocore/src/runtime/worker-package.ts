@@ -234,6 +234,9 @@ export function buildWorkerEnvironmentPackage(input: {
     extensions: {
       openkit: {
         turnInput: inputText,
+        ...(supply.toolServersNotSupplied
+          ? { toolServersNotSupplied: [...supply.toolServersNotSupplied] }
+          : {}),
         sessionWorkspace: {
           layout: {
             slots: [

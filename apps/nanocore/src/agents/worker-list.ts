@@ -22,6 +22,7 @@ import {
   type AgentEnvironmentPackageSnapshotRecord,
   findAgentEnvironmentPackageSnapshotOffMain,
 } from '../runtime/aep-snapshot-store.js';
+import { toolServersNotSupplied } from '../runtime/team-tools.js';
 import {
   listWorkspaceResidentWorkersOffMain,
   type WorkspaceResidentWorker,
@@ -142,10 +143,12 @@ function packageDetails(snapshot: Snapshot | null): WorkspaceWorkerPackageDetail
   const preferredLogicalModelId = snapshot?.llm.preferredLogicalModelId;
   if (!snapshot || !preferredLogicalModelId) return { kind: 'unavailable' };
   const { policy, supply } = snapshot;
+  const notSupplied = toolServersNotSupplied(snapshot);
   return {
     kind: 'available',
     preferredLogicalModelId,
     mcpServers: supply.mcpServers.map(({ id, allowedTools }) => ({ id, allowedTools })),
+    ...(notSupplied ? { toolServersNotSupplied: notSupplied } : {}),
     filesystem: policyDimension(policy.filesystem),
     network: policyDimension(policy.network),
     process: policyDimension(policy.process),

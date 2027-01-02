@@ -2850,7 +2850,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       ['mcp-echo', 'mcp-beta'],
       supplySignal
     );
-    expect(preBackupSupplied.map((entry) => entry.id)).toEqual(['mcp-echo', 'mcp-beta']);
+    expect(preBackupSupplied.supplied.map((entry) => entry.id)).toEqual(['mcp-echo', 'mcp-beta']);
 
     const bakId = allocateEntityId('wsbak');
     await captureWorkspaceBackupOffMain(dataRoot, {
@@ -2985,7 +2985,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       { id: 'mcp-echo', enabled: true },
     ]);
     const suppliedEcho = await readTeamToolSupply(dataRoot, ws.id, ['mcp-echo'], supplySignal);
-    expect(suppliedEcho.map((entry) => entry.id)).toEqual(['mcp-echo']);
+    expect(suppliedEcho.supplied.map((entry) => entry.id)).toEqual(['mcp-echo']);
     await expect(
       readTeamToolSupply(dataRoot, ws.id, ['mcp-beta'], supplySignal)
     ).rejects.toMatchObject({ status: 409, code: 'mcp-server-unavailable' });
