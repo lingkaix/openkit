@@ -28,7 +28,6 @@ import {
   type KnowledgeNotebookAdmission,
 } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
-import { KnowledgeProposalPageIdSchema } from '@openkit/protocol/retained';
 import { STORAGE_LIMITS, type StorageContent } from '@openkit/storage';
 import { z } from 'zod';
 import { prepareAuditEvent } from '../audit-events.js';
@@ -92,7 +91,6 @@ import {
   assertPublishable,
   assertVisible,
   compareForReader,
-  comparisonOfProposal,
   mayRead,
   type NotebookView,
   pageUnavailable,
@@ -133,7 +131,11 @@ import {
 import { pageDigest } from './notebook-validation.js';
 import { attributedNotebookPageBytes, createDefaultScopeKnowledgeSchemaText } from './okf.js';
 import type { SourceRegistrationContext, WithheldSources } from './pending-tells.js';
-import { buildProposalAttentionRows } from './proposal-attention.js';
+import {
+  buildProposalAttentionRows,
+  type InspectedProposalVersion,
+  inspectProposalVersionInGit,
+} from './proposal-attention.js';
 import { projectKnowledgeProposalPreview } from './proposal-preview.js';
 import {
   decodeSourcePointer,
@@ -1547,62 +1549,8 @@ export async function listStaleOpenWorkspaceProposalsAsync(
   );
 }
 
-interface InspectedProposalVersion {
-  readonly version: NotebookProposalVersionRecord;
-  readonly metadata: NotebookCommitMetadata;
-  readonly changedPaths: readonly string[];
-  readonly entries: Readonly<Record<string, string>>;
-  readonly target:
-    | { readonly knowledgePageId: string }
-    | { readonly changedPageIds: readonly string[] };
-  readonly comparison: ReturnType<typeof comparisonOfProposal>;
-}
-
 interface InspectedProposalVersionWithDigest extends InspectedProposalVersion {
   readonly contentDigest: string;
-}
-
-/** Reads a Proposal version's diff, metadata, and target directly from its immutable Git commit. */
-async function inspectProposalVersionInGit(
-  notebook: KnowledgeNotebook,
-  version: NotebookProposalVersionRecord
-): Promise<InspectedProposalVersion> {
-  const inspected = await notebook.inspectRevisionAsync(version.proposedRevision);
-  if (
-    inspected.parentRevision !== version.baseRevision ||
-    inspected.metadata.authority.kind !== 'proposal' ||
-    inspected.metadata.authority.proposalId !== version.proposalId
-  ) {
-    throw new NotebookError('recovery_required');
-  }
-  const changedPaths = await notebook.changedPagePathsAsync(
-    version.baseRevision,
-    version.proposedRevision
-  );
-  if (changedPaths.length === 0) {
-    throw new NotebookError('recovery_required');
-  }
-  const singlePageId = changedPaths.length === 1 ? changedPaths[0]!.slice(0, -'.md'.length) : null;
-  const target: { readonly knowledgePageId: string } | { readonly changedPageIds: string[] } =
-    singlePageId !== null && KnowledgeProposalPageIdSchema.safeParse(singlePageId).success
-      ? { knowledgePageId: singlePageId }
-      : { changedPageIds: changedPaths.map((path) => path.slice(0, -'.md'.length)) };
-  const comparison = comparisonOfProposal(
-    {
-      baseRevision: version.baseRevision,
-      proposedRevision: version.proposedRevision,
-      changedPaths,
-    },
-    { sourceReferences: inspected.metadata.sourceReferences }
-  );
-  return {
-    version,
-    metadata: inspected.metadata,
-    changedPaths,
-    entries: inspected.entries,
-    target,
-    comparison,
-  };
 }
 
 /** Reads a Proposal version together with the content digest of its changed pages. */

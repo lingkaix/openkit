@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
 import {
   type HumanAttentionRow,
   KNOWLEDGE_NOTEBOOK_DIFF_TEXT_LIMIT_BYTES,
@@ -77,6 +76,7 @@ import {
 } from './knowledge-storage-operations.js';
 import { admitMemoryPageSources, admitParsedMemoryPageSources } from './memory-page-sources.js';
 import {
+  assertProposalVersionCommit,
   DEFAULT_NOTEBOOK_INDEX,
   KnowledgeNotebook,
   type NotebookCommitMetadata,
@@ -938,16 +938,7 @@ async function verifyProposalVersionInGitAsync(input: {
   } catch (error) {
     throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause: error });
   }
-  if (
-    candidate.revision !== version.proposedRevision ||
-    candidate.parentRevision !== version.baseRevision ||
-    candidate.metadata.authority.kind !== 'proposal' ||
-    candidate.metadata.authority.proposalId !== version.proposalId ||
-    candidate.metadata.changeRequest.requestId !== version.requestId ||
-    !isDeepStrictEqual(candidate.metadata.producer, version.actor)
-  ) {
-    throw new NotebookError('recovery_required');
-  }
+  assertProposalVersionCommit(candidate, version);
   const paths = [...new Set([...Object.keys(base.files), ...Object.keys(candidate.files)])]
     .filter((path) => base.files[path] !== candidate.files[path])
     .sort(compareCodeUnits);

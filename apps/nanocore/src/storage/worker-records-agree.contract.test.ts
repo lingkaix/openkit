@@ -4,18 +4,23 @@ import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:f
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { type Core, copyRoot, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import { dispatchFor, handIn, openGoal } from '../test-support/goal-work.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
+  accepted,
   endOfTask,
   type OutsideHost,
   openWorkers,
+  restart,
   seedWorkers,
   startTask,
   type WorkerSeed,
   type WorkerTask,
 } from '../test-support/outside-host.js';
-import { workspaceGenerationPath } from './fs-layout.js';
+import { countOpenSandboxes } from '../test-support/worker-secret.js';
+import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 
 /** A new identity for a backup. */
 const newBackupId = () => `wsbak_${randomUUID().replace(/^(.{14})./, '$17')}`;
@@ -317,4 +322,75 @@ describe('the stored records of the work of a Worker', () => {
     await host.disconnect();
     expect(await backUp(core)).toEqual(good);
   });
+
+  /** Removes the version from the stored record of one ended Task, as damage would. */
+  const dropTaskVersion = ({ dataRoot }: Core, workspaceId: string, threadId: string) => {
+    const deployment = new Database(coreDbPath(dataRoot), { readonly: true });
+    const { generation } = deployment
+      .prepare(
+        'SELECT active_db_generation AS generation FROM workspace_registry WHERE workspace_id = ?'
+      )
+      .get(workspaceId) as { readonly generation: number };
+    deployment.close();
+    const root = join(dataRoot, 'workspaces', workspaceId);
+    const database = new Database(workspaceGenerationPath(root, workspaceId, generation));
+    const stored = database.prepare(
+      'SELECT task_instances_json AS json FROM control_threads WHERE id = ?'
+    );
+    const read = () => (stored.get(threadId) as { readonly json: string }).json;
+    const tasks = Object.values(JSON.parse(read()) as Record<string, Record<string, unknown>>);
+    expect(tasks).toMatchObject([{ state: 'Completed', revision: expect.any(Number) }]);
+    database
+      .prepare(
+        'UPDATE control_threads SET task_instances_json = json_remove(task_instances_json, ?) WHERE id = ?'
+      )
+      .run(`$."${tasks[0]!.taskId}".revision`, threadId); // write-time-exception: damage
+    expect(read()).not.toContain('"revision"');
+    database.close();
+  };
+
+  it('still let the Workspace be backed up, archived and restored when an ended Task lost its version', async () => {
+    // A-STO-57: these only have to know that the Task is not unfinished work.
+    const goal = await openGoal(seed, provider, ({ record, results }) => {
+      const [task] = record.tasks;
+      if (!task)
+        return results.length === 0
+          ? dispatchFor(record, 'Write the guide.')
+          : { text: 'I gave the work to a Worker.' };
+      if (!task.turns[0]?.completedAt) return { text: 'The Worker works.' };
+      const [items] = results;
+      if (!items)
+        return { toolCalls: [{ name: 'thread_items', arguments: { threadId: task.threadId } }] };
+      if (results.length > 1) return { text: 'I handed it in.' };
+      const answer = items.items.findLast(
+        ({ type }: { type: string }) => type === 'assistant-message'
+      );
+      return handIn(record, answer.id);
+    });
+    await goal.selectCard();
+    const worker = await goal.worker();
+    worker.say('The guide is written.');
+    accepted(await worker.finish());
+    await goal.decide('goal.completion.accept');
+    await goal.shows('the end of the Goal', (view) => view.goal.disposition);
+    const core = goal.core();
+    await expect.poll(() => countOpenSandboxes(core, seed), { timeout: 45_000 }).toBe(0);
+    await goal.host.disconnect();
+    await core.stop();
+    const { workspaceId } = goal;
+    dropTaskVersion(core, workspaceId, worker.lineage.threadId);
+
+    const next = await restart(core, { host: goal.host });
+    const { owner, administrator } = seed.team;
+    const backupId = newBackupId();
+    const capture = { workspaceId, backupId, purpose: 'backup' };
+    const captured = await next.call('workspace.backup-capture', capture, administrator.session);
+    expect(captured.body, captured.raw).toMatchObject({ disposition: 'sealed' });
+    const archived = await next.call('workspace.archive', { workspaceId }, owner.session);
+    expect(archived.body, archived.raw).toMatchObject({ state: 'archived' });
+    const input = await reviewedRestore(next, workspaceId, backupId, administrator.session);
+    const restored = await next.call('workspace.backup-restore', input, administrator.session);
+    expect(restored.body, restored.raw).toMatchObject({ disposition: 'restored' });
+    await goal.host.disconnect();
+  }, 240_000);
 });

@@ -4,6 +4,7 @@ import { lstatSync, mkdirSync } from 'node:fs';
 import { lstat, mkdir, rename, rm } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
 import { setImmediate as yieldToMain } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { isMainThread } from 'node:worker_threads';
 import {
   compareCodeUnits,
@@ -16,6 +17,7 @@ import {
   fileWorkerExecNotebookGit,
   fileWorkerFindNotebookIntroducingCommits,
 } from '../storage/file-worker-client.js';
+import type { NotebookProposalVersionRecord } from './knowledge-records.js';
 import { NotebookError } from './notebook-error.js';
 import { readNotebookInventory } from './notebook-inventory.js';
 import { DEFAULT_SCOPE_KNOWLEDGE_SCHEMA_TEXT, parseScopeKnowledgeSchema } from './okf.js';
@@ -476,6 +478,27 @@ interface NotebookGitCommand {
   readonly args: readonly string[];
   readonly input?: string;
   readonly author?: string;
+}
+
+/**
+ * Refuses a stored Proposal version when the commit that it names was made for something else. The
+ * commit says which Proposal it belongs to, which request made it and who wrote it, and each writer
+ * stores the same facts with the version. Every reader of a version asks this, so a version that
+ * cannot be opened is not offered for a decision either.
+ */
+export function assertProposalVersionCommit(
+  commit: { readonly parentRevision: string | null; readonly metadata: NotebookCommitMetadata },
+  version: NotebookProposalVersionRecord
+): void {
+  const { authority, changeRequest, producer } = commit.metadata;
+  if (
+    commit.parentRevision !== version.baseRevision ||
+    authority.kind !== 'proposal' ||
+    authority.proposalId !== version.proposalId ||
+    changeRequest.requestId !== version.requestId ||
+    !isDeepStrictEqual(producer, version.actor)
+  )
+    throw new NotebookError('recovery_required');
 }
 
 /** One bare Git content authority; it owns no live authorization, command receipts or editing lifecycle. */

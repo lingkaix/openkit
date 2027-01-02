@@ -9,7 +9,7 @@ import type {
   NotebookProposalVersionRecord,
   NotebookSuppressionRecord,
 } from './knowledge-records.js';
-import { type KnowledgeNotebook, NotebookError } from './notebook.js';
+import { assertProposalVersionCommit, type KnowledgeNotebook, NotebookError } from './notebook.js';
 import { comparisonOfProposal } from './notebook-audience.js';
 import { pageScopeOf } from './notebook-edit.js';
 import {
@@ -19,10 +19,11 @@ import {
 } from './notebook-suppressions.js';
 
 /** Inspected Proposal version read directly from its immutable Git commit. */
-export interface InspectedAttentionProposal {
+export interface InspectedProposalVersion {
   readonly version: NotebookProposalVersionRecord;
   readonly metadata: Awaited<ReturnType<KnowledgeNotebook['inspectRevisionAsync']>>['metadata'];
   readonly changedPaths: readonly string[];
+  readonly entries: Readonly<Record<string, string>>;
   readonly target: { readonly knowledgePageId: string } | { readonly changedPageIds: string[] };
   readonly comparison: ReturnType<typeof comparisonOfProposal>;
 }
@@ -58,18 +59,12 @@ export function isExternalNotebookStoreDamaged(error: unknown): boolean {
 }
 
 /** Reads a Proposal version's diff, metadata, and target directly from its immutable Git commit. */
-export async function inspectAttentionProposalInGit(
+export async function inspectProposalVersionInGit(
   notebook: KnowledgeNotebook,
   version: NotebookProposalVersionRecord
-): Promise<InspectedAttentionProposal> {
+): Promise<InspectedProposalVersion> {
   const inspected = await notebook.inspectRevisionAsync(version.proposedRevision);
-  if (
-    inspected.parentRevision !== version.baseRevision ||
-    inspected.metadata.authority.kind !== 'proposal' ||
-    inspected.metadata.authority.proposalId !== version.proposalId
-  ) {
-    throw new NotebookError('recovery_required');
-  }
+  assertProposalVersionCommit(inspected, version);
   const changedPaths = await notebook.changedPagePathsAsync(
     version.baseRevision,
     version.proposedRevision
@@ -94,6 +89,7 @@ export async function inspectAttentionProposalInGit(
     version,
     metadata: inspected.metadata,
     changedPaths,
+    entries: inspected.entries,
     target,
     comparison,
   };
@@ -126,7 +122,7 @@ export async function buildProposalAttentionRows(input: {
   readonly filterVisible?: (
     healthy: readonly {
       readonly entry: NotebookProposalState;
-      readonly inspected: InspectedAttentionProposal;
+      readonly inspected: InspectedProposalVersion;
     }[]
   ) => Promise<readonly boolean[]>;
   readonly maySeeDamaged: () => Promise<boolean>;
@@ -151,13 +147,13 @@ export async function buildProposalAttentionRows(input: {
   const rows: HumanAttentionRow[] = [];
   const healthy: Array<{
     readonly entry: NotebookProposalState;
-    readonly inspected: InspectedAttentionProposal;
+    readonly inspected: InspectedProposalVersion;
   }> = [];
   const damagedOpen: Array<{ readonly proposalId: string; readonly createdAt: string }> = [];
 
   for (const entry of open) {
     try {
-      const inspected = await inspectAttentionProposalInGit(notebook, entry.latestVersion);
+      const inspected = await inspectProposalVersionInGit(notebook, entry.latestVersion);
       healthy.push({ entry, inspected });
     } catch (error) {
       if (!isProposalDamageError(error)) throw error;

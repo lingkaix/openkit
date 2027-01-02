@@ -44,6 +44,7 @@ import {
   serverNotebookStorageOperations,
 } from './knowledge-storage-operations.js';
 import {
+  assertProposalVersionCommit,
   DEFAULT_NOTEBOOK_INDEX,
   KnowledgeNotebook,
   type NotebookCommitMetadata,
@@ -1077,15 +1078,9 @@ async function readProposedVersionPages(
   readonly after: Readonly<Record<string, string>>;
   readonly sourceReferences: readonly string[];
 }> {
-  const { baseRevision, proposedRevision, proposalId } = version;
+  const { baseRevision, proposedRevision } = version;
   const inspected = await notebook.inspectRevisionAsync(proposedRevision);
-  if (
-    inspected.parentRevision !== baseRevision ||
-    inspected.metadata.authority.kind !== 'proposal' ||
-    inspected.metadata.authority.proposalId !== proposalId
-  ) {
-    throw new NotebookError('recovery_required');
-  }
+  assertProposalVersionCommit(inspected, version);
   const paths = await notebook.changedPagePathsAsync(baseRevision, proposedRevision);
   if (paths.length === 0) {
     throw new NotebookError('recovery_required');
