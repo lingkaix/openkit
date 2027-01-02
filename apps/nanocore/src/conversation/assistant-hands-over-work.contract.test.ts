@@ -43,18 +43,20 @@ const INTENT = 'Publish one field guide';
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
+/** One deployment for every case that does not stop Core. Each case has its own conversation in it. */
+let core: Core;
+let host: OutsideHost;
 
 beforeAll(async () => {
   provider = await startModelProvider();
   seed = await seedWorkers(provider);
   await arrangeConversationPolicy(seed.team.dataRoot, seed.team.administrator.userId);
+  ({ core, host } = await openWorkers(seed));
 });
 afterAll(async () => {
   await disposeCores();
   await provider?.close();
 });
-
-const open = openWorkers;
 
 type Call = { readonly name: string; readonly arguments: unknown };
 
@@ -62,16 +64,24 @@ type Call = { readonly name: string; readonly arguments: unknown };
 function propose(...rounds: readonly (readonly Call[])[]): unknown[] {
   const results: unknown[] = [];
   let next = 0;
-  provider.answer = (request: ModelRequest): ModelReply => {
-    // A title request names a Thread and is no call of this case.
-    if (titleWords(request) !== null) return { text: 'Named work' };
+  replyInConversation((request) => {
     const result = lastToolResult(request);
     if (result !== undefined) results.push(result);
     // A question about something else has its own Turn and no calls of this case.
     const toolCalls = rounds[next++];
     return toolCalls ? { toolCalls } : { text: 'Shall I start this?' };
-  };
+  });
   return results;
+}
+/**
+ * Replies to the requests of a conversation: every person in this file begins with "Have somebody".
+ * A request for the title of a Thread, and a Goal of an earlier case that works in the background, take no reply of a case.
+ */
+function replyInConversation(reply: (request: ModelRequest) => ModelReply | Promise<ModelReply>) {
+  provider.answer = (request) => {
+    if (titleWords(request) !== null) return { text: 'Named work' };
+    return request.raw.includes('Have somebody') ? reply(request) : { text: 'Nothing to do.' };
+  };
 }
 /** The words that a request wants a title for, or null for every other request of a model. */
 function titleWords({ body }: ModelRequest): string | null {
@@ -91,9 +101,13 @@ const goal = (value: object = { intent: INTENT }): Call => ({
   arguments: value,
 });
 
-/** A person in their private conversation with the Assistant. */
+/** A new Workspace of this person. */
+const openWorkspace = async (core: Core, name: string, { session }: Person = seed.team.owner) =>
+  ok(await core.call('workspace.create', { name }, session)).id as string;
+
+/** A person in their private conversation with the Assistant. They have one in each Workspace, so each case opens its own. */
 async function talk(core: Core, person: Person = seed.team.owner) {
-  const { workspaceId } = seed.team;
+  const workspaceId = await openWorkspace(core, 'Shared', person);
   const call = (operation: string, input: object = {}, requestId?: string) =>
     core.call(operation, { workspaceId, ...input }, person.session, requestId);
   const { id: threadId } = ok(await call('thread.create', { name: 'Talk', visibility: 'private' }));
@@ -104,6 +118,7 @@ async function talk(core: Core, person: Person = seed.team.owner) {
       requestId
     );
   return {
+    workspaceId,
     threadId,
     call,
     submit,
@@ -136,24 +151,45 @@ const titled = (items: readonly { title?: string }[], title: string) =>
   items.filter((item) => item.title === title);
 
 /** The Task that a conversation shows, after its Worker has ended. */
-async function taskOf(core: Core, host: OutsideHost, { items, threads, threadId }: Talk) {
+async function taskOf(
+  core: Core,
+  host: OutsideHost,
+  { workspaceId, items, threads, threadId }: Talk
+) {
   const [handoff] = titled(await items(), 'Task Mode handoff') as { causationId: string }[];
   if (!handoff) throw new Error('The conversation shows no Task.');
   const thread = (await threads()).find(
     (one: { parentThreadId?: string }) => one.parentThreadId === threadId
   );
-  const { workspaceId, owner } = seed.team;
   const place = { workspaceId, threadId: thread.id, turnId: handoff.causationId };
-  const end = await endOfTask(core, host, place, owner);
+  const end = await endOfTask(core, host, place, seed.team.owner);
   const worker = host.turns.find(({ lineage }) => lineage.turnId === place.turnId);
   return { thread, end, worker };
 }
 
+/** The Threads of the Workspace and the Turns that the Host got: a start of work adds to both. */
+const allWork = async ({ threads }: Talk) => ({
+  threads: (await threads()).map(({ id }: { id: string }) => id).sort(),
+  turns: host.turns.map(({ lineage }) => lineage.turnId),
+});
+
+/** The Goal that the conversation shows as the confirmed work, and the Thread that received it. */
+async function shownGoal({ call, items, threads }: Talk) {
+  const shown = titled(await items(), 'Goal Mode handoff') as unknown as {
+    causationId: string;
+    summary: string;
+  }[];
+  expect(shown).toHaveLength(1);
+  const { causationId: goalId, summary } = shown[0]!;
+  const thread = (await threads()).find(({ id }: { id: string }) => summary.includes(id));
+  expect(thread, 'the conversation names the Thread of the Goal').toBeDefined();
+  return ok(await call('goal.read', { threadId: thread.id, goalId }));
+}
+
 describe('a proposal', () => {
   it('shows the exact work and its Workspace, and starts nothing', async () => {
-    const { core, host } = await open(seed);
     const talking = await talk(core);
-    const count = (await talking.threads()).length;
+    const before = await allWork(talking);
     const work = { ...TASK, agentId: WORKER_AGENT };
     const results = propose([task(work)]);
     const requestId = randomUUID();
@@ -166,12 +202,12 @@ describe('a proposal', () => {
         turn: { status: 'completed' },
         item: {
           type: 'user-input-request',
-          assistantHandoff: { kind: 'task', targetWorkspaceId: seed.team.workspaceId, ...work },
+          assistantHandoff: { kind: 'task', targetWorkspaceId: talking.workspaceId, ...work },
         },
       },
     });
     const [question] = reply.body.item.questions;
-    for (const shown of ['Shared', seed.team.workspaceId, WORKER_AGENT, TASK.input])
+    for (const shown of ['Shared', talking.workspaceId, WORKER_AGENT, TASK.input])
       expect(question.question).toContain(shown);
     expect(results).toMatchObject([{ code: 'handoff_confirmation_required' }]);
     expect(await talking.items()).toEqual(
@@ -185,12 +221,10 @@ describe('a proposal', () => {
     const again = await talking.submit('Have somebody fix the build.', requestId);
     expect(again.body).toMatchObject({ outcome: 'clarification-needed', item: reply.body.item });
     expect(provider.requests).toHaveLength(asked);
-    expect(await talking.threads()).toHaveLength(count);
-    expect(host.turns).toEqual([]);
+    expect(await allWork(talking)).toEqual(before);
   });
 
   it('is one for each answer, and the first one stands', async () => {
-    const { core } = await open(seed);
     const talking = await talk(core);
     const results = propose([task()], [goal()]);
     const item = await talking.ask();
@@ -203,11 +237,11 @@ describe('a proposal', () => {
   });
 
   it('is not asked when the Assistant ends without an answer', async () => {
-    const { core } = await open(seed);
     const talking = await talk(core);
     let asked = 0;
-    provider.answer = () =>
-      asked++ === 0 ? { toolCalls: [task()] } : { status: 400, message: 'No.' };
+    replyInConversation(() =>
+      asked++ === 0 ? { toolCalls: [task()] } : { status: 400, message: 'No.' }
+    );
     expect(await talking.submit()).toMatchObject({
       status: 200,
       body: {
@@ -230,7 +264,6 @@ describe('a proposal', () => {
     ['a credential', goal({ intent: `Use sk-${'a1B2'.repeat(12)}` }), 'handoff_holds_credential'],
     ['no words', task({ input: ' \n ' }), 'invalid_tool_input'],
   ])('is refused to the model for %s', async (_name, call, code) => {
-    const { core } = await open(seed);
     const talking = await talk(core);
     const results = propose([call]);
     expect((await talking.submit()).body.outcome).toBe('answered');
@@ -240,7 +273,6 @@ describe('a proposal', () => {
 
 describe('a confirmed proposal', () => {
   it('starts exactly the shown Task, and nothing else of the conversation goes along', async () => {
-    const { core, host } = await open(seed);
     const gatewayKey = {
       scopeKind: 'server' as const,
       ownerId: 'server',
@@ -346,8 +378,8 @@ describe('a confirmed proposal', () => {
   });
 
   it('starts once, also when the answer comes again', async () => {
-    const { core, host } = await open(seed);
     const talking = await talk(core);
+    const before = await allWork(talking);
     propose([task()]);
     const item = await talking.ask();
     const requestId = randomUUID();
@@ -358,28 +390,30 @@ describe('a confirmed proposal', () => {
     ok(first);
     ok(second);
     ok(await talking.answer(item, CONFIRM, requestId));
-    await taskOf(core, host, talking);
-    expect(host.turns).toHaveLength(1);
+    const { thread, worker } = await taskOf(core, host, talking);
+    expect(worker?.lineage.threadId).toBe(thread.id);
+    // One Thread and one Turn more in all, so no second start is hidden in an unrelated Thread.
+    expect(await allWork(talking)).toEqual({
+      threads: [...before.threads, thread.id].sort(),
+      turns: [...before.turns, worker!.lineage.turnId],
+    });
+    expect(
+      (await talking.threads()).filter(
+        (one: { parentThreadId?: string }) => one.parentThreadId === talking.threadId
+      )
+    ).toHaveLength(1);
     expect(titled(await talking.items(), 'Task Mode handoff')).toHaveLength(1);
   });
 
   it('creates exactly the shown Goal', async () => {
-    const { core } = await open(seed);
     const talking = await talk(core);
     propose([goal({ intent: `  ${INTENT}  ` })]);
     const item = await talking.ask();
     expect(item.assistantHandoff).toMatchObject({ kind: 'goal', intent: INTENT });
     ok(await talking.answer(item, CONFIRM));
-    const [handoff, ...more] = titled(await talking.items(), 'Goal Mode handoff') as {
-      causationId: string;
-      summary: string;
-    }[];
-    expect(more).toEqual([]);
-    const threadId = /th_[0-9a-f-]+/.exec(handoff?.summary ?? '')?.[0];
-    const goalView = ok(
-      await talking.call('goal.read', { threadId, goalId: handoff?.causationId })
-    );
+    const goalView = await shownGoal(talking);
     expect(goalView.goal.intent).toBe(INTENT);
+    const { threadId } = goalView.goal;
     const goalItems = ok(await talking.call('thread.items', { threadId })).items;
     expect(goalView.conversationThreadIds ?? []).not.toContain(talking.threadId);
     expect(JSON.stringify(goalView)).not.toContain(talking.threadId);
@@ -387,9 +421,7 @@ describe('a confirmed proposal', () => {
   });
 
   it('starts in the Workspace that the question names', async () => {
-    const { core } = await open(seed);
-    const { owner } = seed.team;
-    const receiver = ok(await core.call('workspace.create', { name: 'Garden' }, owner.session)).id;
+    const receiver = await openWorkspace(core, 'Garden');
     const talking = await talk(core);
     propose([goal({ intent: INTENT, targetWorkspaceId: receiver })]);
     const item = await talking.ask();
@@ -400,9 +432,8 @@ describe('a confirmed proposal', () => {
   });
 
   it('starts nothing when the person lost the receiving Workspace, and says so', async () => {
-    const { core } = await open(seed);
     const { owner, member } = seed.team;
-    const receiver = ok(await core.call('workspace.create', { name: 'Garden' }, owner.session)).id;
+    const receiver = await openWorkspace(core, 'Garden');
     await joinWorkspace(core, receiver, owner, member);
     const talking = await talk(core, member);
     propose([goal({ intent: INTENT, targetWorkspaceId: receiver })]);
@@ -415,14 +446,13 @@ describe('a confirmed proposal', () => {
   });
 
   it('refuses, once, a Goal whose Workspace was deleted meanwhile, and the next one starts', async () => {
-    const { core } = await open(seed);
     const { owner } = seed.team;
-    const receiver = ok(await core.call('workspace.create', { name: 'Garden' }, owner.session)).id;
+    const receiver = await openWorkspace(core, 'Garden');
     const talking = await talk(core);
     propose([goal({ intent: INTENT, targetWorkspaceId: receiver })]);
     const item = await talking.ask();
     const archive = { workspaceId: receiver, deleteAfter: true };
-    ok(await core.call('workspace.archive', archive, owner.session));
+    expect(ok(await core.call('workspace.archive', archive, owner.session)).state).toBe('deleted');
     ok(await talking.answer(item, CONFIRM));
     await expect
       .poll(async () => titled(await talking.items(), 'Handoff refused'), { timeout: 20_000 })
@@ -438,34 +468,22 @@ describe('a confirmed proposal', () => {
     expect(titled(await talking.items(), 'Handoff refused')).toHaveLength(1);
   });
 
-  /** The Goal that the conversation shows as the confirmed work. */
-  async function shownGoal({ call, items }: Talk) {
-    const [handoff, ...more] = titled(await items(), 'Goal Mode handoff') as {
-      causationId: string;
-      summary: string;
-    }[];
-    expect(more).toEqual([]);
-    const threadId = /th_[0-9a-f-]+/.exec(handoff?.summary ?? '')?.[0];
-    return ok(await call('goal.read', { threadId, goalId: handoff?.causationId })).goal;
-  }
   /** Creates a Goal as the person does with a request ID of their own choice. */
   const createGoal = async ({ call }: Talk, intent: string, requestId: string) =>
     ok(await call('goal.create', { intent, requestId }, requestId)).goal;
 
   it('starts beside another Goal that the person made with the ID of the question', async () => {
-    const { core } = await open(seed);
     const talking = await talk(core);
     propose([goal()]);
     const item = await talking.ask();
     const other = await createGoal(talking, 'Other work', item.userInputRequestId);
     ok(await talking.answer(item, CONFIRM));
-    const started = await shownGoal(talking);
+    const { goal: started } = await shownGoal(talking);
     expect(started.goalId).not.toBe(other.goalId);
     expect(started.intent).toBe(INTENT);
   });
 
   it('never shows a Goal with another intent as the confirmed one, also in its place', async () => {
-    const { core } = await open(seed);
     const talking = await talk(core);
     propose([goal()]);
     const item = await talking.ask();
@@ -477,7 +495,6 @@ describe('a confirmed proposal', () => {
   });
 
   it('shows the Goal that an earlier start created and did not record', async () => {
-    const { core } = await open(seed);
     const talking = await talk(core);
     propose([goal()]);
     const item = await talking.ask();
@@ -486,14 +503,13 @@ describe('a confirmed proposal', () => {
     const first = await createGoal(talking, INTENT, goalRequestId);
     const count = (await talking.threads()).length;
     ok(await talking.answer(item, CONFIRM));
-    expect((await shownGoal(talking)).goalId).toBe(first.goalId);
+    expect((await shownGoal(talking)).goal.goalId).toBe(first.goalId);
     expect(await talking.threads()).toHaveLength(count);
   });
 
   it('starts a Task in another Workspace, where its Turn names the Thread without a parent', async () => {
-    const { core } = await open(seed);
     const { owner } = seed.team;
-    const receiver = ok(await core.call('workspace.create', { name: 'Garden' }, owner.session)).id;
+    const receiver = await openWorkspace(core, 'Garden');
     const talking = await talk(core);
     propose([task({ ...TASK, agentId: WORKER_AGENT, targetWorkspaceId: receiver })]);
     ok(await talking.answer(await talking.ask(), CONFIRM));
@@ -508,47 +524,40 @@ describe('a confirmed proposal', () => {
     // Nothing in the receiving Workspace points at the private conversation.
     expect(thread).toMatchObject({ threadSource: 'worker' });
     expect(thread.parentThreadId ?? null).toBeNull();
-    const place = { workspaceId: receiver, threadId: thread.id, turnId: handoff?.causationId };
-    expect(ok(await core.call('turn.read', place, owner.session))).toMatchObject({
-      id: handoff?.causationId,
+    const place = { workspaceId: receiver, threadId: thread.id, turnId: handoff!.causationId };
+    expect(await endOfTask(core, host, place, owner)).toMatchObject({
+      id: handoff!.causationId,
+      threadId: thread.id,
+      status: 'completed',
     });
   });
 
   it('starts after Core stopped between the answer and the start', async () => {
-    const { core, host } = await open(seed);
+    const { core, host } = await openWorkers(seed);
     const talking = await talk(core);
     propose([task()]);
     const item = await talking.ask();
     // The conversation is busy, so the answer is stored and the work waits for the end of the Turn.
-    let release = () => {};
-    const held = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    provider.answer = async () => {
-      await held;
+    const asked = Promise.withResolvers<void>();
+    const held = Promise.withResolvers<void>();
+    replyInConversation(async () => {
+      asked.resolve();
+      await held.promise;
       return { text: 'Late.' };
-    };
+    });
     const busy = talking.submit('And something else.').catch(() => null);
-    await expect
-      .poll(
-        async () =>
-          ok(
-            await talking.call('thread.read', {
-              threadId: talking.threadId,
-            })
-          ).turns?.at(-1)?.status ?? 'running'
-      )
-      .toBe('running');
+    await asked.promise;
     ok(await talking.answer(item, CONFIRM));
     expect(titled(await talking.items(), 'Task Mode handoff')).toEqual([]);
     // The Host loses its Core too, and comes back to the new one.
     await host.disconnect();
     await core.kill();
-    release();
+    held.resolve();
     await busy;
     const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
     await host.connect();
-    const { workspaceId, owner } = seed.team;
+    const { workspaceId } = talking;
+    const { owner } = seed.team;
     const items = async () =>
       ok(
         await next.call('thread.items', { workspaceId, threadId: talking.threadId }, owner.session)
@@ -584,23 +593,26 @@ it.each([
 ])(
   'starts nothing when the person %s, and the conversation shows it',
   async (_name, end, shown) => {
-    const { core, host } = await open(seed);
     const talking = await talk(core);
-    const count = (await talking.threads()).length;
+    const before = await allWork(talking);
     propose([task()]);
     const item = await talking.ask();
     ok(await end(talking, item));
     expect(await talking.items()).toEqual(
       expect.arrayContaining([expect.objectContaining({ ...shown, causationId: item.id })])
     );
-    expect(await talking.threads()).toHaveLength(count);
-    expect(host.turns).toEqual([]);
+    expect(await allWork(talking)).toEqual(before);
   }
 );
 
 it('starts nothing when the conversation ends before the answer, and it shows that', async () => {
-  const { core, host } = await open(seed);
   const talking = await talk(core);
+  // The archived conversation itself leaves the list of Threads.
+  const otherWork = async () => {
+    const { threads, turns } = await allWork(talking);
+    return { threads: threads.filter((id: string) => id !== talking.threadId), turns };
+  };
+  const before = await otherWork();
   propose([task()]);
   const item = await talking.ask();
   ok(await talking.call('thread.archive', { threadId: talking.threadId }));
@@ -609,16 +621,15 @@ it('starts nothing when the conversation ends before the answer, and it shows th
       expect.objectContaining({ title: 'Request ended', causationId: item.id }),
     ])
   );
-  expect((await talking.answer(item, CONFIRM)).status).toBeGreaterThanOrEqual(400);
-  const tasks = (await talking.threads()).filter(
-    (one: { parentThreadId?: string }) => one.parentThreadId === talking.threadId
-  );
-  expect(tasks).toEqual([]);
-  expect(host.turns).toEqual([]);
+  expect(await talking.answer(item, CONFIRM)).toMatchObject({
+    status: 409,
+    body: { code: 'pending_request_already_decided' },
+  });
+  expect(await otherWork()).toEqual(before);
 });
 
 it('starts nothing when nobody answered in time, and the conversation shows it', async () => {
-  const { core, host } = await open(seed);
+  const { core, host } = await openWorkers(seed);
   const talking = await talk(core);
   const count = (await talking.threads()).length;
   propose([task()]);
@@ -627,7 +638,7 @@ it('starts nothing when nobody answered in time, and the conversation shows it',
   await core.stop();
   const later = await startCore({ dataRoot: core.dataRoot, mode: 'server', daysLater: 2 });
   const owner = await openSession(later, 'owner');
-  const { workspaceId } = seed.team;
+  const { workspaceId } = talking;
   const call = (operation: string, input: object) =>
     later.call(operation, { workspaceId, ...input }, owner.session);
   const items = async () => ok(await call('thread.items', { threadId: talking.threadId })).items;
@@ -639,19 +650,24 @@ it('starts nothing when nobody answered in time, and the conversation shows it',
     userInputRequestId: item.userInputRequestId,
     answers: { handoff: [CONFIRM] },
   });
-  expect(answer.status).toBeGreaterThanOrEqual(400);
+  expect(answer).toMatchObject({
+    status: 409,
+    body: { code: 'pending_request_already_decided' },
+  });
   expect(ok(await call('thread.list', {})).items).toHaveLength(count);
   expect(titled(await items(), 'Task Mode handoff')).toEqual([]);
 });
 
 it('stopping an active Assistant chat answers the waiting submission and replay with 499 provider_call_aborted and stores the Turn as interrupted, while a provider failure settles as 200 refused', async () => {
-  const { core } = await open(seed);
   const talking = await talk(core);
   const previousAnswer = provider.answer;
-  provider.answer = () => ({ text: 'Holding...', hold: true });
+  replyInConversation(() => ({ text: 'Holding...', hold: true }));
   try {
     const requestId = randomUUID();
-    const pendingSubmit = talking.submit('Draft a summary that I will stop mid-flight.', requestId);
+    const pendingSubmit = talking.submit(
+      'Have somebody draft a summary that I will stop.',
+      requestId
+    );
     await expect
       .poll(() => provider.waiting(), { timeout: 15_000, interval: 50 })
       .toBeGreaterThanOrEqual(1);
@@ -677,7 +693,7 @@ it('stopping an active Assistant chat answers the waiting submission and replay 
 
     // Replaying the exact same requestId returns the same typed 499 confirmation.
     const replayAborted = await talking.submit(
-      'Draft a summary that I will stop mid-flight.',
+      'Have somebody draft a summary that I will stop.',
       requestId
     );
     expect(replayAborted).toMatchObject({
@@ -686,7 +702,7 @@ it('stopping an active Assistant chat answers the waiting submission and replay 
     });
 
     // Negative control: a provider failure without a stop must NOT look like a stop.
-    provider.answer = () => ({ status: 500, message: 'Upstream down' });
+    replyInConversation(() => ({ status: 500, message: 'Upstream down' }));
     const failedResponse = await talking.submit('Trigger a provider error without stopping.');
     expect(ok(failedResponse)).toMatchObject({
       outcome: 'refused',
@@ -704,10 +720,9 @@ it('stopping an active Assistant chat answers the waiting submission and replay 
 }, 60_000);
 
 it('cannot be answered by an administrator for the person, and nothing starts', async () => {
-  const { core, host } = await open(seed);
-  const { workspaceId, administrator } = seed.team;
   const talking = await talk(core);
-  const count = (await talking.threads()).length;
+  const { workspaceId } = talking;
+  const before = await allWork(talking);
   propose([task()]);
   const item = await talking.ask();
   const input = {
@@ -716,11 +731,13 @@ it('cannot be answered by an administrator for the person, and nothing starts', 
     userInputRequestId: item.userInputRequestId,
     answers: { handoff: [CONFIRM] },
   };
-  const answer = await core.call('question.answer', input, administrator.session);
-  expect(answer.status).toBeGreaterThanOrEqual(400);
+  const answer = await core.call('question.answer', input, seed.team.administrator.session);
+  // The answer is the same as for a request that does not exist.
+  expect(answer, answer.raw).toMatchObject({ status: 409, body: { code: 'recovery_required' } });
   expect(await talking.items()).not.toEqual(
     expect.arrayContaining([expect.objectContaining({ type: 'user-input-response' })])
   );
-  expect(await talking.threads()).toHaveLength(count);
-  expect(host.turns).toEqual([]);
+  expect(await allWork(talking)).toEqual(before);
+  // The question still waits for its person.
+  ok(await talking.answer(item, 'Do not start'));
 });

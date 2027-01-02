@@ -155,16 +155,29 @@ const callers = (): readonly (readonly [string, Caller])[] => [
   ['an administrator', team.administrator.session],
 ];
 
+/**
+ * Core refused this to the caller. An error of Core, an operation that holds the Workspace for a moment,
+ * and a mistake in the input are no such refusal, and prove nothing about a deletion.
+ */
+function expectRefusal({ status, body, raw }: Reply, what: string, hidden?: string): void {
+  expect(status, `${what}: ${raw}`).toBeGreaterThan(400);
+  expect(status, `${what}: ${raw}`).toBeLessThan(500);
+  expect([...BUSY, 'invalid_request'], `${what}: ${raw}`).not.toContain(body?.code);
+  if (hidden !== undefined) expect(raw, what).not.toContain(hidden);
+}
+
 /** Whether each caller reads the content; a Workspace is open to all of them or closed to all of them. */
 async function access(core: Core, reads = content): Promise<'open' | 'closed'> {
   const seen = new Set<string>();
   for (const [name, caller] of callers()) {
     for (const { name: what, operation, input, marker } of reads) {
       const reply = await call(core, operation, input, caller);
-      if (reply.status !== 200) expect(reply.raw, `${what} for ${name}`).not.toContain(marker);
+      if (reply.status === 200) expect(reply.raw, `${what} for ${name}`).toContain(marker);
+      else expectRefusal(reply, `${what} for ${name}`, marker);
       seen.add(reply.status === 200 ? 'open' : 'closed');
     }
     const listed = await call(core, 'workspace.list', {}, caller);
+    ok(listed);
     seen.add(listed.raw.includes(team.workspaceId) ? 'open' : 'closed');
   }
   expect([...seen]).toHaveLength(1);
@@ -407,45 +420,74 @@ afterAll(async () => {
 });
 
 describe('a deleted Workspace', () => {
-  it('gives nobody its content or its place in a list, also after a crash', async () => {
-    // A-STO-101, A-POL-121
-    let core = await resume();
+  /** What people and programs get from one deleted Workspace, first at once and then after a crash. */
+  let afterwards: () => readonly {
+    readonly content: 'open' | 'closed';
+    readonly knowledge: 'open' | 'closed';
+    readonly unarchive: readonly (readonly [string, Reply])[];
+    readonly credential: Awaited<ReturnType<typeof presentCredential>>;
+  }[];
+  let first: () => WorkspaceDeletionState;
+  let repeated: () => WorkspaceDeletionState;
+
+  beforeAll(async () => {
+    const { workspaceId, owner } = team;
     const requestId = randomUUID();
-    const deletion = ok(await remove(core, team.owner.session, requestId));
-    expect(deletion.deletion).toMatchObject({ workspaceId: team.workspaceId, status: 'deleted' });
-    for (const restarted of [false, true]) {
-      if (restarted) {
-        await core.kill();
-        core = await start(core.dataRoot);
-      }
-      expect(await access(core)).toBe('closed');
-      for (const [name, caller] of callers()) {
-        const { workspaceId } = team;
-        const revived = await call(core, 'workspace.unarchive', { workspaceId }, caller);
-        expect(revived.status, `${name}: ${revived.raw}`).toBeGreaterThanOrEqual(400);
-      }
-    }
-    // The same request is answered with the same deletion.
-    expect(ok(await remove(core, team.owner.session, requestId)).deletion).toMatchObject({
-      workspaceId: team.workspaceId,
-      status: 'deleted',
+    let core = await resume();
+    first = await partOfSetup(async () => {
+      expect(await access(core, knowledge())).toBe('open');
+      return ok(await remove(core, owner.session, requestId)).deletion;
     });
+    afterwards = await partOfSetup(async () => {
+      const seen = [];
+      for (const restarted of [false, true]) {
+        if (restarted) {
+          await core.kill();
+          core = await start(core.dataRoot);
+        }
+        const { tool, grantId } = secret();
+        const unarchive: [string, Reply][] = [];
+        for (const [name, caller] of callers())
+          unarchive.push([name, await call(core, 'workspace.unarchive', { workspaceId }, caller)]);
+        seen.push({
+          content: await access(core),
+          knowledge: await access(core, knowledge()),
+          unarchive,
+          credential: await presentCredential(core, operator, upstream, tool, grantId),
+        });
+      }
+      return seen;
+    });
+    repeated = await partOfSetup(
+      async () => ok(await remove(core, owner.session, requestId)).deletion
+    );
+    await core.stop();
+  }, 120_000);
+
+  it('gives nobody its content or its place in a list, also after a crash', () => {
+    // A-STO-101, A-POL-121
+    const deleted = { workspaceId: team.workspaceId, status: 'deleted' };
+    expect(first()).toMatchObject(deleted);
+    expect(afterwards().map(({ content }) => content)).toEqual(['closed', 'closed']);
+    for (const { unarchive } of afterwards())
+      for (const [name, reply] of unarchive) expectRefusal(reply, `unarchive for ${name}`);
+    // The same request is answered with the same deletion.
+    expect(repeated()).toMatchObject({ ...deleted, requestId: first().requestId });
   });
 
-  it('leaves nobody the use of its stored secret, also after a crash', async () => {
+  it('leaves nobody the use of its stored secret, also after a crash', () => {
     // A-STO-101, A-VLT-13
-    const { tool, grantId } = secret();
-    let core = await resume();
-    ok(await remove(core, team.owner.session));
-    for (const restarted of [false, true]) {
-      if (restarted) {
-        await core.kill();
-        core = await start(core.dataRoot);
-      }
-      const { reply, presented } = await presentCredential(core, operator, upstream, tool, grantId);
-      expect(reply.status, reply.raw).toBeGreaterThanOrEqual(400);
-      expect(presented).toEqual([]);
+    for (const { credential } of afterwards()) {
+      expectRefusal(credential.reply, 'the use of the grant');
+      expect(credential.presented).toEqual([]);
     }
+    expect(afterwards()).toHaveLength(2);
+  });
+
+  it('gives nobody its Knowledge, also after a crash', () => {
+    // A-STO-101
+    expect(first().status).toBe('deleted');
+    expect(afterwards().map(({ knowledge: seen }) => seen)).toEqual(['closed', 'closed']);
   });
 
   it('takes its stored secrets along, and none of another Workspace', async () => {
@@ -504,49 +546,30 @@ describe('a deleted Workspace', () => {
     await afterDeletion(core, requestId, deletion);
   });
 
-  it('gives nobody its Knowledge, also after a crash', async () => {
-    // A-STO-101
-    const reads = knowledge();
-    let core = await resume();
-    expect(await access(core, reads)).toBe('open');
-    ok(await remove(core, team.owner.session));
-    expect(await access(core, reads)).toBe('closed');
-    await core.kill();
-    core = await start(core.dataRoot);
-    expect(await access(core, reads)).toBe('closed');
-  });
-
-  it('is deleted by its owner or a current administrator, never by an ordinary member', async () => {
-    // A-POL-23, A-POL-76; SUP-WS-DELETE-RIGHTS-1222
+  it('needs a current authority, the exact confirmation and the current revision, and a member has no such authority', async () => {
+    // A-POL-23, A-FLT-58, A-POL-76; SUP-WS-DELETE-RIGHTS-1222
     const core = await resume();
-    for (const caller of [team.member.session, bearer]) {
-      const refused = await remove(core, caller);
-      expect(refused.status, refused.raw).toBe(403);
+    const { workspaceId, owner, member, outsider, administrator } = team;
+    const older = revision - 1;
+    const old = {
+      expectedRegistryRevision: older,
+      confirmation: `permanently-delete-workspace:${workspaceId}:${older}`,
+    };
+    for (const [name, status, caller, change] of [
+      ['no credential', 401, {}, {}],
+      ['a person outside the Workspace', 403, outsider.session, {}],
+      ['a member', 403, member.session, {}],
+      ['a Token of a member', 403, bearer, {}],
+      ['no confirmation', 400, owner.session, { confirmation: 'yes' }],
+      ['an older revision', 409, owner.session, old],
+    ] as const) {
+      const refused = await remove(core, caller, undefined, change);
+      expect(refused.status, `${name}: ${refused.raw}`).toBe(status);
     }
     expect(await access(core)).toBe('open');
-    ok(await remove(core, team.administrator.session));
+    // An administrator has the authority, also without a place in the Workspace.
+    ok(await remove(core, administrator.session));
     expect(await access(core)).toBe('closed');
-  });
-
-  it('needs a current authority, the exact confirmation and the current revision', async () => {
-    // A-POL-23, A-FLT-58
-    const core = await resume();
-    const { workspaceId, owner, outsider } = team;
-    const older = revision - 1;
-    for (const [name, reply] of [
-      ['no credential', await remove(core, {})],
-      ['a person outside the Workspace', await remove(core, outsider.session)],
-      ['no confirmation', await remove(core, owner.session, undefined, { confirmation: 'yes' })],
-      [
-        'an older revision',
-        await remove(core, owner.session, undefined, {
-          expectedRegistryRevision: older,
-          confirmation: `permanently-delete-workspace:${workspaceId}:${older}`,
-        }),
-      ],
-    ] as const)
-      expect(reply.status, `${name}: ${reply.raw}`).toBeGreaterThanOrEqual(400);
-    expect(await access(core)).toBe('open');
   });
 
   it('is closed or complete, never something between, wherever a crash interrupts its deletion', async () => {
@@ -569,13 +592,16 @@ describe('a deleted Workspace', () => {
       const requestId = randomUUID();
       await beforeDeletion(core);
       const crash = watchChanges(core, last);
+      // Core is killed before it answers, or it has finished.
       const reply = await remove(core, team.owner.session, requestId).catch(() => undefined);
       crash.stop();
       await core.kill();
       core = await start(core.dataRoot);
       const state = await access(core);
-      if (reply?.status === 200) expect(state).toBe('closed');
-      else interrupted += 1;
+      if (reply) {
+        ok(reply);
+        expect(state).toBe('closed');
+      } else interrupted += 1;
       if (state === 'closed') closed = last;
       else open = last;
       // Without an answer the outcome is unknown; the same request settles it.

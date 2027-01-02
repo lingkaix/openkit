@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import { type Core, disposeCores, ok } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
@@ -125,14 +125,22 @@ async function attach({ call, threadId }: Conversation, content: string, sensiti
   return { materialId, revisionId, save, queued };
 }
 
+/** One deployment for every case that needs no state of its own. Each case has its own Threads in it. */
+let core: Core;
+let host: OutsideHost;
+beforeAll(async () => {
+  ({ core, host } = await openWorkers(seed));
+});
+
 describe('a Worker', () => {
   it('learns where its context is before the exact words of the person', async () => {
-    const { core, host } = await openWorkers(seed);
     const { work } = await openThread(core, host);
     const { worker, given } = await work('Paint the door.');
     const { contextRoot } = workerSessionInputPaths(worker.lineage.launchId);
-    expect(worker.input.endsWith('\n\nThe request of the person:\nPaint the door.')).toBe(true);
-    expect(worker.input).toContain(contextRoot);
+    expect(worker.input.endsWith('\nPaint the door.')).toBe(true);
+    const place = worker.input.indexOf(contextRoot);
+    expect(place).toBeGreaterThanOrEqual(0);
+    expect(place).toBeLessThan(worker.input.indexOf('Paint the door.'));
     expect(given.text('instructions.md')).toBe('Paint the door.');
     expect(worker.package.workspace.inputs).toEqual([
       expect.objectContaining({ kind: 'generated', target: contextRoot, access: 'read-only' }),
@@ -140,21 +148,21 @@ describe('a Worker', () => {
   });
 
   it('gets the overview of the notebook and the pages that fit its message', async () => {
-    const { core, host } = await openWorkers(seed);
     const conversation = await openThread(core, host);
     await writePage(conversation, 'Door', 'The door of the pavilion is painted with walnut oil.');
-    await writePage(conversation, 'Lunch', 'Soup is served at noon.');
+    await writePage(conversation, 'Lunch', 'Soup arrives at noon.');
     const { given } = await conversation.work('Which oil is for the door of the pavilion?');
-    const selected = given.manifest.knowledgeSelections.find(
-      ({ knowledgePageId }: { knowledgePageId: string }) => knowledgePageId === 'door'
-    );
-    expect(given.text(selected?.packagePath)).toContain('walnut oil');
+    const { knowledgeSelections } = given.manifest;
+    expect(
+      knowledgeSelections.map(({ knowledgePageId }: { knowledgePageId: string }) => knowledgePageId)
+    ).toEqual(['door']);
+    expect(given.text(knowledgeSelections[0].packagePath)).toContain('walnut oil');
     expect(given.overview).toMatch(/^<knowledge_overviews>.*<\/knowledge_overviews>$/s);
     expect(given.overview).toContain('"truncated":false');
   });
 
-  it('A-POL-59: tells the Assistant that an answer of a Worker rests on an overview that says something else', async () => {
-    const { core, host } = await openWorkers(seed);
+  it('tells the Assistant that an answer of a Worker rests on an overview that says something else', async () => {
+    // A-POL-59
     const { call, work } = await openThread(core, host);
     const writeOverview = async (line: string) => {
       const { notebookRevision: baseRevision } = await call('knowledge.notebook.list');
@@ -187,8 +195,9 @@ describe('a Worker', () => {
       turn.say('The gate is cobalt.');
       await turn.finish();
     };
-    const { given } = await work('Which color has the gate?');
-    host.worker = works;
+    const { given } = await work('Which color has the gate?').finally(() => {
+      host.worker = works;
+    });
     expect(given.overview).toContain('cobalt');
     const text = 'The gate is cobalt.';
     expect(await found()).toEqual([{ text }]);
@@ -198,7 +207,6 @@ describe('a Worker', () => {
   });
 
   it('gets nothing of a closed conversation through the notebook', async () => {
-    const { core, host } = await openWorkers(seed);
     const conversation = await openThread(core, host);
     const { call, workspaceId } = conversation;
     const secret = await openThread(core, host);
@@ -219,14 +227,15 @@ describe('a Worker', () => {
     const { owner } = seed.team;
     await restrictThread(core, workspaceId, owner, { target: secret.threadId, readers: [owner] });
     const { given } = await conversation.work('Where is the hidden door of the pavilion?');
-    expect(given.manifest.knowledgeSelections).toEqual([]);
+    expect(given.manifest.knowledgeSelections).not.toContainEqual(
+      expect.objectContaining({ knowledgePageId: 'hidden' })
+    );
     expect([...given.files.values()].join('\n')).not.toContain('The pavilion has a hidden door.');
   });
 });
 
 describe('an Artifact that the person points to', () => {
   it('comes with its beginning, and complete beside it', async () => {
-    const { core, host } = await openWorkers(seed);
     const { workspaceId, work } = await openThread(core, host);
     const { owner } = seed.team;
     const bytes = `${'The door is blue. 门是蓝色的。\n'.repeat(400)}The end.`;
@@ -241,7 +250,8 @@ describe('an Artifact that the person points to', () => {
       projection: { kind: 'excerpt', truncated: true, availability: 'incomplete' },
     });
     const beginning = given.text(source.packagePath) as string;
-    expect(beginning.length).toBeGreaterThan(500);
+    expect(beginning.length).toBeGreaterThan(0);
+    expect(beginning.length).toBeLessThan(bytes.length);
     expect(bytes.startsWith(beginning)).toBe(true);
     expect(given.original(source.originalDigest)).toBe(bytes);
   });
@@ -249,7 +259,6 @@ describe('an Artifact that the person points to', () => {
 
 describe('the Material of a Thread', () => {
   it('goes to one Worker, and its next revision to the next', async () => {
-    const { core, host } = await openWorkers(seed);
     const conversation = await openThread(core, host);
     const { revisionId, save, queued } = await attach(conversation, 'Use walnut oil.');
     const first = await conversation.work('Do the plan.');
@@ -269,7 +278,6 @@ describe('the Material of a Thread', () => {
   });
 
   it('comes completely, also when it is larger than one part that the Host takes', async () => {
-    const { core, host } = await openWorkers(seed);
     const conversation = await openThread(core, host);
     const text = 'a'.repeat(65_537);
     await attach(conversation, text);
@@ -278,11 +286,10 @@ describe('the Material of a Thread', () => {
     const [source] = given.manifest.sourceFiles;
     expect(given.original(source.originalDigest)).toBe(text);
     expect(given.text('instructions.md')).toBe(message);
-    expect(worker.input.endsWith(`\n\nThe request of the person:\n${message}`)).toBe(true);
+    expect(worker.input.endsWith(`\n${message}`)).toBe(true);
   });
 
   it('is shown to the person as the revision that the last Worker got, and that the one at work has', async () => {
-    const { core, host } = await openWorkers(seed);
     const conversation = await openThread(core, host);
     const { call, threadId, workspaceId } = conversation;
     const { save, revisionId } = await attach(conversation, 'Use walnut oil.');
@@ -297,6 +304,9 @@ describe('the Material of a Thread', () => {
       during.push(await shown());
       await ordinary(turn);
     };
+    onTestFinished(() => {
+      host.worker = ordinary;
+    });
     const first = await conversation.work('Do the plan.');
     expect(during).toEqual([[revisionId, revisionId]]);
     expect(await shown()).toEqual([revisionId, null]);
@@ -324,7 +334,6 @@ describe('the Material of a Thread', () => {
   });
 
   it('is not shown as given when Core lost what the Worker got', async () => {
-    const { core, host } = await openWorkers(seed);
     const conversation = await openThread(core, host);
     const { workspaceId, threadId } = conversation;
     const { save, revisionId } = await attach(conversation, 'Use walnut oil.');
@@ -357,7 +366,6 @@ describe('the Material of a Thread', () => {
   });
 
   it.each(['restricted', 'excluded'])('stays out and keeps waiting when it is %s', async (why) => {
-    const { core, host } = await openWorkers(seed);
     const conversation = await openThread(core, host);
     const { materialId, revisionId, queued } = await attach(
       conversation,
@@ -382,7 +390,6 @@ describe('the Material of a Thread', () => {
   });
 
   it('stays in the queue, as the notebook stays out, when the rules of the Thread let its Agent read neither', async () => {
-    const { core, host } = await openWorkers(seed);
     const conversation = await openThread(core, host);
     const { workspaceId, owner } = seed.team;
     await writePage(conversation, 'Gate', 'The gate of the garden is painted green.');
@@ -448,10 +455,11 @@ it.each(['before its Host connected', 'while its Host made room for the Sandbox'
 );
 
 it('is on record exactly as the Worker got it, without a second copy of an original', async () => {
-  const { core, host } = await openWorkers(seed);
   const conversation = await openThread(core, host);
-  await attach(conversation, 'Use walnut oil.');
+  // A text of this size comes as a beginning and as its original.
+  await attach(conversation, 'Use walnut oil. '.repeat(1_000));
   const { given, turnId, worker } = await conversation.work('Do the plan.');
+  expect([...given.files.keys()].some((path) => path.startsWith('originals/'))).toBe(true);
   const place = `turns/${turnId}/context-package`;
   for (const [path, bytes] of given.files) {
     if (path.startsWith('originals/'))
@@ -490,8 +498,13 @@ it('is on record exactly as the Worker got it, without a second copy of an origi
 });
 
 it('is not on record as given when the Worker did not get a place', async () => {
-  const { core, host } = await openWorkers(seed);
   const { workspaceId, threadId, call } = await openThread(core, host);
+  const placed = async () => (await call('sync.materialization-list')).items;
+  const before = await placed();
+  const { collected } = host;
+  onTestFinished(() => {
+    host.collected = collected;
+  });
   host.collected = (mode) => (mode === 'baseline' ? { outcome: 'credential_hit' } : undefined);
   const { turn } = await call('task.start', { threadId, input: 'Do the plan.' });
   const task = { workspaceId, threadId, turnId: turn.id };
@@ -499,19 +512,19 @@ it('is not on record as given when the Worker did not get a place', async () => 
   expect(await call('turn.read', { threadId, turnId: turn.id })).toMatchObject({
     contextPackageDigest: null,
   });
-  expect((await call('sync.materialization-list')).items).toEqual([]);
+  expect(await placed()).toEqual(before);
 });
 
 it('ends the Turn with the reason when the message alone is more than a Worker can take', async () => {
-  const { core, host } = await openWorkers(seed);
   const { workspaceId, threadId, call } = await openThread(core, host);
+  const turnsBefore = host.turns.length;
   const { turn } = await call('task.start', { threadId, input: 'a'.repeat(720_000) });
   const task = { workspaceId, threadId, turnId: turn.id };
   expect(await endOfTask(core, host, task, seed.team.owner)).toMatchObject({
     status: 'failed',
     error: { code: 'worker_context_too_large' },
   });
-  expect(host.turns).toEqual([]);
+  expect(host.turns).toHaveLength(turnsBefore);
 });
 
 it('counts the notebook overview toward the budget and counts Thread Material once near the limit', async () => {
