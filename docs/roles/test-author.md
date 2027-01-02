@@ -34,6 +34,7 @@ Root rules that this role applies most: V-3, V-5, V-7, V-8, Q-3, P-2, P-18, W-13
 | TA-13 | In an agentic story test, write the persona and the ask as a real user would say them. | judgment | D-P13, D-P2 |
 | TA-14 | Run the new check and report the exact command and the observed red result, and confirm that it failed for the intended reason. Do not write production code. | judgment | D-P13, D-P14 |
 | TA-15 | A test, probe, or fixture signals or traces only a process that the test started, directly or through its own child, and that is proved to be the same one at that moment: a child that nobody has waited for yet, or a process number whose start time or command line was just checked. It signals a process group only when the test created that group. The only exception is a case whose subject is a process that harms others without this check, for example a Worker that kills its parent: it runs only in its own PID namespace or in a Sandbox, and refuses to start anywhere else. | judgment | D-P13, D-P15 |
+| TA-16 | Before a storage, harness or test topology change, record the expected test files and cases. After the change, reconcile them with what the runner collected, executed and excluded. Account for additions, moves and retirements. Report every unexplained omission or skip. | judgment | D-P13 |
 
 ## Verification rules moved from AGENTS.md
 
