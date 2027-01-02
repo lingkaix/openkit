@@ -13,6 +13,7 @@ import {
   configEntityRefKey,
   deriveConfigInitialRevisionId,
 } from '../config/config-spine-contract.js';
+import { configStorageOperations } from '../config/config-storage-operations.js';
 import {
   loadStartupBootAndConfig,
   type RuntimeConfigManager,
@@ -26,7 +27,6 @@ import {
 } from '../config/workspace-config-lookup.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { coreTarget } from '../storage/workspace-target.js';
-import { configStorageOperations } from '../storage-operations/config.js';
 
 /** Test-only secret matching `test-support/core-process.ts` for server-mode roots without explicit `env`. */
 const FIXTURE_AUTH_SECRET = 'core-process-fixture-only-secret-at-least-32-characters';

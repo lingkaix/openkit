@@ -4686,7 +4686,7 @@ function readUsagePageInTx(
   return { capabilityCalls, moreCalls, usageRecords, moreUsage };
 }
 
-/** Sealed Gateway storage operations registered in the storage worker (`storage-operations/gateway.ts`). */
+/** Sealed Gateway storage operations registered in the storage worker (`storage-worker-entry.ts`). */
 export const gatewayStorageOperations = defineOwnerStorageOperations('Gateway', {
   capabilityCallStart: {
     kind: 'write',

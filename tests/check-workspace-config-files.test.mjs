@@ -226,7 +226,7 @@ test('configuration publication refuses retired publishers, copied review schema
     [`${core}/generative-kernel/light-app-operations.ts`, 'function authorizeSupply('],
     [`${core}/config/agent-native-environment.ts`, "actorRef: { kind: 'user', id: actor.userId },"],
     [`${core}/config/config-bundle.ts`, 'args.expectedRevisions'],
-    [`${core}/storage-operations/config.ts`, 'ConfigReadSetPayloadSchema'],
+    [`${core}/config/config-storage-operations.ts`, 'ConfigReadSetPayloadSchema'],
     [
       `${core}/worker-environments/worker-environment-storage-ops.ts`,
       'retainedWorkerEnvConfigSchema',

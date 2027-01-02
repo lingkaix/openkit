@@ -23,6 +23,7 @@ import { composeCore } from '../composition/compose.js';
 import { bootConfigPath } from '../config/boot-config.js';
 import { serverRuntimeKindDescriptor } from '../config/config-kind-descriptors.js';
 import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
+import { configStorageOperations } from '../config/config-storage-operations.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import {
   readBootReleaseIdentity,
@@ -30,7 +31,6 @@ import {
 } from '../diagnostics/release-identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { INITIAL_BROWSER_ORIGIN_KEY } from '../policy/config-publication-authority.js';
-import { configStorageOperations } from '../storage-operations/config.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { prepareDatabases } from './boot-preparation.js';

@@ -15,13 +15,13 @@ import { deriveEntityId, isEntityId, isRecord } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { acquireDataRootLock, DataRootLockError } from '../bootstrap/lock.js';
 import { classifyDataRootConfigAuthority } from '../config/boot-config.js';
+import { configStorageOperations } from '../config/config-storage-operations.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
 import { parseInitialBrowserOrigin } from '../policy/config-publication-authority.js';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { type CoreDb, openExistingCoreDbWithIntegrityCheck } from '../storage/db.js';
 import { coreTarget } from '../storage/workspace-target.js';
-import { configStorageOperations } from '../storage-operations/config.js';
 import {
   createOpenKitAccessTokenSecret,
   hashOpenKitAccessTokenSecret,

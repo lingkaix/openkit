@@ -2937,7 +2937,7 @@ function executeVaultClaimInTx(
   };
 }
 
-/** Sealed Vault storage operations registered in the storage worker (`storage-operations/vault.ts`). */
+/** Sealed Vault storage operations registered in the storage worker (`storage-worker-entry.ts`). */
 const HomesSchema = z.strictObject({ existingUsersOnly: z.boolean().optional() });
 const FindMaterial = VaultOwnerTargetSchema.extend({
   referenceId: z.string().min(1).optional(),

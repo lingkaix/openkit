@@ -1171,6 +1171,8 @@ function checkModuleEntries(directories, sources, imports) {
     return end < 0 || !file.startsWith(CORE_SRC) ? null : file.slice(0, end);
   };
   const folders = new Set([...sources.keys()].map(folder).filter(Boolean));
+  if (folders.has(`${CORE_SRC}storage-operations`))
+    fail('storage-operations/ is retired. Storage operations sit in the directory of their owner.');
   for (const directory of directories) {
     const { path, owner, entries } = directory ?? {};
     if (!owners.has(owner)) fail(`unknown composition owner: ${owner}`);
@@ -1202,7 +1204,6 @@ function checkModuleEntries(directories, sources, imports) {
     if (!owner || byDirectory.get(folder(from)) === owner) continue;
     if (
       from === `${CORE_SRC}composition/${owner}.ts` ||
-      from.startsWith(`${CORE_SRC}storage-operations/`) ||
       from === `${CORE_SRC}storage-worker-entry.ts` ||
       (from === `${CORE_SRC}workspace-record-families.ts` && target.endsWith('-copy.ts'))
     )
@@ -1223,7 +1224,7 @@ function checkModuleEntries(directories, sources, imports) {
 const GOAL_RECORD_READ_ALLOWLIST = new Set([
   `${CORE_SRC}storage/lifecycle-bindings-agents.ts`,
   `${CORE_SRC}storage/control-store.ts`,
-  `${CORE_SRC}storage-operations/workspace.ts`,
+  `${CORE_SRC}workspace/workspace-storage-operations.ts`,
   `${CORE_SRC}workspace/workspace-drain.ts`,
   `${CORE_SRC}history/history-copy.ts`,
   `${CORE_SRC}history/source-lineage-read.ts`,

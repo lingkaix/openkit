@@ -5,8 +5,8 @@ import { OperationError } from '../operation-error-core.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import { coreTarget, userTarget, workspaceTarget } from '../storage/workspace-target.js';
-import { configStorageOperations } from '../storage-operations/config.js';
 import type { CommittedConfigRevisionRef } from './config-spine-contract.js';
+import { configStorageOperations } from './config-storage-operations.js';
 
 /** Effective Turn admission snapshot compared across consecutive Turns (ENG-SWITCH-GRANULARITY-1228, S2 §4.8). */
 export interface EffectiveTurnSetup {

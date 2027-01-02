@@ -23,10 +23,6 @@ import {
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import {
-  readCoreWorkspaceRegistryOffMain,
-  workspaceStorageOperations,
-} from '../storage-operations/workspace.js';
 import type { FileWorkerWorkspaceExportVerifyResult } from './file-operations.js';
 import {
   assertWorkspaceArchiveFilePath,
@@ -35,6 +31,10 @@ import {
   workspaceArchiveHeader,
 } from './workspace-archive.js';
 import { withWorkspacePublisherGate } from './workspace-snapshot-service.js';
+import {
+  readCoreWorkspaceRegistryOffMain,
+  workspaceStorageOperations,
+} from './workspace-storage-operations.js';
 
 const STREAM_CHUNK_BYTES = 65_536;
 

@@ -26,8 +26,8 @@ import { readActiveServerPolicyOffMain } from '../policy/policy-storage.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { coreTarget } from '../storage/workspace-target.js';
-import { configStorageOperations } from '../storage-operations/config.js';
 import { assertEarlierReleaseRootRefused } from './boot-config.js';
+import { configStorageOperations } from './config-storage-operations.js';
 import {
   createConfigurationRevisionRegistry,
   createConfigurationRevisionService,

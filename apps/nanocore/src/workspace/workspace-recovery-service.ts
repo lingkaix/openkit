@@ -28,10 +28,6 @@ import {
 import type { UserStorageCaller } from '../storage/storage-caller.js';
 import { coreTarget } from '../storage/workspace-target.js';
 import {
-  type WorkspaceRestoreCanonicalChoice,
-  workspaceStorageOperations,
-} from '../storage-operations/workspace.js';
-import {
   checkWorkspaceRestoreSlot,
   withWorkspaceMembershipGate,
 } from './workspace-provisioning.js';
@@ -54,6 +50,10 @@ import {
   requireAdministratorCaller,
   withWorkspacePublisherGate,
 } from './workspace-snapshot-service.js';
+import {
+  type WorkspaceRestoreCanonicalChoice,
+  workspaceStorageOperations,
+} from './workspace-storage-operations.js';
 
 /** How a person deals with a restore that stopped, or with a Workspace that Core cannot trust. */
 

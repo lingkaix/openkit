@@ -13,7 +13,7 @@ import {
   decodeNotebookHeadRow,
   decodeNotebookProposalVersionRow,
   decodeNotebookSuppressionRow,
-} from '../storage-operations/knowledge.js';
+} from './knowledge-storage-operations.js';
 import { KnowledgeNotebook } from './notebook.js';
 import { NotebookError } from './notebook-error.js';
 import { parseScopeKnowledgeSchema } from './okf.js';

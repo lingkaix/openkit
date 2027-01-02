@@ -21,11 +21,6 @@ import {
 import type { WorkspaceEdgeEvidence } from '../storage/lifecycle-bindings-workspace.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { coreTarget, nanohostTarget, workspaceTarget } from '../storage/workspace-target.js';
-import {
-  type CoreWorkspaceRegistryRecord,
-  readCoreWorkspaceRegistryOffMain,
-  workspaceStorageOperations,
-} from '../storage-operations/workspace.js';
 import { notifyVaultEnding } from '../vault/vault-endings.js';
 import {
   settleWorkerUsesOffMain,
@@ -40,6 +35,11 @@ import {
   captureWorkspaceBackupOffMain,
   withWorkspacePublisherGate,
 } from './workspace-snapshot-service.js';
+import {
+  type CoreWorkspaceRegistryRecord,
+  readCoreWorkspaceRegistryOffMain,
+  workspaceStorageOperations,
+} from './workspace-storage-operations.js';
 
 async function requireOwnerOrAdminForLifecycle(
   dataRoot: string,

@@ -41,7 +41,7 @@ const retiredPublicationChecks = new Map([
   ],
   ['apps/nanocore/src/config/runtime-config.ts', /\bcompiledServerPolicy\b/u],
   ['apps/nanocore/src/config/config-operation-implementations.ts', retiredBundleBases],
-  ['apps/nanocore/src/storage-operations/config.ts', retiredBundleBases],
+  ['apps/nanocore/src/config/config-storage-operations.ts', retiredBundleBases],
   ['packages/app-api-schemas/src/config-operations.ts', retiredBundleBases],
   [
     'apps/nanocore/src/workspace/repository-supply.ts',

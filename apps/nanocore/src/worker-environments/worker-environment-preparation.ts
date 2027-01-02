@@ -33,6 +33,7 @@ import { DeploymentAdminRequiredError } from '../auth/access-token-store.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { agentKindDescriptor } from '../config/config-kind-descriptors.js';
+import { configStorageOperations } from '../config/config-storage-operations.js';
 import {
   NanoHostEffectNotEnqueuedError,
   workerEnvironmentEffectRequestId,
@@ -52,7 +53,6 @@ import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { coreTarget } from '../storage/workspace-target.js';
-import { configStorageOperations } from '../storage-operations/config.js';
 import { boundErrorText, formatToolInputError } from '../tool-input.js';
 import {
   imagePreparationFailed,

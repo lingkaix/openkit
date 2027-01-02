@@ -2487,7 +2487,7 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       })
     );
 
-    // Awaiting S2 handoff of storage-operations/config.ts & config-operation-implementations.ts.
+    // Awaiting S2 handoff of config/config-storage-operations.ts & config-operation-implementations.ts.
     expect(readRevoked.providerKeyBinding).toEqual({
       secretRef: revokedBound.secretRef,
       state: 'revoked',
@@ -2691,7 +2691,7 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
         headPresentAfter: readAfter.currentRevisionId !== null,
       })
     );
-    // Awaiting S2 call-site integration of inspectServerProviderKeyBindingInTx in storage-operations/config.ts.
+    // Awaiting S2 call-site integration of inspectServerProviderKeyBindingInTx in config/config-storage-operations.ts.
     expect(createOutcome).toEqual({
       accepted: false,
       status: 409,

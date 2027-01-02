@@ -1,4 +1,8 @@
 import {
+  type FilesBaselinePublishInput,
+  filesSyncStorageOperations,
+} from '../files/files-storage-operations.js';
+import {
   credentialHitFile,
   EMPTY_DIRECTORY,
   WORKER_FILES_CONTAIN_SECRET,
@@ -11,10 +15,6 @@ import { OperationError } from '../operation-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import type { workspaceTarget } from '../storage/workspace-target.js';
-import {
-  type FilesBaselinePublishInput,
-  filesSyncStorageOperations,
-} from '../storage-operations/files.js';
 import type { AttachedWorkerGitSourceState } from './execution-turn-storage-ops.js';
 
 function unknownStart(reason: string): OperationError {

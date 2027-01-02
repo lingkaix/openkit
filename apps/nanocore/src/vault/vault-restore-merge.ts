@@ -104,7 +104,7 @@ export interface VaultRestoreReferenceComparison {
 /**
  * Single worker-safe M2 transaction reader for non-secret Vault restore metadata (`references` +
  * `activeGrantIds`). Never reads `vault_material` or `display_name`; intended to replace duplicate
- * SQL in M1 `storage-operations/workspace.ts` so both owners share one extraction path.
+ * SQL in M1 `workspace/workspace-storage-operations.ts` so both owners share one extraction path.
  */
 export function readVaultRestoreSideMetadata(tx: StorageReadTx): VaultRestoreSideMetadata {
   const refRows = tx.all<{

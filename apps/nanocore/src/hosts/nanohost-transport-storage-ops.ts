@@ -711,7 +711,7 @@ function transportResultKey(result: ControlNanoHostTransportResult): string | nu
   }
 }
 
-/** Sealed Hosts transport token and admin-check operations registered in `storage-operations/hosts.ts`. */
+/** Sealed Hosts transport token and admin-check operations registered in `storage-worker-entry.ts`. */
 export const hostsTransportStorageOperations = defineOwnerStorageOperations('Hosts', {
   available: {
     kind: 'read',

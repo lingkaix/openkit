@@ -3,6 +3,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { filesSyncStorageOperations } from '../files/files-storage-operations.js';
 import type { StoredTurnWorkspaceChanges } from '../files/workspace-candidate-diff.js';
 import { EMPTY_DIRECTORY, type WorkspaceSnapshotPair } from '../files/workspace-collect-wire.js';
 import { createNanoHostEffectRequest } from '../hosts/nanohost-effect-identity.js';
@@ -10,7 +11,6 @@ import {
   executionCaptureKey,
   readSandboxCaptureStateOffMain,
 } from '../runtime/execution-turn-storage-ops.js';
-import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import hostCandidates from '../test-support/host-workspace-candidates.json' with { type: 'json' };
 import { getCoreStorageClient } from './core-write-entry.js';
 import { serverStoragePath } from './fs-layout.js';

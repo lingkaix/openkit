@@ -26,6 +26,7 @@ import {
   initializeConfigRevisionInTx,
   publishConfigRevisionInTx,
 } from '../config/config-spine-sql.js';
+import { configStorageOperations } from '../config/config-storage-operations.js';
 import {
   type PinnedTurnConfigReader,
   readPinnedTurnConfigOffMain,
@@ -41,7 +42,6 @@ import {
 } from '../runtime/automation-admission.js';
 import { AutomationStore, type UserStorageCaller } from '../runtime/automation-store.js';
 import { findSchedulerAdmissionForOccurrenceOffMain } from '../runtime/scheduler-storage-ops.js';
-import { configStorageOperations } from '../storage-operations/config.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { pinTurnConfigRefs } from '../turns/turn-admission.js';
 import { ControlStoreBusyError } from './control-store-config.js';

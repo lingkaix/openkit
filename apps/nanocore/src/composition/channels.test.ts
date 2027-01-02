@@ -8,9 +8,9 @@ import type { Manage } from '@openkit/channels';
 import { ChannelResponseSchema } from '@openkit/protocol/channel';
 import { Hono } from 'hono';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import * as management from '../channels/channel-management.js';
 import * as exposure from '../route-exposure.js';
-import * as management from './channel-management.js';
-import { createChannelsModule } from './channel-program.js';
+import { createChannelsModule } from './channels.js';
 import type { CoreApp, CoreServices } from './core-module.js';
 
 // Control the wait for Core facts. The HTTP handler, key checks, claims and worker are real.

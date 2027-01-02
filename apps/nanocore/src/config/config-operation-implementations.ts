@@ -39,13 +39,6 @@ import {
   workspaceTarget,
   workspaceTargetOperations,
 } from '../storage/workspace-target.js';
-import {
-  type ConfigApplyTextResult,
-  type ConfigListHeadsWithGenerationResult,
-  type ConfigReadHeadWithGenerationResult,
-  type ConfigValidateTextResult,
-  configStorageOperations,
-} from '../storage-operations/config.js';
 import { VaultBackendError } from '../vault/vault-backend.js';
 import {
   SINGLE_CONCEALED_VALUE_FIELDS,
@@ -58,6 +51,13 @@ import type { ConfigBundleApplyResult } from './config-bundle.js';
 import { providerKindDescriptor } from './config-kind-descriptors.js';
 import { type ConfigStoredRevision, parseStrictConfigJsonc } from './config-spine-contract.js';
 import type { RawRevisionRow } from './config-spine-sql.js';
+import {
+  type ConfigApplyTextResult,
+  type ConfigListHeadsWithGenerationResult,
+  type ConfigReadHeadWithGenerationResult,
+  type ConfigValidateTextResult,
+  configStorageOperations,
+} from './config-storage-operations.js';
 import {
   type RecoveredWorkspaceSqlConfig,
   type RuntimeConfigManager,

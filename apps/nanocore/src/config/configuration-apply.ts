@@ -42,7 +42,7 @@ import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import { coreTarget } from '../storage/workspace-target.js';
-import { configStorageOperations } from '../storage-operations/config.js';
+import { configStorageOperations } from './config-storage-operations.js';
 import { prepareConfigurationCandidate } from './configuration-candidate.js';
 import {
   type ConfigurationRevisionService,

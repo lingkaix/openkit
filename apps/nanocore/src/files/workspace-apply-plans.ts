@@ -3,7 +3,7 @@ import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { WorkspaceDb } from '../storage/db.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { filesSyncStorageOperations } from '../storage-operations/files.js';
+import { filesSyncStorageOperations } from './files-storage-operations.js';
 
 export {
   listWorkspaceApplyPlans,

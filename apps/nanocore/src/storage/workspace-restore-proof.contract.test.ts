@@ -38,10 +38,6 @@ import { createTurn } from '../history/work-history-writes.js';
 import { previewCascadeImpact } from '../history/work-lineage.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import {
-  workspaceRestoreServerPolicyNarrowingDigest,
-  workspaceStorageOperations,
-} from '../storage-operations/workspace.js';
-import {
   declareShutdownRejection,
   finishDeclaredShutdown,
 } from '../test-support/declared-shutdown.js';
@@ -77,6 +73,10 @@ import {
   removeReplacedWorkspace,
 } from '../workspace/workspace-restore-steps.js';
 import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
+import {
+  workspaceRestoreServerPolicyNarrowingDigest,
+  workspaceStorageOperations,
+} from '../workspace/workspace-storage-operations.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { controlStoreFor } from './control-store.js';
 import { ControlStoreBusyError } from './control-store-errors.js';

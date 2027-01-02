@@ -6,11 +6,11 @@ import {
 } from '@openkit/channels';
 import { CHANNEL_FRAME_BYTES } from '@openkit/protocol/channel';
 import type { ExtensionKeys } from '../auth/credential-operations.js';
+import { createInboxReader } from '../channels/channel-inbox.js';
+import { createChannelManagementModule } from '../channels/channel-management.js';
 import { OperationError } from '../operation-error.js';
 import { isRouteOn, requireRouteOn } from '../route-exposure.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { createInboxReader } from './channel-inbox.js';
-import { createChannelManagementModule } from './channel-management.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
 const route = 'POST /api/channels/program';

@@ -5,12 +5,11 @@ import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import { configStorageOperations } from '../config/config-storage-operations.js';
 import { workspaceSettingsKey } from '../config/workspace-config-lookup.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { configStorageOperations } from '../storage-operations/config.js';
-import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { leaveChannelRefusalUnresolved } from '../test-support/unresolved-channel-refusal.js';
 import {
@@ -20,6 +19,7 @@ import {
 import { getChannelRefusalShutdownFence } from '../workspace/channel-refusal.js';
 import { blockOpenChannelRefusals } from '../workspace/channel-refusal-at-start.js';
 import { createWorkspaceOperations } from '../workspace/workspace-operations.js';
+import { workspaceStorageOperations } from '../workspace/workspace-storage-operations.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { storageIdempotencyKey } from './core-write-operation-table.js';
 import { shutdownFileWorker } from './file-worker-client.js';

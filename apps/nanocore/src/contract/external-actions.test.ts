@@ -10,7 +10,6 @@ import { readAdmittedPolicyDocumentOffMain } from '../policy/admitted-document.j
 import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { fileWorkerCaptureWorkspaceBackup } from '../storage/file-worker-client.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { readCoreWorkspaceRegistryOffMain } from '../storage-operations/workspace.js';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { startConnectorService } from '../test-support/connector-http-stub.js';
 import { arrangeActionRules } from '../test-support/conversation-policy.js';
@@ -42,6 +41,7 @@ import {
 import { openOperator, placeVaultKey, registerTool } from '../test-support/stored-credentials.js';
 import { readExport } from '../test-support/workspace-content.js';
 import { invalidateSession } from '../vault/vault-storage.js';
+import { readCoreWorkspaceRegistryOffMain } from '../workspace/workspace-storage-operations.js';
 
 /*
  * Contract tests for hub-u5-external-actions-1221 (A-MED-18, A-VLT-17, A-PRT-58, A-STO-37):

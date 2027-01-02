@@ -29,14 +29,6 @@ import {
 } from '../storage/file-worker-client.js';
 import { coreTarget } from '../storage/workspace-target.js';
 import {
-  type WorkspaceRestoreCanonicalChoice,
-  workspaceRestoreAccessDigest,
-  workspaceRestoreCommand,
-  workspaceRestoreServerPolicyNarrowingDigest,
-  workspaceRestoreW7OriginalKey,
-  workspaceStorageOperations,
-} from '../storage-operations/workspace.js';
-import {
   compareVaultReferenceMetadataSnapshots,
   type WorkspaceSavedSecrets,
 } from '../vault/vault-port.js';
@@ -64,6 +56,14 @@ import {
   restoreWorkspaceBackupOffMain,
   withWorkspacePublisherGate,
 } from './workspace-snapshot-service.js';
+import {
+  type WorkspaceRestoreCanonicalChoice,
+  workspaceRestoreAccessDigest,
+  workspaceRestoreCommand,
+  workspaceRestoreServerPolicyNarrowingDigest,
+  workspaceRestoreW7OriginalKey,
+  workspaceStorageOperations,
+} from './workspace-storage-operations.js';
 
 /**
  * M1 read-only evidence & choice-bound switch contract for Workspace restore (`line-m-restore-facts-1227.md`).

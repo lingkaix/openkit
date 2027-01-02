@@ -28,6 +28,7 @@ import {
   publishConfigRevisionInTx,
   readConfigHeadInTx,
 } from '../config/config-spine-sql.js';
+import { configStorageOperations } from '../config/config-storage-operations.js';
 import { OperationError } from '../operation-error-core.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
@@ -40,7 +41,6 @@ import {
 } from '../storage/core-write-operation-table.js';
 import { readTrustedGenerationDigestInTx } from '../storage/installation-audit.js';
 import { coreTarget } from '../storage/workspace-target.js';
-import { configStorageOperations } from '../storage-operations/config.js';
 import { revokeVaultReferenceInTx } from '../vault/vault-storage.js';
 import {
   type CodexSubscriptionSettings,

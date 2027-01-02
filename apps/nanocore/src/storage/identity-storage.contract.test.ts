@@ -1,5 +1,5 @@
 /**
- * Tier 1 Identity contract tests on the shared off-Main storage path (`storage-operations/identity.ts`).
+ * Tier 1 Identity contract tests on the shared off-Main storage path (`storage-worker-entry.ts`).
  *
  * Proves on real migrated Core and Workspace SQLite databases through `CoreStorageClient`:
  * 1. Revoked Token (and rotated family) is refused on the very next verification and writes an atomic

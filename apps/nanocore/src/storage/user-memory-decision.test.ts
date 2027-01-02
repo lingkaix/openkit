@@ -7,13 +7,13 @@ import { type ActorRef, allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { knowledgeProposalId } from '../knowledge/knowledge-records.js';
+import { userNotebookStorageOperations } from '../knowledge/knowledge-storage-operations.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import {
   createUserMemoryOperationImplementations,
   draftUserMemoryProposalAsync,
 } from '../knowledge/user-memory-service.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { userNotebookStorageOperations } from '../storage-operations/knowledge.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { CoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import * as fileWorkerClient from './file-worker-client.js';

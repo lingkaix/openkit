@@ -13,11 +13,11 @@ import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core
 import { ensureLayout } from '../storage/fs-layout.js';
 import { EMPTY_CLOSED_THREADS, type UserStorageCaller } from '../storage/storage-caller.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
-import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import {
   createWorkspaceOffMain,
   deriveWorkspaceInvitationId,
 } from '../workspace/workspace-provisioning.js';
+import { workspaceStorageOperations } from '../workspace/workspace-storage-operations.js';
 
 /** One data root whose canonical Users, Workspace, and memberships were made by owner operations. */
 export interface WorkspaceFixture {

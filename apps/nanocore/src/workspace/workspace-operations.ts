@@ -85,10 +85,6 @@ import { fileWorkerListNotebookPageOrigins } from '../storage/file-worker-client
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { CORE_CALLER, type UserStorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import {
-  readCoreWorkspaceRegistryOffMain,
-  workspaceStorageOperations,
-} from '../storage-operations/workspace.js';
 import { removeWorkspaceBackup } from './backup-removal.js';
 import { getChannelRefusalShutdownFence } from './channel-refusal.js';
 import { exportWorkspaceOffMain, streamWorkspaceExportArchiveOffMain } from './export-service.js';
@@ -122,6 +118,10 @@ import {
   downloadWorkspaceBackupOffMain,
   verifyWorkspaceBackupOffMain,
 } from './workspace-snapshot-service.js';
+import {
+  readCoreWorkspaceRegistryOffMain,
+  workspaceStorageOperations,
+} from './workspace-storage-operations.js';
 
 const WORKSPACE_INVITATION_LINK_PATH = '/invite/workspace';
 const WORKSPACE_INVITATION_CODE_DOMAIN = 'openkit/workspace-invite-code/v1\0';

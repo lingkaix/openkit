@@ -2,7 +2,7 @@
 
 This directory records every call of a model or a tool, and what it used.
 
-- `gateway-storage.ts` is the only code that stores calls, measurements, the schemas of MCP Tools, the raw output of Workers and the check of a reset of a subscription. Its operations are registered in `../storage-operations/gateway.ts`.
+- `gateway-storage.ts` is the only code that stores calls, measurements, the schemas of MCP Tools, the raw output of Workers and the check of a reset of a subscription. Its operations are registered in `../storage-worker-entry.ts`.
 - `usage-ledger.ts` is the entry for the code that makes calls: start a call, record what it used, finish it.
 - `../composition/gateway.ts` answers `usage.read` and closes the calls that an earlier process left.
 - `mcp-discovery-preview.ts` checks administrator access, the current catalog, the grant for listing tools and each HTTP sink. It uses the [runtime credential opener](../runtime/README.md) supplied by Gateway composition. A preview reports observed tools only after the temporary connection closes, the delivery evidence and Audit are recorded and the caller still has access. An unconfirmed close or delivery write requires inspection.

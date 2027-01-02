@@ -16,8 +16,8 @@ import {
 import { BootConfigError } from '../config/mode.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
-import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import { recoverRestoringWorkspaces } from '../workspace/workspace-provisioning.js';
+import { workspaceStorageOperations } from '../workspace/workspace-storage-operations.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';

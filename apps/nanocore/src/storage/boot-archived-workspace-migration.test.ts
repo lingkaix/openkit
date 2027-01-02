@@ -27,10 +27,6 @@ import {
   type WorkerStorageLayout,
 } from '../runtime/worker-storage-binding-records.js';
 import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
-import {
-  workspaceRestoreServerPolicyNarrowingDigest,
-  workspaceStorageOperations,
-} from '../storage-operations/workspace.js';
 import { restorePreview, reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   type Caller,
@@ -54,6 +50,10 @@ import {
   readRestoreServerAuthority,
 } from '../workspace/workspace-restore-steps.js';
 import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
+import {
+  workspaceRestoreServerPolicyNarrowingDigest,
+  workspaceStorageOperations,
+} from '../workspace/workspace-storage-operations.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import {

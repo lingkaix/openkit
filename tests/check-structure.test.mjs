@@ -1113,7 +1113,6 @@ test('module entries admit owner siblings and fixed callers, and report unchecke
       ...entryTree([vaultDirectory, { path: `${core}/keys`, owner: 'vault', entries: [] }]),
       [`${core}/keys/key.ts`]: internal,
       [`${core}/composition/vault.ts`]: internal,
-      [`${core}/storage-operations/vault.ts`]: internal,
       [`${core}/storage-worker-entry.ts`]: "import './vault/vault-storage.js';",
       [`${core}/workspace-record-families.ts`]: "import './vault/vault-copy.js';",
       [`${core}/vault/vault-copy.ts`]: '',

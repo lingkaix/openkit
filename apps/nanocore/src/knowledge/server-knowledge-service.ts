@@ -12,6 +12,7 @@ import {
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { prepareAuditEvent } from '../audit-events.js';
+import { configStorageOperations } from '../config/config-storage-operations.js';
 import { validateStandingKnowledgeMountsOffMain } from '../config/knowledge-base.js';
 import { contextIsExternallyInfluenced } from '../history/context-influence.js';
 import type { HistoryScope } from '../history/work-history.js';
@@ -26,12 +27,6 @@ import {
 } from '../storage/file-worker-client.js';
 import { serverKnowledgeRoot } from '../storage/fs-layout.js';
 import { coreTarget, serverKnowledgeTarget } from '../storage/workspace-target.js';
-import { configStorageOperations } from '../storage-operations/config.js';
-import {
-  type MaintenanceEffect,
-  type NotebookReadOutput,
-  serverNotebookStorageOperations,
-} from '../storage-operations/knowledge.js';
 import type { NotebookCopy } from './knowledge-maintenance.js';
 import {
   deriveKnowledgeSourceId,
@@ -43,6 +38,11 @@ import {
   notebookAuditEventId,
   SERVER_SCOPE,
 } from './knowledge-records.js';
+import {
+  type MaintenanceEffect,
+  type NotebookReadOutput,
+  serverNotebookStorageOperations,
+} from './knowledge-storage-operations.js';
 import {
   DEFAULT_NOTEBOOK_INDEX,
   KnowledgeNotebook,

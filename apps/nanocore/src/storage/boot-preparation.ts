@@ -16,10 +16,10 @@ import type { ReleaseWorkerImageResolution } from '../diagnostics/release-identi
 import { UPLOAD_PREFIX } from '../files/file-payload.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { readPolicyHeadIdInTx } from '../policy/policy-revision-sql.js';
-import { readRestoreSlotForBoot } from '../storage-operations/workspace.js';
 import { verifyKeptWorkspace } from '../workspace/workspace-damage.js';
 import { preflightWorkspaceRestores } from '../workspace/workspace-provisioning.js';
 import { scanWorkspaceRestoreSlotsSync } from '../workspace/workspace-restore-files.js';
+import { readRestoreSlotForBoot } from '../workspace/workspace-storage-operations.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import { controlStoreFor } from './control-store.js';
 import {

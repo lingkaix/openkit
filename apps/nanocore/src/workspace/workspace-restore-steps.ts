@@ -32,18 +32,18 @@ import {
   type UserStorageCaller,
 } from '../storage/storage-caller.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
+import type {
+  FileWorkerKeptWorkspace,
+  FileWorkerRestoredWorkspaceSqlConfigResult,
+} from './file-operations.js';
+import type { RestoreServerAuthority } from './workspace-restore-inventory.js';
 import {
   type CoreWorkspaceRegistryRecord,
   type WorkspaceRestoreCanonicalChoice,
   workspaceRestoreServerPolicyNarrowingDigest,
   workspaceRestoreW7OriginalKey,
   workspaceStorageOperations,
-} from '../storage-operations/workspace.js';
-import type {
-  FileWorkerKeptWorkspace,
-  FileWorkerRestoredWorkspaceSqlConfigResult,
-} from './file-operations.js';
-import type { RestoreServerAuthority } from './workspace-restore-inventory.js';
+} from './workspace-storage-operations.js';
 
 /**
  * The steps of a Workspace restore that more than one path takes: the restore itself, the start of

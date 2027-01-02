@@ -17,6 +17,10 @@ import { workspaceHistory } from '../history/work-history.js';
 import { createThread } from '../history/work-history-writes.js';
 import { knowledgeProposalId } from '../knowledge/knowledge-records.js';
 import { searchWorkspaceKnowledge } from '../knowledge/knowledge-search.js';
+import {
+  NOTEBOOK_ADMISSION_AUDIT_QUERIES,
+  workspaceNotebookStorageOperations,
+} from '../knowledge/knowledge-storage-operations.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { serializeSourcePointer } from '../knowledge/source-pointers.js';
 import {
@@ -28,10 +32,6 @@ import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { withAdmittedPolicySnapshot } from '../policy/admitted-document.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
-import {
-  NOTEBOOK_ADMISSION_AUDIT_QUERIES,
-  workspaceNotebookStorageOperations,
-} from '../storage-operations/knowledge.js';
 import { controlStoreFor } from './control-store.js';
 import { CoreStorageClient, getCoreStorageClient } from './core-write-entry.js';
 import {

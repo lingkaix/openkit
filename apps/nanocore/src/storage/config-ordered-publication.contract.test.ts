@@ -30,14 +30,14 @@ import {
   publishActiveWorkspaceConfigFromS2Storage,
   readConfigScopeTargetGenerationOffMain,
 } from '../config/config-operation-implementations.js';
+import {
+  type ConfigApplyTextResult,
+  configStorageOperations,
+} from '../config/config-storage-operations.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { StoredWorkspaceV1Schema } from '../history/retained-work-metadata-v1.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
-import {
-  type ConfigApplyTextResult,
-  configStorageOperations,
-} from '../storage-operations/config.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { createVaultReferenceOffMain } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';

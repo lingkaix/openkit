@@ -18,7 +18,6 @@ import { fileWorkerExists } from '../storage/file-worker-client.js';
 import { serverStoragePath, userDbPath } from '../storage/fs-layout.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { userTarget } from '../storage/workspace-target.js';
-import { userNotebookStorageOperations } from '../storage-operations/knowledge.js';
 import {
   deliveredOverviewPageWithdrawal,
   type GivenPage,
@@ -26,6 +25,7 @@ import {
   recordGivenPages,
 } from './knowledge-given.js';
 import { pageTitle, receiveNotebookInfluence } from './knowledge-retrieval.js';
+import { userNotebookStorageOperations } from './knowledge-storage-operations.js';
 import { readMemoryPages } from './memory-pages.js';
 import { mayReadServerKnowledgeForThread } from './notebook-audience.js';
 import {

@@ -34,7 +34,7 @@ import {
 import { fileWorkerReadVerifiedBytes } from '../storage/file-worker-client.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { filesSyncStorageOperations } from '../storage-operations/files.js';
+import { filesSyncStorageOperations } from './files-storage-operations.js';
 import {
   credentialHitFile,
   WORKER_FILES_CONTAIN_SECRET,

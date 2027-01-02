@@ -8,6 +8,7 @@ import type {
 } from '@openkit/protocol/retained';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { workspaceFilesRoot } from '../files/artifacts.js';
+import { filesSyncStorageOperations } from '../files/files-storage-operations.js';
 import type { WorkspaceHandoff } from '../files/workspace-handoff-read.js';
 import type { WorkspaceHistoryScope } from '../history/work-history.js';
 import { OperationError } from '../operation-error.js';
@@ -15,7 +16,6 @@ import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { fileWorkerMeasureFiles, fileWorkerReadText } from '../storage/file-worker-client.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import {
   AgentEnvironmentSnapshotReadError,
   findAgentEnvironmentPackageSnapshotOffMain,

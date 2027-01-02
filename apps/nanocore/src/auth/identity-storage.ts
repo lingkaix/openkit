@@ -1094,7 +1094,7 @@ export interface CredentialSnapshot {
 }
 
 // ============================================================================
-// Sealed Identity storage operation bundle (registered in storage-operations/identity.ts)
+// Sealed Identity storage operation bundle (registered in storage-worker-entry.ts)
 // ============================================================================
 
 /** The Token that a lifecycle answer reports. A rotation answers for the Token that was rotated. */

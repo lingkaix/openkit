@@ -7,7 +7,7 @@ One reviewed example per common kind of work, so that a worker copies a good pat
 
 ## Operation Of NanoCore, From The Schema To The Database
 
-Candidate sets and human judgements: the operation definitions in `packages/app-api-schemas/src/evaluation-operations.ts` and `packages/app-api-schemas/src/evaluation-judgement-operations.ts`, the implementations in `apps/nanocore/src/evaluation/evaluation-operations.ts`, the storage operations in `apps/nanocore/src/evaluation/evaluation-storage.ts`, their registration in `apps/nanocore/src/storage-operations/history.ts`, and the module in `apps/nanocore/src/composition/evaluation.ts`.
+Candidate sets and human judgements: the operation definitions in `packages/app-api-schemas/src/evaluation-operations.ts` and `packages/app-api-schemas/src/evaluation-judgement-operations.ts`, the implementations in `apps/nanocore/src/evaluation/evaluation-operations.ts`, the storage operations in `apps/nanocore/src/evaluation/evaluation-storage.ts`, their registration in `apps/nanocore/src/storage-worker-entry.ts`, and the module in `apps/nanocore/src/composition/evaluation.ts`.
 
 Copy this:
 

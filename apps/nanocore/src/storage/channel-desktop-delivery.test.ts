@@ -12,8 +12,8 @@ import {
 } from '../auth/access-token.js';
 import { disableCanonicalUserOffMain } from '../auth/identity-port.js';
 import { insertOpenKitAccessTokenRecordInTx } from '../auth/identity-tx.js';
-import { createChannelManagementModule } from '../composition/channel-management.js';
-import * as sources from '../composition/channel-message-sources.js';
+import { createChannelManagementModule } from '../channels/channel-management.js';
+import * as sources from '../channels/channel-message-sources.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { OperationInvocationContext } from '../operation-contract.js';
 import { createOperationEngine } from '../operation-invocation.js';

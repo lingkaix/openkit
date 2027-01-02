@@ -29,7 +29,7 @@ import { SQLiteSyncDialect } from 'drizzle-orm/sqlite-core';
 import {
   clearCopiedChannelMessageSources,
   hasTransientChannelMessageSources,
-} from '../composition/channel-message-sources-sql.js';
+} from '../channels/channel-message-sources-sql.js';
 import { BootConfigError } from '../config/mode.js';
 import { readPolicyHeadIdInTx } from '../policy/policy-head-read.js';
 import { RestoreSourceUnreadableError } from '../workspace/data-root-restore-record.js';

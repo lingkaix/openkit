@@ -65,11 +65,6 @@ import {
   workspaceTargetOperations,
 } from '../storage/workspace-target.js';
 import {
-  type KnowledgeThreadVisibility,
-  type KnowledgeTurnVisibility,
-  workspaceNotebookStorageOperations,
-} from '../storage-operations/knowledge.js';
-import {
   deriveKnowledgeSourceId,
   type KnowledgeProposalRecord,
   type KnowledgeProposalReviewRecord,
@@ -81,6 +76,11 @@ import {
   type NotebookSuppressionRecord,
   notebookAuditEventId,
 } from './knowledge-records.js';
+import {
+  type KnowledgeThreadVisibility,
+  type KnowledgeTurnVisibility,
+  workspaceNotebookStorageOperations,
+} from './knowledge-storage-operations.js';
 import {
   DEFAULT_NOTEBOOK_INDEX,
   KnowledgeNotebook,

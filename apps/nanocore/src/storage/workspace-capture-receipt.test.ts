@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { filesSyncStorageOperations } from '../storage-operations/files.js';
+import { filesSyncStorageOperations } from '../files/files-storage-operations.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';

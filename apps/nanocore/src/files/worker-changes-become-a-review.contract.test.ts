@@ -6,7 +6,6 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { disposeCores, ok } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -20,6 +19,7 @@ import {
   type WorkerSeed,
 } from '../test-support/outside-host.js';
 import { PATIENCE, released } from '../test-support/worker-files.js';
+import { filesSyncStorageOperations } from './files-storage-operations.js';
 import { parseWorkspaceCandidateDiff } from './workspace-candidate-parser.js';
 
 /*

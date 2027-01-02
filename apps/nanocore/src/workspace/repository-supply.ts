@@ -12,6 +12,7 @@ import type { z } from 'zod';
 import { selectAgent } from '../agents/selector.js';
 import { resolveAgentSandboxNetwork } from '../agents/setup-resolver.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
+import { configStorageOperations } from '../config/config-storage-operations.js';
 import {
   projectWorkspaceDataSourcesV2ToCatalog,
   type RuntimeConfigManager,
@@ -37,11 +38,6 @@ import { ControlStoreWorkerError } from '../storage/control-store-worker-error.j
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { configStorageOperations } from '../storage-operations/config.js';
-import {
-  changedRepositoryFields,
-  workspaceStorageOperations,
-} from '../storage-operations/workspace.js';
 import { resolveRepositoryCommit } from './repository-ref.js';
 import {
   admitsWorkspaceRepositoryGitRead,
@@ -51,6 +47,10 @@ import {
   WORKSPACE_REPOSITORY_SOURCE,
   workspaceRepositorySource,
 } from './repository-source.js';
+import {
+  changedRepositoryFields,
+  workspaceStorageOperations,
+} from './workspace-storage-operations.js';
 
 type RepositorySupplyView = NonNullable<OperationOutput<'workspace.read'>['repositorySupply']>;
 const configureAccess = { policyOperation: 'workspace.configure', mutating: true } as const;

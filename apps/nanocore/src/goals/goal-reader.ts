@@ -974,7 +974,7 @@ function readerOp<I extends z.ZodType<{ workspaceId: string; caller: StorageCall
   };
 }
 
-/** Storage read operations for the single Goal reader. Registered in `storage-operations/history.ts`. */
+/** Storage read operations for the single Goal reader. Registered in `storage-worker-entry.ts`. */
 export const goalReaderOperations = defineOwnerStorageOperations('History', {
   resolve: readerOp(
     'history.goal.reader.resolve',

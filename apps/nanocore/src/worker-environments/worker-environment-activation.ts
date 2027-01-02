@@ -25,6 +25,7 @@ import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { assertS2ConfigWriteAdmitted } from '../config/boot-config.js';
 import { agentKindDescriptor } from '../config/config-kind-descriptors.js';
+import { configStorageOperations } from '../config/config-storage-operations.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { PairedWorkerImage } from '../diagnostics/release-identity.js';
 import {
@@ -46,7 +47,6 @@ import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { coreTarget } from '../storage/workspace-target.js';
-import { configStorageOperations } from '../storage-operations/config.js';
 import { WorkerEnvironmentOperationError } from './worker-environment-operations.js';
 import {
   type DeriveWorkerEnvironmentAffectedStorageInput,

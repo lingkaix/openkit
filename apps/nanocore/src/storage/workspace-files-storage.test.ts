@@ -1,5 +1,6 @@
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
+import { filesSyncStorageOperations } from '../files/files-storage-operations.js';
 import { recordWorkspaceApplyPlan } from '../files/workspace-apply-plans.js';
 import {
   countTurnCollectedFilesInTx,
@@ -13,7 +14,6 @@ import { decideWorkspaceSyncReview } from '../files/workspace-review-application
 import { createWorkspaceSyncOperationImplementations } from '../files/workspace-sync-operations.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn } from '../history/work-history-writes.js';
-import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import type { StorageReadTx } from './core-write-operation-table.js';
 import { openWorkspaceDb } from './db.js';

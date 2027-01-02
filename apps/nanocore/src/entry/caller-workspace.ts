@@ -3,8 +3,8 @@ import { workspaceHistory } from '../history/work-history.js';
 import { publicOperationActor } from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { readCoreWorkspaceRegistryOffMain } from '../storage-operations/workspace.js';
 import { readWorkspaceMemberStatusOffMain } from '../workspace/workspace-provisioning.js';
+import { readCoreWorkspaceRegistryOffMain } from '../workspace/workspace-storage-operations.js';
 import type { ReadOwnedWorkspace } from './caller-operation-implementations.js';
 
 /**

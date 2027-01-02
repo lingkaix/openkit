@@ -23,6 +23,7 @@ import {
 import type { ExtensionKeys } from '../auth/credential-operations.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import type { CoreModule, CoreServices } from '../composition/core-module.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import {
   type AdmittedOperationContext,
@@ -44,7 +45,6 @@ import {
 import { createDesktopPairOperations } from './channel-desktop-pairs.js';
 import { pruneChannelMessageSources } from './channel-message-sources.js';
 import { channelBinding } from './channel-principal.js';
-import type { CoreModule, CoreServices } from './core-module.js';
 
 type Inside = Channel['ends'][1];
 type Records = ManagementCalls['configuration']['output'];

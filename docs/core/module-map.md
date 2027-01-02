@@ -37,6 +37,7 @@ A running NanoCore is a list of owner modules. `apps/nanocore/src/composition/mo
 | `knowledge` | Notebooks, Sources, Proposals, retrieval and personal Memory | `knowledge/` |
 | `gateway` | Model calls, tool servers, provider accounts and the usage record | `llm/`, `capability/`, `providers/`, `local-ai/` |
 | `vault` | Secrets, and the grants that let a run use them | `vault/` |
+| `channels` | The connection of a person's own program, and the messages between two agents that it carries | `channels/` |
 | `supply` | The catalog of Skills, tool servers and plugins | `catalog/` |
 | `agents` | The Agents that can work, and whether they are ready | `agents/` |
 | `light-apps` | Light Apps and the Actions that they export | `generative-kernel/`, `generative-ui/` |
@@ -52,9 +53,9 @@ Each owner module has its own directories (`auth/` holds `identity`, `runtime/` 
 
 - One operation has one owner. The start of the process stops when two modules offer the same operation, reader or check.
 - A module gets the live object of another one as an argument from the composition. It does not reach into the other module for it.
-- A module holds no database handle. All stored data goes through one path: a module registers its reads and writes as storage operations, and the storage worker checks the caller and runs each write in one transaction, together with the receipt that the operation declares and the audit event that it writes. `scripts/storage-path-baseline.json` lists the files that do not follow this yet; that list only shrinks. `apps/nanocore/src/storage-operations/` lists the registered operations of each module, and `apps/nanocore/src/storage-worker-entry.ts` joins them.
+- A module holds no database handle. All stored data goes through one path: a module registers its reads and writes as storage operations, and the storage worker checks the caller and runs each write in one transaction, together with the receipt that the operation declares and the audit event that it writes. `scripts/storage-path-baseline.json` lists the files that do not follow this yet; that list only shrinks. The operations of a module sit in its own directory, and `apps/nanocore/src/storage-worker-entry.ts` joins them.
 - A package never imports an app, and the schema packages stay free of runtime code.
-- Production code outside an owner uses its public entry files for both values and types. Directories of the same owner share their internals. The owner’s composition file builds the module, the storage operation bundles and worker entry assemble its storage operations, and `workspace-record-families.ts` imports its `*-copy.ts` hooks for backup and restore.
+- Production code outside an owner uses its public entry files for both values and types. Directories of the same owner share their internals. The owner’s composition file builds the module, the worker entry assembles its storage operations, and `workspace-record-families.ts` imports its `*-copy.ts` hooks for backup and restore.
 - Each entry serves a caller outside those roles. A storage implementation (`*-storage.ts`), a backend (`*-backend.ts`) or a file that only forwards exports cannot be an entry. The check rejects files consisting only of imports and re-exports, including a default export of a directly imported name, while a reviewer judges expressions such as `export default impl.read`.
 
 [`module-map.json`](module-map.json) lists each checked owner, its entry files and the caller need for each entry. An empty entry list keeps the directory private. `scripts/check-structure.mjs` checks these boundaries, import cycles and shared decisions. It lists the other running owners as “not checked yet” for a reviewer to check by hand.

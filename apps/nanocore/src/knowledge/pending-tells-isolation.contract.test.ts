@@ -13,7 +13,6 @@ import {
 } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { workspaceNotebookStorageOperations } from '../storage-operations/knowledge.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import {
@@ -25,6 +24,7 @@ import {
 } from '../test-support/model-provider-stub.js';
 import { page } from '../test-support/workspace-content.js';
 import { notebookAuditEventId } from './knowledge-records.js';
+import { workspaceNotebookStorageOperations } from './knowledge-storage-operations.js';
 import { KnowledgeNotebook } from './notebook.js';
 import { maintenanceThread, waitingTells } from './pending-tells.js';
 import { serializeSourcePointer } from './source-pointers.js';

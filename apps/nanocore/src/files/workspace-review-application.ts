@@ -24,7 +24,7 @@ import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   type FilesSyncReviewDecisionContext,
   filesSyncStorageOperations,
-} from '../storage-operations/files.js';
+} from './files-storage-operations.js';
 import {
   applyStagedFilesystemChanges,
   cleanupCommittedFilesystemRollback,

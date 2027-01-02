@@ -3,7 +3,7 @@ import { assertScopeAdmitted } from '../bootstrap/readiness.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
-import { workspaceStorageOperations } from '../storage-operations/workspace.js';
+import { workspaceStorageOperations } from './workspace-storage-operations.js';
 
 /**
  * Finds every Workspace where a person asked to refuse Channels and Core could not store it, before

@@ -37,7 +37,7 @@ import {
   mutateWorkerStorageBindingOffMain,
   readWorkerStorageBindingOffMain,
 } from '../runtime/worker-storage-binding-storage-ops.js';
-import { workspaceStorageOperations } from '../storage-operations/workspace.js';
+import { workspaceStorageOperations } from '../workspace/workspace-storage-operations.js';
 import { contentMount } from './content-body.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';

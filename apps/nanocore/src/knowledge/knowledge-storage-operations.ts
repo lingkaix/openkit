@@ -18,24 +18,6 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { readThreadRow } from '../history/history-records.js';
-import {
-  ActorRefReaderSchema,
-  deriveProposalStatus,
-  type NotebookDecisionRecord,
-  NotebookDecisionRecordSchema,
-  type NotebookHeadRecord,
-  NotebookHeadRecordSchema,
-  type NotebookProposalState,
-  type NotebookProposalVersionRecord,
-  NotebookProposalVersionRecordSchema,
-  type NotebookSuppressionRecord,
-  NotebookSuppressionRecordSchema,
-  notebookAuditEventId,
-  notebookDecisionId,
-  notebookSuppressionId,
-  SERVER_SCOPE,
-} from '../knowledge/knowledge-records.js';
-import { MAINTENANCE_ADMITTED } from '../knowledge/knowledge-work-operations.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { NotebookAdmissionRetainedV1Schema } from '../policy/retained-records-v1.js';
 import {
@@ -58,6 +40,24 @@ import {
   parseStorageCaller,
   type StorageCaller,
 } from '../storage/storage-caller.js';
+import {
+  ActorRefReaderSchema,
+  deriveProposalStatus,
+  type NotebookDecisionRecord,
+  NotebookDecisionRecordSchema,
+  type NotebookHeadRecord,
+  NotebookHeadRecordSchema,
+  type NotebookProposalState,
+  type NotebookProposalVersionRecord,
+  NotebookProposalVersionRecordSchema,
+  type NotebookSuppressionRecord,
+  NotebookSuppressionRecordSchema,
+  notebookAuditEventId,
+  notebookDecisionId,
+  notebookSuppressionId,
+  SERVER_SCOPE,
+} from './knowledge-records.js';
+import { MAINTENANCE_ADMITTED } from './knowledge-work-operations.js';
 
 /** What the Audit of an applied schema names: the stored report, by its digest. */
 export const SCHEMA_REPORT_RESOURCE = 'knowledge-schema-report:';

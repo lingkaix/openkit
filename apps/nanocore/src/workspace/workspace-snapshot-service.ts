@@ -37,14 +37,6 @@ import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { collectRestoreWarnings } from '../storage/workspace-copy.js';
 import { coreTarget } from '../storage/workspace-target.js';
-import {
-  type CoreWorkspaceRegistryRecord,
-  readCoreWorkspaceRegistryOffMain,
-  type WorkspaceRestoreCanonicalChoice,
-  workspaceRestoreServerPolicyNarrowingDigest,
-  workspaceRestoreW7OriginalKey,
-  workspaceStorageOperations,
-} from '../storage-operations/workspace.js';
 import { notifyVaultEnding } from '../vault/vault-endings.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import { assertWorkspaceArchiveFilePath, workspaceArchiveHeader } from './workspace-archive.js';
@@ -68,6 +60,14 @@ import {
   restorePrincipal,
   reverseRestore,
 } from './workspace-restore-steps.js';
+import {
+  type CoreWorkspaceRegistryRecord,
+  readCoreWorkspaceRegistryOffMain,
+  type WorkspaceRestoreCanonicalChoice,
+  workspaceRestoreServerPolicyNarrowingDigest,
+  workspaceRestoreW7OriginalKey,
+  workspaceStorageOperations,
+} from './workspace-storage-operations.js';
 
 const STREAM_CHUNK_BYTES = 65_536;
 

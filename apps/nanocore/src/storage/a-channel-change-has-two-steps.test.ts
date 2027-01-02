@@ -7,7 +7,7 @@ import type {
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { createCredentialOperationImplementations } from '../auth/credential-operations.js';
 import * as identityStorage from '../auth/identity-storage.js';
-import { createChannelManagementModule } from '../composition/channel-management.js';
+import { createChannelManagementModule } from '../channels/channel-management.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { OperationInvocationContext } from '../operation-contract.js';
 import { createOperationEngine } from '../operation-invocation.js';

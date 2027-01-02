@@ -2,7 +2,7 @@ import type { SearchSource } from '../entry/app-search.js';
 import { containsQuery } from '../search-text.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { workspaceStorageOperations } from '../storage-operations/workspace.js';
+import { workspaceStorageOperations } from './workspace-storage-operations.js';
 
 /** Finds a Workspace by its name. */
 export function searchWorkspaceName(dataRoot: string): SearchSource {

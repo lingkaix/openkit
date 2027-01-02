@@ -24,6 +24,7 @@ import {
 } from '../config/config-kind-descriptors.js';
 import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
 import { initializeConfigRevisionInTx, readConfigHeadInTx } from '../config/config-spine-sql.js';
+import { configStorageOperations } from '../config/config-storage-operations.js';
 import {
   createConfigurationRevisionRegistry,
   createConfigurationRevisionService,
@@ -56,7 +57,6 @@ import {
   mutateWorkerStorageBindingOffMain,
   readWorkerStorageBindingOffMain,
 } from '../runtime/worker-storage-binding-storage-ops.js';
-import { configStorageOperations } from '../storage-operations/config.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { createTurnAdmission } from '../turns/turn-admission.js';
 import { admitStartedTurn, recordTurnInterruption } from '../turns/turn-commands.js';

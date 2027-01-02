@@ -35,6 +35,7 @@ import {
   publishConfigRevisionInTx,
   readTurnConfigRefsInTx,
 } from '../config/config-spine-sql.js';
+import { configStorageOperations } from '../config/config-storage-operations.js';
 import * as configTurnContinuity from '../config/config-turn-continuity.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { StoredWorkspaceV1Schema } from '../history/retained-work-metadata-v1.js';
@@ -53,7 +54,6 @@ import {
 } from '../runtime/worker-storage-binding-records.js';
 import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import { createWorkerTurnRunner } from '../runtime/worker-turn-runner.js';
-import { configStorageOperations } from '../storage-operations/config.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { pinTurnConfigRefs } from '../turns/turn-admission.js';
 import { materializeRuntimeImage } from '../worker-environments/worker-environment-preparation.js';

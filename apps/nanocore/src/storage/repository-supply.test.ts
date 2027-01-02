@@ -18,17 +18,13 @@ import {
   workspaceSettingsKindDescriptor,
 } from '../config/config-kind-descriptors.js';
 import { initializeConfigRevisionInTx, readConfigHeadInTx } from '../config/config-spine-sql.js';
+import { configStorageOperations } from '../config/config-storage-operations.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createThread } from '../history/work-history-writes.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { readWorkerSource } from '../runtime/worker-sources.js';
-import { configStorageOperations } from '../storage-operations/config.js';
-import {
-  setControlWorkspaceNameForConversionInTx,
-  workspaceStorageOperations,
-} from '../storage-operations/workspace.js';
 import { publishServerPolicy } from '../test-support/conversation-policy.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import * as repositoryRef from '../workspace/repository-ref.js';
@@ -38,6 +34,10 @@ import {
 } from '../workspace/repository-source.js';
 import { createWorkspaceRepositoryOperations } from '../workspace/repository-supply.js';
 import { ensurePersonalWorkspace } from '../workspace/workspace-provisioning.js';
+import {
+  setControlWorkspaceNameForConversionInTx,
+  workspaceStorageOperations,
+} from '../workspace/workspace-storage-operations.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import * as fileWorkerClient from './file-worker-client.js';

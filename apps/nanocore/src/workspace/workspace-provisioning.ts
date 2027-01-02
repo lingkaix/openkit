@@ -45,11 +45,6 @@ import {
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { APPROVED_STORAGE_REFUSALS } from '../storage/storage-refusals.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
-import {
-  type CoreWorkspaceRegistryRecord,
-  readCoreWorkspaceRegistryOffMain,
-  workspaceStorageOperations,
-} from '../storage-operations/workspace.js';
 import type {
   FileWorkerKeptWorkspace,
   FileWorkerWorkspaceRestoreScan,
@@ -63,6 +58,11 @@ import {
   type restorePrincipal,
   reverseRestore,
 } from './workspace-restore-steps.js';
+import {
+  type CoreWorkspaceRegistryRecord,
+  readCoreWorkspaceRegistryOffMain,
+  workspaceStorageOperations,
+} from './workspace-storage-operations.js';
 
 const DEFAULT_PERSONAL_WORKSPACE_NAME = 'Personal';
 

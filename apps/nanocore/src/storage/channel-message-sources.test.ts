@@ -15,7 +15,7 @@ import {
   pruneChannelMessageSources,
   readChannelMessageSources,
   stageChannelMessageSource,
-} from '../composition/channel-message-sources.js';
+} from '../channels/channel-message-sources.js';
 import {
   createWorkspaceFixture,
   type WorkspaceFixture,

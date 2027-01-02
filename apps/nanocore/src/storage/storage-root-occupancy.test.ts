@@ -12,7 +12,7 @@ import { EventEmitter } from 'node:events';
 import { MessageChannel } from 'node:worker_threads';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { auditStorageOperations, prepareAuditEvent } from '../audit-events.js';
-import { configStorageOperations } from '../storage-operations/config.js';
+import { configStorageOperations } from '../config/config-storage-operations.js';
 import { storageOperationRegistry } from '../storage-worker-entry.js';
 import {
   type CoreStorageClient,

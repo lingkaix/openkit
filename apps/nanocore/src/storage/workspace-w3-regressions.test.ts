@@ -53,13 +53,6 @@ import {
   type WorkerStorageLayout,
 } from '../runtime/worker-storage-binding-records.js';
 import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
-import {
-  type CoreWorkspaceRegistryReadResult,
-  readCoreWorkspaceRegistryOffMain,
-  workspaceRestoreServerPolicyNarrowingDigest,
-  workspaceRestoreW7OriginalKey,
-  workspaceStorageOperations,
-} from '../storage-operations/workspace.js';
 import { reviewedStorageRestore } from '../test-support/confirmed-workspace-restore.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { createDataRootAdminOperationImplementations } from '../workspace/data-root-admin-operations.js';
@@ -100,6 +93,13 @@ import {
   downloadWorkspaceBackupOffMain,
   verifyWorkspaceBackupOffMain,
 } from '../workspace/workspace-snapshot-service.js';
+import {
+  type CoreWorkspaceRegistryReadResult,
+  readCoreWorkspaceRegistryOffMain,
+  workspaceRestoreServerPolicyNarrowingDigest,
+  workspaceRestoreW7OriginalKey,
+  workspaceStorageOperations,
+} from '../workspace/workspace-storage-operations.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { controlStoreFor } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';

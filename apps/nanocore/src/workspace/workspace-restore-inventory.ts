@@ -26,6 +26,7 @@ import { projectSupplyToolResetInTx } from '../catalog/supply-copy.js';
 import { workspaceDataSourcesKindDescriptor } from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { readConfigHeadInTx } from '../config/config-spine-sql.js';
+import { readNotebookSuppressionsInTx } from '../knowledge/knowledge-storage-operations.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { parseScopeKnowledgeSchema } from '../knowledge/okf.js';
 import { assertWorkspacePolicyOwnerInTx } from '../policy/policy-head-read.js';
@@ -51,7 +52,6 @@ import {
 } from '../storage/migrate.js';
 import { mayReadThreadRecord, type UserStorageCaller } from '../storage/storage-caller.js';
 import { readWorkspaceIdentityInTx } from '../storage/workspace-identity-read.js';
-import { readNotebookSuppressionsInTx } from '../storage-operations/knowledge.js';
 import {
   projectWorkspaceGrantEndCount,
   projectWorkspaceSavedSecrets,

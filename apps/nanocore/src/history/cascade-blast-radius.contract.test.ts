@@ -15,10 +15,6 @@ import {
 } from '../storage/core-write-entry.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
-import {
-  readCoreWorkspaceRegistryOffMain,
-  workspaceStorageOperations,
-} from '../storage-operations/workspace.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { dispatchFor, openGoal, patient } from '../test-support/goal-work.js';
@@ -34,6 +30,10 @@ import {
   type WorkerSeed,
   workerTurn,
 } from '../test-support/outside-host.js';
+import {
+  readCoreWorkspaceRegistryOffMain,
+  workspaceStorageOperations,
+} from '../workspace/workspace-storage-operations.js';
 import { previewCascadeImpact } from './work-lineage.js';
 
 describe('entryClasses cascade caller & confirmation rules', () => {

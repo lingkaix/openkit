@@ -23,15 +23,15 @@ import { fileWorkerReadVerifiedText, fileWorkerSyncTree } from '../storage/file-
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
-  SCHEMA_REPORT_RESOURCE,
-  workspaceNotebookStorageOperations,
-} from '../storage-operations/knowledge.js';
-import {
   knowledgeAsker,
   pageTitle,
   receiveNotebookInfluence,
   type WorkspaceKnowledgeAsker,
 } from './knowledge-retrieval.js';
+import {
+  SCHEMA_REPORT_RESOURCE,
+  workspaceNotebookStorageOperations,
+} from './knowledge-storage-operations.js';
 import { compareForReader, comparisonOfProposal } from './notebook-audience.js';
 import { NotebookError } from './notebook-error.js';
 import {

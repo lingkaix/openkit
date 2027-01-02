@@ -32,6 +32,7 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { auditStorageOperations, prepareAuditEvent } from '../audit-events.js';
 import { recordShutdownAuditEvent } from '../bootstrap/audit.js';
+import { configStorageOperations } from '../config/config-storage-operations.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import {
@@ -41,7 +42,6 @@ import {
   readPolicyReviewedGenerationOffMain,
 } from '../policy/policy-storage.js';
 import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
-import { configStorageOperations } from '../storage-operations/config.js';
 import { storageOperationRegistry } from '../storage-worker-entry.js';
 import { disposeCores, seedTeam } from '../test-support/core-process.js';
 import {

@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 
 import { ExistingConfigReadSetSchema } from '@openkit/config-schema/config-identity';
-import { configStorageOperations } from '../storage-operations/config.js';
+import { configStorageOperations } from '../config/config-storage-operations.js';
 // Contract test: One Workspace name disjoint paths (stopped listing, B7 frozen restored read,
 // B8 restore preview/report name reversion, B9 settings-copy verify & export name preservation,
 // B10 KB settings without legacy workspace.jsonc recreation) AND C+S3 continuity-narrowing parity
@@ -40,11 +40,6 @@ import {
   activateWorkPolicyStatementInTx,
   listCapturedLiveWorkAllowGrantIdsInTx,
 } from '../policy/work-policy-grants.js';
-import {
-  workspaceRestoreServerPolicyNarrowingDigest,
-  workspaceRestoreW7OriginalKey,
-  workspaceStorageOperations,
-} from '../storage-operations/workspace.js';
 import { reconcileStagedRestoreEndings } from '../workspace/data-root-restore-endings.js';
 import { compare as buildRestorePreview } from '../workspace/restore-report.js';
 import { DATABASE_CHECK } from '../workspace/workspace-backup-bundle.js';
@@ -62,6 +57,11 @@ import {
   restoreBudget,
 } from '../workspace/workspace-restore-steps.js';
 import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
+import {
+  workspaceRestoreServerPolicyNarrowingDigest,
+  workspaceRestoreW7OriginalKey,
+  workspaceStorageOperations,
+} from '../workspace/workspace-storage-operations.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import { controlStoreFor, type StorageWriteTx } from './control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';

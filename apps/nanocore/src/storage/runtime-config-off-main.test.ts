@@ -7,12 +7,12 @@ import { createAdministrationConfigurationTools } from '../administration/config
 import { ADMINISTRATION_AGENT_ID } from '../administration/conversation-identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createPolicyModule } from '../composition/policy.js';
+import { configStorageOperations } from '../config/config-storage-operations.js';
 import { submitConversationTurn } from '../history/conversation-turns.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createThread } from '../history/work-history-writes.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { requireAdministratorOperation } from '../policy/operation-authorizer.js';
-import { configStorageOperations } from '../storage-operations/config.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { createLocalWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { ensurePersonalWorkspace } from '../workspace/workspace-provisioning.js';

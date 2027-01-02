@@ -95,12 +95,12 @@ import { createKernelOperations } from '../generative-kernel/commands.js';
 import { createDefinitionOperations } from '../generative-kernel/light-app-commands.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { IdempotencyKeyConflictError } from '../operation-error.js';
-import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import {
   keepChannelRefusalInSql,
   WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
 } from '../workspace/channel-refusal.js';
 import { deriveWorkspaceInvitationId } from '../workspace/workspace-provisioning.js';
+import { workspaceStorageOperations } from '../workspace/workspace-storage-operations.js';
 import { controlStoreFor } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';

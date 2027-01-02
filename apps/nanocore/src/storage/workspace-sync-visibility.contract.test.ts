@@ -3,6 +3,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { filesSyncStorageOperations } from '../files/files-storage-operations.js';
 import { recordWorkspaceApplyPlanInDb } from '../files/workspace-apply-plan-records.js';
 import { recordWorkspaceApplyResult } from '../files/workspace-apply-result-records.js';
 import {
@@ -13,7 +14,6 @@ import { recordWorkspaceReconciliationRecord } from '../files/workspace-reconcil
 import { recordUnavailableWorkerFiles } from '../files/workspace-snapshot-chain.js';
 import { recordWorkspaceSyncReview } from '../files/workspace-stage-review-records.js';
 import { executionCaptureKey } from '../runtime/execution-turn-storage-ops.js';
-import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';

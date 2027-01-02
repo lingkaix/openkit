@@ -40,7 +40,7 @@ import {
 } from '../storage/storage-caller.js';
 import type { ApprovedStorageRefusalCode } from '../storage/storage-refusals.js';
 import { ControlCoreSharingActorSchema } from '../storage/workspace-sharing-codecs.js';
-import { listUnfinishedDeletions } from '../storage-operations/workspace.js';
+import { listUnfinishedDeletions } from '../workspace/workspace-storage-operations.js';
 import {
   type ExecutionAttemptSummary as AttemptRow,
   heldClaimsOfAttempt,

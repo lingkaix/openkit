@@ -1220,7 +1220,7 @@ describe('The deletion of a Worker storage', () => {
       }
       expect(current?.state).toBe('unknown');
       expect(current?.deleteLossReason).toBe('unresolved_cleanup');
-      // Verify Workspace hosting census (storage-operations/workspace.ts:579) no longer counts this Volume as purge-pending.
+      // Verify Workspace hosting census (workspace/workspace-storage-operations.ts:579) no longer counts this Volume as purge-pending.
       const nhInspect = new Database(serverStoragePath(fixture.dataRoot, 'nanohost'), {
         readonly: true,
       });

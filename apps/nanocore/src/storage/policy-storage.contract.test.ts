@@ -1,5 +1,5 @@
 /**
- * Tier 1 Policy contract tests on the shared off-Main storage path (`storage-operations/policy.ts`).
+ * Tier 1 Policy contract tests on the shared off-Main storage path (`storage-worker-entry.ts`).
  *
  * Proves on real migrated Core, Workspace, and User SQLite databases through `CoreStorageClient`:
  * 1. Permission decisions commit atomically with their linked `audit_events` row across `core`,

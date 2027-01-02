@@ -2,8 +2,8 @@ import type { ProgramChannel as Channel, Connection, InboxItem, Manage } from '@
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { grantChannelToken } from '../auth/channel-token-storage.js';
-import { createInboxReader } from '../composition/channel-inbox.js';
-import { channelBinding } from '../composition/channel-principal.js';
+import { createInboxReader } from '../channels/channel-inbox.js';
+import { channelBinding } from '../channels/channel-principal.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createHistoryModule } from '../composition/history.js';
 import { createAttentionOperations } from '../entry/attention.js';

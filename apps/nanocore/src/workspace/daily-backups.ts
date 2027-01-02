@@ -8,7 +8,6 @@ import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { fileWorkerListWorkspaceBackups } from '../storage/file-worker-client.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { activeWorkspaceTargets, coreTarget } from '../storage/workspace-target.js';
-import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import { removeOwnWorkspaceBackup } from './backup-removal.js';
 import type { ServerWorkspaceBackupRequestBinding } from './workspace-backup-bundle.js';
 import type { StoredWorkspaceBackup } from './workspace-backup-shelf.js';
@@ -16,6 +15,7 @@ import {
   captureWorkspaceBackupOffMain,
   withWorkspacePublisherGate,
 } from './workspace-snapshot-service.js';
+import { workspaceStorageOperations } from './workspace-storage-operations.js';
 
 /** The command that the manifest of a daily backup names. No person can send it. */
 const COMMAND = 'workspace.backup-daily';

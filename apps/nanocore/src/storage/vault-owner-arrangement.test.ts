@@ -12,7 +12,6 @@ import { workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn } from '../history/work-history-writes.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { PolicyInterception } from '../policy/interception.js';
-import { vaultStorageBundles } from '../storage-operations/vault.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
 import {
@@ -31,6 +30,7 @@ import {
   inspectServerConnectorGrant,
   listVaultGrantsOffMain,
   revokeVaultReferenceOffMain,
+  vaultStorageOperations,
 } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { controlStoreFor } from './control-store.js';
@@ -123,7 +123,7 @@ async function setupVaultFixture(): Promise<{
 
 describe('Vault rows only the storage owner can arrange', () => {
   it('registers connector inspection only as a Core read with a bound Core subject', () => {
-    const registry = createStorageOperationRegistry(vaultStorageBundles);
+    const registry = createStorageOperationRegistry([vaultStorageOperations]);
     const op = 'vault.grant.inspect-server-connector';
     const input = {
       grantId: allocateEntityId('grant'),

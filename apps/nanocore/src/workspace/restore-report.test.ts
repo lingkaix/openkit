@@ -27,12 +27,6 @@ import {
 } from '../storage/fs-layout.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { coreTarget } from '../storage/workspace-target.js';
-import {
-  workspaceRestoreCommand,
-  workspaceRestoreServerPolicyNarrowingDigest,
-  workspaceRestoreW7OriginalKey,
-  workspaceStorageOperations,
-} from '../storage-operations/workspace.js';
 import { runCliOp } from '../test-support/administrator-cli.js';
 import {
   type Caller,
@@ -54,6 +48,12 @@ import { createWorkspaceOperations } from './workspace-operations.js';
 import * as evidence from './workspace-restore-evidence.js';
 import { admittedServerPolicyWithHead } from './workspace-restore-steps.js';
 import { captureWorkspaceBackupOffMain } from './workspace-snapshot-service.js';
+import {
+  workspaceRestoreCommand,
+  workspaceRestoreServerPolicyNarrowingDigest,
+  workspaceRestoreW7OriginalKey,
+  workspaceStorageOperations,
+} from './workspace-storage-operations.js';
 
 const BUSY = ['workspace_frozen', 'capacity-exceeded'];
 

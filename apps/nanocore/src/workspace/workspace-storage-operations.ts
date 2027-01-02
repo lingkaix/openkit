@@ -85,6 +85,7 @@ import {
   publishConfigRevisionInTx,
   readConfigHeadInTx,
 } from '../config/config-spine-sql.js';
+import { currentConfigReadSet } from '../config/config-storage-operations.js';
 import { creationManagedKnowledgeMount } from '../config/knowledge-base.js';
 import { BootConfigError } from '../config/mode.js';
 import { listCurrentArtifacts, readArtifactVersion } from '../history/artifact-version-records.js';
@@ -211,28 +212,23 @@ import { coreTarget, workspaceTargetOperations } from '../storage/workspace-targ
 import { recordConfirmation, recordRestore } from '../vault/restore-history.js';
 import { workspaceVaultRestoreId } from '../vault/vault-restore-merge.js';
 import { hasBlockingWorkerEndInTx } from '../vault/vault-storage.js';
-import {
-  channelsRequested,
-  channelsSettled,
-  hasOpenChannelRefusal,
-} from '../workspace/channel-refusal.js';
-import { publicWorkspaceRepositoryUrl } from '../workspace/repository-source.js';
+import { channelsRequested, channelsSettled, hasOpenChannelRefusal } from './channel-refusal.js';
+import { publicWorkspaceRepositoryUrl } from './repository-source.js';
 import {
   DATABASE_CHECK,
   ServerWorkspaceBackupPurposeSchema,
   verifyServerWorkspaceBackupSealSync,
   workspaceBackupDir,
-} from '../workspace/workspace-backup-bundle.js';
+} from './workspace-backup-bundle.js';
 import {
   readWorkspaceDeletionClosure,
   workspaceDeletionClosureRoot,
-} from '../workspace/workspace-deletion-evidence.js';
+} from './workspace-deletion-evidence.js';
 import {
   archiveWorkEffects,
   countUnfinishedWorkInTx,
   settleWorkspaceWork,
-} from '../workspace/workspace-drain.js';
-import { currentConfigReadSet } from './config.js';
+} from './workspace-drain.js';
 
 /** Minimal serializable Artifact origin facts passed into off-Main Workspace product projections. */
 export interface WorkspaceProjectionArtifactOriginInput {

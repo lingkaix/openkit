@@ -33,10 +33,6 @@ import { createKnowledgeOperationImplementations } from '../knowledge/workspace-
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
-import {
-  workspaceRestoreServerPolicyNarrowingDigest,
-  workspaceStorageOperations,
-} from '../storage-operations/workspace.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
 import { mapVaultReferenceRow, type VaultReferenceRow } from '../vault/vault-native-codecs.js';
 import { compareVaultReferenceMetadataSnapshots } from '../vault/vault-port.js';
@@ -60,6 +56,10 @@ import {
 } from '../workspace/workspace-restore-evidence.js';
 import { admittedServerPolicyWithHead } from '../workspace/workspace-restore-steps.js';
 import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
+import {
+  workspaceRestoreServerPolicyNarrowingDigest,
+  workspaceStorageOperations,
+} from '../workspace/workspace-storage-operations.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';

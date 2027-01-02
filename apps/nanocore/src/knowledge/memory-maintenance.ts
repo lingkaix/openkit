@@ -4,10 +4,6 @@ import type { AdmittedOperationContext, OperationImplementations } from '../oper
 import { callingWork } from '../operation-contract.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { userTarget, workspaceTarget } from '../storage/workspace-target.js';
-import {
-  userNotebookStorageOperations,
-  workspaceNotebookStorageOperations,
-} from '../storage-operations/knowledge.js';
 import type {
   Copy,
   MaintainedNotebook,
@@ -15,6 +11,10 @@ import type {
   MaintenanceAsking,
   MaintenanceTask,
 } from './knowledge-maintenance.js';
+import {
+  userNotebookStorageOperations,
+  workspaceNotebookStorageOperations,
+} from './knowledge-storage-operations.js';
 import { MEMORY_MAINTENANCE } from './knowledge-work-operations.js';
 import { admitMemoryUse, readMemoryPages } from './memory-pages.js';
 import { NotebookError } from './notebook.js';

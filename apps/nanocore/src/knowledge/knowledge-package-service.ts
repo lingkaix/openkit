@@ -13,6 +13,7 @@ import { createPrivateMetadataDirectory } from '@openkit/storage';
 import { asOperationError } from '../api-errors.js';
 import { prepareAuditEvent } from '../audit-events.js';
 import type { CoreModule, CoreServices } from '../composition/core-module.js';
+import { configStorageOperations } from '../config/config-storage-operations.js';
 import {
   creationManagedKnowledgeMount,
   validateStandingKnowledgeMountsOffMain,
@@ -49,9 +50,7 @@ import {
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { configStorageOperations } from '../storage-operations/config.js';
-import { workspaceNotebookStorageOperations } from '../storage-operations/knowledge.js';
-import { workspaceStorageOperations } from '../storage-operations/workspace.js';
+import { workspaceStorageOperations } from '../workspace/workspace-storage-operations.js';
 import {
   createKnowledgePackageStaging,
   KNOWLEDGE_PACKAGE_LIMITS,
@@ -63,6 +62,7 @@ import {
 import type { KnowledgePackageFile, KnowledgePackageManifest } from './knowledge-package/format.js';
 import type { PackageOriginal } from './knowledge-package-remint.js';
 import type { NotebookHeadRecord } from './knowledge-records.js';
+import { workspaceNotebookStorageOperations } from './knowledge-storage-operations.js';
 import {
   DEFAULT_NOTEBOOK_INDEX,
   type KnowledgeNotebook,

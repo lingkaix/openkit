@@ -16,12 +16,12 @@ import {
   fileWorkerSyncTree,
 } from '../storage/file-worker-client.js';
 import { APPROVED_STORAGE_REFUSALS } from '../storage/storage-refusals.js';
+import { pageBytesContainCredentialPattern } from './credential-review.js';
+import type { NotebookHeadRecord, NotebookSuppressionRecord } from './knowledge-records.js';
 import type {
   NotebookSuppressionPageInput,
   NotebookSuppressPagesOutput,
-} from '../storage-operations/knowledge.js';
-import { pageBytesContainCredentialPattern } from './credential-review.js';
-import type { NotebookHeadRecord, NotebookSuppressionRecord } from './knowledge-records.js';
+} from './knowledge-storage-operations.js';
 import { type KnowledgeNotebook, NotebookError } from './notebook.js';
 import { changedPageConflictError } from './notebook-rebase.js';
 import {

@@ -7,9 +7,9 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { prepareAuditEvent, readTellEvents, recordWorkspaceAuditEvent } from '../audit-events.js';
 import { notebookAuditEventId } from '../knowledge/knowledge-records.js';
+import { workspaceNotebookStorageOperations } from '../knowledge/knowledge-storage-operations.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { readHeadOffMain } from '../knowledge/workspace-knowledge-service.js';
-import { workspaceNotebookStorageOperations } from '../storage-operations/knowledge.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import {

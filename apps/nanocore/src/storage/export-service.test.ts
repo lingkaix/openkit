@@ -29,7 +29,6 @@ import { recordObservationContent, recordTurnObservation } from '../history/turn
 import { createThread, createTurn, endTurn, recordTurn } from '../history/work-history-writes.js';
 import { WORK_OBSERVATION_TRUNCATION_FEATURE } from '../history/work-observation-collection.js';
 import { createKnowledgeOperationImplementations } from '../knowledge/workspace-knowledge-service.js';
-import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import { disposeCores, ok, type startCore } from '../test-support/core-process.js';
 import { startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -46,6 +45,7 @@ import {
 } from '../workspace/export-service.js';
 import { WORKSPACE_EXPORT_MANIFEST_FILE } from '../workspace/workspace-archive.js';
 import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
+import { workspaceStorageOperations } from '../workspace/workspace-storage-operations.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { CONTENT_BODY_LIMITS } from './content-body.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';

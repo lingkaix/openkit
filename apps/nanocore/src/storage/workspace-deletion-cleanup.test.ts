@@ -14,7 +14,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { readCoreWorkspaceRegistryOffMain } from '../storage-operations/workspace.js';
 import { removeWorkspaceBackup } from '../workspace/backup-removal.js';
 import type { FileWorkerDeletedWorkspace } from '../workspace/file-operations.js';
 import {
@@ -23,6 +22,7 @@ import {
   recoverWorkspaceLifecyclesOffMain,
 } from '../workspace/workspace-lifecycle-service.js';
 import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
+import { readCoreWorkspaceRegistryOffMain } from '../workspace/workspace-storage-operations.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import { fileWorkerRemoveDeletedWorkspace } from './file-worker-client.js';

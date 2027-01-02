@@ -26,6 +26,7 @@ import { z } from 'zod';
 import { prepareAuditEvent } from '../audit-events.js';
 import { resolveWorkspaceAuthoritySnapshot } from '../auth/identity-port.js';
 import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
+import { configStorageOperations } from '../config/config-storage-operations.js';
 import { validateStandingKnowledgeMountsOffMain } from '../config/knowledge-base.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { contextIsExternallyInfluenced } from '../history/context-influence.js';
@@ -59,11 +60,6 @@ import {
 import { userDbPath, userMemoryRoot } from '../storage/fs-layout.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { userTarget } from '../storage/workspace-target.js';
-import { configStorageOperations } from '../storage-operations/config.js';
-import {
-  type NotebookReadOutput,
-  userNotebookStorageOperations,
-} from '../storage-operations/knowledge.js';
 import { pageBytesContainCredentialPattern } from './credential-review.js';
 import type { FileWorkerNotebookValidation } from './file-operations.js';
 import {
@@ -75,6 +71,10 @@ import {
   type NotebookSuppressionRecord,
   notebookAuditEventId,
 } from './knowledge-records.js';
+import {
+  type NotebookReadOutput,
+  userNotebookStorageOperations,
+} from './knowledge-storage-operations.js';
 import { admitMemoryPageSources, admitParsedMemoryPageSources } from './memory-page-sources.js';
 import {
   DEFAULT_NOTEBOOK_INDEX,

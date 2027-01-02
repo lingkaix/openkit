@@ -12,14 +12,14 @@ import {
 import { CORE_CALLER, type UserStorageCaller } from '../storage/storage-caller.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
 import {
-  readCoreWorkspaceRegistryOffMain,
-  workspaceStorageOperations,
-} from '../storage-operations/workspace.js';
-import {
   mapBackupWorkerError,
   requireAdministratorCaller,
   withWorkspacePublisherGate,
 } from './workspace-snapshot-service.js';
+import {
+  readCoreWorkspaceRegistryOffMain,
+  workspaceStorageOperations,
+} from './workspace-storage-operations.js';
 
 /**
  * Decides whether a backup of a Workspace may go, removes it, and records what is proved. A person

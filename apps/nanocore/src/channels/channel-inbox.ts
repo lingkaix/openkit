@@ -7,6 +7,8 @@ import {
   authorityActorFromActor,
   withWorkerWorkspaceMembership,
 } from '../auth/workspace-membership-worker-read.js';
+import type { CoreServices } from '../composition/core-module.js';
+import { policyVersion } from '../composition/history.js';
 import { readInboxWitness } from '../history/gate.js';
 import { mayUseThread, policyAuthorFacts } from '../history/thread-access.js';
 import { isLoopbackHost } from '../lib/loopback-host.js';
@@ -21,8 +23,6 @@ import { authorizeWorkspace, currentMembershipId } from '../policy/operation-aut
 import { requireRouteStillOn } from '../route-exposure.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { channelActor } from './channel-principal.js';
-import type { CoreServices } from './core-module.js';
-import { policyVersion } from './history.js';
 
 function unavailable(): never {
   const { code, message, status } = WORKSPACE_ACCESS_DENIED;

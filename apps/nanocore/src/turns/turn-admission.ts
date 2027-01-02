@@ -16,6 +16,7 @@ import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
+import { configStorageOperations } from '../config/config-storage-operations.js';
 import {
   type CommittedConfigRevisionRef,
   captureCoverageOf,
@@ -60,7 +61,6 @@ import {
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { configStorageOperations } from '../storage-operations/config.js';
 import {
   admitStartedTurn,
   isTurnInterruptionRecorded,

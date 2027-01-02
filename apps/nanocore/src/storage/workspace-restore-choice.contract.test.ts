@@ -14,10 +14,6 @@ import { FileStorageAdmission } from '../files/file-admission.js';
 import { prepareOperation } from '../operation-admission.js';
 import { createOperationEngine } from '../operation-invocation.js';
 import {
-  workspaceRestoreServerPolicyNarrowingDigest,
-  workspaceStorageOperations,
-} from '../storage-operations/workspace.js';
-import {
   type Core,
   copyRoot,
   disposeCores,
@@ -55,6 +51,10 @@ import {
 } from '../workspace/workspace-restore-evidence.js';
 import { admittedServerPolicyWithHead } from '../workspace/workspace-restore-steps.js';
 import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
+import {
+  workspaceRestoreServerPolicyNarrowingDigest,
+  workspaceStorageOperations,
+} from '../workspace/workspace-storage-operations.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { shutdownFileWorker } from './file-worker-client.js';
 import { coreDbPath, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';

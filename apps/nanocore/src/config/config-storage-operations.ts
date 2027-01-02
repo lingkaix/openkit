@@ -27,53 +27,6 @@ import { type ActorRef, RequestIdSchema, WorkspaceIdSchema } from '@openkit/prot
 import { policyDigest } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import { supplyPolicyDependencyInTx } from '../catalog/supply-catalog-sql.js';
-import {
-  applyConfigBundleInTx,
-  type ConfigBundleApplyResult,
-  type ConfigBundleMemberResult,
-  type ConfigBundlePreparedCheckMember,
-  type ExportedConfigBundle,
-  exportConfigBundleInTx,
-} from '../config/config-bundle.js';
-import {
-  type AnyConfigKindDescriptor,
-  API_KEY_PROVIDER_KINDS,
-  agentKindDescriptor,
-  findGatewayMembersReferencingProvider,
-  gatewayKindDescriptor,
-  isKeylessApiKeyProvider,
-  localAiKindDescriptor,
-  providerKindDescriptor,
-  serverRuntimeKindDescriptor,
-  subscriptionKindDescriptor,
-} from '../config/config-kind-descriptors.js';
-import {
-  ALL_S2_CONFIG_KIND_DESCRIPTORS,
-  genericRemovalError,
-} from '../config/config-kind-registry.js';
-import {
-  type ConfigExtensionWarning,
-  type ConfigFieldHorizon,
-  type ConfigKindDescriptor,
-  type ConfigSqlHandle,
-  type ConfigStoredRevision,
-  parseStrictConfigJsonc,
-} from '../config/config-spine-contract.js';
-import {
-  checkConfigReadSet,
-  findConfigRequestRowInTx,
-  findConfigRevisionByRequestKeyInTx,
-  hasConfigTables,
-  listConfigHeadsInTx,
-  listConfigRequestEvidenceInTx,
-  listConfigRevisionsInTx,
-  publishConfigRevisionInTx,
-  type RawRevisionRow,
-  readConfigHeadInTx,
-  readConfigRevisionInTx,
-  readTurnConfigRefsInTx,
-  recordTurnConfigRefsInTx,
-} from '../config/config-spine-sql.js';
 import { OperationError } from '../operation-error-core.js';
 import {
   authorizeConfigPublicationInTx,
@@ -114,6 +67,50 @@ import {
   withdrawServerProviderKeyInTx,
 } from '../vault/vault-storage.js';
 import { openChannelRefusalDigest } from '../workspace/channel-refusal.js';
+import {
+  applyConfigBundleInTx,
+  type ConfigBundleApplyResult,
+  type ConfigBundleMemberResult,
+  type ConfigBundlePreparedCheckMember,
+  type ExportedConfigBundle,
+  exportConfigBundleInTx,
+} from './config-bundle.js';
+import {
+  type AnyConfigKindDescriptor,
+  API_KEY_PROVIDER_KINDS,
+  agentKindDescriptor,
+  findGatewayMembersReferencingProvider,
+  gatewayKindDescriptor,
+  isKeylessApiKeyProvider,
+  localAiKindDescriptor,
+  providerKindDescriptor,
+  serverRuntimeKindDescriptor,
+  subscriptionKindDescriptor,
+} from './config-kind-descriptors.js';
+import { ALL_S2_CONFIG_KIND_DESCRIPTORS, genericRemovalError } from './config-kind-registry.js';
+import {
+  type ConfigExtensionWarning,
+  type ConfigFieldHorizon,
+  type ConfigKindDescriptor,
+  type ConfigSqlHandle,
+  type ConfigStoredRevision,
+  parseStrictConfigJsonc,
+} from './config-spine-contract.js';
+import {
+  checkConfigReadSet,
+  findConfigRequestRowInTx,
+  findConfigRevisionByRequestKeyInTx,
+  hasConfigTables,
+  listConfigHeadsInTx,
+  listConfigRequestEvidenceInTx,
+  listConfigRevisionsInTx,
+  publishConfigRevisionInTx,
+  type RawRevisionRow,
+  readConfigHeadInTx,
+  readConfigRevisionInTx,
+  readTurnConfigRefsInTx,
+  recordTurnConfigRefsInTx,
+} from './config-spine-sql.js';
 
 const CONFIG_KIND_DESCRIPTORS = ALL_S2_CONFIG_KIND_DESCRIPTORS;
 

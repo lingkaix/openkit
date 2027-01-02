@@ -21,6 +21,7 @@ import {
   resolveWorkspaceAuthoritySnapshot,
 } from '../auth/identity-port.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import type { CoreServices } from '../composition/core-module.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
@@ -39,7 +40,6 @@ import {
   stageChannelMessageSource,
 } from './channel-message-sources.js';
 import { channelBinding } from './channel-principal.js';
-import type { CoreServices } from './core-module.js';
 
 type Ask = <K extends keyof ManagementCalls>(
   op: K,

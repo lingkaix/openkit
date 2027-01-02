@@ -14,7 +14,7 @@ import type { SteerDeliveries } from '../turns/turn-steer.js';
 import { createAgentsModule } from './agents.js';
 import { createAppUpdateModule } from './app-update.js';
 import { createAssistantModule } from './assistant.js';
-import { createChannelsModule } from './channel-program.js';
+import { createChannelsModule } from './channels.js';
 import { createConfigModule } from './config.js';
 import { createConversationsModule } from './conversations.js';
 import type { CoreModule, CoreServices } from './core-module.js';

@@ -35,6 +35,7 @@ import {
   ensureConfigSpineSchema,
   initializeConfigRevisionInTx,
 } from '../config/config-spine-sql.js';
+import { configStorageOperations } from '../config/config-storage-operations.js';
 import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
   readBootReleaseIdentity,
@@ -50,7 +51,6 @@ import { AutomationStore } from '../runtime/automation-store.js';
 import { enqueueSchedulerAdmissionOffMain } from '../runtime/scheduler-storage-ops.js';
 import { readWorkerConnectorSupply } from '../runtime/worker-supply.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { configStorageOperations } from '../storage-operations/config.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { finishDeclaredShutdown } from '../test-support/declared-shutdown.js';
 import { openNotebook } from '../test-support/notebook.js';

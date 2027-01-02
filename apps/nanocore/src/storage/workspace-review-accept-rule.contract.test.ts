@@ -4,13 +4,13 @@ import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { filesSyncStorageOperations } from '../files/files-storage-operations.js';
 import type { WorkspaceSnapshotPair } from '../files/workspace-collect-wire.js';
 import {
   recordUnavailableWorkerFiles,
   type WorkspaceCollectionIdentity,
 } from '../files/workspace-snapshot-chain.js';
 import { executionCaptureKey } from '../runtime/execution-turn-storage-ops.js';
-import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import {
   type Core,
   copyRoot,

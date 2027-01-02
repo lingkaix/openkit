@@ -2048,7 +2048,7 @@ function listUserPermissionDecisionsInTx(tx: StorageReadTx): StoredPermissionDec
     });
 }
 
-/** Sealed Policy storage operations registered in `storage-operations/policy.ts`. */
+/** Sealed Policy storage operations registered in `storage-worker-entry.ts`. */
 export const policyStorageOperations = defineOwnerStorageOperations('Policy', {
   permissionDecisionRecord: {
     kind: 'write',

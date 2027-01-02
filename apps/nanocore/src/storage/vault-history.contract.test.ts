@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { expect, it } from 'vitest';
-import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { prepareVaultAdminAudit } from '../vault/vault-admin-audit-events.js';
@@ -14,6 +13,7 @@ import {
   revokeVaultReferenceOffMain,
 } from '../vault/vault-storage.js';
 import { deriveWorkspaceInvitationId } from '../workspace/workspace-provisioning.js';
+import { workspaceStorageOperations } from '../workspace/workspace-storage-operations.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { withReadOnlySqliteInWorker } from './migrate.js';
 import { createStorageFixture } from './test-support/storage-fixture.js';

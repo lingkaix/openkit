@@ -3,12 +3,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { allocateEntityId, type Item } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { filesSyncStorageOperations } from '../files/files-storage-operations.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createTurn, endTurn, recordTurn } from '../history/work-history-writes.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 
 /*

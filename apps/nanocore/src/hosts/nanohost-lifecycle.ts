@@ -989,7 +989,7 @@ function mutateHostRuntimeTargetInTx(
 
 /**
  * Sealed Hosts RuntimeTarget read and lifecycle-runner write operations registered in
- * `storage-operations/hosts.ts`.
+ * `storage-worker-entry.ts`.
  */
 export const hostsRuntimeTargetStorageOperations = defineOwnerStorageOperations('Hosts', {
   get: {

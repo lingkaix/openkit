@@ -22,89 +22,6 @@ import {
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
-import { recordWorkspaceEvidenceBundle } from '../files/evidence-bundle-records.js';
-import {
-  listWorkspaceApplyPlans,
-  recordWorkspaceApplyPlanInDb,
-} from '../files/workspace-apply-plan-records.js';
-import {
-  getWorkspaceApplyResult,
-  listWorkspaceApplyResults,
-  recordWorkspaceApplyResult,
-} from '../files/workspace-apply-result-records.js';
-import {
-  type CollectionChangeSetOrigin,
-  createWorkspaceSyncVisibilityFilter,
-  isChangeSetSuperseded,
-  isCollectionReviewSuperseded,
-  listCollectionOriginsByChangeSetIds,
-  type ReviewProjectionMeta,
-  readCollectionByChangeSetId,
-  readReviewProjectionMeta,
-  readTurnWorkspaceChangesInDb,
-  type StoredTurnWorkspaceChanges,
-  stageCapturedCandidateInDb,
-} from '../files/workspace-candidate-diff.js';
-import {
-  type ControlWorkspaceCapture,
-  type ControlWorkspaceCaptureResult,
-  ControlWorkspaceCaptureResultSchema,
-  ControlWorkspaceCaptureSchema,
-} from '../files/workspace-capture-codecs.js';
-import {
-  sameWorkspaceSnapshot,
-  WorkspaceCollectionError,
-  WorkspaceSnapshotPairSchema,
-} from '../files/workspace-collect-wire.js';
-import {
-  type FilesystemWorkspaceStagingRootRecord,
-  getFilesystemWorkspaceStagingRoot,
-} from '../files/workspace-filesystem-staging.js';
-import {
-  listWorkerOutputManifests,
-  listWorkspaceInputSnapshots,
-  listWorkspaceMaterializationRecords,
-} from '../files/workspace-handoff-read.js';
-import {
-  recordWorkspaceInputSnapshot,
-  recordWorkspaceMaterializationRecord,
-  WorkspaceBackendHandoffRefusal,
-} from '../files/workspace-materialization-records.js';
-import { materialStorageOperations } from '../files/workspace-materials.js';
-import { listWorkspaceQuarantineRecords } from '../files/workspace-quarantine-records.js';
-import { resolveWorkspaceReconciliationRecord } from '../files/workspace-reconciliation-decision.js';
-import { listWorkspaceReconciliationRecords } from '../files/workspace-reconciliation-read.js';
-import {
-  completeWorkspaceCaptureRecovery,
-  recordWorkspaceCaptureRecovery,
-} from '../files/workspace-reconciliation-records.js';
-import {
-  type ControlWorkspaceReviewDecision,
-  ControlWorkspaceReviewDecisionSchema,
-  type ControlWorkspaceReviewFinish,
-  ControlWorkspaceReviewFinishSchema,
-  WorkspaceReviewDecisionRefusal,
-} from '../files/workspace-review-codecs.js';
-import {
-  applyWorkspaceReviewDecisionInDb,
-  getWorkspaceSyncReview,
-  listWorkspaceSyncReviews,
-  updateWorkspaceSyncReviewDecision,
-} from '../files/workspace-review-records.js';
-import {
-  acceptWorkspaceBaseline,
-  acceptWorkspaceCapture,
-  authorizeWorkspaceBaselineInitialization,
-  moveAcceptedBase,
-  type RawWorkspaceCapture,
-  RawWorkspaceCaptureV1Schema,
-  readUncollectedRecords,
-  readWorkspaceCollection,
-  readWorkspaceSnapshotCursor,
-  recoverWorkspaceSnapshotCursor,
-  WorkspaceCollectionIdentitySchema,
-} from '../files/workspace-snapshot-chain.js';
-import { listWorkspaceChangeSets } from '../files/workspace-sync-records.js';
 import { decodeTurnRow, type StoredTurnColumns } from '../history/turn-record.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
@@ -130,6 +47,89 @@ import {
   parseStorageCaller,
   type StorageCaller,
 } from '../storage/storage-caller.js';
+import { recordWorkspaceEvidenceBundle } from './evidence-bundle-records.js';
+import {
+  listWorkspaceApplyPlans,
+  recordWorkspaceApplyPlanInDb,
+} from './workspace-apply-plan-records.js';
+import {
+  getWorkspaceApplyResult,
+  listWorkspaceApplyResults,
+  recordWorkspaceApplyResult,
+} from './workspace-apply-result-records.js';
+import {
+  type CollectionChangeSetOrigin,
+  createWorkspaceSyncVisibilityFilter,
+  isChangeSetSuperseded,
+  isCollectionReviewSuperseded,
+  listCollectionOriginsByChangeSetIds,
+  type ReviewProjectionMeta,
+  readCollectionByChangeSetId,
+  readReviewProjectionMeta,
+  readTurnWorkspaceChangesInDb,
+  type StoredTurnWorkspaceChanges,
+  stageCapturedCandidateInDb,
+} from './workspace-candidate-diff.js';
+import {
+  type ControlWorkspaceCapture,
+  type ControlWorkspaceCaptureResult,
+  ControlWorkspaceCaptureResultSchema,
+  ControlWorkspaceCaptureSchema,
+} from './workspace-capture-codecs.js';
+import {
+  sameWorkspaceSnapshot,
+  WorkspaceCollectionError,
+  WorkspaceSnapshotPairSchema,
+} from './workspace-collect-wire.js';
+import {
+  type FilesystemWorkspaceStagingRootRecord,
+  getFilesystemWorkspaceStagingRoot,
+} from './workspace-filesystem-staging.js';
+import {
+  listWorkerOutputManifests,
+  listWorkspaceInputSnapshots,
+  listWorkspaceMaterializationRecords,
+} from './workspace-handoff-read.js';
+import {
+  recordWorkspaceInputSnapshot,
+  recordWorkspaceMaterializationRecord,
+  WorkspaceBackendHandoffRefusal,
+} from './workspace-materialization-records.js';
+import { materialStorageOperations } from './workspace-materials.js';
+import { listWorkspaceQuarantineRecords } from './workspace-quarantine-records.js';
+import { resolveWorkspaceReconciliationRecord } from './workspace-reconciliation-decision.js';
+import { listWorkspaceReconciliationRecords } from './workspace-reconciliation-read.js';
+import {
+  completeWorkspaceCaptureRecovery,
+  recordWorkspaceCaptureRecovery,
+} from './workspace-reconciliation-records.js';
+import {
+  type ControlWorkspaceReviewDecision,
+  ControlWorkspaceReviewDecisionSchema,
+  type ControlWorkspaceReviewFinish,
+  ControlWorkspaceReviewFinishSchema,
+  WorkspaceReviewDecisionRefusal,
+} from './workspace-review-codecs.js';
+import {
+  applyWorkspaceReviewDecisionInDb,
+  getWorkspaceSyncReview,
+  listWorkspaceSyncReviews,
+  updateWorkspaceSyncReviewDecision,
+} from './workspace-review-records.js';
+import {
+  acceptWorkspaceBaseline,
+  acceptWorkspaceCapture,
+  authorizeWorkspaceBaselineInitialization,
+  moveAcceptedBase,
+  type RawWorkspaceCapture,
+  RawWorkspaceCaptureV1Schema,
+  readUncollectedRecords,
+  readWorkspaceCollection,
+  readWorkspaceSnapshotCursor,
+  recoverWorkspaceSnapshotCursor,
+  WorkspaceCollectionIdentitySchema,
+} from './workspace-snapshot-chain.js';
+import { listWorkspaceChangeSets } from './workspace-sync-records.js';
 
 /** Adapts a confined worker `StorageReadTx` into the minimal synchronous read surface expected by SQL helpers. */
 function readTxAsWorkspaceDb(

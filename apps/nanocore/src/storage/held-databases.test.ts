@@ -31,7 +31,7 @@ import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { markItemsSeen, readSeenItemIds } from '../history/thread-read-receipts.js';
 import { isNanoHostStorageAvailableOffMain } from '../hosts/nanohost-transport-native.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
-import { readCoreWorkspaceRegistryOffMain } from '../storage-operations/workspace.js';
+import { readCoreWorkspaceRegistryOffMain } from '../workspace/workspace-storage-operations.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';

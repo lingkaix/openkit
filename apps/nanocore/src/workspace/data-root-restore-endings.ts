@@ -21,7 +21,7 @@ import {
 } from '../auth/membership-copy.js';
 import { restoreGatewayHistoryInTx } from '../capability/gateway-storage.js';
 import { disableSupplyToolsOnRestoreInTx } from '../catalog/supply-copy.js';
-import { deleteAllChannelMessageSourcesInTx } from '../composition/channel-message-sources-sql.js';
+import { deleteAllChannelMessageSourcesInTx } from '../channels/channel-message-sources-sql.js';
 import type { RevisionScope } from '../config/index.js';
 import { BootConfigError } from '../config/mode.js';
 import {

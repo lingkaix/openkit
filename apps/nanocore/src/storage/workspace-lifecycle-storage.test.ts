@@ -53,11 +53,6 @@ import {
   readActiveCompiledPolicyInTx,
 } from '../policy/policy-revision-kind.js';
 import {
-  readCoreWorkspaceRegistryOffMain,
-  workspaceRestoreServerPolicyNarrowingDigest,
-  workspaceStorageOperations,
-} from '../storage-operations/workspace.js';
-import {
   archiveWorkspaceOffMain,
   deleteWorkspaceOffMain,
   unarchiveWorkspaceOffMain,
@@ -73,6 +68,11 @@ import {
 } from '../workspace/workspace-provisioning.js';
 import { admittedServerPolicyWithHead } from '../workspace/workspace-restore-steps.js';
 import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
+import {
+  readCoreWorkspaceRegistryOffMain,
+  workspaceRestoreServerPolicyNarrowingDigest,
+  workspaceStorageOperations,
+} from '../workspace/workspace-storage-operations.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';

@@ -71,11 +71,6 @@ import { StorageOperationRefusalError } from '../storage/core-write-operation-ta
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { userTarget, workspaceTarget } from '../storage/workspace-target.js';
 import {
-  type MaintenanceEffect,
-  userNotebookStorageOperations,
-  workspaceNotebookStorageOperations,
-} from '../storage-operations/knowledge.js';
-import {
   type LearningBatchResult,
   type LearningTurnBatchItem,
   readConversationLearningBatch,
@@ -97,6 +92,11 @@ import {
   pageTitle,
   receiveNotebookInfluence,
 } from './knowledge-retrieval.js';
+import {
+  type MaintenanceEffect,
+  userNotebookStorageOperations,
+  workspaceNotebookStorageOperations,
+} from './knowledge-storage-operations.js';
 import {
   KNOWLEDGE_MAINTENANCE,
   knowledgeWorkOperations,

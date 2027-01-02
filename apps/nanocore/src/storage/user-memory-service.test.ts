@@ -5,6 +5,7 @@ import { type ActorRef, allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Actor } from '../auth/identity.js';
+import { userNotebookStorageOperations } from '../knowledge/knowledge-storage-operations.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import {
   createUserMemoryOperationImplementations,
@@ -12,7 +13,6 @@ import {
 } from '../knowledge/user-memory-service.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import { userNotebookStorageOperations } from '../storage-operations/knowledge.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {

@@ -58,7 +58,6 @@ import {
   syncTreeBottomUpSync,
 } from '../storage/stored-trees.js';
 import { type ReplacedWorkspace, restoreWorkspaceRecords } from '../storage/workspace-copy.js';
-import { workspaceRestoreAccessDigest } from '../storage-operations/workspace.js';
 import {
   projectWorkspaceGrantEndCount,
   projectWorkspaceSavedSecrets,
@@ -87,6 +86,7 @@ import {
   type RestoreServerAuthority,
   readScopedWorkspacePolicyForRestoreInTx,
 } from './workspace-restore-inventory.js';
+import { workspaceRestoreAccessDigest } from './workspace-storage-operations.js';
 
 /**
  * Builds the restore as a private tree beside the live Workspaces. It copies the backup, and then

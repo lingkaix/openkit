@@ -11,6 +11,7 @@ import { compareCodeUnits } from '@openkit/protocol';
 import { readToolServersOffMain } from '../catalog/supply-storage.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { projectedWorkspaceSettings } from '../config/workspace-config-lookup.js';
+import { filesSyncStorageOperations } from '../files/files-storage-operations.js';
 import { mayUseThread } from '../history/thread-access.js';
 import { getThreadAudience, workspaceHistory } from '../history/work-history.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
@@ -22,7 +23,6 @@ import {
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { filesSyncStorageOperations } from '../storage-operations/files.js';
 import { isHolderEndProofKnown } from './program-place.js';
 import type { VaultReferenceRecord, VaultUseRecord } from './vault-native-codecs.js';
 import {

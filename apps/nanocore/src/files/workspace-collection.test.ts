@@ -14,7 +14,7 @@ import {
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
-import { filesSyncStorageOperations } from '../storage-operations/files.js';
+import { filesSyncStorageOperations } from './files-storage-operations.js';
 import { EMPTY_DIRECTORY } from './workspace-collect-wire.js';
 import { createWorkerFiles } from './workspace-collection.js';
 
