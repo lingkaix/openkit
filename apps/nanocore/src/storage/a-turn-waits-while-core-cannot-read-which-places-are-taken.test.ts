@@ -96,7 +96,11 @@ describe('a Turn that waits for its place while Core cannot read which places ar
     const write = client.write.bind(client);
     let isBusy = true;
     let refusedCloses = 0;
-    const closes: unknown[] = [];
+    const closes: Array<{
+      readonly kind: unknown;
+      readonly attemptId?: unknown;
+      readonly turnId?: unknown;
+    }> = [];
     /** What Core stored about the admission of a Turn, and about the end of its attempt. */
     const records = (turnId: string) => {
       const db = new Database(coreDbPath(ctx.dataRoot), { readonly: true });
@@ -123,10 +127,18 @@ describe('a Turn that waits for its place while Core cannot read which places ar
       }
     };
     vi.spyOn(client, 'write').mockImplementation((target, op, input, options) => {
-      const { kind } = input as { readonly kind?: unknown };
+      const {
+        kind,
+        attemptId,
+        turnId: closedTurnId,
+      } = input as {
+        readonly kind?: unknown;
+        readonly attemptId?: unknown;
+        readonly turnId?: unknown;
+      };
       const isClose = kind === 'close' || kind === 'close-cancelled-queued';
       if (!isClose || !isBusy) {
-        if (isClose) closes.push(kind);
+        if (isClose) closes.push({ kind, attemptId, turnId: closedTurnId });
         return write(target, op, input, options);
       }
       refusedCloses += 1;
@@ -145,19 +157,25 @@ describe('a Turn that waits for its place while Core cannot read which places ar
         code: 'worker_preparation_failed',
         message: expect.stringContaining('could not start the Worker'),
       });
-      // A repeat that started the Turn a second time would close its attempt a second time.
-      await new Promise((resolve) => setTimeout(resolve, 2_000));
-      expect(closes).toEqual(['close']);
+      expect(closes.map((entry) => entry.kind)).toEqual(['close']);
+      const firstAttemptId = closes[0]?.attemptId;
+      expect(firstAttemptId).toBeTruthy();
+
+      ctx.answerAgain();
+      // Enqueuing the next Turn on the same Thread waits in claimFreeThread for every active hold on turnId and drains the single-slot queue without aborting shutdown, so any duplicate close finishes its normal retry pause before Try again starts.
+      await ctx.enqueueTurn('Try again', threadId);
+      await expect.poll(() => ctx.inspectImageSpy.mock.calls.length, { timeout: 5_000 }).toBe(1);
+      expect(
+        closes
+          .filter((entry) => entry.attemptId === firstAttemptId || entry.turnId === turnId)
+          .map((entry) => entry.kind)
+      ).toEqual(['close']);
       // A failed read is not a cancellation, and the end of the attempt is on record.
       expect(records(turnId)).toEqual({
         admissions: ['admitted'],
         attempts: [{ phase: 'closed', cause: 'host_capacity_unavailable' }],
         audit: 1,
       });
-
-      ctx.answerAgain();
-      await ctx.enqueueTurn('Try again', threadId);
-      await expect.poll(() => ctx.inspectImageSpy.mock.calls.length, { timeout: 5_000 }).toBe(1);
     } finally {
       await ctx.close();
     }

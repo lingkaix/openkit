@@ -7,6 +7,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { listServerAuditEvents, recordServerAuditEvent } from '../audit-events.js';
+import { applyControlBetterAuthInTx } from '../auth/better-auth-native.js';
 import { createNanoHostOperationImplementations } from '../hosts/nanohost-operations.js';
 import type { ControlNanoHostTransportInput } from '../hosts/nanohost-transport-codecs.js';
 import type { AdmittedNanoHostTransportStorage } from '../hosts/nanohost-transport-owner.js';
@@ -14,11 +15,13 @@ import { createNanoHostTransportSessionAuthority } from '../hosts/nanohost-trans
 import { getNanoHostTransportIdentityOffMain } from '../hosts/nanohost-transport-storage-ops.js';
 import { prepareNanoHostTransportWriter } from '../hosts/nanohost-transport-token-store.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import { controlStoreFor } from './control-store.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { readDataRootDeploymentId } from './db.js';
 import { coreDbPath, ensureLayout, serverStoragePath } from './fs-layout.js';
 import { applyNativeScopeMigrations, applyServerOwnerJournal } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { seedFixtureSession } from './test-support/storage-fixture.js';
 
 const tempDirs: string[] = [];
 
@@ -57,7 +60,6 @@ function createSignoutFixture(): Fixture {
   ensureLayout(dataRoot);
   const deploymentId = readDataRootDeploymentId(dataRoot);
   const adminUserId = allocateEntityId('usr');
-  const adminTokenId = allocateEntityId('tok');
   const identityId = 'host-signout-unit';
 
   const corePath = coreDbPath(dataRoot);
@@ -65,24 +67,35 @@ function createSignoutFixture(): Fixture {
   const coreSqlite = new Database(corePath);
   try {
     applyNativeScopeMigrations(coreSqlite, 'core');
-    coreSqlite
-      .prepare(
-        `INSERT INTO users (id, display_name, email, status)
-         VALUES (?, 'Admin', 'admin@example.test', 'active')`
-      )
-      .run(adminUserId);
-    coreSqlite
-      .prepare(
-        `INSERT INTO openkit_access_tokens (
-           token_id, token_hash, owner_user_id, scope, status,
-           issued_at, expires_at
-         ) VALUES (?, ?, ?, 'server-admin', 'active', '2026-12-22T00:00:00.000Z', '2099-01-01T00:00:00.000Z')`
-      )
-      .run(adminTokenId, 'b'.repeat(64), adminUserId);
+    const createdAt = new Date('2026-12-22T00:00:00.000Z');
+    controlStoreFor(coreSqlite).write((tx) => {
+      applyControlBetterAuthInTx(
+        tx,
+        {
+          kind: 'human-create',
+          requireBootstrap: false,
+          record: {
+            id: adminUserId,
+            displayName: 'Admin',
+            email: 'admin@example.test',
+            emailVerified: false,
+            image: null,
+            createdAt,
+            updatedAt: createdAt,
+            kind: 'human',
+            lastSeenAt: null,
+            status: 'active',
+            disabledAt: null,
+          },
+        },
+        createdAt
+      );
+    });
     coreSqlite.pragma('wal_checkpoint(TRUNCATE)');
   } finally {
     coreSqlite.close();
   }
+  const seededSession = seedFixtureSession(dataRoot, adminUserId, 'administrator');
 
   const nhPath = serverStoragePath(dataRoot, 'nanohost');
   mkdirSync(dirname(nhPath), { recursive: true });
@@ -119,20 +132,7 @@ function createSignoutFixture(): Fixture {
 
   const sessionAuthority = createNanoHostTransportSessionAuthority();
   const context: AdmittedOperationContext = {
-    kind: 'public',
-    actor: {
-      kind: 'session',
-      userId: adminUserId,
-      adminTokenId,
-    },
-    actorRef: { kind: 'user', id: adminUserId },
-    caller: {
-      kind: 'user',
-      userId: adminUserId,
-      isDeploymentAdministrator: true,
-    },
-    modelRole: null,
-    scope: { kind: 'server' },
+    ...seededSession,
     recheckAdmission: async () => {},
   };
 

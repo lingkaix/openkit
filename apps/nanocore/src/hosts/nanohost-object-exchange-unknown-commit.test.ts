@@ -544,7 +544,7 @@ describe('NanoHost desired-object admission commit-certainty (S-2, A-FLT-26)', (
       readObjectMock.mockReset();
       clockHook.offsetMs = 0;
       const objectId = '5'.repeat(64);
-      const observedTimeouts: number[] = [];
+      const observedTimeouts: Array<number | undefined> = [];
       let beforeDeliveryCalls = 0;
       let streamedOnAttempt2: Buffer | null = null;
       const req = {
@@ -556,7 +556,7 @@ describe('NanoHost desired-object admission commit-certainty (S-2, A-FLT-26)', (
       const expectedBytes = Buffer.from('untouched-retry-bytes', 'utf8');
       mutateMock.mockImplementation(
         async (_dataRoot: unknown, _input: unknown, opts: { timeoutMs?: number }) => {
-          observedTimeouts.push(opts?.timeoutMs ?? -1);
+          observedTimeouts.push(opts?.timeoutMs);
           if (observedTimeouts.length === 1) {
             clockHook.offsetMs += 6_000;
             throw snapshotBytesRefusal();
@@ -612,7 +612,9 @@ describe('NanoHost desired-object admission commit-certainty (S-2, A-FLT-26)', (
       expect(result).toEqual({ ok: true });
       expect(observedTimeouts).toHaveLength(2);
       expect(observedTimeouts[0]).toBeGreaterThan(10_000);
+      expect(observedTimeouts[1]).toBeGreaterThan(0);
       expect(observedTimeouts[1]).toBeLessThanOrEqual(9_500);
+      expect(observedTimeouts[1]!).toBeLessThan(observedTimeouts[0]!);
       // Called on attempt 1 admission, attempt 2 admission, and live byte streaming.
       expect(beforeDeliveryCalls).toBe(3);
       expect(streamedOnAttempt2).not.toBeNull();

@@ -10,6 +10,7 @@ import {
   type LiveHostExclusionObserver,
 } from './host-exclusion-evidence.js';
 import type { HostDeploymentWriterSnapshot } from './host-fence-storage.js';
+import { createNanoHostCalls } from './nanohost-calls.js';
 
 const tempRoots: string[] = [];
 
@@ -145,14 +146,13 @@ describe('host deployment writer exclusion evidence (A-FLT-74 / M1 & M5)', () =>
   });
 
   it('marks a fenced target unproved_unknown if open Sandboxes, active participants, held Volumes, or recent contact remain', () => {
+    const calls = createNanoHostCalls();
+    calls.record('tok_busy_revoked');
     const liveObserver: LiveHostExclusionObserver = {
       sessionAuthority: {
         authoritativeConnection: () => null,
       },
-      calls: {
-        of: () => ({ lastAt: '2026-12-27T18:19:50.000Z', isRecent: true }),
-        hasListened: () => true,
-      },
+      calls,
     };
 
     const snapshot = baseSnapshot({
@@ -176,6 +176,17 @@ describe('host deployment writer exclusion evidence (A-FLT-74 / M1 & M5)', () =>
           physicalEpoch: 'epoch_busy_4',
           receiptStoreId: 'store_busy',
           observedAt: '2026-12-27T18:15:00.000Z',
+        },
+      ],
+      tokens: [
+        {
+          tokenId: 'tok_busy_revoked',
+          ownerNanoHostIdentityId: 'nh_fenced_busy',
+          deploymentId: 'dep_m4_excl',
+          status: 'revoked',
+          expiresAt: '2027-01-01T00:00:00.000Z',
+          revokedAt: '2026-12-27T18:15:00.000Z',
+          lastUsedAt: '2026-12-27T18:14:00.000Z',
         },
       ],
       openSandboxes: [

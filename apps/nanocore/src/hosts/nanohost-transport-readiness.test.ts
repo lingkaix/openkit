@@ -1,5 +1,5 @@
 import { once } from 'node:events';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import {
   connect,
   createServer,
@@ -17,10 +17,18 @@ import {
 import { Hono } from 'hono';
 import { expect, it, vi } from 'vitest';
 import type { AuthVariables } from '../auth/middleware.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
+import { prepareDatabases } from '../storage/boot-preparation.js';
 import { ControlStoreBusyError } from '../storage/control-store-config.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { type AbsoluteMonotonicDeadline, remainingTimeMs } from '../storage/core-write-time.js';
 import { createNanoHostCalls } from './nanohost-calls.js';
+import { mutateNanoHostRuntimeTargetOffMain } from './nanohost-lifecycle.js';
+import {
+  createNanoHostObjectExchange,
+  type NanoHostExchangeReadiness,
+} from './nanohost-object-exchange.js';
 import { registerNanoHostTransportAdmissionRoutes } from './nanohost-transport-admission.js';
 import { registerNanoHostTransportObjectRoutes } from './nanohost-transport-objects.js';
 import {
@@ -36,7 +44,6 @@ import {
   readNanoHostPhysicalConnectionContext,
 } from './nanohost-transport-session.js';
 import { createOpenKitAccessTokenSecret } from './nanohost-transport-token.js';
-import { freezePlainEntryValue } from './nanohost-transport-utils.js';
 
 /** NanoHost checks its own limits against the same value, so the two sides cannot drift apart. */
 it('waits for a silent Host as long as the shared Host contract says', () => {
@@ -605,39 +612,145 @@ it('rejects omitted, zero, or out-of-range slotCount on readiness instead of def
   }
 });
 
-it('accepts full 512-entry inventory key count and exact maxSnapshotBytes while rejecting one byte over', () => {
-  const fullInventory = {
-    schemaVersion: 1,
-    session: {
-      physicalEpoch: allocateEntityId('hepoch'),
+it('accepts full 512-entry inventory key count and exact maxSnapshotBytes while rejecting one byte over', async () => {
+  const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-inv-bounds-'));
+  try {
+    await prepareDatabases(dataRoot, {
+      freshInitialization: true,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
+    const deploymentId = allocateEntityId('dep');
+    const physicalEpoch = allocateEntityId('hepoch');
+    const targetId = 'nh_inv_bounds';
+    const receiptStoreId = 'a'.repeat(64);
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId,
+      deploymentId,
+      identityId: targetId,
+      observedAt: '2026-12-27T18:09:59.000Z',
+    });
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'ready',
+      targetId,
+      deploymentId,
+      identityId: targetId,
       connectionGeneration: 1,
-      receiptStoreId: 'a'.repeat(64),
-    },
-    seq: 1,
-    appliedRevision: 1,
-    health: { status: 'healthy', ownerReviewLagMs: 0 },
-    objects: Array.from({ length: NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS * 2 }, (_, index) => ({
-      id: `obj_${index}`,
-      kind: 'sandbox',
-      phase: 'running',
-      attempt: 1,
-      facts: {
-        requestId: `sha256:${'a'.repeat(64)}`,
-        state: 'created',
-        bridgeOpen: true,
-        outcomeDigest: `sha256:${'b'.repeat(64)}`,
+      physicalEpoch,
+      receiptStoreId,
+      freshEmpty: true,
+      predecessorFenced: true,
+      ready: true,
+      hostSequence: 1,
+      slotCount: 2,
+      liveSandboxes: [],
+      liveMounts: [],
+      observedAt: '2026-12-27T18:10:00.000Z',
+    });
+
+    const readiness: NanoHostExchangeReadiness = {
+      targetId,
+      identityId: targetId,
+      deploymentId,
+      connectionGeneration: 1,
+      connectionId: 'conn_inv_bounds',
+      physicalEpoch,
+      receiptStoreId,
+    };
+    const leaseLoss = new AbortController();
+    const exchange = createNanoHostObjectExchange({
+      now: () => '2026-12-27T18:10:00.000Z',
+      requireExchangeReadiness: () => readiness,
+      readCurrentReadiness: () => readiness,
+      readTargetReadiness: (id) => (id === targetId ? readiness : null),
+      listReadyTargets: () => [readiness],
+      readHostLease: () => ({ physicalEpoch, loss: leaseLoss.signal }),
+      readFallbackTargetId: () => targetId,
+      readNativeStorage: () => undefined,
+      readCoreDb: () => ({ dataRoot }),
+      onReport: () => {},
+      readSettledPreparedImage: async () => null,
+      settlePreparedImage: async () => {},
+    });
+
+    const makeObjects = (count: number) =>
+      Array.from({ length: count }, (_, index) => ({
+        id: `obj_${index}`,
+        kind: 'sandbox' as const,
+        phase: 'running' as const,
+        attempt: 1,
+        facts: {
+          requestId: `sha256:${'a'.repeat(64)}`,
+          state: 'created',
+          bridgeOpen: true,
+          outcomeDigest: `sha256:${'b'.repeat(64)}`,
+        },
+      }));
+    const fullInventoryJson = JSON.stringify({
+      schemaVersion: 1,
+      session: {
+        physicalEpoch,
+        connectionGeneration: 1,
+        receiptStoreId,
       },
-    })),
-  };
-  expect(freezePlainEntryValue(fullInventory).objects).toHaveLength(
-    NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS * 2
-  );
-  const atBound = new Uint8Array(NANOHOST_OBJECT_EXCHANGE_MAX_BYTES);
-  expect(
-    freezePlainEntryValue(atBound, { maxByteLength: NANOHOST_OBJECT_EXCHANGE_MAX_BYTES }).byteLength
-  ).toBe(NANOHOST_OBJECT_EXCHANGE_MAX_BYTES);
-  const aboveBound = new Uint8Array(NANOHOST_OBJECT_EXCHANGE_MAX_BYTES + 1);
-  expect(() =>
-    freezePlainEntryValue(aboveBound, { maxByteLength: NANOHOST_OBJECT_EXCHANGE_MAX_BYTES })
-  ).toThrow();
+      seq: 1,
+      appliedRevision: 0,
+      health: { status: 'healthy', ownerReviewLagMs: 0 },
+      objects: makeObjects(NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS * 2),
+    });
+    const baseByteLength = Buffer.byteLength(fullInventoryJson, 'utf8');
+    expect(baseByteLength).toBeLessThanOrEqual(NANOHOST_OBJECT_EXCHANGE_MAX_BYTES);
+
+    const exactBoundBytes = new Uint8Array(
+      Buffer.from(
+        fullInventoryJson + ' '.repeat(NANOHOST_OBJECT_EXCHANGE_MAX_BYTES - baseByteLength),
+        'utf8'
+      )
+    );
+    expect(exactBoundBytes.byteLength).toBe(NANOHOST_OBJECT_EXCHANGE_MAX_BYTES);
+    const connection = { targetId };
+    const desired = await exchange.exchange(connection, exactBoundBytes);
+    expect(desired).toMatchObject({
+      schemaVersion: 1,
+      session: { physicalEpoch, connectionGeneration: 1 },
+      objects: [],
+    });
+
+    const aboveByteBound = new Uint8Array(
+      Buffer.from(
+        fullInventoryJson + ' '.repeat(NANOHOST_OBJECT_EXCHANGE_MAX_BYTES - baseByteLength + 1),
+        'utf8'
+      )
+    );
+    expect(aboveByteBound.byteLength).toBe(NANOHOST_OBJECT_EXCHANGE_MAX_BYTES + 1);
+    await expect(exchange.exchange(connection, aboveByteBound)).rejects.toMatchObject({
+      status: 400,
+      code: 'nanohost_object_sync_invalid',
+    });
+
+    const aboveObjectCount = new Uint8Array(
+      Buffer.from(
+        JSON.stringify({
+          schemaVersion: 1,
+          session: {
+            physicalEpoch,
+            connectionGeneration: 1,
+            receiptStoreId,
+          },
+          seq: 2,
+          appliedRevision: 0,
+          health: { status: 'healthy', ownerReviewLagMs: 0 },
+          objects: makeObjects(NANOHOST_OBJECT_EXCHANGE_MAX_OBJECTS * 2 + 1),
+        }),
+        'utf8'
+      )
+    );
+    await expect(exchange.exchange(connection, aboveObjectCount)).rejects.toMatchObject({
+      status: 400,
+      code: 'nanohost_object_sync_invalid',
+    });
+  } finally {
+    await shutdownCoreStorageClient(dataRoot).catch(() => {});
+    rmSync(dataRoot, { recursive: true, force: true });
+  }
 });

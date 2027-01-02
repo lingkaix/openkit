@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
-import { expect, it } from 'vitest';
-import { HOST_SILENCE_MS } from './nanohost-calls.js';
+import { expect, it, vi } from 'vitest';
+import { createNanoHostCalls, HOST_SILENCE_MS } from './nanohost-calls.js';
 
 /** Reads one file of the shipped Host. */
 const ofTheHost = (path: string) =>
@@ -17,5 +17,20 @@ it('listens for a Host longer than the longest silence between two calls of one 
     limits,
     /STARTUP_READINESS_HARD_LIMIT: Duration = Duration::from_secs\((\d+)\)/
   );
-  expect(HOST_SILENCE_MS).toBeGreaterThan((pauseMinutes * 60 + stopSeconds + startSeconds) * 1000);
+  const longestSilenceMs = (pauseMinutes * 60 + stopSeconds + startSeconds) * 1000;
+  expect(HOST_SILENCE_MS).toBeGreaterThan(longestSilenceMs);
+
+  vi.useFakeTimers();
+  try {
+    const calls = createNanoHostCalls();
+    calls.record('tok_refused_host');
+    vi.advanceTimersByTime(longestSilenceMs);
+    expect(calls.hasListened()).toBe(false);
+    expect(calls.of(['tok_refused_host']).isRecent).toBe(true);
+    vi.advanceTimersByTime(HOST_SILENCE_MS - longestSilenceMs);
+    expect(calls.hasListened()).toBe(true);
+    expect(calls.of(['tok_refused_host']).isRecent).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
 });

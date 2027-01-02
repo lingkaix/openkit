@@ -1,5 +1,8 @@
 // openkit-test-platform: posix
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { listServerAuditEvents } from '../audit-events.js';
+import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import { disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -34,6 +37,26 @@ describe('hostloss-lease-followups-1216', () => {
 
     expect(exitCode).toBe(0);
     expect(core.output()).not.toContain('Shutdown step Hosts.stop failed');
+
+    // Public audit.server-list strips kernelEvidence, so read the stopped recorder through its owner before restart.
+    const recorded = await listServerAuditEvents(core.dataRoot, CORE_CALLER);
+    await shutdownCoreStorageClient(core.dataRoot, { drain: true });
+    const recordedShutdown = recorded.find((event) => event.action === 'boot.shutdown');
+    expect(recordedShutdown).toMatchObject({
+      action: 'boot.shutdown',
+      outcome: 'succeeded',
+      kernelEvidence: {
+        kind: 'boot.shutdown',
+        reason: 'SIGTERM',
+        deadlineForcedExit: false,
+      },
+    });
+    const stepsCompleted =
+      recordedShutdown?.kernelEvidence?.kind === 'boot.shutdown'
+        ? recordedShutdown.kernelEvidence.stepsCompleted
+        : [];
+    expect(stepsCompleted).toContain('Hosts.stop');
+    expect(stepsCompleted).not.toContain('shutdown.failed');
 
     const restarted = await startCore({
       dataRoot: core.dataRoot,

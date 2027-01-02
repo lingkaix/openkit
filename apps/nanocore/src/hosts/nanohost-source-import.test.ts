@@ -88,7 +88,6 @@ async function carriage(source: HostTransferImportSource, byteLength: number, sh
     const headers = once(request, 'response');
     request.end(JSON.stringify({ objectId }));
     const [responseHeaders] = await headers;
-    if (responseHeaders[':status'] !== 200) throw new Error('Source refused before carriage.');
     return { request, headers: responseHeaders };
   };
   return { open, fetchTransferImportBytes };
@@ -153,49 +152,72 @@ it.each(['short', 'long', 'digest', 'chunk', 'read'] as const)(
   'refuses %s source failure instead of completing exact carriage',
   async (kind) => {
     let closed = false;
+    const chunkSize = kind === 'chunk' ? 65_537 : kind === 'short' ? 2 : 4;
     const source: HostTransferImportSource = {
       async *open() {
         try {
           if (kind === 'read') throw new Error('Private source failure.');
-          yield Buffer.alloc(kind === 'chunk' ? 65_537 : kind === 'short' ? 2 : 4, 120);
+          yield Buffer.alloc(chunkSize, 120);
         } finally {
           closed = true;
         }
       },
     };
-    const expected = `sha256:${createHash('sha256').update('xxx').digest('hex')}`;
-    const { open } = await carriage(source, kind === 'digest' ? 4 : 3, expected);
-    await expect(
-      (async () => {
-        const { request } = await open();
-        for await (const _chunk of request) {
-          /* The content is never accepted without clean EOF. */
-        }
-      })()
-    ).rejects.toThrow();
+    const declaredLength = kind === 'chunk' ? chunkSize : kind === 'digest' ? 4 : 3;
+    const expected = `sha256:${createHash('sha256')
+      .update(kind === 'chunk' ? Buffer.alloc(chunkSize, 120) : 'xxx')
+      .digest('hex')}`;
+    const { open } = await carriage(source, declaredLength, expected);
+    const { request, headers } = await open();
+    if (kind === 'short' || kind === 'digest') {
+      expect(headers[':status']).toBe(200);
+      await expect(
+        (async () => {
+          for await (const _chunk of request) {
+            /* The content is never accepted without clean EOF. */
+          }
+        })()
+      ).rejects.toMatchObject({ code: 'ERR_HTTP2_STREAM_ERROR' });
+      expect(request.rstCode).toBe(constants.NGHTTP2_INTERNAL_ERROR);
+    } else {
+      const expectedStatus = kind === 'read' ? 500 : 409;
+      const expectedCode =
+        kind === 'read' ? 'nanohost_transfer_bytes_unavailable' : 'nanohost_transfer_bytes_invalid';
+      expect(headers[':status']).toBe(expectedStatus);
+      const bodyChunks: Buffer[] = [];
+      for await (const chunk of request) bodyChunks.push(Buffer.from(chunk));
+      expect(JSON.parse(Buffer.concat(bodyChunks).toString('utf8'))).toMatchObject({
+        code: expectedCode,
+      });
+    }
     expect(closed).toBe(true);
   }
 );
 
 it('cancels the private producer and releases carriage after an actual H2 reset', async () => {
-  let closed = false;
-  let produced = 0;
+  const attempts: Array<{ closed: boolean; produced: number }> = [];
   const source: HostTransferImportSource = {
     async *open(signal) {
+      const state = { closed: false, produced: 0 };
+      attempts.push(state);
       try {
         while (true) {
           signal.throwIfAborted();
-          produced += 65_536;
+          state.produced += 65_536;
           yield Buffer.alloc(65_536, 120);
         }
       } finally {
-        closed = true;
+        state.closed = true;
       }
     },
   };
   const { open } = await carriage(source, 100_000_000, `sha256:${'a'.repeat(64)}`);
-  const { request } = await open();
-  request.close(constants.NGHTTP2_CANCEL);
-  await vi.waitFor(() => expect(closed).toBe(true));
-  expect(produced).toBeLessThan(100_000_000);
+  // Exhaust and exceed all 8 active file-data carriage slots to prove each H2 reset releases its slot.
+  for (let i = 0; i < 9; i += 1) {
+    const { request, headers } = await open();
+    expect(headers[':status']).toBe(200);
+    request.close(constants.NGHTTP2_CANCEL);
+    await vi.waitFor(() => expect(attempts[i]?.closed).toBe(true));
+    expect(attempts[i]?.produced).toBeLessThan(100_000_000);
+  }
 });

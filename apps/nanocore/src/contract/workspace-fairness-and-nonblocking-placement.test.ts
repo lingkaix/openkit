@@ -138,6 +138,9 @@ describe('cross-Workspace fairness and non-blocking placement', () => {
       const { core, host } = await openWorkers(seed);
       await applyOneWorkerPerSandbox(core, administrator);
       expect(host.capacity).toBe(1);
+      const otherWorkspaceId = ok(
+        await core.call('workspace.create', { name: 'Canary Workspace' }, owner.session)
+      ).id as string;
       const first = await startTask(core, workspaceId, owner);
       expect((await endOfTask(core, host, first, owner)).status).toBe('completed');
 
@@ -146,6 +149,7 @@ describe('cross-Workspace fairness and non-blocking placement', () => {
       const older = await startTask(core, workspaceId, owner, first.threadId, 'Reuse storage.');
       const younger = await startTask(core, workspaceId, owner);
       let running = core;
+      let canary!: Awaited<ReturnType<typeof startTask>>;
       if (restart) {
         await core.stop();
         running = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
@@ -153,8 +157,16 @@ describe('cross-Workspace fairness and non-blocking placement', () => {
       }
       try {
         await expect.poll(() => host.openStorage, patient).toBeGreaterThan(0);
-        // Keep the inspection open long enough for a fresh Thread to take an unclaimed place.
-        await new Promise((resolve) => setTimeout(resolve, 6_000));
+        await expect
+          .poll(async () => (await readTask(running, younger, owner)).status, patient)
+          .toBe('pending');
+        // Run an unrelated Workspace Turn to completion on the sole Host place while older inspects storage so Core's pump actively evaluates younger and still keeps older ahead of it.
+        canary = await startTask(running, otherWorkspaceId, owner, undefined, 'Canary.');
+        expect((await endOfTask(running, host, canary, owner)).status).toBe('completed');
+        expect(host.turns.map(({ lineage }) => lineage.turnId)).toEqual([
+          first.turnId,
+          canary.turnId,
+        ]);
       } finally {
         host.answersStorage = true;
       }
@@ -163,6 +175,7 @@ describe('cross-Workspace fairness and non-blocking placement', () => {
       }
       expect(host.turns.map(({ lineage }) => lineage.turnId)).toEqual([
         first.turnId,
+        canary.turnId,
         older.turnId,
         younger.turnId,
       ]);
@@ -183,15 +196,17 @@ describe('cross-Workspace fairness and non-blocking placement', () => {
     // Stall storage inspection for Workspace A's follow-up Turn before placed().
     host.answersStorage = false;
     const a1 = await startTask(core, wsA, owner, a0.threadId, 'Reuse Thread A storage.');
-    await new Promise((resolve) => setTimeout(resolve, 600));
+    try {
+      await expect.poll(() => host.openStorage, patient).toBeGreaterThan(0);
 
-    // Workspace B needs a fresh storage (no reuse inspect) and MUST complete while A1 is still stalled.
-    const b1 = await startTask(core, wsB, owner, undefined, 'Fast Workspace B Turn.');
-    expect((await endOfTask(core, host, b1, owner)).status).toBe('completed');
-    expect((await readTask(core, a1, owner)).status).not.toBe('completed');
-
-    // Unblock storage inspection -> Workspace A's Turn now completes cleanly too.
-    host.answersStorage = true;
+      // Workspace B needs a fresh storage (no reuse inspect) and MUST complete while A1 is still stalled.
+      const b1 = await startTask(core, wsB, owner, undefined, 'Fast Workspace B Turn.');
+      expect((await endOfTask(core, host, b1, owner)).status).toBe('completed');
+      expect((await readTask(core, a1, owner)).status).not.toBe('completed');
+    } finally {
+      // Unblock storage inspection -> Workspace A's Turn now completes cleanly too.
+      host.answersStorage = true;
+    }
     expect((await endOfTask(core, host, a1, owner)).status).toBe('completed');
   }, 180_000);
 

@@ -45,9 +45,14 @@ describe('private credential effect identity', () => {
       });
     const expected = randomBytes(32).toString('hex');
     const successor = randomBytes(32).toString('hex');
+    let otherExpected = randomBytes(32).toString('hex');
+    while (otherExpected === expected) otherExpected = randomBytes(32).toString('hex');
     const first = request(randomBytes(32), expected, successor);
     expect(first.requestId === request(randomBytes(48), expected, successor).requestId).toBe(true);
     expect(first.requestId === request(randomBytes(32), successor, expected).requestId).toBe(false);
+    expect(first.requestId === request(randomBytes(32), otherExpected, successor).requestId).toBe(
+      false
+    );
     expect(
       first.requestId ===
         request(randomBytes(32), expected, randomBytes(32).toString('hex')).requestId

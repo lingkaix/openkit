@@ -20,6 +20,7 @@ import { hashPassword } from 'better-auth/crypto';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { readBetterAuthOffMain, writeBetterAuthOffMain } from '../auth/identity-storage.js';
+import { insertOpenKitAccessTokenRecordInTx } from '../auth/identity-tx.js';
 import { serverRuntimeKindDescriptor } from '../config/config-kind-descriptors.js';
 import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
 import {
@@ -66,6 +67,7 @@ import {
 } from '../test-support/core-process.js';
 import { startModelProvider } from '../test-support/model-provider-stub.js';
 import { seedWorkers } from '../test-support/outside-host.js';
+import { controlStoreFor } from './control-store.js';
 import { shutdownAllCoreStorageClients, shutdownCoreStorageClient } from './core-write-entry.js';
 import type { StorageWriteTx } from './core-write-operation-table.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
@@ -74,6 +76,7 @@ import { CORE_CALLER } from './storage-caller.js';
 import {
   createStorageFixture,
   type StorageFixture,
+  seedFixtureSession,
   seedFixtureUsers,
 } from './test-support/storage-fixture.js';
 import { recordNanoHostDatabase } from './user-database.js';
@@ -125,25 +128,6 @@ function attachNanoHost(fixture: StorageFixture): string {
   return nhPath;
 }
 
-function seedActiveUser(
-  core: Database.Database,
-  userId: string,
-  status: 'active' | 'disabled' = 'active'
-): void {
-  core
-    .prepare(
-      `INSERT OR REPLACE INTO users (id, display_name, email, status, disabled_at)
-       VALUES (?, ?, ?, ?, ?)`
-    )
-    .run(
-      userId,
-      `User ${userId}`,
-      `${userId}@example.test`,
-      status,
-      status === 'disabled' ? BASE_TIME : null
-    );
-}
-
 function seedAccessToken(
   core: Database.Database,
   input: {
@@ -151,55 +135,21 @@ function seedAccessToken(
     readonly ownerUserId: string;
     readonly scope?: 'workspace' | 'server-admin';
     readonly workspaceIds?: readonly string[];
-    readonly status?: 'active' | 'revoked' | 'expired';
     readonly expiresAt?: string;
-    readonly revokedAt?: string | null;
   }
 ): void {
-  core
-    .prepare(
-      `INSERT OR REPLACE INTO openkit_access_tokens (
-         token_id, token_hash, owner_user_id, scope,
-         status, issued_at, expires_at, revoked_at, schema_version
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`
-    )
-    .run(
-      input.tokenId,
-      sha256Hex(`token-secret-${input.tokenId}`),
-      input.ownerUserId,
-      input.scope ?? 'workspace',
-      input.status ?? 'active',
-      BASE_TIME,
-      input.expiresAt ?? '2099-01-01T00:00:00.000Z',
-      input.revokedAt ?? null
-    );
-  core.prepare('DELETE FROM token_workspaces WHERE token_id = ?').run(input.tokenId);
-  const insertBinding = core.prepare(
-    'INSERT INTO token_workspaces (token_id, workspace_id) VALUES (?, ?)'
-  );
-  for (const workspaceId of new Set(input.workspaceIds ?? [])) {
-    insertBinding.run(input.tokenId, workspaceId);
-  }
-}
-
-function seedSession(
-  core: Database.Database,
-  input: { readonly sessionId: string; readonly userId: string; readonly expiresAtMs?: number }
-): void {
-  const nowMs = Date.now();
-  core
-    .prepare(
-      `INSERT OR REPLACE INTO session (id, expires_at, token, created_at, updated_at, user_id)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      input.sessionId,
-      input.expiresAtMs ?? nowMs + 86_400_000,
-      `sess-tok-${input.sessionId}`,
-      nowMs,
-      nowMs,
-      input.userId
-    );
+  controlStoreFor(core).write((tx) => {
+    insertOpenKitAccessTokenRecordInTx(tx, {
+      tokenId: input.tokenId,
+      ownerUserId: input.ownerUserId,
+      tokenHash: sha256Hex(`token-secret-${input.tokenId}`),
+      scope: input.scope ?? 'workspace',
+      workspaceIds: [...new Set(input.workspaceIds ?? [])],
+      issuerRef: null,
+      issuedAt: BASE_TIME,
+      expiresAt: input.expiresAt ?? '2099-01-01T00:00:00.000Z',
+    });
+  });
 }
 
 async function seedAdmittedAttempt(
@@ -507,7 +457,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     const fixture = createStorageFixture([userId]);
     cleanupFns.push(() => fixture.close());
     const nhPath = attachNanoHost(fixture);
-    seedActiveUser(fixture.core, userId);
+    seedFixtureUsers(fixture);
     const tokenId = allocateEntityId('tok');
     seedAccessToken(fixture.core, {
       tokenId,
@@ -972,7 +922,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     const fixture = createStorageFixture([userId]);
     cleanupFns.push(() => fixture.close());
     attachNanoHost(fixture);
-    seedActiveUser(fixture.core, userId);
+    seedFixtureUsers(fixture);
     const tokenId = allocateEntityId('tok');
     seedAccessToken(fixture.core, {
       tokenId,
@@ -1366,7 +1316,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     const fixture = createStorageFixture([userId]);
     cleanupFns.push(() => fixture.close());
     const nhPath = attachNanoHost(fixture);
-    seedActiveUser(fixture.core, userId);
+    seedFixtureUsers(fixture);
     const tokenId = allocateEntityId('tok');
     seedAccessToken(fixture.core, {
       tokenId,
@@ -1680,7 +1630,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     const fixture = createStorageFixture([userId]);
     cleanupFns.push(() => fixture.close());
     const nhPath = attachNanoHost(fixture);
-    seedActiveUser(fixture.core, userId);
+    seedFixtureUsers(fixture);
     const tokenId = allocateEntityId('tok');
     seedAccessToken(fixture.core, {
       tokenId,
@@ -1889,7 +1839,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     const fixture = createStorageFixture([userId]);
     cleanupFns.push(() => fixture.close());
     const nhPath = attachNanoHost(fixture);
-    seedActiveUser(fixture.core, userId);
+    seedFixtureUsers(fixture);
     const tokenId = allocateEntityId('tok');
     seedAccessToken(fixture.core, {
       tokenId,
@@ -2164,7 +2114,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     const fixture = createStorageFixture([userId]);
     cleanupFns.push(() => fixture.close());
     attachNanoHost(fixture);
-    seedActiveUser(fixture.core, userId);
+    seedFixtureUsers(fixture);
     const tokenId = allocateEntityId('tok');
     const { dataRoot, workspaceId } = fixture;
     seedAccessToken(fixture.core, { tokenId, ownerUserId: userId, workspaceIds: [workspaceId] });
@@ -2270,7 +2220,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     const fixture = createStorageFixture([userId]);
     cleanupFns.push(() => fixture.close());
     attachNanoHost(fixture);
-    seedActiveUser(fixture.core, userId);
+    seedFixtureUsers(fixture);
     const tokenId = allocateEntityId('tok');
     const { dataRoot, workspaceId } = fixture;
     seedAccessToken(fixture.core, { tokenId, ownerUserId: userId, workspaceIds: [workspaceId] });
@@ -2392,7 +2342,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     const defaultFixture = createStorageFixture([userId]);
     cleanupFns.push(() => defaultFixture.close());
     attachNanoHost(defaultFixture);
-    seedActiveUser(defaultFixture.core, userId);
+    seedFixtureUsers(defaultFixture);
     seedAccessToken(defaultFixture.core, {
       tokenId,
       ownerUserId: userId,
@@ -2485,7 +2435,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     const fixture = createStorageFixture([userId]);
     cleanupFns.push(() => fixture.close());
     const nhPath = attachNanoHost(fixture);
-    seedActiveUser(fixture.core, userId);
+    seedFixtureUsers(fixture);
     const tokenId = allocateEntityId('tok');
     seedAccessToken(fixture.core, {
       tokenId,
@@ -2858,7 +2808,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     const fixture = createStorageFixture([userId]);
     cleanupFns.push(() => fixture.close());
     const nhPath = attachNanoHost(fixture);
-    seedActiveUser(fixture.core, userId);
+    seedFixtureUsers(fixture);
     const tokenId = allocateEntityId('tok');
     seedAccessToken(fixture.core, {
       tokenId,
@@ -3087,7 +3037,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       const fixture = createStorageFixture([userId]);
       try {
         const nhPath = attachNanoHost(fixture);
-        seedActiveUser(fixture.core, userId);
+        seedFixtureUsers(fixture);
         const tokenId = allocateEntityId('tok');
         seedAccessToken(fixture.core, {
           tokenId,
@@ -3323,7 +3273,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     const fixture = createStorageFixture([userId]);
     cleanupFns.push(() => fixture.close());
     attachNanoHost(fixture);
-    seedActiveUser(fixture.core, userId);
+    seedFixtureUsers(fixture);
     const tokenId = allocateEntityId('tok');
     seedAccessToken(fixture.core, {
       tokenId,
@@ -3816,7 +3766,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     const fixture = createStorageFixture([userId]);
     cleanupFns.push(() => fixture.close());
     const nhPath = attachNanoHost(fixture);
-    seedActiveUser(fixture.core, userId);
+    seedFixtureUsers(fixture);
     const tokenId = allocateEntityId('tok');
     seedAccessToken(fixture.core, {
       tokenId,
@@ -4030,11 +3980,10 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     const fixture = createStorageFixture([userId]);
     cleanupFns.push(() => fixture.close());
     attachNanoHost(fixture);
-    seedActiveUser(fixture.core, userId);
+    seedFixtureUsers(fixture);
 
     const tok1 = allocateEntityId('tok');
     const tok2 = allocateEntityId('tok');
-    const sess1 = allocateEntityId('auth');
     seedAccessToken(fixture.core, {
       tokenId: tok1,
       ownerUserId: userId,
@@ -4045,7 +3994,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       ownerUserId: userId,
       workspaceIds: [fixture.workspaceId],
     });
-    seedSession(fixture.core, { sessionId: sess1, userId });
+    const sess1 = seedFixtureSession(fixture.dataRoot, userId, 'member').actor.sessionId;
 
     // 1. A first Worker that joined without `sharing` NEVER admits a neighbour.
     const unsharedA = await seedAdmittedAttempt(fixture, {
@@ -4587,7 +4536,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     const fixture = createStorageFixture([userId]);
     cleanupFns.push(() => fixture.close());
     attachNanoHost(fixture);
-    seedActiveUser(fixture.core, userId);
+    seedFixtureUsers(fixture);
 
     const tok1 = allocateEntityId('tok');
     const tok2 = allocateEntityId('tok');

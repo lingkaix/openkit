@@ -31,6 +31,7 @@ import {
   createStorageFixture,
   initializeFixturePolicy,
   type StorageFixture,
+  seedFixtureUsers,
 } from './test-support/storage-fixture.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
@@ -180,11 +181,7 @@ describe('Diagnostics internal placement and live-count checks', () => {
     const adminId = allocateEntityId('usr');
     const fixture = createStorageFixture([adminId]);
     fixtures.push(fixture);
-    fixture.core
-      .prepare(
-        `INSERT INTO users (id, display_name, email, status) VALUES (?, 'Admin', ?, 'active')`
-      )
-      .run(adminId, `${adminId}@example.test`);
+    seedFixtureUsers(fixture);
     initializeFixturePolicy(fixture);
 
     const vaultRefId = allocateEntityId('vault');
@@ -403,11 +400,7 @@ describe('Diagnostics internal placement and live-count checks', () => {
     const adminId = allocateEntityId('usr');
     const fixture = createStorageFixture([adminId]);
     fixtures.push(fixture);
-    fixture.core
-      .prepare(
-        `INSERT INTO users (id, display_name, email, status) VALUES (?, 'Admin', ?, 'active')`
-      )
-      .run(adminId, `${adminId}@example.test`);
+    seedFixtureUsers(fixture);
 
     initializeFixturePolicy(fixture);
 

@@ -30,8 +30,9 @@ function makeCandidate(
 
 describe('selectPlacementTarget', () => {
   it('balances work across two targets by load ratio and active preparations', () => {
-    const a = makeCandidate({ targetId: 'nh_alpha', slotCount: 4, occupiedSlots: 2 });
-    const b = makeCandidate({ targetId: 'nh_beta', slotCount: 4, occupiedSlots: 1 });
+    // Lower load ratio (2/8 = 0.25) beats lower raw occupied count (1/2 = 0.50).
+    const a = makeCandidate({ targetId: 'nh_alpha', slotCount: 2, occupiedSlots: 1 });
+    const b = makeCandidate({ targetId: 'nh_beta', slotCount: 8, occupiedSlots: 2 });
     expect(selectPlacementTarget([a, b])).toEqual({
       kind: 'selected',
       targetId: 'nh_beta',
@@ -52,6 +53,26 @@ describe('selectPlacementTarget', () => {
       activePreparations: 0,
     });
     expect(selectPlacementTarget([aPrep, bPrep])).toEqual({
+      kind: 'selected',
+      targetId: 'nh_beta',
+      mode: 'new-sandbox',
+      reason: 'balanced_target_available',
+    });
+
+    // Preparations also divide by capacity: (2+2)/8 = 0.50 beats (1+2)/4 = 0.75 despite higher raw count.
+    const aPrepSmall = makeCandidate({
+      targetId: 'nh_alpha',
+      slotCount: 4,
+      occupiedSlots: 1,
+      activePreparations: 2,
+    });
+    const bPrepLarge = makeCandidate({
+      targetId: 'nh_beta',
+      slotCount: 8,
+      occupiedSlots: 2,
+      activePreparations: 2,
+    });
+    expect(selectPlacementTarget([aPrepSmall, bPrepLarge])).toEqual({
       kind: 'selected',
       targetId: 'nh_beta',
       mode: 'new-sandbox',

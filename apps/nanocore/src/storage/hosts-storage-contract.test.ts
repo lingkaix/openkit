@@ -14,6 +14,11 @@ import {
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { listServerAuditEvents } from '../audit-events.js';
+import { applyControlBetterAuthInTx } from '../auth/better-auth-native.js';
+import {
+  insertOpenKitAccessTokenRecordInTx,
+  revokeOpenKitAccessTokenRecordInTx,
+} from '../auth/identity-tx.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createHostsModule } from '../composition/hosts.js';
 import { createNanoHostCalls } from '../hosts/nanohost-calls.js';
@@ -61,6 +66,7 @@ import {
   requireCompatibleWorkerContract,
   WorkerReleaseIncompatibleError,
 } from '../runtime/worker-contract-check.js';
+import { controlStoreFor } from './control-store.js';
 import { ControlStoreBusyError } from './control-store-config.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
@@ -242,29 +248,59 @@ describe('Hosts shared off-Main storage contract', () => {
     const revokedTokenId = allocateEntityId('tok');
 
     const core = new Database(coreDbPath(dataRoot));
-    core
-      .prepare(
-        `INSERT INTO users (id, display_name, email, status)
-         VALUES (?, 'Admin', 'admin@example.com', 'active')`
-      )
-      .run(adminUserId);
-    core
-      .prepare(
-        `INSERT INTO openkit_access_tokens (
-           token_id, token_hash, owner_user_id, scope, status,
-           issued_at, expires_at
-         ) VALUES (?, ?, ?, 'server-admin', 'active', '2026-12-22T00:00:00.000Z', '2099-01-01T00:00:00.000Z')`
-      )
-      .run(adminTokenId, 'a'.repeat(64), adminUserId);
-    core
-      .prepare(
-        `INSERT INTO openkit_access_tokens (
-           token_id, token_hash, owner_user_id, scope, status,
-           issued_at, expires_at, revoked_at
-         ) VALUES (?, ?, ?, 'server-admin', 'revoked', '2026-12-22T00:00:00.000Z', '2099-01-01T00:00:00.000Z', '2026-12-22T00:01:00.000Z')`
-      )
-      .run(revokedTokenId, 'b'.repeat(64), adminUserId);
-    core.close();
+    try {
+      const createdAt = new Date('2026-12-22T00:00:00.000Z');
+      controlStoreFor(core).write((tx) => {
+        applyControlBetterAuthInTx(
+          tx,
+          {
+            kind: 'human-create',
+            requireBootstrap: false,
+            record: {
+              id: adminUserId,
+              displayName: 'Admin',
+              email: 'admin@example.com',
+              emailVerified: false,
+              image: null,
+              createdAt,
+              updatedAt: createdAt,
+              kind: 'human',
+              lastSeenAt: null,
+              status: 'active',
+              disabledAt: null,
+            },
+          },
+          createdAt
+        );
+        insertOpenKitAccessTokenRecordInTx(tx, {
+          tokenId: adminTokenId,
+          ownerUserId: adminUserId,
+          tokenHash: 'a'.repeat(64),
+          scope: 'server-admin',
+          workspaceIds: [],
+          issuerRef: null,
+          issuedAt: '2026-12-22T00:00:00.000Z',
+          expiresAt: '2099-01-01T00:00:00.000Z',
+        });
+        insertOpenKitAccessTokenRecordInTx(tx, {
+          tokenId: revokedTokenId,
+          ownerUserId: adminUserId,
+          tokenHash: 'b'.repeat(64),
+          scope: 'server-admin',
+          workspaceIds: [],
+          issuerRef: null,
+          issuedAt: '2026-12-22T00:00:00.000Z',
+          expiresAt: '2099-01-01T00:00:00.000Z',
+        });
+        revokeOpenKitAccessTokenRecordInTx(
+          tx,
+          revokedTokenId,
+          new Date('2026-12-22T00:01:00.000Z')
+        );
+      });
+    } finally {
+      core.close();
+    }
 
     const validAuth = await verifyCurrentDeploymentAdminOffMain(dataRoot, {
       kind: 'token',
@@ -896,9 +932,12 @@ describe('Hosts shared off-Main storage contract', () => {
         freshEmpty: true,
         physicalEpoch: epoch1,
         receiptStoreId,
+        slotCount: 1,
         observedAt: '2026-12-22T05:00:01.000Z',
       } as never)
-    ).rejects.toThrow();
+    ).rejects.toMatchObject({
+      issues: [expect.objectContaining({ path: ['hostSequence'] })],
+    });
 
     // Brand-new boot Epoch cannot report nonempty liveSandboxes on first H2.
     await expect(
@@ -1364,9 +1403,13 @@ describe('Hosts shared off-Main storage contract', () => {
           outcome: { kind: 'success', imageDigest: `sha256:${'f'.repeat(64)}` },
         },
       })
-    ).rejects.toThrow(/conflicted/);
+    ).rejects.toMatchObject({
+      name: 'WorkerImageSettlementConflict',
+      status: 409,
+      cause: { code: 'nanohost_image_settlement_conflict' },
+    });
 
-    // 8. Recording the matching settlement succeeds and replays idempotently.
+    // 8. Recording the matching settlement succeeds and replays idempotently while conflicting repeats refuse.
     const settled = await recordWorkerImageSettlementOffMain(dataRoot, {
       targetId,
       settlement: {
@@ -1376,6 +1419,29 @@ describe('Hosts shared off-Main storage contract', () => {
       },
     });
     expect(settled.outcome).toEqual({ kind: 'success', imageDigest });
+    const replayed = await recordWorkerImageSettlementOffMain(dataRoot, {
+      targetId,
+      settlement: {
+        requestId: objectId,
+        ...settlementMeta,
+        outcome: { kind: 'success', imageDigest },
+      },
+    });
+    expect(replayed).toEqual(settled);
+    await expect(
+      recordWorkerImageSettlementOffMain(dataRoot, {
+        targetId,
+        settlement: {
+          requestId: objectId,
+          ...settlementMeta,
+          outcome: { kind: 'success', imageDigest: `sha256:${'f'.repeat(64)}` },
+        },
+      })
+    ).rejects.toMatchObject({
+      name: 'WorkerImageSettlementConflict',
+      status: 409,
+      cause: { code: 'nanohost_image_settlement_conflict' },
+    });
     expect(await readWorkerImageSettlementOffMain(dataRoot, objectId)).toMatchObject({
       requestId: objectId,
       outcome: { kind: 'success', imageDigest },
@@ -1734,7 +1800,7 @@ describe('Hosts shared off-Main storage contract', () => {
         } catch (error) {
           caught = error;
         }
-        expect(performance.now() - startedAt).toBeLessThan(5_000);
+        expect(performance.now() - startedAt).toBeLessThan(2_000);
         if (caught instanceof ControlStoreWorkerError) {
           expect(caught).toMatchObject({
             code: 'unavailable',
@@ -1793,7 +1859,7 @@ describe('Hosts shared off-Main storage contract', () => {
         const timedOutReady = await transitionAdmittedNanoHostRuntimeTarget(storage, readyInput, {
           deadline: deadlineFromTimeoutMs(100),
         });
-        expect(performance.now() - startedAt).toBeLessThan(5_000);
+        expect(performance.now() - startedAt).toBeLessThan(2_000);
         expect(timedOutReady).toEqual({
           state: 'unavailable',
           owner: 'nanohost',
