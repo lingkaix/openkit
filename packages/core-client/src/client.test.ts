@@ -356,19 +356,6 @@ function runtimeConfigStatus() {
   };
 }
 
-/** Returns one runtime config reload plan fixture. */
-function _runtimeConfigPlan() {
-  return {
-    previousVersion: 1,
-    nextVersion: 1,
-    applied: [],
-    deferred: [],
-    requiresRestart: [],
-    rejected: [],
-    warnings: [],
-  };
-}
-
 /** Returns one exact public NanoHost RuntimeTarget admin response. */
 function nanoHostRuntimeTargetStatus() {
   return {
