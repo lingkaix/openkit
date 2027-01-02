@@ -3,7 +3,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
@@ -19,6 +18,7 @@ import {
   startTask,
   type WorkerSeed,
 } from '../test-support/outside-host.js';
+import { storageBesideCore } from '../test-support/storage-beside-core.js';
 import { PATIENCE, released } from '../test-support/worker-files.js';
 import { filesSyncStorageOperations } from './files-storage-operations.js';
 import { parseWorkspaceCandidateDiff } from './workspace-candidate-parser.js';
@@ -457,7 +457,7 @@ describe('#1114 Worker file changes and non-Git review contract', () => {
       packageSnapshotId: 'pkg_git',
     };
     const target = await workspaceTarget(core.dataRoot, workspaceId, { access: 'write' });
-    const client = getCoreStorageClient(core.dataRoot);
+    const client = storageBesideCore(core.dataRoot);
     await client.write(target, filesSyncStorageOperations.ops.baselinePublish, {
       workspaceId,
       caller: CORE_CALLER,
@@ -575,7 +575,7 @@ describe('#1114 Worker file changes and non-Git review contract', () => {
       packageSnapshotId: 'pkg_private',
     };
     const target = await workspaceTarget(core.dataRoot, workspaceId, { access: 'write' });
-    const client = getCoreStorageClient(core.dataRoot);
+    const client = storageBesideCore(core.dataRoot);
     await client.write(target, filesSyncStorageOperations.ops.baselinePublish, {
       workspaceId,
       caller: CORE_CALLER,
@@ -773,7 +773,7 @@ describe('#1114 Worker file changes and non-Git review contract', () => {
     const head2 = { tree: '5'.repeat(40), manifest: '6'.repeat(40) };
     const head3 = { tree: '7'.repeat(40), manifest: '8'.repeat(40) };
 
-    const client = getCoreStorageClient(core.dataRoot);
+    const client = storageBesideCore(core.dataRoot);
     const target = await workspaceTarget(core.dataRoot, workspaceId, { access: 'write' });
 
     const id1 = {
@@ -1092,7 +1092,7 @@ describe('#1114 Worker file changes and non-Git review contract', () => {
     const h5 = { tree: '9'.repeat(40), manifest: 'a'.repeat(40) };
     const h6 = { tree: 'b'.repeat(40), manifest: 'c'.repeat(40) };
 
-    const client = getCoreStorageClient(core.dataRoot);
+    const client = storageBesideCore(core.dataRoot);
     const target = await workspaceTarget(core.dataRoot, workspaceId, { access: 'write' });
     const mkId = (collectionId: string, turnId: string) => ({
       workspaceId,

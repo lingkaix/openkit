@@ -24,8 +24,8 @@ import {
   seedWorkers,
   type WorkerSeed,
 } from '../test-support/outside-host.js';
+import { storageBesideCore } from '../test-support/storage-beside-core.js';
 import { PATIENCE, released } from '../test-support/worker-files.js';
-import { getCoreStorageClient } from './core-write-entry.js';
 import { CORE_CALLER } from './storage-caller.js';
 import {
   openCoreDbBesideCore,
@@ -587,7 +587,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     const base = { tree: '1'.repeat(40), manifest: '2'.repeat(40) };
     const head1 = { tree: '3'.repeat(40), manifest: '4'.repeat(40) };
 
-    const client = getCoreStorageClient(core.dataRoot);
+    const client = storageBesideCore(core.dataRoot);
     const target = await workspaceTarget(core.dataRoot, workspaceId, { access: 'write' });
     const t1Launch1 = allocateEntityId('launch');
     const id1 = {
@@ -1123,7 +1123,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     const base = { tree: '1'.repeat(40), manifest: '2'.repeat(40) };
     const head2 = { tree: '3'.repeat(40), manifest: '4'.repeat(40) };
 
-    const client = getCoreStorageClient(core.dataRoot);
+    const client = storageBesideCore(core.dataRoot);
     const target = await workspaceTarget(core.dataRoot, workspaceId, { access: 'write' });
     const id1 = {
       workspaceId,
@@ -1451,7 +1451,7 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     const h1 = { tree: '3'.repeat(40), manifest: '4'.repeat(40) };
     const h2 = { tree: '5'.repeat(40), manifest: '6'.repeat(40) };
 
-    const client = getCoreStorageClient(core.dataRoot);
+    const client = storageBesideCore(core.dataRoot);
     const target = await workspaceTarget(core.dataRoot, workspaceId, { access: 'write' });
     const id1 = {
       workspaceId,

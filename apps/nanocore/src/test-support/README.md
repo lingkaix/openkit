@@ -17,6 +17,7 @@ This directory holds what several tests of NanoCore share. No production code us
 - Conversations and Goals: `administration-conversation.ts`, `conversation-policy.ts`, `goals.ts`, `goal-work.ts`, `governed-change.ts`, `agent-work-pause.ts`.
 - Content: `notebook.ts`, `three-notebooks.ts` (Workspace Knowledge, Memory and Server Knowledge in the same words), `knowledge-page.ts`, `workspace-content.ts`, `workspace-skills.ts`, `stopped-supply-catalog.ts`, `app-actions.ts`.
 - Server settings: `server-settings.ts` stores what the first start of a Core stores, for a case that writes configuration or Policy of the Server without one.
+- Storage beside a running Core: `storage-beside-core.ts` sends a write again that is refused because Core uses the same file at that moment.
 - Secrets: `stored-credentials.ts`, `vault-values.ts`.
 - Damage: `damaged-turn-record.ts`, `unresolved-channel-refusal.ts`.
 - Workspace fixtures: `workspace-fixture.ts` creates canonical Users, one Workspace and its active memberships through identity, provisioning and invitation owner operations. It exposes no database handle. `createLocalWorkspaceFixture` uses the production local-identity initializer.

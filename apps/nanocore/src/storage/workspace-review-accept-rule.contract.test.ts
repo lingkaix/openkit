@@ -24,7 +24,8 @@ import {
   type ModelProvider,
   startModelProvider,
 } from '../test-support/model-provider-stub.js';
-import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { storageBesideCore } from '../test-support/storage-beside-core.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { serverStoragePath } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
 import {
@@ -541,7 +542,7 @@ describe('accepting a review never loses files that can still arrive (A-STO-122)
       packageSnapshotId: input.packageSnapshotId,
     };
     const target = await workspaceTarget(core.dataRoot, input.workspaceId, { access: 'write' });
-    const client = getCoreStorageClient(core.dataRoot);
+    const client = storageBesideCore(core.dataRoot);
     if (!input.skipBaseline) {
       await client.write(target, filesSyncStorageOperations.ops.baselinePublish, {
         workspaceId: input.workspaceId,
@@ -944,7 +945,7 @@ describe('accepting a review never loses files that can still arrive (A-STO-122)
       1
     );
     const target = await workspaceTarget(core.dataRoot, workspaceId, { access: 'write' });
-    await getCoreStorageClient(core.dataRoot).write(
+    await storageBesideCore(core.dataRoot).write(
       target,
       filesSyncStorageOperations.ops.capturePublish,
       {

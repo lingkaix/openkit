@@ -6,10 +6,10 @@ import { afterAll, beforeAll, expect, it } from 'vitest';
 import { filesSyncStorageOperations } from '../files/files-storage-operations.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createTurn, endTurn, recordTurn } from '../history/work-history-writes.js';
-import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import { storageBesideCore } from '../test-support/storage-beside-core.js';
 
 /*
  * A retained recovery that still needs a person is in attention.list until they abandon it
@@ -61,7 +61,7 @@ async function claimRecovery(threadId: string): Promise<string> {
     state: 'materialized' as const,
   };
   const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
-  const written = await getCoreStorageClient(dataRoot).write(
+  const written = await storageBesideCore(dataRoot).write(
     target,
     filesSyncStorageOperations.ops.capturePublish,
     {
