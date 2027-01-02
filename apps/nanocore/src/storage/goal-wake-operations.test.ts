@@ -103,7 +103,7 @@ describe('goalWakeOperations timed triggers', () => {
     const { value: earlyScan } = await client.write(target, goalWakeOperations.ops.scan, {
       owner,
       caller: CORE_CALLER,
-      at: new Date(baseMs + 500).toISOString(),
+      at: new Date(baseMs + 50).toISOString(),
     });
     expect(earlyScan.hits).toEqual([]);
 
@@ -209,7 +209,7 @@ describe('goalWakeOperations timed triggers', () => {
     const contentRoot = contentMount(dataRoot, owner).root;
 
     const baseMs = Date.now();
-    const dueIso = new Date(baseMs + 500).toISOString();
+    const dueIso = new Date(baseMs - 1_000).toISOString();
 
     const { value: created } = await client.write(target, goalOperations.ops['goal.create'], {
       workspaceId,
@@ -243,9 +243,7 @@ describe('goalWakeOperations timed triggers', () => {
     );
     const card = withStart.cards[0]!;
 
-    // Wait until past dueIso, then start a Coordinator Turn that ends with SERVER_STOPPED.
-    const remainingMs = baseMs + 750 - Date.now();
-    if (remainingMs > 0) await delay(remainingMs);
+    // Start a Coordinator Turn after dueIso that ends with SERVER_STOPPED (no wall-clock wait needed).
     const { value: stoppedTurnId } = await client.write(target, goalWakeOperations.ops.wake, {
       owner,
       caller: CORE_CALLER,

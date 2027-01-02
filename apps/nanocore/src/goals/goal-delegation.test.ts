@@ -286,6 +286,27 @@ describe('Goal delegation explicit rootCardId, R2 boundaries, and live Policy jo
     expect(movedOutEffect.kernel.effect).toBe('deny');
     expect(movedOutEffect.inGoalEnvelope).toBe(false);
 
+    // Mismatched grant intentRevision on live effect: denied immediately.
+    const staleRevisionEffect = evaluateGoalTaskEnvelopeEffect(
+      {
+        goalId,
+        grantIntentRevision: 1,
+        currentCardPath: ['gc_child', 'gc_line_a'],
+        domain: subtreeDomain,
+        resources: baseScope.resources,
+        responsibleUserId: userId,
+        ended: null,
+      },
+      {
+        subject: workerSubject,
+        operation: 'tool.use',
+        resource: mcpResource,
+        humanKernel: allowHumanKernel,
+      }
+    );
+    expect(staleRevisionEffect.kernel.effect).toBe('deny');
+    expect(staleRevisionEffect.inGoalEnvelope).toBe(false);
+
     // Withdrawn delegation during active tool call: denied immediately.
     const withdrawnEffect = evaluateGoalTaskEnvelopeEffect(
       {

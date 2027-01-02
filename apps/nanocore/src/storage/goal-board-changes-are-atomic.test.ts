@@ -165,23 +165,44 @@ it.each(['expired', 'withdrawn'] as const)(
       captureCoverage: { scope: 'server', value: 'off' },
     });
     if (!coordinatorTurnId) throw new Error('Expected a running Coordinator for the move.');
-    const move = { ...basis(coast), description: coast.description, parentCardId: notes.cardId };
-    const direct = () =>
+    const directEdit = (
+      card: GoalCard,
+      description: string,
+      parentCardId: string | null = card.parentCardId
+    ) =>
       client.write(target, goalOperations.ops['goal.card.edit'], {
         ...change,
-        ...move,
+        ...basis(card),
+        description,
+        parentCardId,
         operation: 'goal.card.edit',
         requestId: randomUUID(),
         coordinatorTurnId,
       });
     const forbidden = { code: 'forbidden' };
+    // While the Maps subtree grant is active, an in-subtree edit succeeds while a move outside Maps is refused.
+    const { value: editedInSubtree } = await directEdit(coast, 'Coast surveyed', maps.cardId);
+    const coastInSubtree = named(editedInSubtree.cards, 'Coast surveyed');
+    expect(coastInSubtree).toMatchObject({
+      parentCardId: maps.cardId,
+      revision: coast.revision + 1,
+    });
+    const move = {
+      ...basis(coastInSubtree),
+      description: coastInSubtree.description,
+      parentCardId: notes.cardId,
+    };
+    const direct = () => directEdit(coastInSubtree, coastInSubtree.description, notes.cardId);
     await expect(direct()).rejects.toMatchObject(forbidden);
     if (loss === 'expired') {
       expect(Date.now()).toBeLessThan(deadline);
-      await setTimeout(deadline - Date.now() + 20);
+      await setTimeout(Math.max(0, deadline - Date.now()) + 20);
       expect(Date.now()).toBeGreaterThanOrEqual(deadline);
     } else await revise(null);
     const before = await read();
+    await expect(directEdit(coastInSubtree, 'Coast after loss', maps.cardId)).rejects.toMatchObject(
+      forbidden
+    );
     await expect(direct()).rejects.toMatchObject(forbidden);
     expect(await read()).toEqual(before);
     const { value: proposed } = await client.write(
@@ -203,9 +224,9 @@ it.each(['expired', 'withdrawn'] as const)(
     ]);
     await revise(grant(null));
     const { value: moved } = await direct();
-    expect(named(moved.cards, 'Coast')).toMatchObject({
+    expect(named(moved.cards, 'Coast surveyed')).toMatchObject({
       parentCardId: notes.cardId,
-      revision: coast.revision + 1,
+      revision: coastInSubtree.revision + 1,
     });
   },
   30_000

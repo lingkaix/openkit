@@ -11,6 +11,7 @@ import {
 import { policyDigest } from '@openkit/protocol/digest';
 import { afterEach, describe, expect, it } from 'vitest';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
+import { applyControlBetterAuthInTx } from '../auth/better-auth-native.js';
 import { comparePermissionDecisionRules } from '../policy/decision-rules.js';
 import { PolicyInterception } from '../policy/interception.js';
 import {
@@ -25,6 +26,7 @@ import {
 } from '../policy/workspace-access.js';
 import { testEntityId } from '../test-support/entity-ids.js';
 import { withHumanMcpApproval } from '../test-support/mcp-tool-policy.js';
+import { controlStoreFor } from './control-store.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb, openWorkspaceDb } from './db.js';
 import { applyMigrations, applyScopedMigrations } from './migrate.js';
@@ -179,13 +181,31 @@ function fixture(bindings: PolicyDocumentV1['statements'] = []) {
   const root = mkdtempSync(join(tmpdir(), 'openkit-goal-classification-'));
   const coreDb = openCoreDb(root);
   applyMigrations(coreDb);
-  coreDb.sqlite
-    .prepare(
-      `INSERT INTO users (
-         id, display_name, email, email_verified, image, created_at, updated_at, kind, last_seen_at
-       ) VALUES (?, 'Goal Human', 'goal-human@example.test', 0, NULL, 1, 1, 'human', NULL)`
-    )
-    .run(humanId);
+  // Keep lifecycle barriers on the owner connection, separate from the arrangement handle.
+  const identityDb = openCoreDb(root);
+  try {
+    controlStoreFor(identityDb.sqlite).write((tx) =>
+      applyControlBetterAuthInTx(tx, {
+        kind: 'human-create',
+        requireBootstrap: false,
+        record: {
+          id: humanId,
+          displayName: 'Goal Human',
+          email: 'goal-human@example.test',
+          emailVerified: false,
+          image: null,
+          createdAt: new Date(1),
+          updatedAt: new Date(1),
+          kind: 'human',
+          lastSeenAt: null,
+          status: 'active',
+          disabledAt: null,
+        },
+      })
+    );
+  } finally {
+    identityDb.sqlite.close();
+  }
   coreDb.sqlite
     .prepare(
       `INSERT INTO workspace_registry
@@ -272,6 +292,10 @@ describe('Goal Task classification at the final Policy interception seam', () =>
     expect(final.kernel.effect).toBe('deny');
     expect(final.kernel.reasons[0]?.code).toBe('missing-privilege');
     expect(final.inGoalEnvelope).toBe(true);
+    const expectedMatchedAssociations = structuredClone(final.kernel.trace.matchedAssociations);
+    const expectedMatchedProhibitions = structuredClone(final.kernel.trace.matchedProhibitions);
+    expect(expectedMatchedAssociations).toEqual([]);
+    expect(expectedMatchedProhibitions).toEqual([]);
     const decision = await new PolicyInterception().decide({ ...input, finalKernel: () => final });
     const row = (
       await listWorkspacePermissionDecisionsOffMain(
@@ -283,8 +307,8 @@ describe('Goal Task classification at the final Policy interception seam', () =>
     expect(row).toMatchObject({
       contextSummary: {
         kernelTrace: {
-          matchedAssociations: final.kernel.trace.matchedAssociations,
-          matchedProhibitions: final.kernel.trace.matchedProhibitions,
+          matchedAssociations: expectedMatchedAssociations,
+          matchedProhibitions: expectedMatchedProhibitions,
         },
       },
       mediation: {
@@ -401,7 +425,11 @@ describe('Goal Task classification at the final Policy interception seam', () =>
     async (effect) => {
       const input = fixture();
       const currentHuman = humanKernel(effect);
+      const expectedAssociations = effect === 'prohibited' ? ['human-grant'] : [];
+      const expectedProhibitions = effect === 'prohibited' ? ['human-prohibition'] : [];
       expect(currentHuman.effect).toBe('deny');
+      expect(currentHuman.trace.matchedAssociations).toEqual(expectedAssociations);
+      expect(currentHuman.trace.matchedProhibitions).toEqual(expectedProhibitions);
       const final = evaluate({ humanKernel: currentHuman });
       expect(final.inGoalEnvelope).toBe(true);
       expect(final.kernel).toEqual(currentHuman);
@@ -422,7 +450,8 @@ describe('Goal Task classification at the final Policy interception seam', () =>
         reasonCode: effect === 'prohibited' ? 'prohibited' : 'not_granted',
         contextSummary: {
           kernelTrace: {
-            matchedProhibitions: effect === 'prohibited' ? ['human-prohibition'] : [],
+            matchedAssociations: expectedAssociations,
+            matchedProhibitions: expectedProhibitions,
           },
         },
       });

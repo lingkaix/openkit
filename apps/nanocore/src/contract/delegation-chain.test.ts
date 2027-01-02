@@ -1,7 +1,6 @@
 // openkit-test-platform: posix
 
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
@@ -12,7 +11,6 @@ import {
   ok,
   type Person,
   startCore,
-  walkLiveTree,
 } from '../test-support/core-process.js';
 import { dispatchFor, openGoal, workerDelegation } from '../test-support/goal-work.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -39,6 +37,7 @@ import {
   storeSecret,
 } from '../test-support/worker-secret.js';
 import { reportOf, SUBMIT, useTool } from '../test-support/worker-tools.js';
+import { readExport } from '../test-support/workspace-content.js';
 
 /*
  * Contract tests for `dg02-audit-chain` (issues #671, #974, #1021):
@@ -115,13 +114,6 @@ async function listWorkspaceAudit(
     await core.call('audit.workspace-list', { workspaceId, limit: 200 }, caller.session)
   );
   return auditEvents as WireAuditEvent[];
-}
-
-async function exportFilesFor(core: Core, exportId: string): Promise<Map<string, string>> {
-  const found = new Map<string, string>();
-  for (const { kind, path } of await walkLiveTree(core.dataRoot))
-    if (kind === 'file' && path.includes(exportId)) found.set(path, await readFile(path, 'utf8'));
-  return found;
 }
 
 describe('audit delegation chain (dg02-audit-chain)', () => {
@@ -221,19 +213,19 @@ describe('audit delegation chain (dg02-audit-chain)', () => {
       expect(event.actor?.id).not.toBe(administrator.userId);
     }
 
-    // Deciding test #5 (export): Workspace audit, Turn, and Light App audit carry delegatedBy.
+    // Deciding test #5 (export): Workspace audit, Turn, and Light App audit carry delegatedBy through the export owner download.
     const { exportId } = ok(
       await core.call('workspace.export', { workspaceId }, administrator.session)
     );
-    const exported = await exportFilesFor(core, exportId);
+    const exported = await readExport(core, workspaceId, exportId, administrator.session);
     const turnsJsonl = [...exported.entries()].find(([path]) =>
-      path.endsWith('/records/turns.jsonl')
+      path.endsWith('records/turns.jsonl')
     )?.[1];
     const auditJsonl = [...exported.entries()].find(([path]) =>
-      path.endsWith('/records/tables/audit_events.jsonl')
+      path.endsWith('records/tables/audit_events.jsonl')
     )?.[1];
     const lightAppAuditJsonl = [...exported.entries()].find(([path]) =>
-      path.endsWith('/records/light-app-audit-events.jsonl')
+      path.endsWith('records/light-app-audit-events.jsonl')
     )?.[1];
     expect(turnsJsonl).toBeDefined();
     expect(auditJsonl).toBeDefined();
@@ -261,7 +253,7 @@ describe('audit delegation chain (dg02-audit-chain)', () => {
       .trim()
       .split('\n')
       .map((line) => JSON.parse(line))
-      .filter((row) => row.action === 'kernel.apps.create');
+      .filter((row) => row.action === 'kernel.apps.create' && row.appId === workerAppId);
     expect(exportedAppAudits.length).toBeGreaterThan(0);
     expect(JSON.parse(exportedAppAudits[0].delegated_by_json)).toEqual([
       expectedIntegration,
@@ -315,7 +307,9 @@ describe('audit delegation chain (dg02-audit-chain)', () => {
         event.turnId === task.turnId &&
         ['capability.admit', 'capability.finish'].includes(event.action)
     );
-    expect(workerEvents.length).toBeGreaterThanOrEqual(2);
+    expect(workerEvents.map((event) => event.action)).toEqual(
+      expect.arrayContaining(['capability.admit', 'capability.finish'])
+    );
     for (const event of workerEvents) {
       expect(event.actor).toEqual({
         kind: 'agent',

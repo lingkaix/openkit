@@ -5213,7 +5213,7 @@
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/goal-lifecycle.test.ts",
       "to": "C-K6",
-      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:583"
+      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:600"
     },
     {
       "kind": "test-tag",
@@ -5225,7 +5225,7 @@
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/goal-lifecycle.test.ts",
       "to": "C-V3",
-      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:1640"
+      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:1840"
     },
     {
       "kind": "test-tag",

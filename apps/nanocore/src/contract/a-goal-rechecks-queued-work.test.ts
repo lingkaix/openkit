@@ -41,6 +41,14 @@ it('A-MED-27: repeating a pending Task start after withdrawal cannot release it 
     });
     const repeated = await goal.call('task.start', request, requestId);
     expect(repeated).toMatchObject({ status: 403, body: { code: 'goal_task_not_allowed' } });
+    // Reconnect the Host after the refused replay: Core must fail the pending Turn without ever dispatching it.
+    await goal.host.connect();
+    await expect
+      .poll(async () => (await goal.turn(threadId, turn.id)).status, { timeout: 20_000 })
+      .toBe('failed');
+    expect((await goal.turn(threadId, turn.id)).error).toMatchObject({
+      code: 'goal_task_not_allowed',
+    });
     expect(goal.host.turns).toHaveLength(1);
   } finally {
     await disposeCores();

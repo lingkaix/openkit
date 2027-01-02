@@ -621,7 +621,10 @@ it('refuses every attachment narrower than the Workspace through each command an
     })
   );
   await expect.poll(() => dispatchContextRefResult, patient).toBeDefined();
-  expect(JSON.stringify(dispatchContextRefResult)).toMatch(/contextRefs|unrecognized|invalid/i);
+  expect(dispatchContextRefResult).toMatchObject({
+    code: 'invalid_tool_input',
+    message: 'request: Unknown field.',
+  });
   expect(ok(await call('goal.read', goal)).tasks).toHaveLength(0);
 
   // 11. Decision replacesItemId and summary supersedesItemId must name an earlier entry of the same kind in this Goal.
@@ -1741,17 +1744,30 @@ it('marks a later-narrowed attachment as no longer available uniformly for all m
 
 it('keeps an existing restricted Goal closed to unnamed readers, refuses new links until lifted, and still allows named readers to read, stop, and complete', async () => {
   const goalToStop = await createOpenGoal('Existing restricted Goal to stop');
+  const realCard = ok(
+    await call('goal.card.create', {
+      ...goalToStop,
+      description: 'Restricted Goal real card',
+      disposition: 'selected',
+    })
+  ).cards[0];
+  expect(realCard?.cardId).toBeTruthy();
   await restrictThread(core, team.workspaceId, team.owner, {
     target: goalToStop.threadId,
     readers: [team.owner],
     actions: ['thread.read', 'turn.run', 'workspace.write', 'approval.respond'],
   });
 
+  // Positive control: named owner reads the real card's graph on the restricted Goal.
+  expect(
+    (await call('goal.graph', { ...goalToStop, cardId: realCard.cardId }, team.owner)).status
+  ).toBe(200);
+
   // Never becomes visible to unnamed member or unnamed administrator.
   for (const unnamed of [team.member, team.administrator]) {
     expect([403, 404]).toContain((await call('goal.read', goalToStop, unnamed)).status);
     expect([403, 404]).toContain(
-      (await call('goal.graph', { ...goalToStop, cardId: 'gc_missing' }, unnamed)).status
+      (await call('goal.graph', { ...goalToStop, cardId: realCard.cardId }, unnamed)).status
     );
   }
 
@@ -2021,13 +2037,17 @@ it('bounds a Worker to its Task scope on Goal reads and graphs and returns conci
 
     const worker = await goal.worker();
 
-    // 1. Actual Worker input and staged goal-card-context.md omit unrelated sibling cards and their pages.
+    // 1. Actual Worker input and staged goal-card-context.md include assigned work and omit unrelated sibling cards and their pages.
+    expect(worker.input).toContain('Build harbour buoy');
     expect(worker.input).not.toContain('Unrelated sibling expansion');
     expect(worker.input).not.toContain('Unrelated sibling follow-up');
     expect(worker.input).not.toContain('sibling-scope-guide');
     const contextPath = `context/${workerSessionInputPaths(worker.lineage.launchId).contextRelativePath}/goal-card-context.md`;
     expect(worker.place.files.has(contextPath)).toBe(true);
     const cardContext = worker.place.files.get(contextPath)!.toString('utf8');
+    expect(cardContext).toContain('Build harbour buoy');
+    expect(cardContext).toContain(cardA.cardId);
+    expect(cardContext).toContain('Harbour buoy specification');
     expect(cardContext).not.toContain('Unrelated sibling expansion');
     expect(cardContext).not.toContain('Unrelated sibling follow-up');
     expect(cardContext).not.toContain('sibling-scope-guide');

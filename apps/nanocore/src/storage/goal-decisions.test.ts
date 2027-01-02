@@ -378,5 +378,87 @@ describe('Finding 10: explicit removal of a missing card input', () => {
         contentRoot,
       })
     ).not.toThrow();
+
+    // Exercise explicit empty upstreamInputs removal through goal-decisions (goal.change.propose).
+    const client = getCoreStorageClient(dataRoot);
+    const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+    const actor = { kind: 'session' as const, userId: USER_ID };
+    const { value: created } = await client.write(target, goalOperations.ops['goal.create'], {
+      workspaceId,
+      caller,
+      actor,
+      operation: 'goal.create',
+      requestId: randomUUID(),
+      intent: 'Remove unavailable input through board change batch',
+      settings: {
+        maxConcurrentTasks: null,
+        approvalPolicy: { boardChanges: 'coordinator-direct' },
+        maxReturnsBeforeStop: null,
+        reviewCadenceSeconds: null,
+      },
+    });
+    const { goalId, threadId } = created.goal!;
+    const address = { workspaceId, threadId, goalId, caller };
+    const pinToDrop = await makeItemPin(`Removable file: ${'D'.repeat(70_000)}`, 'workspace');
+    const { value: withCard } = await client.write(target, goalOperations.ops['goal.card.create'], {
+      ...address,
+      actor,
+      operation: 'goal.card.create',
+      requestId: randomUUID(),
+      contentRoot,
+      description: 'Card whose unavailable input is explicitly removed',
+      disposition: 'selected',
+      upstreamInputs: [pinToDrop],
+    });
+    const card = withCard.cards[0]!;
+    expect(removeAllContentFiles(contentRoot)).toBeGreaterThan(0);
+
+    // Keeping the gone input in a board change batch fails closed.
+    await expect(
+      client.write(target, goalOperations.ops['goal.change.propose'], {
+        ...address,
+        actor,
+        operation: 'goal.change.propose',
+        requestId: randomUUID(),
+        contentRoot,
+        summary: 'Keep gone input',
+        applyDirectly: true,
+        operations: [
+          {
+            op: 'card.edit',
+            cardId: card.cardId,
+            expectedRevision: card.revision,
+            upstreamInputs: [pinToDrop],
+          },
+        ],
+      })
+    ).rejects.toMatchObject({ code: 'goal_evidence_unavailable' });
+
+    // Explicitly clearing upstreamInputs to [] through applyBoardChangeBatch succeeds and updates the card.
+    const { value: cleared } = await client.write(
+      target,
+      goalOperations.ops['goal.change.propose'],
+      {
+        ...address,
+        actor,
+        operation: 'goal.change.propose',
+        requestId: randomUUID(),
+        contentRoot,
+        summary: 'Clear unavailable input',
+        applyDirectly: true,
+        operations: [
+          {
+            op: 'card.edit',
+            cardId: card.cardId,
+            expectedRevision: card.revision,
+            upstreamInputs: [],
+          },
+        ],
+      }
+    );
+    expect(cleared.cards.find((c) => c.cardId === card.cardId)).toMatchObject({
+      revision: card.revision + 1,
+      upstreamInputs: [],
+    });
   });
 });

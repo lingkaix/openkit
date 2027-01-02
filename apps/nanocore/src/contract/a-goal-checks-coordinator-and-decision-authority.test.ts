@@ -172,8 +172,9 @@ it('A-MED-27: knowledge.tell requires a live delegation and write permission on 
     .find((entry) => entry.raw.includes('Should we record a tide note?'))!;
   expect(toolNames(convNoGrant)).not.toContain('knowledge_tell');
 
-  // Grant live delegation: knowledge_tell is offered; withdrawing mid-Turn refuses the Tool call.
+  // Grant live delegation: knowledge_tell is offered on BOTH the work path and linked conversation; withdrawing mid-Turn refuses the Tool call.
   const currentGoal = ok(await call('goal.read', address)).goal;
+  const beforeGrantWork = provider.requests.length;
   provider.answer = () => ({ text: 'Delegation granted wake.' });
   const revised = ok(
     await call('goal.intent.revise', {
@@ -186,6 +187,8 @@ it('A-MED-27: knowledge.tell requires a live delegation and write permission on 
   await expect
     .poll(async () => (await itemsOf(address.threadId)).at(-1)?.text, patient)
     .toBe('Delegation granted wake.');
+  const grantWorkRequest = provider.requests.slice(beforeGrantWork).at(-1)!;
+  expect(toolNames(grantWorkRequest)).toContain('knowledge_tell');
 
   const toolResults: unknown[] = [];
   let withdrew = false;

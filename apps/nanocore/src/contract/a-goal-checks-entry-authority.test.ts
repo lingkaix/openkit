@@ -349,6 +349,20 @@ it('A-MED-27/A-POL-91: a Worker delegated one card cannot write Goal-wide decisi
       (entry) => entry.replacesItemId === cardADecisionId && entry.scope === 'card'
     )
   ).toBe(true);
+  expect(
+    allEntries.some(
+      (entry) =>
+        entry.kind === 'summary' && entry.body === 'Channel A depth measurements completed.'
+    )
+  ).toBe(true);
+  expect(
+    allEntries.some(
+      (entry) =>
+        entry.kind === 'measurement' &&
+        (entry as { metric?: string }).metric === 'Depth' &&
+        (entry as { value?: number }).value === 14
+    )
+  ).toBe(true);
 }, 120_000);
 
 it('A-MED-27/A-POL-91: a Coordinator delegated one card subtree cannot write Goal-wide decisions or replace wider/sibling decisions, while keeping card-scoped decisions in its subtree', async () => {
@@ -356,8 +370,19 @@ it('A-MED-27/A-POL-91: a Coordinator delegated one card subtree cannot write Goa
   const {
     cards: [cardA],
   } = await goal.selectCard('Survey reef A');
+  const withChild = ok(
+    await goal.call('goal.card.create', {
+      ...goal.address,
+      description: 'Survey reef A north shoal',
+      disposition: 'selected',
+      parentCardId: cardA.cardId,
+    })
+  );
+  const cardAChild = withChild.cards.find(
+    (item: { description: string }) => item.description === 'Survey reef A north shoal'
+  );
   const { cards, goal: original } = await goal.selectCard('Survey reef B');
-  const cardB = cards.find((item: { cardId: string }) => item.cardId !== cardA.cardId);
+  const cardB = cards.find((item: { description: string }) => item.description === 'Survey reef B');
 
   ok(
     await goal.call('goal.entry.add', {
@@ -404,6 +429,21 @@ it('A-MED-27/A-POL-91: a Coordinator delegated one card subtree cannot write Goa
       },
     })
   );
+  ok(
+    await goal.call('goal.entry.add', {
+      ...goal.address,
+      entry: {
+        goalId: goal.address.goalId,
+        kind: 'decision',
+        scope: 'card',
+        cardId: cardAChild.cardId,
+        cardRevision: cardAChild.revision,
+        body: 'Reef A north shoal uses sonar 1.',
+        rationale: 'Initial descendant allocation.',
+        replacesItemId: null,
+      },
+    })
+  );
   const decisions = (await goal.items(goal.address.threadId)).filter(
     (item: { goalEntry?: { kind: string } }) => item.goalEntry?.kind === 'decision'
   );
@@ -415,6 +455,10 @@ it('A-MED-27/A-POL-91: a Coordinator delegated one card subtree cannot write Goa
   )?.id;
   const cardADecisionId = decisions.find(
     (item: { goalEntry?: { cardId?: string | null } }) => item.goalEntry?.cardId === cardA.cardId
+  )?.id;
+  const cardAChildDecisionId = decisions.find(
+    (item: { goalEntry?: { cardId?: string | null } }) =>
+      item.goalEntry?.cardId === cardAChild.cardId
   )?.id;
 
   const narrowed = ok(
@@ -460,6 +504,16 @@ it('A-MED-27/A-POL-91: a Coordinator delegated one card subtree cannot write Goa
       rationale: 'Within delegated subtree.',
       replacesItemId: cardADecisionId,
     },
+    {
+      goalId: goal.address.goalId,
+      kind: 'decision',
+      scope: 'card',
+      cardId: cardAChild.cardId,
+      cardRevision: cardAChild.revision,
+      body: 'Reef A north shoal uses sonar 2.',
+      rationale: 'Descendant inside delegated subtree.',
+      replacesItemId: cardAChildDecisionId,
+    },
   ];
   const results: unknown[] = [];
   let index = 0;
@@ -484,12 +538,13 @@ it('A-MED-27/A-POL-91: a Coordinator delegated one card subtree cannot write Goa
       },
     })
   );
-  await expect.poll(() => results.length, patient).toBe(3);
+  await expect.poll(() => results.length, patient).toBe(4);
   goal.follow(idle);
 
   expect(results[0]).toMatchObject({ code: 'forbidden' });
   expect(results[1]).toMatchObject({ code: 'forbidden' });
   expect(results[2]).not.toHaveProperty('code');
+  expect(results[3]).not.toHaveProperty('code');
 
   type DecisionEntry = {
     readonly kind: string;
@@ -503,6 +558,9 @@ it('A-MED-27/A-POL-91: a Coordinator delegated one card subtree cannot write Goa
       (entry: DecisionEntry | undefined): entry is DecisionEntry => entry?.kind === 'decision'
     );
   expect(recordedDecisions.map((entry) => entry.body)).toContain('Reef A uses boat 2.');
+  expect(recordedDecisions.map((entry) => entry.body)).toContain(
+    'Reef A north shoal uses sonar 2.'
+  );
   expect(recordedDecisions.map((entry) => entry.body)).not.toContain(
     'Unauthorized Goal-wide decision.'
   );
@@ -514,6 +572,11 @@ it('A-MED-27/A-POL-91: a Coordinator delegated one card subtree cannot write Goa
   expect(
     recordedDecisions.some(
       (entry) => entry.replacesItemId === cardADecisionId && entry.scope === 'card'
+    )
+  ).toBe(true);
+  expect(
+    recordedDecisions.some(
+      (entry) => entry.replacesItemId === cardAChildDecisionId && entry.scope === 'card'
     )
   ).toBe(true);
 }, 120_000);

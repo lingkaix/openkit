@@ -113,4 +113,24 @@ it('A-POL-75/A-POL-76: attention.list and pending-request decisions follow Threa
   );
   expect(namedAdminAttention).toContain(`approval:${namedPending.requestId}`);
   expect(namedAdminAttention).not.toContain(`approval:${hiddenPending.requestId}`);
+
+  // Named administrator can actually approve the visible request on the restricted Goal.
+  const approved = ok(
+    await call(
+      'goal.change.propose',
+      { ...named, pendingRequestId: namedPending.requestId, decision: 'granted' },
+      team.administrator
+    )
+  );
+  expect(approved.requests).toContainEqual(
+    expect.objectContaining({
+      requestId: namedPending.requestId,
+      state: 'resolved',
+      resolution: 'granted',
+      decidingActorId: team.administrator.userId,
+    })
+  );
+  expect(approved.cards.map((card: { description: string }) => card.description)).toContain(
+    mapChange.operations[0]!.description
+  );
 }, 120_000);

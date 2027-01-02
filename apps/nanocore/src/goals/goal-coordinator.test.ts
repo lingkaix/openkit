@@ -1,53 +1,144 @@
 // openkit-test-platform: posix
-import { afterAll, expect, it } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import { ok } from '../test-support/core-process.js';
 import { workerDelegation } from '../test-support/goal-work.js';
-import {
-  arrangeGoalResult,
-  arrangeGoals,
-  disposeGoals,
-  mapChange,
-  patient,
-  recordOf,
-} from '../test-support/goals.js';
+import { arrangeGoals, disposeGoals, mapChange, patient, recordOf } from '../test-support/goals.js';
 import { expectPromptToolAgreement } from '../test-support/internal-agent-prompts.js';
-import { lastToolResult, toolNames } from '../test-support/model-provider-stub.js';
-
-afterAll(disposeGoals);
+import {
+  lastToolResult,
+  type ModelReply,
+  type ModelRequest,
+  toolNames,
+} from '../test-support/model-provider-stub.js';
 
 const CHANGE = 'goal.change.propose';
 const RESULT = 'goal.completion.accept';
 const preview = { name: 'goal_change_propose', arguments: mapChange };
 
+type SharedGoals = Awaited<ReturnType<typeof arrangeGoals>>;
+type GoalHandler = (request: ModelRequest) => ModelReply;
+
+let shared: SharedGoals;
+const handlersByGoal = new Map<string, GoalHandler>();
+const requestsByGoal = new Map<string, ModelRequest[]>();
+
+beforeAll(async () => {
+  shared = await arrangeGoals((request) => {
+    const goalId = recordOf(request).goal?.goalId as string | undefined;
+    if (goalId) {
+      const seen = requestsByGoal.get(goalId);
+      if (seen) seen.push(request);
+      const handler = handlersByGoal.get(goalId);
+      if (handler) return handler(request);
+    }
+    return { text: 'Idle.' };
+  });
+});
+
+afterEach(async () => {
+  shared.provider.settle('complete');
+  await expect.poll(shared.provider.waiting, patient).toBe(0);
+  handlersByGoal.clear();
+  requestsByGoal.clear();
+});
+
+afterAll(disposeGoals);
+
+/** Creates an isolated Goal on the shared Core with Goal-scoped provider routing and request history. */
+async function openSharedGoal(initialHandler: GoalHandler, intent = 'Publish one field guide') {
+  const commandRequestId = randomUUID();
+  const expectedGoalId = `g_${commandRequestId}`;
+  const goalRequests: ModelRequest[] = [];
+  let handler = initialHandler;
+  requestsByGoal.set(expectedGoalId, goalRequests);
+  handlersByGoal.set(expectedGoalId, (request) => handler(request));
+  const { goal } = ok(
+    await shared.call(
+      'goal.create',
+      { intent, completionEvidence: ['The published guide'] },
+      commandRequestId
+    )
+  );
+  const address = { threadId: goal.threadId as string, goalId: goal.goalId as string };
+  const read = async () => ok(await shared.call('goal.read', address));
+  const items = async () =>
+    ok(await shared.call('thread.items', { threadId: address.threadId })).items;
+  const openRequest = async (operation: string) =>
+    (await read()).requests.find(
+      (request: { state: string; operation: string }) =>
+        request.state === 'pending' && request.operation === operation
+    );
+  const decide = (
+    operation: string,
+    pendingRequestId: string,
+    decision = 'granted',
+    session = shared.owner.session
+  ) => shared.call(operation, { ...address, pendingRequestId, decision }, randomUUID(), session);
+  return {
+    ...shared,
+    address,
+    read,
+    items,
+    openRequest,
+    decide,
+    requests: goalRequests,
+    setHandler: (next: GoalHandler) => {
+      handler = next;
+    },
+  };
+}
+
+/** Shared-Core Goal whose Coordinator first gets refused for missing evidence and then hands in a result. */
+async function openSharedGoalResult() {
+  const refusals: unknown[] = [];
+  const goal = await openSharedGoal((request) => {
+    const { goal: current } = recordOf(request);
+    const last = lastToolResult(request) as { readonly code?: string } | undefined;
+    if (last?.code) refusals.push(last.code);
+    if (last && !last.code) return { text: 'Handed in.' };
+    const candidate = {
+      intent: current.intent,
+      intentRevision: current.intentRevision,
+      evidence: [],
+      unresolvedWork: last ? ['The published guide'] : [],
+      summary: 'The guide is written.',
+    };
+    return { toolCalls: [{ name: 'goal_completion_accept', arguments: { candidate } }] };
+  });
+  await expect.poll(async () => (await goal.items()).at(-1)?.text, patient).toBe('Handed in.');
+  goal.setHandler(() => ({ text: 'Late answer', hold: true }));
+  const result = await goal.openRequest(RESULT);
+  return { ...goal, result, refusals };
+}
+
 /** Hold the actual Turn after its Tool raised the request, before its last answer. */
 async function workingAfterItAsked(decision: typeof CHANGE | typeof RESULT) {
-  const { provider, goalOf, call } = await arrangeGoals((request) => {
+  const goal = await openSharedGoal((request) => {
     if (lastToolResult(request) !== undefined) return { text: 'Late answer', hold: true };
     if (decision === CHANGE) return { toolCalls: [preview] };
-    const { goal } = recordOf(request);
+    const { goal: current } = recordOf(request);
     const candidate = {
-      intent: goal.intent,
-      intentRevision: goal.intentRevision,
+      intent: current.intent,
+      intentRevision: current.intentRevision,
       evidence: [],
       unresolvedWork: ['The published guide'],
       summary: 'The guide is written.',
     };
     return { toolCalls: [{ name: 'goal_completion_accept', arguments: { candidate } }] };
   });
-  const { address, read, items } = await goalOf();
-  await expect.poll(provider.waiting, patient).toBe(1);
-  const { requests } = await read();
+  await expect.poll(goal.provider.waiting, patient).toBe(1);
+  const { requests } = await goal.read();
   expect(requests).toMatchObject([{ operation: decision, state: 'pending' }]);
-  return { provider, call, address, read, items, pendingRequestId: requests[0].requestId };
+  return { ...goal, pendingRequestId: requests[0].requestId as string };
 }
 
 it('A-FLT-57: a new Goal wakes its Coordinator and only a person can approve its board change', async () => {
-  const { provider, goalOf, call } = await arrangeGoals((request) =>
+  const { address, read, items, call, requests } = await openSharedGoal((request) =>
     lastToolResult(request) === undefined && !recordOf(request).requests.length
       ? { toolCalls: [preview] }
       : { text: 'The map waits for a person.' }
   );
-  const { address, read, items } = await goalOf();
   await expect
     .poll(async () => (await items()).at(-1), patient)
     .toMatchObject({ type: 'assistant-message', text: 'The map waits for a person.' });
@@ -61,7 +152,7 @@ it('A-FLT-57: a new Goal wakes its Coordinator and only a person can approve its
   ]);
   expect(proposed.cards).toEqual([]);
   expect(proposed.goal.consideredRevision).toBe(proposed.goal.changeRevision);
-  const [first, ...later] = provider.requests;
+  const [first, ...later] = requests;
   expect(later).toHaveLength(1);
   expect(lastToolResult(later[0]!)).toMatchObject({ goal: { goalId: address.goalId } });
   expect(toolNames(first!)).toContain('goal_change_propose');
@@ -86,8 +177,8 @@ it('A-FLT-57: a new Goal wakes its Coordinator and only a person can approve its
       decision: 'granted',
     })
   );
-  await expect.poll(() => provider.requests.length, patient).toBe(3);
-  expect(recordOf(provider.requests[2]!)).toMatchObject({
+  await expect.poll(() => requests.length, patient).toBe(3);
+  expect(recordOf(requests[2]!)).toMatchObject({
     cards: [{ description: 'Draw maps' }],
     goal: { delegationRevision: null },
     requests: [{ state: 'resolved', resolution: 'granted' }],
@@ -95,13 +186,12 @@ it('A-FLT-57: a new Goal wakes its Coordinator and only a person can approve its
 });
 
 it('Internal Role Tool Identity And Admission: the Coordinator prompt names Tools as the wire offers them', async () => {
-  const { provider, goalOf, call, workspaceId } = await arrangeGoals(() => ({
+  const { address, read, call, workspaceId, requests } = await openSharedGoal(() => ({
     text: 'Nothing is due.',
   }));
-  const { address, read } = await goalOf();
-  await expect.poll(() => provider.requests.length, patient).toBe(1);
+  await expect.poll(() => requests.length, patient).toBe(1);
   const { goal } = await read();
-  ok(
+  const revised = ok(
     await call('goal.intent.revise', {
       ...address,
       intent: goal.intent,
@@ -109,8 +199,13 @@ it('Internal Role Tool Identity And Admission: the Coordinator prompt names Tool
       delegation: workerDelegation(workspaceId, address.goalId),
     })
   );
-  await expect.poll(() => provider.requests.length, patient).toBe(2);
-  expectPromptToolAgreement(provider.requests[1]!, [
+  const expectedDelegationRevision = revised.goal.delegationRevision;
+  expect(typeof expectedDelegationRevision).toBe('number');
+  await expect.poll(() => requests.length, patient).toBe(2);
+  expect(recordOf(requests[1]!).goal).toMatchObject({
+    delegationRevision: expectedDelegationRevision,
+  });
+  expectPromptToolAgreement(requests[1]!, [
     CHANGE,
     'goal.graph',
     'agent.list',
@@ -166,11 +261,11 @@ it('A-FLT-57: one next Turn considers all changes that reached the running Coord
 });
 
 it('A-RUN-12: human edits and direction reach a running Goal without a second work Turn or a lost update', async () => {
-  const { provider, goalOf, call, owner } = await arrangeGoals(() => ({
-    text: 'Checking the map',
-    hold: true,
-  }));
-  const { address, items, read } = await goalOf();
+  const { provider, address, items, read, call, owner, requests, setHandler } =
+    await openSharedGoal(() => ({
+      text: 'Checking the map',
+      hold: true,
+    }));
   await expect.poll(provider.waiting, patient).toBe(1);
   const wake = (await items()).find(
     ({ title }: { title?: string }) => title === 'Goal Coordinator'
@@ -231,26 +326,36 @@ it('A-RUN-12: human edits and direction reach a running Goal without a second wo
     },
     { turnId: wake.turnId, goalEntry: entry },
   ]);
-  expect(provider.requests).toHaveLength(1);
-  provider.answer = () => ({ text: 'Direction received' });
+  expect(requests).toHaveLength(1);
+  setHandler(() => ({ text: 'Direction received' }));
   provider.settle('complete');
-  await expect.poll(() => provider.requests.length, patient).toBe(2);
-  expect(provider.requests[1]!.raw).toContain(winner);
-  expect(provider.requests[1]!.raw).toContain(entry.body);
+  await expect.poll(() => requests.length, patient).toBe(2);
+  expect(requests[1]!.raw).toContain(winner);
+  expect(requests[1]!.raw).toContain(entry.body);
 });
 
 it('A-FLT-57: a crash ends the interrupted Turn and the next start considers the Goal once', async () => {
-  const { provider, goalOf, restart } = await arrangeGoals(() => ({
+  const { provider, goalOf, call, restart } = await arrangeGoals(() => ({
     text: 'Considering',
     hold: true,
   }));
-  const { items, read } = await goalOf();
+  const { address, items, read } = await goalOf();
   await expect.poll(provider.waiting, patient).toBe(1);
+  const firstWake = (await items()).find(
+    ({ title }: { title?: string }) => title === 'Goal Coordinator'
+  );
+  expect(firstWake?.turnId).toBeTruthy();
+  const firstTurnId = firstWake.turnId as string;
   provider.answer = () => ({ text: 'Nothing is due.' });
   await restart();
   await expect
     .poll(async () => (await items()).at(-1), patient)
     .toMatchObject({ type: 'assistant-message', text: 'Nothing is due.' });
+  const interruptedTurn = ok(
+    await call('turn.read', { threadId: address.threadId, turnId: firstTurnId })
+  );
+  expect(['failed', 'interrupted']).toContain(interruptedTurn.status);
+  expect(interruptedTurn.error).toMatchObject({ code: 'server_stopped' });
   expect(
     (await items()).filter(({ title }: { title?: string }) => title === 'Goal Coordinator')
   ).toHaveLength(2);
@@ -263,11 +368,10 @@ it('A-FLT-57: a crash ends the interrupted Turn and the next start considers the
 });
 
 it('A-FLT-57: goal.cancel stops the Coordinator and its late answer is never published', async () => {
-  const { provider, goalOf, call } = await arrangeGoals(() => ({
+  const { provider, address, read, items, call, requests } = await openSharedGoal(() => ({
     text: 'Late answer',
     hold: true,
   }));
-  const { address, read, items } = await goalOf();
   await expect.poll(provider.waiting, patient).toBe(1);
   const { goal } = await read();
   const cascade = ok(await call('work.cascade-preview', { ...address, action: 'goal.cancel' }));
@@ -282,30 +386,30 @@ it('A-FLT-57: goal.cancel stops the Coordinator and its late answer is never pub
   expect(cancelled.goal.disposition).toMatchObject({ kind: 'cancelled' });
   await expect.poll(provider.waiting, patient).toBe(0);
   expect(JSON.stringify(await items())).not.toContain('Late answer');
-  expect(provider.requests).toHaveLength(1);
+  expect(requests).toHaveLength(1);
 });
 
 it('A-FLT-58: only a person ends a Goal as complete, and only by the exact result that still holds', async () => {
   let evidence = '';
-  const { provider, goalOf, call, owner } = await arrangeGoals((request) => {
-    if (!evidence) return { text: 'Published.' };
-    const { goal } = recordOf(request);
-    const last = lastToolResult(request);
-    if (
-      last &&
-      !(typeof last === 'object' && 'code' in last && last.code === 'goal_evidence_unavailable')
-    )
-      return { text: 'Handed in.' };
-    const candidate = {
-      intent: goal.intent,
-      intentRevision: goal.intentRevision,
-      evidence: [{ kind: 'item', id: last ? evidence : 'it_missing' }],
-      unresolvedWork: ['The map of the north is a draft'],
-      summary: 'The guide is published.',
-    };
-    return { toolCalls: [{ name: 'goal_completion_accept', arguments: { candidate } }] };
-  });
-  const { address, read, items } = await goalOf();
+  const { provider, address, read, items, call, owner, requests, setHandler } =
+    await openSharedGoal((request) => {
+      if (!evidence) return { text: 'Published.' };
+      const { goal } = recordOf(request);
+      const last = lastToolResult(request);
+      if (
+        last &&
+        !(typeof last === 'object' && 'code' in last && last.code === 'goal_evidence_unavailable')
+      )
+        return { text: 'Handed in.' };
+      const candidate = {
+        intent: goal.intent,
+        intentRevision: goal.intentRevision,
+        evidence: [{ kind: 'item', id: last ? evidence : 'it_missing' }],
+        unresolvedWork: ['The map of the north is a draft'],
+        summary: 'The guide is published.',
+      };
+      return { toolCalls: [{ name: 'goal_completion_accept', arguments: { candidate } }] };
+    });
   await expect.poll(async () => (await items()).at(-1)?.text, patient).toBe('Published.');
   evidence = (await items()).at(-1).id;
   const decide = (pendingRequestId: string) =>
@@ -347,7 +451,7 @@ it('A-FLT-58: only a person ends a Goal as complete, and only by the exact resul
     status: 403,
     body: { code: 'coordinator_required' },
   });
-  provider.answer = () => ({ text: 'Considering', hold: true });
+  setHandler(() => ({ text: 'Considering', hold: true }));
   ok(
     await call('goal.intent.revise', {
       ...address,
@@ -361,13 +465,13 @@ it('A-FLT-58: only a person ends a Goal as complete, and only by the exact resul
   });
   expect((await read()).goal.disposition).toBeNull();
   await expect.poll(provider.waiting, patient).toBe(1);
-  provider.answer = (request) => {
+  setHandler((request) => {
     const { goal } = recordOf(request);
     const next = { ...proposal, intent: goal.intent, intentRevision: goal.intentRevision };
     return lastToolResult(request)
       ? { text: 'Handed in again.' }
       : { toolCalls: [{ name: 'goal_completion_accept', arguments: { candidate: next } }] };
-  };
+  });
   provider.settle('complete');
   ok(await call('goal.card.create', { ...address, description: 'Draw maps' }));
   await expect.poll(async () => (await items()).at(-1)?.text, patient).toBe('Handed in again.');
@@ -375,7 +479,7 @@ it('A-FLT-58: only a person ends a Goal as complete, and only by the exact resul
     { requestId: first.requestId, reason: 'completion-superseded' },
     { state: 'pending' },
   ]);
-  const asked = provider.requests.length;
+  const asked = requests.length;
   const current = await openRequest();
   const accepted = ok(await decide(current.requestId));
   expect(accepted.goal).toMatchObject({
@@ -391,11 +495,11 @@ it('A-FLT-58: only a person ends a Goal as complete, and only by the exact resul
     status: 409,
     body: { code: 'goal_closed' },
   });
-  expect(provider.requests).toHaveLength(asked);
+  expect(requests).toHaveLength(asked);
 });
 
 it('A-FLT-58: a result without evidence names the required evidence as open work', async () => {
-  const { result, refusals } = await arrangeGoalResult();
+  const { result, refusals } = await openSharedGoalResult();
   expect(refusals).toEqual(['goal_evidence_missing']);
   expect(result.exactIntent.candidate).toMatchObject({
     evidence: [],
@@ -404,7 +508,7 @@ it('A-FLT-58: a result without evidence names the required evidence as open work
 });
 
 it('A-PRT-61: accepting the result ends an independent pending board change', async () => {
-  const { read, call, address, decide, result, openRequest, items } = await arrangeGoalResult();
+  const { read, call, address, decide, result, openRequest, items } = await openSharedGoalResult();
   ok(await call(CHANGE, { ...address, ...mapChange }));
   const change = await openRequest(CHANGE);
   const raised = (await items()).findLast(
@@ -430,7 +534,7 @@ it('A-PRT-61: accepting the result ends an independent pending board change', as
 });
 
 it('A-PRT-61: changing the required evidence makes the earlier result stale', async () => {
-  const { call, address, read, decide, result } = await arrangeGoalResult();
+  const { call, address, read, decide, result } = await openSharedGoalResult();
   const { intent, intentRevision } = (await read()).goal;
   ok(
     await call('goal.intent.revise', {
@@ -449,7 +553,7 @@ it('A-PRT-61: changing the required evidence makes the earlier result stale', as
 });
 
 it('A-PRT-59: a new selection invalidates a plain approval of the earlier completion offer', async () => {
-  const { call, address, read, result } = await arrangeGoalResult();
+  const { call, address, read, result } = await openSharedGoalResult();
   ok(
     await call('goal.card.create', {
       ...address,
@@ -473,7 +577,7 @@ it('A-PRT-59: a new selection invalidates a plain approval of the earlier comple
 });
 
 it('A-FLT-58: the plain response to a request also stops the running Coordinator', async () => {
-  const { provider, call, address, read, items, result } = await arrangeGoalResult();
+  const { provider, call, address, read, items, result } = await openSharedGoalResult();
   ok(
     await call('goal.card.create', { ...address, description: 'Draw maps', disposition: 'backlog' })
   );

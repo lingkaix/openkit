@@ -323,7 +323,8 @@ it('refuses narrower links at write, serves one uniform board, and handles later
   const denyAction = attRow.actions.find((a: { kind: string }) => a.kind === 'deny_approval');
   expect(grantAction).toMatchObject({ disabled: true });
   expect(grantAction.reason).toContain(GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE);
-  expect(denyAction?.disabled).not.toBe(true);
+  expect(denyAction).toBeDefined();
+  expect(denyAction!.disabled).not.toBe(true);
 
   // 7. Approving the request is refused (409), while declining ALWAYS works!
   const approveAttempt = await call('approval.respond', {

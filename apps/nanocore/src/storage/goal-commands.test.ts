@@ -1,16 +1,42 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { deriveEntityId } from '@openkit/protocol';
-import { afterAll, expect, it } from 'vitest';
-import { disposeCores, ok, startCore } from '../test-support/core-process.js';
+import { allocateEntityId, type Item } from '@openkit/protocol';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import { workspaceHistory } from '../history/work-history.js';
+import { createThread, createTurn, endTurn, recordTurn } from '../history/work-history-writes.js';
+import {
+  type Core,
+  copyRoot,
+  disposeCores,
+  ok,
+  seedTeam,
+  startCore,
+} from '../test-support/core-process.js';
 import {
   confirmCascade,
   expectGoalNotCancelling,
   workerDelegation,
 } from '../test-support/goal-work.js';
-import { copyTeam } from '../test-support/stopped-team.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { CORE_CALLER } from './storage-caller.js';
+
+let seededTeam: Awaited<ReturnType<typeof seedTeam>>;
+let sharedCore: Core;
+
+beforeAll(async () => {
+  seededTeam = await seedTeam();
+  sharedCore = await startCore({
+    dataRoot: await copyRoot(seededTeam.dataRoot),
+    mode: 'server',
+    identified: true,
+  });
+});
 
 afterAll(disposeCores);
+
+async function freshTeam() {
+  return { ...seededTeam, dataRoot: await copyRoot(seededTeam.dataRoot) };
+}
 
 /** A Goal view without the mark of the Coordinator, which reads the Goal on its own after a change. */
 const recorded = <T extends { goal: object }>(view: T) => ({
@@ -19,36 +45,113 @@ const recorded = <T extends { goal: object }>(view: T) => ({
 });
 
 it('A-POL-53: goal.create publishes one handoff on the origin without copying its history, including after restart', async () => {
-  const { workspaceId, dataRoot, owner } = await copyTeam();
+  const { workspaceId, dataRoot, owner } = await freshTeam();
+  const originThreadId = allocateEntityId('th');
+  const priorTurnId = allocateEntityId('tu');
+  const priorItemId = allocateEntityId('it');
+  const priorText = 'Prior origin conversation history that must never copy into the Goal.';
+  const now = new Date().toISOString();
+  const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
+  const wsOwner = { kind: 'workspace' as const, workspaceId };
+  await createThread(history, {
+    id: originThreadId,
+    owner: wsOwner,
+    name: 'Source conversation',
+    preview: priorText,
+    status: 'active',
+    entryPath: 'conversation',
+    visibility: 'workspace',
+    createdAt: now,
+    updatedAt: now,
+  });
+  const priorItem: Item = {
+    id: priorItemId,
+    owner: wsOwner,
+    threadId: originThreadId,
+    turnId: priorTurnId,
+    type: 'user-message',
+    actor: { kind: 'user', id: owner.userId },
+    status: 'completed',
+    text: priorText,
+    createdAt: now,
+    completedAt: now,
+  };
+  await createTurn(history, {
+    turn: {
+      id: priorTurnId,
+      threadId: originThreadId,
+      owner: wsOwner,
+      triggerActor: { kind: 'user', id: owner.userId },
+      triggerSource: { kind: 'user-input', summary: 'Origin prior message' },
+      agentId: null,
+      agentProfileId: null,
+      error: null,
+      configVersion: null,
+      startedAt: now,
+      completedAt: null,
+      durationMs: null,
+    },
+    preview: priorText,
+    start: true,
+    captureCoverage: { scope: 'server', value: 'off' },
+  });
+  await recordTurn(history, priorTurnId, { items: [priorItem] });
+  await endTurn(history, priorTurnId, { outcome: 'completed' });
+  await shutdownAllCoreStorageClients({ drain: true });
+
   let core = await startCore({ dataRoot, mode: 'server', identified: true });
   const call = (op: string, body: object, requestId = randomUUID()) =>
     core.call(op, { workspaceId, ...body }, owner.session, requestId);
-  const origin = ok(
-    await call('thread.create', { name: 'Source conversation', visibility: 'workspace' })
-  );
   const requestId = randomUUID();
-  const input = { originThreadId: origin.id, intent: 'Build an itinerary' };
+  const input = { originThreadId, intent: 'Build an itinerary' };
   const created = ok(await call('goal.create', input, requestId));
   const { goalId, threadId } = created.goal;
-  const turnId = deriveEntityId('tu', ['goal_handoff', requestId]);
-  const expected = {
-    id: deriveEntityId('it', ['goal_handoff', goalId]),
-    turnId,
-    threadId: origin.id,
-    type: 'assistant-message',
-    status: 'completed',
-    text: `Goal created: ${goalId} (${threadId})`,
-  };
+  const handoffText = `Goal created: ${goalId} (${threadId})`;
+  let firstHandoff: { id: string; turnId: string } | null = null;
   const inspect = async () => {
-    const items = ok(await call('thread.items', { threadId: origin.id })).items;
-    expect(items).toMatchObject([expected]);
-    expect(ok(await call('turn.read', { threadId: origin.id, turnId }))).toMatchObject({
+    const items = ok(await call('thread.items', { threadId: originThreadId })).items as Array<{
+      id: string;
+      turnId: string;
+      threadId: string;
+      type: string;
+      status: string;
+      text?: string;
+    }>;
+    expect(items).toHaveLength(2);
+    const [prior, handoff] = items;
+    expect(prior).toMatchObject({
+      id: priorItemId,
+      turnId: priorTurnId,
+      threadId: originThreadId,
+      type: 'user-message',
+      status: 'completed',
+      text: priorText,
+    });
+    expect(handoff).toMatchObject({
+      threadId: originThreadId,
+      type: 'assistant-message',
+      status: 'completed',
+      text: handoffText,
+    });
+    expect(handoff!.id).not.toBe(priorItemId);
+    expect(handoff!.turnId).not.toBe(priorTurnId);
+    if (firstHandoff === null) {
+      firstHandoff = { id: handoff!.id, turnId: handoff!.turnId };
+    } else {
+      expect(handoff!.id).toBe(firstHandoff.id);
+      expect(handoff!.turnId).toBe(firstHandoff.turnId);
+    }
+    expect(
+      ok(await call('turn.read', { threadId: originThreadId, turnId: handoff!.turnId }))
+    ).toMatchObject({
       status: 'completed',
       triggerActor: { kind: 'user', id: owner.userId },
     });
-    // The Goal starts without the text of the origin.
+    // The Goal starts without copying any prior message or history from the origin Thread.
     const { items: own } = ok(await call('thread.items', { threadId }));
     expect(own.map(({ type }: { type: string }) => type)).not.toContain('assistant-message');
+    expect(JSON.stringify(own)).not.toContain(priorText);
+    expect(JSON.stringify(own)).not.toContain(priorItemId);
   };
   await inspect();
   await core.kill();
@@ -58,7 +161,7 @@ it('A-POL-53: goal.create publishes one handoff on the origin without copying it
 });
 
 it('A-FLT-57/A-STO-12: goal.create and goal.read retain shared intent and cards across a crash; cancellation seals the Goal', async () => {
-  const { workspaceId, dataRoot, owner, member, outsider } = await copyTeam();
+  const { workspaceId, dataRoot, owner, member, outsider } = await freshTeam();
   let core = await startCore({ dataRoot, mode: 'server', identified: true });
   const call = (name: string, input: object, requestId = randomUUID()) =>
     core.call(name, { workspaceId, ...input }, owner.session, requestId);
@@ -163,9 +266,11 @@ it('A-FLT-57/A-STO-12: goal.create and goal.read retain shared intent and cards 
   expect(ok(await call('goal.read', address))).toEqual(stoppedView);
 });
 
-async function goalTeam() {
-  const { workspaceId, dataRoot, owner, member } = await copyTeam();
-  let core = await startCore({ dataRoot, mode: 'server', identified: true });
+async function goalTeam(isolated = false) {
+  const { workspaceId, dataRoot, owner, member } = isolated ? await freshTeam() : seededTeam;
+  let core = isolated
+    ? await startCore({ dataRoot, mode: 'server', identified: true })
+    : sharedCore;
   const call = (
     name: string,
     input: object,
@@ -183,11 +288,12 @@ async function goalTeam() {
   const change = (operations: object[], requestId = randomUUID()) =>
     call('goal.change.propose', { ...address, summary: 'Update the guide', operations }, requestId);
   const propose = async (operations: object[], requestId = randomUUID()) => {
+    const expectedOperations = structuredClone(operations);
     const view = ok(await change(operations, requestId));
     const request = view.requests.find((r: { state: string }) => r.state === 'pending');
     expect(request).toMatchObject({
       operation: 'goal.change.propose',
-      exactIntent: { goalId, operations },
+      exactIntent: { goalId, operations: expectedOperations },
     });
     const { items } = ok(await call('thread.items', { threadId }));
     const item = items.findLast(({ type }: { type: string }) => type === 'approval-request');
@@ -198,10 +304,12 @@ async function goalTeam() {
     return { view, request, decide };
   };
   const restart = async () => {
+    if (!isolated) throw new Error('restart() requires an isolated goalTeam(true)');
     await core.kill();
     core = await startCore({ dataRoot, mode: 'server', identified: true });
   };
   return {
+    core,
     workspaceId,
     member,
     owner,
@@ -220,7 +328,7 @@ async function goalTeam() {
 const add = (description: string) => ({ op: 'card.create', description, disposition: 'selected' });
 
 it('A-PRT-59: approving a preview changes only the named work, once, and grants no rights', async () => {
-  const { change, propose, read, owner, restart } = await goalTeam();
+  const { change, propose, read, owner, restart } = await goalTeam(true);
   const before = await read();
   const requestId = randomUUID();
   const operations = [add('Draw maps'), add('Write captions')];
@@ -324,7 +432,7 @@ it('editing the parent invalidates a proposed child card creation', async () => 
 });
 
 it('A-PRT-54: a member can suggest work and leave a note but cannot select, apply or approve it', async () => {
-  const { address, member, owner, call, read, restart } = await goalTeam();
+  const { address, member, owner, call, read, restart } = await goalTeam(true);
   const suggest = (operation: string, input: object) =>
     call(operation, { ...address, ...input }, randomUUID(), member.session);
   const initial = await read();
@@ -360,6 +468,7 @@ it('A-PRT-54: a member can suggest work and leave a note but cannot select, appl
 
   const edit = { ...selected, cardId, expectedRevision: revision };
   const batch = { summary: 'Select the index check', operations: [{ op: 'card.edit', ...edit }] };
+  const expectedBatchOps = structuredClone(batch.operations);
   const before = await read();
   expect((await suggest('goal.card.edit', edit)).status).toBe(403);
   expect((await suggest('goal.change.propose', { ...batch, applyDirectly: true })).status).toBe(
@@ -368,7 +477,7 @@ it('A-PRT-54: a member can suggest work and leave a note but cannot select, appl
   expect(recorded(await read())).toEqual(recorded(before));
   const submitted = ok(await suggest('goal.change.propose', { ...batch, applyDirectly: false }));
   expect(submitted.requests).toMatchObject([
-    { state: 'pending', exactIntent: { operations: batch.operations } },
+    { state: 'pending', exactIntent: { operations: expectedBatchOps } },
   ]);
   const pending = await read();
   expect(pending.cards).toEqual(before.cards);
@@ -376,7 +485,7 @@ it('A-PRT-54: a member can suggest work and leave a note but cannot select, appl
     {
       requestId: submitted.requests[0].requestId,
       state: 'pending',
-      exactIntent: { operations: batch.operations },
+      exactIntent: { operations: expectedBatchOps },
     },
   ]);
   const request = pending.requests[0];
@@ -443,7 +552,20 @@ it('A-PRT-61: cancellation ends a pending board change without applying it', asy
 });
 
 it('A-POL-53: a Goal domain may name only its own Goal and Workspace and what the proposer can read', async () => {
-  const { call, address, intent, delegation, read, workspaceId, member } = await goalTeam();
+  const {
+    core,
+    owner: person,
+    call,
+    address,
+    intent,
+    delegation,
+    read,
+    workspaceId,
+    member,
+  } = await goalTeam();
+  const foreignWorkspaceId = ok(
+    await core.call('workspace.create', { name: 'Foreign edition' }, person.session)
+  ).id as string;
   const theirs = ok(
     await call(
       'thread.create',
@@ -453,6 +575,7 @@ it('A-POL-53: a Goal domain may name only its own Goal and Workspace and what th
     )
   );
   const owner = { kind: 'workspace', workspaceId };
+  const foreignOwner = { kind: 'workspace', workspaceId: foreignWorkspaceId };
   const named = (container: object) => ({
     ...delegation,
     scope: { ...delegation.scope, resources: [{ kind: 'container', container }] },
@@ -468,6 +591,10 @@ it('A-POL-53: a Goal domain may name only its own Goal and Workspace and what th
   const before = await read();
   for (const [invalid, expectedCode] of [
     [named({ kind: 'goal', id: other.goalId, owner }), 'goal_domain_invalid'],
+    [
+      named({ kind: 'workspace', id: foreignWorkspaceId, owner: foreignOwner }),
+      'goal_domain_invalid',
+    ],
     [named({ kind: 'thread', id: theirs.id, owner }), 'goal_workspace_visibility_required'],
     [{ ...delegation, rootCardId: foreign.cardId }, 'goal_domain_invalid'],
     [{ ...delegation, rootCardId: 'gc_missing' }, 'goal_domain_invalid'],
@@ -488,7 +615,7 @@ it('A-POL-53: a Goal domain may name only its own Goal and Workspace and what th
 });
 
 it('A-FLT-57: withdrawing a board change survives restart without changing the board or delegation', async () => {
-  const { call, address, propose, read, restart } = await goalTeam();
+  const { call, address, propose, read, restart } = await goalTeam(true);
   const before = await read();
   const { request, decide } = await propose([add('Day walks only')]);
   ok(
@@ -510,7 +637,7 @@ it('A-FLT-57: withdrawing a board change survives restart without changing the b
 
 it('A-POL-91: a scoped delegation cites the actual human command and withdrawal survives replay and restart', async () => {
   const { workspaceId, call, owner, address, intent, delegation, commandRequestId, read, restart } =
-    await goalTeam();
+    await goalTeam(true);
   const {
     cards: [card],
   } = ok(await call('goal.card.create', { ...address, description: 'Maps' }));

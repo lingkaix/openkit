@@ -225,12 +225,38 @@ describe('Goal living-board format & safety repairs', () => {
       }).success
     ).toBe(false);
 
-    // Refused with consumedInputDigest or deliveryMode -> refused
+    // Valid refused receipt -> accepted
+    expect(
+      AgentDeliveryReceiptSchema.safeParse({
+        ...base,
+        state: 'refused',
+        deliveryMode: null,
+        recipientTurnId: null,
+        consumedInputDigest: null,
+        refusalReason: 'source_not_readable',
+        queuedContentText: null,
+      }).success
+    ).toBe(true);
+
+    // Refused with deliveryMode alone -> refused
     expect(
       AgentDeliveryReceiptSchema.safeParse({
         ...base,
         state: 'refused',
         deliveryMode: 'next-input',
+        recipientTurnId: null,
+        consumedInputDigest: null,
+        refusalReason: 'source_not_readable',
+        queuedContentText: null,
+      }).success
+    ).toBe(false);
+
+    // Refused with consumedInputDigest alone -> refused
+    expect(
+      AgentDeliveryReceiptSchema.safeParse({
+        ...base,
+        state: 'refused',
+        deliveryMode: null,
         recipientTurnId: null,
         consumedInputDigest: contentDigest,
         refusalReason: 'source_not_readable',

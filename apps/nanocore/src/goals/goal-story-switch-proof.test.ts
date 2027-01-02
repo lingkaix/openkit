@@ -140,6 +140,9 @@ describe('Goal living-board end-to-end Story switch proof', () => {
         return coordinatorBehavior(request) as ReturnType<ModelProvider['answer']>;
       }
       // Linked Goal conversation Turn (uses goal-orchestrator role without goal_task_dispatch)
+      if (request.raw.includes('How are the launch cards progressing?')) {
+        return { text: 'Parallel check-in while work runs.' };
+      }
       if (request.raw.includes('human-conversation')) {
         return { text: 'Parallel answer while work runs.' };
       }
@@ -685,8 +688,14 @@ describe('Goal living-board end-to-end Story switch proof', () => {
         title: 'Owner check-in',
       })
     );
-    const convThreadId = (linked.conversationThreadIds as string[])[0]!;
+    const convThreadId = (linked.conversationThreadIds as string[]).find(
+      (id) => id !== talkThreadId
+    )!;
     expect(convThreadId).toBeDefined();
+    expect(convThreadId).not.toBe(talkThreadId);
+    const convItemsBefore = ok(await call('thread.items', { threadId: convThreadId }))
+      .items as Array<{ type: string }>;
+    expect(convItemsBefore.filter((item) => item.type === 'assistant-message')).toHaveLength(0);
 
     // Hold the Goal work Thread's Coordinator Turn open with a deferred promise!
     let releaseWorkTurn!: () => void;
@@ -755,7 +764,7 @@ describe('Goal living-board end-to-end Story switch proof', () => {
           text?: string;
         }>;
         const ans = items.find((i) => i.type === 'assistant-message');
-        return ans?.text?.includes('Parallel answer while work runs.') ? true : undefined;
+        return ans?.text?.includes('Parallel check-in while work runs.') ? true : undefined;
       },
       host
     );

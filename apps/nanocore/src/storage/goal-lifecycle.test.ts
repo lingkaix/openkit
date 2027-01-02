@@ -552,6 +552,23 @@ it('K3 refuses cleanup markers before terminal Task settlement and K5/K6/K7 requ
   // K5/K6/K7 refuse absent, waiting, or mismatched settlement evidence; K6 accepts matching quarantined evidence.
   const baseEnd = { terminalReason: 'Cancelled.', terminalReceiptKey: `end:${randomUUID()}` };
   expect(() =>
+    taskTransition('K5', { ...baseEnd, cleanup_unresolved: false, unresolvedIds: [] })
+  ).toThrow(LifecycleGateError);
+  expect(() =>
+    taskTransition(
+      'K5',
+      { ...baseEnd, cleanup_unresolved: false, unresolvedIds: [] },
+      { kind: 'live', status: 'waiting', unresolvedIds: [] }
+    )
+  ).toThrow(LifecycleGateError);
+  expect(() =>
+    taskTransition(
+      'K5',
+      { ...baseEnd, cleanup_unresolved: true, unresolvedIds: ['sandbox:sb_1'] },
+      { kind: 'live', status: 'quarantined', unresolvedIds: ['sandbox:sb_1'] }
+    )
+  ).toThrow(LifecycleGateError);
+  expect(() =>
     taskTransition('K7', { ...baseEnd, cleanup_unresolved: false, unresolvedIds: [] })
   ).toThrow(LifecycleGateError);
   expect(() =>
@@ -585,6 +602,129 @@ it('K3 refuses cleanup markers before terminal Task settlement and K5/K6/K7 requ
     state: 'Failed',
     cleanup_unresolved: true,
     unresolvedIds: ['sandbox:sb_1'],
+  });
+
+  // Separate Task verifies K5 requires matching clean Execution evidence and completes cleanly.
+  const completeThread = (
+    await client.write(target, threadCommandOperations.ops.open, {
+      owner: { kind: 'workspace', workspaceId },
+      contentRoot: fixture.dataRoot,
+      caller,
+      actor: { kind: 'user', id: userId },
+      authentication: null,
+      userId,
+      requestId: randomUUID(),
+      name: 'Harbor completion Task',
+      visibility: 'workspace',
+      conversationId: null,
+    })
+  ).value;
+  const completeKey = { workspaceId, threadId: completeThread.id, taskId: completeThread.id };
+  const completeTurnId = allocateEntityId('tu');
+  store.write((tx) =>
+    createTask(
+      {
+        tx,
+        owner: { kind: 'workspace', workspaceId },
+        contentRoot: null,
+        now: at,
+        requestId: null,
+        generation: 1,
+      },
+      workspaceId,
+      {
+        goalId,
+        cardId,
+        threadId: completeThread.id,
+        turnId: completeTurnId,
+        continuesTurnId: null,
+        dependencies: [],
+        taskSequence: 2,
+        cardRevision: 1,
+        intentRevision: 0,
+        role: 'worker',
+        deliveryItemId: null,
+        requirementRevision: 0,
+        cadenceTickAt: null,
+        attempts: [
+          {
+            turnId: completeTurnId,
+            continuesTurnId: null,
+            dependencies: [],
+            taskSequence: 2,
+            cardRevision: 1,
+            intentRevision: 0,
+            role: 'worker',
+            deliveryItemId: null,
+            requirementRevision: 0,
+            cadenceTickAt: null,
+          },
+        ],
+      }
+    )
+  );
+  const completeTransition = (
+    edgeId: 'K3' | 'K5',
+    patch: TaskPatch,
+    evidence?: TaskSettlementEvidence
+  ) =>
+    store.write((tx) => {
+      const before = readTask(tx, completeKey)!.fact;
+      return runLifecycleTransition(tx, {
+        object: 'Task',
+        ownerModule: 'History',
+        edgeId,
+        subjectKey: completeKey,
+        originalKey: randomUUID(),
+        expectedVersion: before.revision,
+        committedAt: at,
+        ...(evidence ? { evidence } : {}),
+        decide: () => ({ authorized: true, patch }),
+      });
+    });
+  completeTransition('K3', { target_terminal: 'Completed' });
+  const completeStopping = store.read((tx) => readTask(tx, completeKey)!.fact);
+  store.write((tx) =>
+    stopAgent(
+      {
+        tx,
+        owner: { kind: 'workspace', workspaceId },
+        contentRoot: null,
+        now: at,
+        requestId: null,
+        generation: 1,
+      },
+      { threadId: completeThread.id, scopeKey: completeStopping.agentScopeKey },
+      at
+    )
+  );
+  const completeEnd = { terminalReason: 'Completed.', terminalReceiptKey: `end:${randomUUID()}` };
+  expect(() =>
+    completeTransition('K5', { ...completeEnd, cleanup_unresolved: false, unresolvedIds: [] })
+  ).toThrow(LifecycleGateError);
+  expect(() =>
+    completeTransition(
+      'K5',
+      { ...completeEnd, cleanup_unresolved: false, unresolvedIds: [] },
+      { kind: 'live', status: 'waiting', unresolvedIds: [] }
+    )
+  ).toThrow(LifecycleGateError);
+  expect(() =>
+    completeTransition(
+      'K5',
+      { ...completeEnd, cleanup_unresolved: true, unresolvedIds: ['sandbox:sb_1'] },
+      { kind: 'live', status: 'quarantined', unresolvedIds: ['sandbox:sb_1'] }
+    )
+  ).toThrow(LifecycleGateError);
+  completeTransition(
+    'K5',
+    { ...completeEnd, cleanup_unresolved: false, unresolvedIds: [] },
+    { kind: 'live', status: 'clean', unresolvedIds: [] }
+  );
+  expect(store.read((tx) => readTask(tx, completeKey)?.fact)).toMatchObject({
+    state: 'Completed',
+    cleanup_unresolved: false,
+    unresolvedIds: [],
   });
 });
 
@@ -1449,7 +1589,34 @@ it('terminal Lost Volume does not block W5 archive, idle backup capture, or clea
   });
 
   // Workspace 1: create, use, release a pinned Volume to idle, then fence Host (V4 -> terminal unknown).
-  const thread1 = allocateEntityId('th');
+  const goal1 = await setup();
+  const card1 = (
+    await client.write(goal1.target, goalOperations.ops['goal.card.create'], {
+      workspaceId,
+      threadId: goal1.threadId,
+      goalId: goal1.goalId,
+      caller,
+      actor,
+      operation: 'goal.card.create',
+      requestId: randomUUID(),
+      description: 'Volume cleanup Goal card',
+      disposition: 'selected',
+    })
+  ).value.cards[0]!;
+  const thread1 = (
+    await client.write(goal1.target, threadCommandOperations.ops.open, {
+      owner: { kind: 'workspace', workspaceId },
+      contentRoot: fixture.dataRoot,
+      caller,
+      actor: { kind: 'user', id: userId },
+      authentication: null,
+      userId,
+      requestId: randomUUID(),
+      name: 'Volume loss Task thread',
+      visibility: 'workspace',
+      conversationId: null,
+    })
+  ).value.id;
   const turn1 = allocateEntityId('tu');
   const attempt1 = `att_${randomUUID()}`;
   const launch1 = allocateEntityId('launch');
@@ -1457,6 +1624,39 @@ it('terminal Lost Volume does not block W5 archive, idle backup capture, or clea
   const sbxi1 = allocateEntityId('sbxi');
   const sbind1 = `sbind_${sbxi1}`;
   const part1 = allocateEntityId('sp');
+  const ws1Store = controlStoreFor(workspace);
+  const task1Key = { workspaceId, threadId: thread1, taskId: thread1 };
+  ws1Store.write((tx) =>
+    createTask(writerOf(tx, workspaceId), workspaceId, {
+      goalId: goal1.goalId,
+      cardId: card1.cardId,
+      threadId: thread1,
+      turnId: turn1,
+      continuesTurnId: null,
+      dependencies: [],
+      taskSequence: 1,
+      cardRevision: card1.revision,
+      intentRevision: 0,
+      role: 'worker',
+      deliveryItemId: null,
+      requirementRevision: 0,
+      cadenceTickAt: null,
+      attempts: [
+        {
+          turnId: turn1,
+          continuesTurnId: null,
+          dependencies: [],
+          taskSequence: 1,
+          cardRevision: card1.revision,
+          intentRevision: 0,
+          role: 'worker',
+          deliveryItemId: null,
+          requirementRevision: 0,
+          cadenceTickAt: null,
+        },
+      ],
+    })
+  );
   await client.write(coreTarget(dataRoot), executionTurnStorageOperations.ops.claimTurn, {
     caller: CORE_CALLER,
     queueEntryId: `qe_${randomUUID()}`,
@@ -1658,7 +1858,80 @@ it('terminal Lost Volume does not block W5 archive, idle backup capture, or clea
     hostDb.close();
   }
 
-  // Hosting census, idle backup capture preflight, and W5 archive all succeed with terminal V4 Lost Volume.
+  // Hosting census, Goal cleanupStillHeld projection, idle backup capture preflight, and W5 archive all succeed with terminal V4 Lost Volume.
+  ws1Store.write((tx) => {
+    const beforeTask = readTask(tx, task1Key)!.fact;
+    runLifecycleTransition(tx, {
+      object: 'Task',
+      ownerModule: 'History',
+      edgeId: 'K3',
+      subjectKey: task1Key,
+      originalKey: randomUUID(),
+      expectedVersion: beforeTask.revision,
+      committedAt: later,
+      decide: () => ({ authorized: true, patch: { target_terminal: 'Failed' } }),
+    });
+    stopAgent(
+      writerOf(tx, workspaceId),
+      { threadId: thread1, scopeKey: beforeTask.agentScopeKey },
+      later
+    );
+    const stoppingTask = readTask(tx, task1Key)!.fact;
+    runLifecycleTransition(tx, {
+      object: 'Task',
+      ownerModule: 'History',
+      edgeId: 'K6',
+      subjectKey: task1Key,
+      originalKey: randomUUID(),
+      expectedVersion: stoppingTask.revision,
+      committedAt: later,
+      evidence: {
+        kind: 'live',
+        status: 'quarantined',
+        unresolvedIds: [`volume:${storageRef1}`],
+      },
+      decide: () => ({
+        authorized: true,
+        patch: {
+          terminalReason: 'Host fenced.',
+          terminalReceiptKey: `end:${randomUUID()}`,
+          cleanup_unresolved: true,
+          unresolvedIds: [`volume:${storageRef1}`],
+        },
+      }),
+    });
+  });
+  goal1.transition('G3_', {
+    stopping: {
+      reason: 'Host fenced.',
+      actorId: userId,
+      at: later,
+      target_terminal: 'Failed',
+    },
+  });
+  goal1.stop();
+  goal1.transition('G6_', {
+    disposition: {
+      kind: 'failed',
+      reason: 'Host fenced.',
+      actorId: userId,
+      at: later,
+      cleanup_unresolved: true,
+      unresolvedIds: [`volume:${storageRef1}`],
+    },
+  });
+  const goalView1 = await client.read(goal1.target, goalReaderOperations.ops.read, {
+    workspaceId,
+    threadId: goal1.threadId,
+    goalId: goal1.goalId,
+    readableKnowledgePages: null,
+    caller: adminCaller,
+  });
+  expect(goalView1.goal?.disposition?.kind).toBe('failed');
+  expect(goalView1.cleanupSummary).toMatchObject({
+    unconfirmedWorkerCount: 1,
+    cleanupStillHeld: false,
+  });
   const census1 = await client.read(
     nanohostTarget(dataRoot),
     workspaceStorageOperations.ops.drainHostingCensusRead,
@@ -1747,45 +2020,24 @@ it('terminal Lost Volume does not block W5 archive, idle backup capture, or clea
     observedAt: later,
   });
   const thread2 = allocateEntityId('th');
-  const launch2 = allocateEntityId('launch');
-  const storageRef2 = allocateEntityId('wst');
-  const sbxi2 = allocateEntityId('sbxi');
-  const sbind2 = `sbind_${sbxi2}`;
-  const contrib2 = prepareWorkerStorageContributor(
-    { storageRef: storageRef2, workspaceId: ws2, contributors: [] },
-    { workspaceId: ws2, threadId: thread2, responsibleUserId: userId, layout, purpose: 'work' },
-    later,
-    1
-  );
-  await mutateWorkerStorageBindingOffMain(dataRoot, {
-    kind: 'create-and-reserve',
-    storageRef: storageRef2,
-    expectedRevision: 1,
-    deploymentId: 'dep_v4_loss',
-    runtimeTargetId: target2,
+  const v2Idle = await seedMaterializedIdleVolume({
+    fixture,
+    dataRoot,
     workspaceId: ws2,
-    layout,
-    responsibleUserId: userId,
     threadId: thread2,
-    purpose: 'work',
-    launchId: launch2,
-    sandboxBindingRef: sbind2,
-    authorizedContributorRefs: [contrib2.contributorRef],
-    hostStoreId: rstore2,
-    sandboxAllocation: {
-      sandboxRuntimeId: sbxi2,
-      originPhysicalEpoch: epoch2,
-      sandboxBindingRef: sbind2,
-      sandboxIntegrationBindingRef: `sibind_${sbxi2}`,
-      sandboxCompatibilityKey: `compat-v4:${'2'.repeat(64)}`,
-      imageDigest,
-      environmentClass: 'default',
-      maxOpenSessions: 4,
-      maxHarnesses: 2,
-      maxActiveTurns: 1,
-      createRequestId: `creq_${sbxi2}`,
-      allocDeadlineAt: '2099-01-01T00:05:00.000Z',
-    },
+    userId,
+    targetId: target2,
+    deploymentId: 'dep_v4_loss',
+    physicalEpoch: epoch2,
+    receiptStoreId: rstore2,
+  });
+  await mutateWorkerStorageBindingOffMain(dataRoot, {
+    kind: 'purge-pending',
+    storageRef: v2Idle.storageRef,
+    expectedRevision: v2Idle.revision,
+    deleteRequestId: 'dreq_v4_control',
+    deleteDeadlineAt: '2099-01-01T00:05:00.000Z',
+    now: later,
   });
   const census2 = await client.read(
     nanohostTarget(dataRoot),
