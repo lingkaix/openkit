@@ -12,6 +12,7 @@ import json
 import os
 import subprocess
 import shutil
+import sys
 import tempfile
 import threading
 import unittest
@@ -5571,6 +5572,96 @@ class PrepareBindingEligibilityTests(unittest.TestCase):
             self.assertIn("max-file", body["error"])
             self.assertFalse(any(call[:2] == ["docker", "stop"] for call in effects.calls))
 
+    def test_prepare_refuses_blank_log_options_without_a_receipt(self) -> None:
+        module = load_helper()
+        cases = (
+            ("max-size", {"Type": "json-file", "Config": {"max-size": "   ", "max-file": "5"}}),
+            ("max-file", {"Type": "json-file", "Config": {"max-size": "10m", "max-file": ""}}),
+        )
+        for missing_key, log_config in cases:
+            with self.subTest(missing_key=missing_key), tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
+                root = Path(tmp)
+                effects = RecordingEffects()
+                effects.log_config = log_config
+                _config_path, effects, _code, body = _prepare(module, root, effects=effects)
+                error = body.get("error") or {}
+                self.assertEqual(error.get("code"), "app_update_invalid_request", body)
+                self.assertIn(missing_key, error.get("message") or "")
+                self.assertEqual(list((root / "receipts").glob("*.json")), [])
+                self.assertFalse(any(call[:2] == ["docker", "stop"] for call in effects.calls))
+
+    def test_apply_refuses_blank_log_option_before_stop(self) -> None:
+        module = load_helper()
+        with tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
+            root = Path(tmp)
+            config_path, effects, _code, prepared = _prepare(module, root)
+            self.assertEqual(prepared["stage"], "prepared", prepared)
+            effects.log_config = {"Type": "json-file", "Config": {"max-size": "10m", "max-file": "  "}}
+            invoke(
+                module,
+                {
+                    "maintenanceConsent": True,
+                    "op": "start",
+                    "requestId": prepared["requestId"],
+                },
+                config_path,
+                effects=effects,
+            )
+            body = invoke(
+                module,
+                {},
+                config_path,
+                effects=effects,
+                extra_argv=["--apply", prepared["requestId"]],
+                stdin_bytes=b"",
+            )[1]
+            self.assertEqual(body["stage"], "failed", body)
+            self.assertIn("max-file", body["error"])
+            self.assertFalse(any(call[:2] == ["docker", "stop"] for call in effects.calls))
+
+    def test_replacement_preserves_custom_log_options_and_conversion_uses_documented_defaults(self) -> None:
+        module = load_helper()
+        with tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
+            root = Path(tmp)
+            effects = RecordingEffects()
+            effects.log_config = {"Type": "json-file", "Config": {"max-size": "25m", "max-file": "3"}}
+            config_path, effects, _code, prepared = _prepare(module, root, effects=effects)
+            invoke(
+                module,
+                {
+                    "maintenanceConsent": True,
+                    "op": "start",
+                    "requestId": prepared["requestId"],
+                },
+                config_path,
+                effects=effects,
+            )
+            body = invoke(
+                module,
+                {},
+                config_path,
+                effects=effects,
+                extra_argv=["--apply", prepared["requestId"]],
+                stdin_bytes=b"",
+            )[1]
+            self.assertEqual(body["stage"], "succeeded", body)
+            run_argv = [call for call in effects.calls if call[:3] == ["docker", "run", "--detach"]][0]
+            log_idx = run_argv.index("--log-driver")
+            self.assertEqual(
+                run_argv[log_idx : log_idx + 6],
+                ["--log-driver", "json-file", "--log-opt", "max-size=25m", "--log-opt", "max-file=3"],
+            )
+
+        with tempfile.TemporaryDirectory(prefix="openkit-app-convert-log-") as tmp:
+            _config, conv_effects, code, result = GettingStartedConversionTests().convert(module, Path(tmp))
+            self.assertEqual(code, 0, result)
+            create_argv = [call for call in conv_effects.calls if call[:2] == ["docker", "create"]][0]
+            log_idx = create_argv.index("--log-driver")
+            self.assertEqual(
+                create_argv[log_idx : log_idx + 6],
+                ["--log-driver", "json-file", "--log-opt", "max-size=10m", "--log-opt", "max-file=5"],
+            )
+
     def test_slow_starting_candidate_waits_past_ready_timeout_and_succeeds(self) -> None:
         module = load_helper()
         with tempfile.TemporaryDirectory(prefix="openkit-app-update-") as tmp:
@@ -6080,7 +6171,7 @@ class RunAppTelemetrySiblingTests(unittest.TestCase):
         log_path = tmp / "docker-calls.jsonl"
         docker_stub = bin_dir / "docker"
         docker_stub.write_text(
-            "#!/usr/bin/env python3\n"
+            f"#!{sys.executable}\n"
             "import json, os, sys\n"
             f"log = {str(log_path)!r}\n"
             "with open(log, 'a', encoding='utf-8') as f:\n"
@@ -6104,7 +6195,9 @@ class RunAppTelemetrySiblingTests(unittest.TestCase):
         env["OPENKIT_APP_CONTAINER"] = "openkit-test-run-app"
         env["OPENKIT_APP_IMAGE"] = "openkit-app:stub"
         env["OPENKIT_APP_PORT"] = "18080"
+        env["OPENKIT_APP_SEED_ONLY"] = "0"
         env["BETTER_AUTH_SECRET"] = "test-better-auth-secret-placeholder-1234567890"
+        env.pop("OPENKIT_APP_ENV_FILE", None)
         env.pop("OTEL_SDK_DISABLED", None)
         env.pop("OPENKIT_TELEMETRY_LOCAL_MAX_BYTES", None)
         env.pop("OPENKIT_TELEMETRY_LOCAL_MAX_BYTES_PER_DAY", None)
@@ -6193,6 +6286,163 @@ class RunAppTelemetrySiblingTests(unittest.TestCase):
                     self.assertEqual(retained.read_bytes(), b"kept-bytes")
                 else:
                     self.assertFalse(os.path.lexists(sibling))
+
+    def test_run_app_passes_bounded_json_file_log_options(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="openkit-run-app-log-") as tmp_str:
+            tmp = Path(tmp_str)
+            data_root = tmp / "data"
+            data_root.mkdir(mode=0o700)
+            proc, calls = self._run_script(tmp, str(data_root))
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            run_argv = [call for call in calls if call[:1] == ["run"] and "-d" in call][0]
+            log_idx = run_argv.index("--log-driver")
+            self.assertEqual(
+                run_argv[log_idx : log_idx + 6],
+                ["--log-driver", "json-file", "--log-opt", "max-size=10m", "--log-opt", "max-file=5"],
+            )
+
+    def test_run_app_refuses_log_option_producer_failure_or_malformed_output_before_rm(self) -> None:
+        producer_bodies = {
+            "partial-then-fail": (
+                "#!/bin/sh\n"
+                "printf '%s\\0' --log-driver json-file --log-opt max-size=10m --log-opt max-file=5\n"
+                "exit 7\n"
+            ),
+            "empty": "#!/bin/sh\nexit 0\n",
+            "malformed-driver-only": "#!/bin/sh\nprintf '%s\\0' --log-driver json-file\nexit 0\n",
+            "blank-driver": (
+                "#!/bin/sh\n"
+                "printf '%s\\0' --log-driver '  ' --log-opt max-size=10m --log-opt max-file=5\n"
+                "exit 0\n"
+            ),
+            "blank-max-size": (
+                "#!/bin/sh\n"
+                "printf '%s\\0' --log-driver json-file --log-opt 'max-size=  ' --log-opt max-file=5\n"
+                "exit 0\n"
+            ),
+            "blank-max-file": (
+                "#!/bin/sh\n"
+                "printf '%s\\0' --log-driver json-file --log-opt max-size=10m --log-opt 'max-file=  '\n"
+                "exit 0\n"
+            ),
+            "unterminated-sixth": (
+                "#!/bin/sh\n"
+                "printf '%s\\0' --log-driver json-file --log-opt max-size=10m --log-opt\n"
+                "printf 'max-file=5'\n"
+                "exit 0\n"
+            ),
+        }
+        for case, body in producer_bodies.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory(prefix="openkit-run-app-badlog-") as tmp_str:
+                tmp = Path(tmp_str)
+                data_root = tmp / "data"
+                data_root.mkdir(mode=0o700)
+                stub_dir = tmp / "py-stub"
+                stub_dir.mkdir(mode=0o700)
+                py_stub = stub_dir / "python3"
+                py_stub.write_text(body, encoding="utf-8")
+                py_stub.chmod(0o755)
+                proc, calls = self._run_script(
+                    tmp,
+                    str(data_root),
+                    extra_env={"PATH": f"{tmp / 'bin'}:{stub_dir}:{os.environ.get('PATH', '')}"},
+                )
+                self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertFalse(any(call[:2] == ["rm", "-f"] for call in calls), calls)
+                self.assertFalse(any(call[:1] == ["run"] and "-d" in call for call in calls), calls)
+
+    def test_seed_only_succeeds_without_python_or_docker(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="openkit-run-app-seed-") as tmp_str:
+            tmp = Path(tmp_str)
+            data_root = tmp / "data"
+            stub_dir = tmp / "fail-bin"
+            stub_dir.mkdir(mode=0o700)
+            for name in ("python3", "docker"):
+                stub = stub_dir / name
+                stub.write_text("#!/bin/sh\necho unexpected-" + name + " >&2\nexit 99\n", encoding="utf-8")
+                stub.chmod(0o755)
+            env = os.environ.copy()
+            env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+            env["OPENKIT_APP_DATA_ROOT"] = str(data_root)
+            env["OPENKIT_APP_SEED_ONLY"] = "1"
+            env.pop("OPENKIT_APP_ENV_FILE", None)
+            env.pop("BETTER_AUTH_SECRET", None)
+            proc = subprocess.run(
+                ["bash", str(REPO_ROOT / "scripts" / "docker" / "run-app.sh")],
+                cwd=str(REPO_ROOT),
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertTrue((data_root / "config" / "boot.jsonc").is_file())
+
+    def test_host_runner_env_ignores_ambient_env_file_for_container_and_mount_targets(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "openkit_env_host_test", REPO_ROOT / "scripts" / "docker" / "app-update-helper.env-host.test.py"
+        )
+        assert spec is not None and spec.loader is not None
+        env_host = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(env_host)
+
+        with tempfile.TemporaryDirectory(prefix="openkit-run-app-ambient-") as tmp_str:
+            tmp = Path(tmp_str)
+            ambient_env_file = tmp / "ambient.env"
+            ambient_env_file.write_text(
+                "OPENKIT_APP_CONTAINER=other-disposable-fixture\n"
+                f"OPENKIT_APP_DATA_ROOT={tmp / 'other-data'}\n"
+                "OPENKIT_APP_SEED_ONLY=1\n",
+                encoding="utf-8",
+            )
+            bin_dir = tmp / "bin"
+            bin_dir.mkdir(mode=0o700)
+            log_path = tmp / "docker-calls.jsonl"
+            docker_stub = bin_dir / "docker"
+            docker_stub.write_text(
+                f"#!{sys.executable}\n"
+                "import json, sys\n"
+                f"log = {str(log_path)!r}\n"
+                "with open(log, 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps(sys.argv[1:]) + '\\n')\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            docker_stub.chmod(0o755)
+            curl_stub = bin_dir / "curl"
+            curl_stub.write_text("#!/bin/sh\necho '{\"ok\":true}'\n", encoding="utf-8")
+            curl_stub.chmod(0o755)
+
+            fixture_root = tmp / "fixture-data"
+            fixture_name = "openkit-log-runapp-fixture"
+            ambient_base = dict(os.environ)
+            ambient_base["PATH"] = f"{bin_dir}:{ambient_base.get('PATH', '')}"
+            ambient_base["OPENKIT_APP_ENV_FILE"] = str(ambient_env_file)
+            ambient_base["OPENKIT_APP_SEED_ONLY"] = "1"
+            isolated_env = env_host.run_app_creation_env(
+                data_root=fixture_root,
+                container_name=fixture_name,
+                image="openkit-app:stub",
+                port=18089,
+                base_env=ambient_base,
+            )
+            proc = subprocess.run(
+                ["bash", str(REPO_ROOT / "scripts" / "docker" / "run-app.sh")],
+                cwd=str(REPO_ROOT),
+                env=isolated_env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            calls = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+            rm_calls = [call for call in calls if call[:2] == ["rm", "-f"]]
+            run_calls = [call for call in calls if call[:1] == ["run"] and "-d" in call]
+            self.assertEqual(rm_calls, [["rm", "-f", fixture_name]], calls)
+            self.assertEqual(len(run_calls), 1, calls)
+            self.assertIn(fixture_name, run_calls[0])
+            self.assertNotIn("other-disposable-fixture", run_calls[0])
+            self.assertIn(f"{os.path.realpath(fixture_root)}:/data/openkit", run_calls[0])
 
 
 if __name__ == "__main__":

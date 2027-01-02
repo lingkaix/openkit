@@ -277,6 +277,7 @@ if [[ "${SEED_ONLY}" != "1" ]]; then
 
   require_command docker
   require_command curl
+  require_command python3
 
   if [[ "${REBUILD}" == "1" ]]; then
     scripts/docker/build-image.sh app "${IMAGE}"
@@ -351,12 +352,63 @@ for telemetry_var in OTEL_SDK_DISABLED OPENKIT_TELEMETRY_LOCAL_MAX_BYTES OPENKIT
   fi
 done
 
+load_app_log_args() {
+  local helper_path="${SCRIPT_DIR}/app-update-helper.py"
+  local producer_pid token=""
+  APP_DOCKER_LOG_ARGS=()
+  exec 3< <(
+    python3 -I -B - "${helper_path}" <<'PY'
+import importlib.util
+import sys
+
+spec = importlib.util.spec_from_file_location("openkit_app_update_helper", sys.argv[1])
+if spec is None or spec.loader is None:
+    sys.exit(1)
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+args = module.app_container_log_args()
+if not isinstance(args, list) or not args:
+    sys.exit(1)
+for item in args:
+    if not isinstance(item, str) or not item or "\0" in item:
+        sys.exit(1)
+    sys.stdout.write(item + "\0")
+PY
+  )
+  producer_pid=$!
+  while IFS= read -r -d '' token <&3; do
+    APP_DOCKER_LOG_ARGS+=("${token}")
+  done
+  exec 3<&-
+  if ! wait "${producer_pid}"; then
+    echo "Failed to load App container log options from ${helper_path}." >&2
+    return 1
+  fi
+  if [[ -n "${token}" ]]; then
+    echo "Unterminated App container log options from ${helper_path}." >&2
+    return 1
+  fi
+  if [[ "${#APP_DOCKER_LOG_ARGS[@]}" -ne 6 ]] \
+    || [[ "${APP_DOCKER_LOG_ARGS[0]}" != "--log-driver" ]] \
+    || [[ ! "${APP_DOCKER_LOG_ARGS[1]}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
+    || [[ "${APP_DOCKER_LOG_ARGS[2]}" != "--log-opt" ]] \
+    || [[ ! "${APP_DOCKER_LOG_ARGS[3]}" =~ ^max-size=[1-9][0-9]*[kKmMgG]?$ ]] \
+    || [[ "${APP_DOCKER_LOG_ARGS[4]}" != "--log-opt" ]] \
+    || [[ ! "${APP_DOCKER_LOG_ARGS[5]}" =~ ^max-file=[1-9][0-9]*$ ]]; then
+    echo "Invalid App container log options from ${helper_path}." >&2
+    return 1
+  fi
+}
+
+load_app_log_args
+
 docker rm -f "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 
 docker run \
   -d \
   --name "${CONTAINER_NAME}" \
   --publish "127.0.0.1:${PORT}:8080" \
+  "${APP_DOCKER_LOG_ARGS[@]}" \
   "${docker_volume_args[@]}" \
   "${docker_env_args[@]}" \
   "${IMAGE}" >/dev/null

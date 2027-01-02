@@ -25,7 +25,7 @@ These scripts build, check and run the images in the catalog `containers/images.
 | `bash scripts/docker/e2e-app.sh` | Runs the browser tests against the App image. |
 | `OPENKIT_TEST_APP_IMAGE_RECOVERY=1 pnpm run test:app-image-admin-recovery` | Checks the recovery of an administrator in the App image. |
 
-`run-app.sh` needs `BETTER_AUTH_SECRET` before it starts a container, and passes it on by name, so that the value is on no command line. On a fresh Data Root it writes `config/boot.jsonc` with server mode and does not write `config/server.jsonc`. An earlier-release root that still has `config/server.jsonc` is refused unchanged before database admission or container replacement. A linked or non-directory `config` path is refused before any write.
+`run-app.sh` needs `BETTER_AUTH_SECRET` before it starts a container, and passes it on by name, so that the value is on no command line. Outside `OPENKIT_APP_SEED_ONLY=1`, it also requires `python3` to load the shared bounded Docker `json-file` log-retention options owned by `app-update-helper.py`. On a fresh Data Root it writes `config/boot.jsonc` with server mode and does not write `config/server.jsonc`. An earlier-release root that still has `config/server.jsonc` is refused unchanged before database admission or container replacement. A linked or non-directory `config` path is refused before any write.
 
 ## App Update Helper
 

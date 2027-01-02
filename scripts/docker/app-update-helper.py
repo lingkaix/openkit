@@ -135,6 +135,26 @@ APP_UPDATE_SSH_DESTS = (
 )
 GETTING_STARTED_BACKUP_DIR = "/data/openkit.backups"
 TELEMETRY_MOUNT_DEST = "/data/openkit.telemetry"
+APP_CONTAINER_LOG_DRIVER = "json-file"
+APP_CONTAINER_LOG_MAX_SIZE = "10m"
+APP_CONTAINER_LOG_MAX_FILE = "5"
+
+
+def app_container_log_args(
+    log_cfg: Optional[Mapping[str, Any]] = None,
+) -> List[str]:
+    """Return Docker log-retention flags shared by every App container start and replacement."""
+    cfg = log_cfg or {}
+    max_size = str(cfg.get("max-size") or "").strip() or APP_CONTAINER_LOG_MAX_SIZE
+    max_file = str(cfg.get("max-file") or "").strip() or APP_CONTAINER_LOG_MAX_FILE
+    return [
+        "--log-driver",
+        APP_CONTAINER_LOG_DRIVER,
+        "--log-opt",
+        "max-size=%s" % max_size,
+        "--log-opt",
+        "max-file=%s" % max_file,
+    ]
 # Runs inside the App container to tell a slow module start from a dead or hung Core before Caddy starts.
 CORE_STARTING_PROBE = (
     "const p=process.env.OPENKIT_HTTP_PORT||process.env.PORT||4317;"
@@ -883,14 +903,8 @@ class AppUpdateHelper:
             if retained in names.splitlines() or os.path.lexists(backup):
                 raise HelperError("app_update_invalid_request", "The retained container name or host backup directory already exists.")
 
-            host = previous["HostConfig"]
-            logging = (host.get("LogConfig") or {}).get("Config") or {}
             converted = {
                 **previous,
-                "HostConfig": {**host, "LogConfig": {"Config": {
-                    "max-size": logging.get("max-size") or "10m",
-                    "max-file": logging.get("max-file") or "5",
-                }}},
                 "Mounts": [*previous["Mounts"], *ssh_binds],
             }
             replayed_env = self._replacement_env_entries(converted, image)
@@ -1678,16 +1692,20 @@ class AppUpdateHelper:
         return payload
 
     def _assert_json_file_log_retention(self, inspect: Mapping[str, Any]) -> None:
-        """Name a non-json-file driver or each missing retention option."""
+        """Name a non-json-file driver or each missing or blank retention option."""
         log = (inspect.get("HostConfig") or {}).get("LogConfig") or {}
-        log_type = log.get("Type") or "json-file"
+        log_type = log.get("Type") or APP_CONTAINER_LOG_DRIVER
         log_cfg = log.get("Config") or {}
-        if log_type != "json-file":
+        if log_type != APP_CONTAINER_LOG_DRIVER:
             raise HelperError(
                 "app_update_invalid_request",
-                "App log driver is %s; json-file is required." % log_type,
+                "App log driver is %s; %s is required." % (log_type, APP_CONTAINER_LOG_DRIVER),
             )
-        missing = [name for name in ("max-size", "max-file") if name not in log_cfg]
+        missing = [
+            name
+            for name in ("max-size", "max-file")
+            if not str(log_cfg.get(name) or "").strip()
+        ]
         if missing:
             raise HelperError(
                 "app_update_invalid_request",
@@ -2071,16 +2089,7 @@ class AppUpdateHelper:
                     "type=bind,src=%s,dst=%s,readonly" % (str((mounts[dest] or {}).get("Source") or ""), dest),
                 ]
             )
-        argv.extend(
-            [
-                "--log-driver",
-                "json-file",
-                "--log-opt",
-                "max-size=%s" % log_cfg["max-size"],
-                "--log-opt",
-                "max-file=%s" % log_cfg["max-file"],
-            ]
-        )
+        argv.extend(app_container_log_args(log_cfg))
         if source_commit is not None:
             argv.extend(["--label", "org.openkit.staging.commit=%s" % source_commit])
         health = config.get("Healthcheck") or {}

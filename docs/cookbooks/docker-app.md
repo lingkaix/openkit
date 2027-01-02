@@ -60,6 +60,7 @@ For a direct Docker run, create three private directories on the host, `$HOME/op
 
 ```bash
 docker run --rm -it --env BETTER_AUTH_SECRET -p 127.0.0.1:8080:8080 \
+  --log-driver json-file --log-opt max-size=10m --log-opt max-file=5 \
   --mount "type=bind,src=$HOME/openkit-data,dst=/data/openkit" \
   --mount "type=bind,src=$HOME/openkit-data.backups,dst=/data/openkit.backups" \
   --mount "type=bind,src=$HOME/openkit-data.telemetry,dst=/data/openkit.telemetry" \
