@@ -10,7 +10,7 @@
     "test": "vitest run --reporter=tap-flat",
     "test:coverage": "vitest run --coverage",
     "test:watch": "vitest",
-    "typecheck": "tsc -b",
+    "typecheck": "tsc -b tsconfig.json tsconfig.test.json",
     "lint": "biome check .",
     "format": "biome check --write .",
     "brand:generate": "node scripts/generate-brand.mjs",
