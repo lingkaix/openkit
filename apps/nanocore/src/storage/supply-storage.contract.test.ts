@@ -33,8 +33,8 @@ import {
 } from '../catalog/supply-storage.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
-import { importArtifact } from '../files/artifacts.js';
 import { workspaceHistory } from '../history/work-history.js';
+import { importArtifact } from '../history/workspace-artifacts.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';

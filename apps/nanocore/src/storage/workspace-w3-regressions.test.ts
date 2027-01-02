@@ -38,11 +38,12 @@ import {
 import { readSupplyCatalogDocumentInTx } from '../catalog/supply-catalog-sql.js';
 import { importSkillOffMain, readWorkspaceCatalogOffMain } from '../catalog/supply-storage.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
-import { importArtifact, withUploadedFile } from '../files/artifacts.js';
+import { withUploadedFile } from '../files/artifacts.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { createKernelOperations } from '../generative-kernel/commands.js';
 import { getTurn, workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn, endTurn, recordTurn } from '../history/work-history-writes.js';
+import { importArtifact } from '../history/workspace-artifacts.js';
 import { mutateNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
 import { createKnowledgeOperationImplementations } from '../knowledge/workspace-knowledge-service.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';

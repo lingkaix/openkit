@@ -6,7 +6,7 @@ import { sha256Hex } from '@openkit/protocol/digest';
 import type { ArtifactMaterialProposal } from '@openkit/protocol/retained';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { createAttentionOperations } from '../entry/attention.js';
-import { commitArtifactVersion, importArtifact, withUploadedFile } from '../files/artifacts.js';
+import { withUploadedFile } from '../files/artifacts.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { executeControlMaterialCommand } from '../files/materials.js';
 import {
@@ -23,6 +23,7 @@ import { createArtifactReview } from '../history/artifacts.js';
 import { artifactReviewAttention } from '../history/history-attention.js';
 import { openThread } from '../history/thread-commands.js';
 import { workspaceHistory } from '../history/work-history.js';
+import { commitArtifactVersion, importArtifact } from '../history/workspace-artifacts.js';
 import type { StorageWriteTx } from './core-write-operation-table.js';
 import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';

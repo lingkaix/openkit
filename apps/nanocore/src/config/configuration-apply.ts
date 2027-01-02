@@ -14,7 +14,7 @@ import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
-import { keepConfigurationOutcome, openArtifactContent, readArtifact } from '../files/artifacts.js';
+import { openArtifactContent } from '../files/artifacts.js';
 import { configurationOutcomeArtifactId } from '../history/artifacts.js';
 import {
   getThread,
@@ -22,6 +22,7 @@ import {
   getTurnMetadata,
   workspaceHistory,
 } from '../history/work-history.js';
+import { keepConfigurationOutcome, readArtifact } from '../history/workspace-artifacts.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';

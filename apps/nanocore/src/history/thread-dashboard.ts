@@ -15,7 +15,6 @@ import {
   type AttentionSource,
   presentAttention,
 } from '../entry/attention.js';
-import { readArtifact } from '../files/artifacts.js';
 import { isGoalApprovalGate } from '../goals/index.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
@@ -29,6 +28,7 @@ import { approvalEffect } from './approval-effect.js';
 import type { GateRecord } from './gate.js';
 import { type StoredDashboard, threadDashboardOperations } from './thread-dashboard-read.js';
 import { type WorkspaceHistoryScope, workspaceHistory } from './work-history.js';
+import { readArtifact } from './workspace-artifacts.js';
 
 type Dashboard = OperationOutput<'thread.dashboard'>;
 type Permission =

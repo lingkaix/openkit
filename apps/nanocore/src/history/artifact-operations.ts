@@ -4,15 +4,9 @@ import {
   INLINE_ARTIFACT_MAX_BYTES,
 } from '@openkit/app-api-schemas';
 import {
-  commitArtifactVersion,
   contentFacts,
   fileRefusal,
-  importArtifact,
-  introduceArtifact,
-  listArtifacts,
-  listArtifactVersions,
   openArtifactContent,
-  readArtifact,
   withUploadedFile,
 } from '../files/artifacts.js';
 import type { FileStorageAdmission } from '../files/file-admission.js';
@@ -28,6 +22,14 @@ import {
   selectReviewCandidate,
 } from './artifact-reviews.js';
 import { type WorkspaceHistoryScope, workspaceHistory } from './work-history.js';
+import {
+  commitArtifactVersion,
+  importArtifact,
+  introduceArtifact,
+  listArtifacts,
+  listArtifactVersions,
+  readArtifact,
+} from './workspace-artifacts.js';
 
 type ArtifactFamily = Pick<
   FamilyImplementations<typeof ARTIFACT_OPERATION_DEFINITIONS>,

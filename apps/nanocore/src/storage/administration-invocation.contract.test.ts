@@ -10,11 +10,11 @@ import {
 } from '../administration/configuration-tools.js';
 import { ADMINISTRATION_AGENT_ID } from '../administration/conversation-identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
-import { connectArtifacts } from '../files/artifacts.js';
 import { administrationInvocationOperations } from '../history/administration-invocation.js';
 import { submitConversationTurn } from '../history/conversation-turns.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { endTurn } from '../history/work-history-writes.js';
+import { connectArtifacts } from '../history/workspace-artifacts.js';
 import { ToolOutcomeUnknown } from '../internal-agents/internal-agent-loop.js';
 import { requireAdministratorOperation } from '../policy/operation-authorizer.js';
 import { readActiveServerPolicyOffMain } from '../policy/policy-storage.js';

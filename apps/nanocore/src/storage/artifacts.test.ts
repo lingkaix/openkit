@@ -6,6 +6,12 @@ import { Readable } from 'node:stream';
 import { text } from 'node:stream/consumers';
 import { deriveEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import { openArtifactContent, withUploadedFile } from '../files/artifacts.js';
+import { FileStorageAdmission } from '../files/file-admission.js';
+import { artifactFilePayloadPath } from '../files/file-records.js';
+import { readArtifactFolder } from '../history/artifact-folders.js';
+import { openThread } from '../history/thread-commands.js';
+import { listThreadItems, workspaceHistory } from '../history/work-history.js';
 import {
   commitArtifactVersion,
   importArtifact,
@@ -13,15 +19,8 @@ import {
   listArtifacts,
   listArtifactVersions,
   mayReadArtifact,
-  openArtifactContent,
   readArtifact,
-  withUploadedFile,
-} from '../files/artifacts.js';
-import { FileStorageAdmission } from '../files/file-admission.js';
-import { artifactFilePayloadPath } from '../files/file-records.js';
-import { readArtifactFolder } from '../history/artifact-folders.js';
-import { openThread } from '../history/thread-commands.js';
-import { listThreadItems, workspaceHistory } from '../history/work-history.js';
+} from '../history/workspace-artifacts.js';
 import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
 

@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { listArtifacts, outputArtifact } from '../files/artifacts.js';
 import { knowledgeWorkOperations } from '../knowledge/knowledge-work-operations.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -23,6 +22,7 @@ import {
   workspaceHistory,
 } from './work-history.js';
 import { createThread, createTurn, endTurn } from './work-history-writes.js';
+import { listArtifacts, outputArtifact } from './workspace-artifacts.js';
 
 const USER = 'usr_00000000-0000-7000-8000-000000000001';
 const TIME = '2026-12-22T00:00:00.000Z';

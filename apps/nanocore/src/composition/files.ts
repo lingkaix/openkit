@@ -8,11 +8,11 @@ import type {
   WorkspaceSyncReviewItem,
 } from '@openkit/protocol/retained';
 import type { AttentionSource } from '../entry/attention.js';
-import { readArtifact } from '../files/artifacts.js';
 import { filesSyncStorageOperations } from '../files/files-storage-operations.js';
 import { createMaterialOperationImplementations } from '../files/material-operation-implementations.js';
 import { createWorkspaceSyncOperationImplementations } from '../files/workspace-sync-operations.js';
 import { readTurnStarts, workspaceHistory } from '../history/work-history.js';
+import { readArtifact } from '../history/workspace-artifacts.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { workspaceTarget } from '../storage/workspace-target.js';

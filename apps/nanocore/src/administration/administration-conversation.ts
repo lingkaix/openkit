@@ -10,9 +10,9 @@ import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { applyDelegatedConfiguration } from '../config/configuration-apply.js';
 import { captureCoverageOf } from '../config/runtime-config.js';
-import { outputArtifact } from '../files/artifacts.js';
 import type { ConversationMessage } from '../history/conversation-turns.js';
 import { getThread, type WorkspaceHistoryScope } from '../history/work-history.js';
+import { outputArtifact } from '../history/workspace-artifacts.js';
 import {
   answerWithModel,
   lastAnswerText,

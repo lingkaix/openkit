@@ -7,12 +7,12 @@ import type {
   WorkspaceMaterializationRecord,
 } from '@openkit/protocol/retained';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
-import { workspaceFilesRoot } from '../files/artifacts.js';
 import { recordRunInputHandoff } from '../files/run-file-records.js';
 import type { WorkspaceHandoff } from '../files/workspace-handoff-read.js';
 import type { WorkspaceHistoryScope } from '../history/work-history.js';
 import { OperationError } from '../operation-error.js';
 import { fileWorkerMeasureFiles, fileWorkerReadText } from '../storage/file-worker-client.js';
+import { workspaceLiveDir } from '../storage/fs-layout.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import {
   AgentEnvironmentSnapshotReadError,
@@ -324,7 +324,10 @@ async function requireFiles(
   { threadId, turnId }: { readonly threadId: string; readonly turnId: string },
   { files }: KeptContext
 ): Promise<void> {
-  const directory = join(workspaceFilesRoot(scope), contextPathRef(threadId, turnId));
+  const directory = join(
+    workspaceLiveDir(scope.dataRoot, scope.owner.workspaceId),
+    contextPathRef(threadId, turnId)
+  );
   const measured = await fileWorkerMeasureFiles(
     files.map(({ path }) => join(directory, path)),
     scope.signal
@@ -341,7 +344,10 @@ async function readPlaced(
   scope: WorkspaceHistoryScope,
   { threadId, turnId }: { readonly threadId: string; readonly turnId: string }
 ): Promise<KeptContext | null> {
-  const directory = join(workspaceFilesRoot(scope), contextPathRef(threadId, turnId));
+  const directory = join(
+    workspaceLiveDir(scope.dataRoot, scope.owner.workspaceId),
+    contextPathRef(threadId, turnId)
+  );
   const [record, index] = await Promise.all(
     [`${directory}.json`, join(directory, 'package.json')].map((path) =>
       fileWorkerReadText(path, { optional: true, signal: scope.signal })

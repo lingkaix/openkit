@@ -3,12 +3,7 @@ import { Readable } from 'node:stream';
 import { allocateEntityId, type Item } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import {
-  commitArtifactVersion,
-  importArtifact,
-  outputArtifact,
-  withUploadedFile,
-} from '../files/artifacts.js';
+import { withUploadedFile } from '../files/artifacts.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { goalOperations } from '../goals/goal-commands.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
@@ -19,6 +14,11 @@ import { workerInputId } from '../history/core-run-turns.js';
 import { openThread } from '../history/thread-commands.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { endTurn, recordTurn } from '../history/work-history-writes.js';
+import {
+  commitArtifactVersion,
+  importArtifact,
+  outputArtifact,
+} from '../history/workspace-artifacts.js';
 import { contentMount } from './content-body.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';

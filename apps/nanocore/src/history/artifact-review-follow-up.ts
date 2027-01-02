@@ -1,7 +1,6 @@
 import type { SubmitArtifactReviewDecisionResponse } from '@openkit/protocol/retained';
 import { computeReadiness } from '../agents/readiness.js';
 import type { CoreServices } from '../composition/core-module.js';
-import { readArtifact } from '../files/artifacts.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import type { TurnAdmission } from '../turns/turn-admission.js';
@@ -9,6 +8,7 @@ import type { DecideArtifactReviewInput } from './artifact-review-storage-operat
 import { decideArtifactReview, listArtifactReviews } from './artifact-reviews.js';
 import type { ArtifactReviewRecord } from './artifacts.js';
 import { getTurnMetadata, type WorkspaceHistoryScope } from './work-history.js';
+import { readArtifact } from './workspace-artifacts.js';
 
 type Request = Pick<
   DecideArtifactReviewInput,

@@ -22,9 +22,9 @@ import {
   readCatalogConfiguration,
 } from '../config/configuration-candidate.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
-import { connectArtifacts } from '../files/artifacts.js';
 import { administrationInvocationOperations } from '../history/administration-invocation.js';
 import type { WorkspaceHistoryScope } from '../history/work-history.js';
+import { connectArtifacts } from '../history/workspace-artifacts.js';
 import {
   type AgentTool,
   type AgentToolResult,

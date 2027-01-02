@@ -10,10 +10,11 @@ import {
 import { type Actor, readCoreAuthorityOffMain } from '../auth/identity.js';
 import { resolveWorkspaceAuthoritySnapshot } from '../auth/workspace-membership-context.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
-import { openArtifactContent, readArtifact } from '../files/artifacts.js';
+import { openArtifactContent } from '../files/artifacts.js';
 import type { ThreadAccessEntry } from '../history/thread-access.js';
 import { mayUseThread } from '../history/thread-access.js';
 import { getThreadAudience, getTurnMetadata, workspaceHistory } from '../history/work-history.js';
+import { readArtifact } from '../history/workspace-artifacts.js';
 import { isWorkspaceOperationAuthorized } from '../policy/operation-authorizer.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { type CatalogTreeFile, validateCatalogTree } from './resource-catalog.js';

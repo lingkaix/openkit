@@ -18,14 +18,7 @@ import {
 } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
-import {
-  commitArtifactVersion,
-  importArtifact,
-  introduceArtifact,
-  keepConfigurationOutcome,
-  outputArtifact,
-  withUploadedFile,
-} from '../files/artifacts.js';
+import { withUploadedFile } from '../files/artifacts.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import {
   recordWorkspaceInputSnapshot,
@@ -41,6 +34,13 @@ import {
 import { openThread } from '../history/thread-commands.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn, endTurn } from '../history/work-history-writes.js';
+import {
+  commitArtifactVersion,
+  importArtifact,
+  introduceArtifact,
+  keepConfigurationOutcome,
+  outputArtifact,
+} from '../history/workspace-artifacts.js';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
 import { workerToolOperations } from '../runtime/worker-tool-operations.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';

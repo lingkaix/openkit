@@ -4,9 +4,9 @@ import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { outputArtifact } from '../files/artifacts.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createTurn, endTurn } from '../history/work-history-writes.js';
+import { outputArtifact } from '../history/workspace-artifacts.js';
 import {
   recordConfigApplyStartOffMain,
   recordPermissionDecisionOffMain,

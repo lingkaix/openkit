@@ -2,7 +2,7 @@ import type {
   ArtifactReviewView,
   SubmitArtifactReviewDecisionResponse,
 } from '@openkit/protocol/retained';
-import { connectArtifacts, openArtifactContent, readArtifact } from '../files/artifacts.js';
+import { openArtifactContent } from '../files/artifacts.js';
 import { OperationError } from '../operation-error.js';
 import { contentMount } from '../storage/content-body.js';
 import {
@@ -12,6 +12,7 @@ import {
   type SelectReviewCandidateInput,
 } from './artifact-review-storage-operations.js';
 import type { WorkspaceHistoryScope } from './work-history.js';
+import { connectArtifacts, readArtifact } from './workspace-artifacts.js';
 
 const { ops } = artifactReviewStorageOperations;
 

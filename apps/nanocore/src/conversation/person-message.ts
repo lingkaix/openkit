@@ -6,11 +6,12 @@ import type { ActorRef, DelegatedBy, Item, Thread, Turn } from '@openkit/protoco
 import type { Actor } from '../auth/identity.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { captureCoverageOf } from '../config/runtime-config.js';
-import { openArtifactContent, readArtifact } from '../files/artifacts.js';
+import { openArtifactContent } from '../files/artifacts.js';
 import type { ConversationMessage } from '../history/conversation-turns.js';
 import { QUICK_CHAT_AGENT_ID } from '../history/core-agent-ids.js';
 import { openTurnFile } from '../history/turn-files.js';
 import type { WorkspaceHistoryScope } from '../history/work-history.js';
+import { readArtifact } from '../history/workspace-artifacts.js';
 import { type AssistantRun, assistantResultItem } from '../internal-agents/assistant-turn.js';
 import { OperationError } from '../operation-error.js';
 import { projectProductTurn } from '../turns/turn-error-presentation.js';

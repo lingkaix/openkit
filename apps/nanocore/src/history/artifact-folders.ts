@@ -5,12 +5,13 @@ import {
   readArtifactFolderSnapshot,
   ZIP_FOLDER_PROCESSOR,
 } from '../files/artifact-folder-cache.js';
-import { readArtifact, workspaceFilesRoot } from '../files/artifacts.js';
 import { FileAdmissionError, type FileStorageAdmission } from '../files/file-admission.js';
 import { ArtifactPayloadCleanupError } from '../files/file-payload.js';
 import { artifactFilePayloadPath } from '../files/file-records.js';
 import { OperationError } from '../operation-error.js';
+import { workspaceLiveDir } from '../storage/fs-layout.js';
 import type { WorkspaceHistoryScope } from './work-history.js';
+import { readArtifact } from './workspace-artifacts.js';
 
 const PAGE_ENTRIES = 100;
 
@@ -27,7 +28,7 @@ export async function readArtifactFolder(
   if (artifact.content.format !== 'file')
     throw new OperationError('not_found', 'The Artifact file version is unavailable.', 404);
   const source = {
-    workspaceRoot: workspaceFilesRoot(scope),
+    workspaceRoot: workspaceLiveDir(scope.dataRoot, scope.owner.workspaceId),
     artifactId: artifact.id,
     artifactVersion: artifact.version,
     byteLength: artifact.content.byteLength,

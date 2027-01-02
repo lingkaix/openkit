@@ -1,11 +1,11 @@
 # Files
 
-This directory owns Workspace Materials, the bytes and versions of Artifacts, and the review and recovery of changed files. `artifacts.ts` and `../history/artifact-storage-operations.ts` hold the Artifact operations, their permission checks and their receipts. `workspace-materials.ts` is the Materials surface of a Workspace.
+This directory owns Workspace Materials, the bytes and versions of Artifacts, and the review and recovery of changed files. `artifacts.ts` owns uploaded-file staging and verified Artifact payload delivery, while Workspace Artifact records and off-main operations live in `../history/workspace-artifacts.ts`. `workspace-materials.ts` is the Materials surface of a Workspace.
 
 ## Entry files
 
 - `workspace-materials.ts` is the Materials surface of a Workspace.
-- `artifacts.ts` reads and writes Artifacts.
+- `artifacts.ts` stages uploaded files and delivers verified Artifact payload bytes.
 
 ## Versions
 

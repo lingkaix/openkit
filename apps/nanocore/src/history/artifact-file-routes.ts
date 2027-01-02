@@ -6,12 +6,9 @@ import { apiErrorPayload } from '../api-errors.js';
 import type { AuthVariables } from '../auth/middleware.js';
 import type { CoreApp } from '../composition/core-module.js';
 import {
-  commitArtifactVersion,
   contentFacts,
   fileRefusal,
-  importArtifact,
   openArtifactContent,
-  readArtifact,
   withUploadedFile,
 } from '../files/artifacts.js';
 import { FileAdmissionError, type FileStorageAdmission } from '../files/file-admission.js';
@@ -21,6 +18,7 @@ import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError, projectOperationError } from '../operation-error.js';
 import { projectArtifactVersion } from './artifact-authority.js';
 import { type WorkspaceHistoryScope, workspaceHistory } from './work-history.js';
+import { commitArtifactVersion, importArtifact, readArtifact } from './workspace-artifacts.js';
 
 const MAX_METADATA_BYTES = 8_192;
 const NO_STORE = { 'Cache-Control': 'no-store' };

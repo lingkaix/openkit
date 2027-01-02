@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
-import { importArtifact, outputArtifact, withUploadedFile } from '../files/artifacts.js';
+import { withUploadedFile } from '../files/artifacts.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import {
   ControlMaterialCommandInputSchema,
@@ -12,6 +12,7 @@ import {
 import { openThread } from '../history/thread-commands.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createTurn, endTurn } from '../history/work-history-writes.js';
+import { importArtifact, outputArtifact } from '../history/workspace-artifacts.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import {
   createWorkspaceFixture,

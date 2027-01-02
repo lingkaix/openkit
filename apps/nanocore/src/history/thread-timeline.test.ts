@@ -14,7 +14,7 @@ import {
   startCapabilityCall,
   writeGatewayRouteLineage,
 } from '../capability/usage-ledger.js';
-import { importArtifact, withUploadedFile } from '../files/artifacts.js';
+import { withUploadedFile } from '../files/artifacts.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { recordPermissionDecisionOffMain } from '../policy/policy-storage.js';
 import { AutomationStore } from '../runtime/automation-store.js';
@@ -35,6 +35,7 @@ import { openThread } from './thread-commands.js';
 import { createThreadOperations } from './thread-operations.js';
 import { mayReadItem, workspaceHistory } from './work-history.js';
 import { createTurn, endTurn, recordTurn } from './work-history-writes.js';
+import { importArtifact } from './workspace-artifacts.js';
 
 const OWNER = 'usr_00000000-0000-7000-8000-000000000001';
 const MEMBER = 'usr_00000000-0000-7000-8000-000000000002';
