@@ -307,27 +307,6 @@ export const ItemDeltaEventSchema = z.discriminatedUnion('deltaKind', [
 ]);
 
 /**
- * Validates an item delta event against the referenced item snapshot.
- *
- * @param event Item delta event to validate as supplied by the stream.
- * @param item Item snapshot referenced by the delta event.
- * @returns The original event when its payload and item type match the item snapshot.
- * @throws Error when the event payload is invalid or its item type does not match the item snapshot.
- */
-export function validateItemDelta(
-  event: z.infer<typeof ItemDeltaEventSchema>,
-  item: z.infer<typeof ItemSchema>
-): z.infer<typeof ItemDeltaEventSchema> {
-  const parsed = ItemDeltaEventSchema.parse(event);
-
-  if (parsed.itemType !== undefined && parsed.itemType !== item.type) {
-    throw new Error(`itemType ${parsed.itemType} does not match ${item.type} item ${item.id}`);
-  }
-
-  return event;
-}
-
-/**
  * Item completion event.
  */
 export const ItemCompletedEventSchema = z.object({

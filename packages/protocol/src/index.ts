@@ -5,7 +5,6 @@ export * from './common/host-limits.js';
 export * from './common/ids.js';
 export * from './common/item-delta.js';
 export * from './common/object-reference.js';
-export * from './common/port-contract.js';
 export * from './common/reasoning-effort.js';
 export { isRecord } from './common/record.js';
 export * from './common/retained-format.js';

@@ -24,8 +24,6 @@ import {
   digestPiSessionHandle,
   encodePiSessionHandle,
   type HostErrorCode,
-  PI_FAILED_REASONS,
-  PI_INTERRUPT_REASON,
   type PiFailureReason,
   type PiSessionHandle,
 } from '@openkit/pi-runtime-contract';
@@ -499,14 +497,6 @@ export class PiRuntimeHost {
         : setupFailure !== null && !turn.interrupted
           ? { reason: setupFailure, status: 'failed' }
           : tracker.finish({ interrupted: turn.interrupted, promptFailed, route });
-    // Check the component crossing at runtime as well as in types before identity promotion or I/O.
-    if (
-      (outcome.status === 'failed' && !PI_FAILED_REASONS.includes(outcome.reason)) ||
-      (outcome.status === 'length' && outcome.reason !== 'pi-length') ||
-      (outcome.status === 'interrupted' && outcome.reason !== PI_INTERRUPT_REASON)
-    ) {
-      outcome = { status: 'failed', reason: 'pi-output-malformed' };
-    }
     const compactionEntryIds =
       session && !settlementExpired
         ? session.sessionManager

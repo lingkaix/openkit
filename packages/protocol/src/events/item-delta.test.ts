@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { ItemSchema } from '../models/item.js';
-import { ItemDeltaEventSchema, validateItemDelta } from './envelope.js';
+import { ItemDeltaEventSchema } from './envelope.js';
 
 const baseDelta = {
   type: 'item-delta',
@@ -183,54 +182,6 @@ describe('item delta validation', () => {
     expect(() => ItemDeltaEventSchema.parse(untypedDelta)).toThrow();
   });
 
-  it('validates output deltas against the referenced item snapshot', () => {
-    const commandItem = ItemSchema.parse({
-      ...baseItem,
-      type: 'command-execution',
-      command: 'pnpm test',
-      cwd: '/workspace',
-      output: '',
-      exitCode: null,
-      durationMs: null,
-    });
-
-    expect(validateItemDelta(baseDelta, commandItem)).toEqual(baseDelta);
-  });
-
-  it('rejects deltas whose supplied itemType differs from the referenced item snapshot', () => {
-    const assistantItem = ItemSchema.parse({
-      ...baseItem,
-      id: 'it_00000000-0000-7087-9ee5-fdce2705f2fa',
-      type: 'assistant-message',
-      text: '',
-    });
-
-    expect(() =>
-      validateItemDelta(
-        {
-          type: 'item-delta',
-          itemId: assistantItem.id,
-          itemType: 'reasoning',
-          deltaKind: 'text-delta',
-          delta: 'Mismatched reasoning text.',
-        },
-        assistantItem
-      )
-    ).toThrow(`itemType reasoning does not match assistant-message item ${assistantItem.id}`);
-  });
-
-  it('rejects output deltas against non-command item snapshots', () => {
-    const assistantItem = ItemSchema.parse({
-      ...baseItem,
-      type: 'assistant-message',
-      text: '',
-    });
-
-    expect(() => validateItemDelta(baseDelta, assistantItem)).toThrow(
-      `itemType command-execution does not match assistant-message item ${assistantItem.id}`
-    );
-  });
-
   it('rejects artifact-reference text deltas with a clear error', () => {
     expect(() =>
       ItemDeltaEventSchema.parse({
@@ -240,33 +191,6 @@ describe('item delta validation', () => {
         itemType: 'artifact-reference',
         delta: 'invalid artifact text',
       })
-    ).toThrow(/text-delta is not valid for artifact-reference items/);
-  });
-
-  it('rejects text deltas against artifact-reference item snapshots', () => {
-    const artifactItem = ItemSchema.parse({
-      ...baseItem,
-      id: 'it_00000000-0000-7b7c-87e5-09f6aff91ab9',
-      type: 'artifact-reference',
-      artifactId: 'ar_00000000-0000-7f52-a2ff-8f9bfabc26a1',
-      artifactVersion: 1,
-      lastMutationRequestId: 'req_artifact_demo',
-      title: 'Artifact',
-      summary: null,
-    });
-
-    expect(() =>
-      validateItemDelta(
-        // Intentionally invalid cross-variant delta to exercise runtime refusal.
-        {
-          type: 'item-delta',
-          itemId: artifactItem.id,
-          itemType: 'artifact-reference',
-          deltaKind: 'text-delta',
-          delta: 'invalid artifact text',
-        } as unknown as Parameters<typeof validateItemDelta>[0],
-        artifactItem
-      )
     ).toThrow(/text-delta is not valid for artifact-reference items/);
   });
 });
