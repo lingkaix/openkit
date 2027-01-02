@@ -492,7 +492,6 @@ async function runResidentTurnImplementation(
         timeline,
         undefined,
         undefined,
-        undefined,
         options.beforeFinalStatus,
         options.onFinalStatusStarting
       );
@@ -748,7 +747,6 @@ async function runResidentTurnImplementation(
       timeline,
       controlAbortController.signal,
       stopHeartbeats,
-      interrupted ? cancelledLiveOutput : undefined,
       options.beforeFinalStatus,
       options.onFinalStatusStarting
     );
@@ -775,7 +773,6 @@ async function runResidentTurnImplementation(
         timeline,
         controlAbortController.signal,
         stopHeartbeats,
-        cancelledLiveOutput,
         options.beforeFinalStatus,
         options.onFinalStatusStarting
       );
@@ -810,7 +807,6 @@ async function runResidentTurnImplementation(
         timeline,
         controlAbortController.signal,
         stopHeartbeats,
-        undefined,
         canCleanBeforeFinal ? options.beforeFinalStatus : undefined,
         canCleanBeforeFinal ? options.onFinalStatusStarting : undefined
       );
@@ -1065,7 +1061,6 @@ export function describeWorkerStartupFailure(
  * @param timeline Shared recorder frozen synchronously before terminal transcript sealing.
  * @param signal Existing control-delivery cancellation; no fresh publication authority or retry budget is created.
  * @param stopHeartbeats Joins the live heartbeat owner after output acknowledgement and before terminal submission.
- * @param cancellationReason Exact local ordinary-output suppression reason for this Turn's owned cancellation.
  */
 async function writeAndReportTerminalOutcome(
   writer: WorkerTranscriptWriter,
@@ -1074,17 +1069,13 @@ async function writeAndReportTerminalOutcome(
   timeline: TurnTimeline,
   signal?: AbortSignal,
   stopHeartbeats?: () => Promise<void>,
-  cancellationReason?: Error,
   beforeFinalStatus?: () => Promise<void>,
   onFinalStatusStarting?: () => void
 ): Promise<void> {
   const cancellationFinal =
-    cancellationReason !== undefined &&
-    input.status === 'interrupted' &&
-    input.stopReason === 'aborted';
+    writer.liveEventsStopped && input.status === 'interrupted' && input.stopReason === 'aborted';
   let cancellationDelivery: PromiseSettledResult<unknown>[] | undefined;
-  if (client && cancellationReason) {
-    writer.stopLiveEvents(cancellationReason);
+  if (client && writer.liveEventsStopped) {
     // An entered ordinary request keeps its own acknowledgement; cancellation grants no accepted output.
     cancellationDelivery = await Promise.allSettled([writer.drainLiveEvents(), stopHeartbeats?.()]);
     if (writer.liveEventsIncomplete)
@@ -1116,7 +1107,6 @@ async function writeAndReportTerminalOutcome(
     for (const result of cancellationDelivery)
       if (
         result.status === 'rejected' &&
-        result.reason !== cancellationReason &&
         !(cancellationFinal && isClosingControlRefusal(result.reason))
       )
         throw result.reason;

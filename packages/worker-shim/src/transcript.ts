@@ -66,6 +66,11 @@ export interface WorkerTranscriptWriterOptions {
   appendEvent?: ((record: WorkerCanonicalEventRecord) => Promise<void>) | undefined;
 }
 
+/** Carries an owned live-output stop to the event caller without failing the live queue. */
+class LiveEventSuppressed {
+  public constructor(public readonly reason: Error) {}
+}
+
 /**
  * Durable transcript writer for sandbox-local worker shims.
  */
@@ -109,6 +114,11 @@ export class WorkerTranscriptWriter {
   /** Whether live output was refused or suppressed; local bytes never establish remote acceptance. */
   public get liveEventsIncomplete(): boolean {
     return this.liveIncomplete;
+  }
+
+  /** Whether live output delivery has been cancelled by this writer's owner. */
+  public get liveEventsStopped(): boolean {
+    return this.liveStopReason !== null;
   }
 
   /** Seals ordinary admission and prevents new live effects while retaining an entered effect's actual result. */
@@ -263,7 +273,10 @@ export class WorkerTranscriptWriter {
 
   /** Checks cancellation at each effect boundary, including between restricted content chunks. */
   private async appendLive(record: WorkerCanonicalEventRecord): Promise<void> {
-    this.requireLiveAdmission();
+    if (this.liveStopReason) {
+      this.liveIncomplete = true;
+      throw new LiveEventSuppressed(this.liveStopReason);
+    }
     await this.appendEvent?.(record);
   }
 
@@ -278,16 +291,27 @@ export class WorkerTranscriptWriter {
   private enqueueLive(appended: Promise<void>, operation: () => Promise<boolean>): Promise<void> {
     const enqueuedAt = performance.now();
     let delivered = true;
+    let suppressed: Error | null = null;
     this.recordLifecycleFact?.({ label: 'transcript_enqueue' });
     // Observe both promises immediately. An earlier live rejection must not skip the
     // local append's settlement, leave its rejection unhandled, or replace the first failure.
-    this.liveQueue = Promise.allSettled([this.liveQueue, appended]).then(async ([live, local]) => {
+    const step = Promise.allSettled([this.liveQueue, appended]).then(async ([live, local]) => {
       if (live.status === 'rejected') throw live.reason;
       if (local.status === 'rejected') throw local.reason;
-      delivered = await operation();
+      try {
+        delivered = await operation();
+      } catch (error) {
+        if (error instanceof LiveEventSuppressed) {
+          suppressed = error.reason;
+          delivered = false;
+          return;
+        }
+        throw error;
+      }
     });
+    this.liveQueue = step;
     // Observe rejection without recovering the delivery queue or changing its barrier.
-    void this.liveQueue.then(
+    void step.then(
       () =>
         this.recordLifecycleFact?.({
           label: delivered ? 'transcript_delivered' : 'transcript_failed',
@@ -301,7 +325,9 @@ export class WorkerTranscriptWriter {
         });
       }
     );
-    return this.liveQueue;
+    return step.then(() => {
+      if (suppressed) throw suppressed;
+    });
   }
 
   /**

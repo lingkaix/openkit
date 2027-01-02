@@ -10,10 +10,11 @@ import {
 } from 'node:http2';
 import { connect } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { allocateEntityId } from '@openkit/protocol';
+import { workerTurnCapturePaths } from '@openkit/worker-protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WorkerHarness } from '../harness.js';
 import type { SandboxIntegrationClient } from '../integration-client.js';
@@ -286,6 +287,8 @@ async function fixture(
   const events: string[] = [];
   const finalStatuses: Array<{ lineage: { turnId: string }; body: { status: string } }> = [];
   const upstream: Array<{ path: string; authorization: string; body: string }> = [];
+  const heldEventAppends: Array<() => void> = [];
+  let holdRunningEventAppendForTurn: string | null = null;
   const inference = await startSyntheticInference((_req, n) => reply(n));
   const capability = await startSyntheticCapability(credential('synthetic-plane'), [
     'openkit-work',
@@ -312,6 +315,27 @@ async function fixture(
         if (path.endsWith('/final-status')) {
           events.push('final');
           finalStatuses.push(JSON.parse(body));
+        }
+        if (holdRunningEventAppendForTurn) {
+          const parsed = JSON.parse(body) as {
+            lineage?: { turnId?: string };
+            record?: { event?: { type?: string; data?: { status?: string } } };
+          };
+          if (
+            parsed.lineage?.turnId === holdRunningEventAppendForTurn &&
+            path.endsWith('/events/append') &&
+            parsed.record?.event?.type === 'worker.heartbeat' &&
+            parsed.record?.event?.data?.status === 'running' &&
+            heldEventAppends.length === 0
+          ) {
+            heldEventAppends.push(() => {
+              if (!stream.destroyed) {
+                stream.respond({ ':status': 200, 'content-type': 'application/json' });
+                stream.end(JSON.stringify({ accepted: true, diagnostics: [], schemaVersion: 2 }));
+              }
+            });
+            return;
+          }
         }
         stream.respond({ ':status': 200, 'content-type': 'application/json' });
         stream.end(JSON.stringify({ accepted: true, diagnostics: [], schemaVersion: 2 }));
@@ -397,6 +421,14 @@ async function fixture(
     capability,
     integration,
     close,
+    holdRunningEventAppend(turnId: string) {
+      holdRunningEventAppendForTurn = turnId;
+    },
+    heldRunningEventAppendCount: () => heldEventAppends.length,
+    releaseHeldEventAppends() {
+      holdRunningEventAppendForTurn = null;
+      for (const release of heldEventAppends.splice(0)) release();
+    },
   };
 }
 
@@ -965,6 +997,107 @@ describe('Pi real Integration lifecycle', () => {
             .every((status) => status.body.status !== 'completed')
         ).toBe(true);
       }
+    },
+    TIMEOUT
+  );
+
+  it(
+    'posts failed final status when a failed interrupt arrives behind a held live heartbeat',
+    async () => {
+      let channel: Duplex | undefined;
+      const f = await fixture((n) => (n === 1 ? { text: 'established' } : { hang: true }), {
+        observeChannel: (value) => {
+          channel = value;
+        },
+        requestTimeoutMs: 5000,
+      });
+      cleanup.push(async () => {
+        f.releaseHeldEventAppends();
+        await f.close();
+      });
+      const opened = await f.open('launch_00000000-0000-7f03-8682-76a52604a84a');
+      expect(opened, JSON.stringify(opened)).toMatchObject({ disposition: 'succeeded' });
+      const established = await f.run(
+        'tu_00000000-0000-7e49-8268-e35715b55d0c',
+        0,
+        'launch_00000000-0000-7f03-8682-76a52604a84a',
+        ['openkit-work']
+      );
+      expect(established, JSON.stringify(established)).toMatchObject({ disposition: 'succeeded' });
+      await vi.waitFor(() => expect(f.finalStatuses).toHaveLength(1), { timeout: 20000 });
+      await waitIdle(f);
+      const secondTurnId = 'tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4';
+      const secondTurnEventsPath = join(
+        f.nativeRoot,
+        relative(
+          '/openkit/threads',
+          workerTurnCapturePaths('th_00000000-0000-730e-88b8-d76794f39a2f', 'pi', secondTurnId).root
+        ),
+        'events.jsonl'
+      );
+      f.holdRunningEventAppend(secondTurnId);
+      await f.run(secondTurnId, 1, 'launch_00000000-0000-7f03-8682-76a52604a84a', ['openkit-work']);
+      await vi.waitFor(() => expect(f.inference.requests).toHaveLength(2), { timeout: 20000 });
+      // Hold the first running heartbeat event-append until a second running heartbeat is durable and queued behind it.
+      await vi.waitFor(() => expect(f.heldRunningEventAppendCount()).toBe(1), { timeout: 10000 });
+      await vi.waitFor(
+        () => {
+          const runningHeartbeats = readFileSync(secondTurnEventsPath, 'utf8')
+            .split('\n')
+            .filter(Boolean)
+            .map(
+              (line) =>
+                JSON.parse(line) as { event?: { type?: string; data?: { status?: string } } }
+            )
+            .filter(
+              (record) =>
+                record.event?.type === 'worker.heartbeat' &&
+                record.event?.data?.status === 'running'
+            );
+          expect(runningHeartbeats.length).toBeGreaterThanOrEqual(2);
+        },
+        { timeout: 10000, interval: 10 }
+      );
+      const interruptSent = Promise.withResolvers<void>();
+      const write = channel!.write.bind(channel!);
+      channel!.write = ((chunk: unknown, ...args: unknown[]) => {
+        const request = JSON.parse(String(chunk));
+        if (request.op === 'interrupt') {
+          interruptSent.resolve();
+          setImmediate(() =>
+            channel!.emit(
+              'data',
+              Buffer.from(
+                `${JSON.stringify({
+                  id: request.id,
+                  ok: true,
+                  result: { outcome: ['interrupted'] },
+                })}\n`
+              )
+            )
+          );
+          const cb = args.at(-1);
+          if (typeof cb === 'function') cb();
+          return true;
+        }
+        return (write as (...args: unknown[]) => boolean)(chunk, ...args);
+      }) as Duplex['write'];
+      const interrupting = f.send('turn.interrupt', {
+        ...f.selector('launch_00000000-0000-7f03-8682-76a52604a84a'),
+        turnId: secondTurnId,
+        leaseId: `lease-${secondTurnId}`,
+        purpose: 'interrupt',
+      });
+      await interruptSent.promise;
+      f.releaseHeldEventAppends();
+      await interrupting;
+      await waitIdle(f);
+      expect(f.bindings[0]!.childState()).toBe('absent');
+      const secondFinals = f.finalStatuses.filter(
+        (status) => status.lineage.turnId === secondTurnId
+      );
+      expect(secondFinals).toHaveLength(1);
+      expect(secondFinals[0]!.body.status).toBe('failed');
     },
     TIMEOUT
   );

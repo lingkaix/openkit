@@ -13,6 +13,7 @@ import { RUNTIME_CONTENT_CHUNK_BYTES, type RuntimeObservation } from './runtime-
 
 const appendControl = vi.hoisted(() => ({
   completed: [] as string[],
+  failIf: null as ((data: string) => Error | null) | null,
   holdNext: false,
   release: null as (() => void) | null,
   secondCompleted: null as (() => void) | null,
@@ -37,6 +38,11 @@ vi.mock('node:fs/promises', async (importOriginal) => {
         await new Promise<void>((resolve) => {
           appendControl.release = resolve;
         });
+      }
+      const injectedError = appendControl.failIf?.(String(args[1]));
+      if (injectedError) {
+        appendControl.settled?.();
+        throw injectedError;
       }
       const result = await actual.appendFile(...args).finally(() => appendControl.settled?.());
       appendControl.completed.push(String(args[1]));
@@ -390,6 +396,131 @@ describe('WorkerTranscriptWriter', () => {
       expect(appendEvent).not.toHaveBeenCalled();
       expect(existsSync(join(sessionDir, 'events.jsonl'))).toBe(false);
     } finally {
+      rmSync(sessionDir, { recursive: true, force: true });
+    }
+  });
+
+  it('drainLiveEvents resolves when stopLiveEvents suppresses a queued event, and still throws a real delivery error', async () => {
+    const sessionDir = mkdtempSync(join(tmpdir(), 'openkit-transcript-drain-stopped-'));
+    const failingSessionDir = mkdtempSync(join(tmpdir(), 'openkit-transcript-drain-real-err-'));
+    const reusedSessionDir = mkdtempSync(join(tmpdir(), 'openkit-transcript-drain-reused-err-'));
+    try {
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const stopReason = new Error('live output cancelled');
+      const writer = new WorkerTranscriptWriter({
+        appendEvent: async (record) => {
+          if (record.sequence === 0) {
+            entered.resolve();
+            await release.promise;
+          }
+        },
+        lineage,
+        sessionDir,
+      });
+
+      const first = writer.writeAndAppendEvent({
+        data: { status: 'running' },
+        type: 'worker.heartbeat',
+      });
+      const second = writer.writeAndAppendEvent({
+        data: { status: 'running' },
+        type: 'worker.heartbeat',
+      });
+      await entered.promise;
+      writer.stopLiveEvents(stopReason);
+      expect(writer.liveEventsStopped).toBe(true);
+      release.resolve();
+
+      await first;
+      await expect(second).rejects.toBe(stopReason);
+      expect(writer.liveEventsIncomplete).toBe(true);
+      await expect(writer.drainLiveEvents()).resolves.toBeUndefined();
+
+      // A real live-delivery failure must still reject drainLiveEvents, even when stopLiveEvents is called afterwards.
+      const realError = new Error('upstream live append rejected');
+      const failingEntered = Promise.withResolvers<void>();
+      const failingRelease = Promise.withResolvers<void>();
+      const failingWriter = new WorkerTranscriptWriter({
+        appendEvent: async () => {
+          failingEntered.resolve();
+          await failingRelease.promise;
+          throw realError;
+        },
+        lineage,
+        sessionDir: failingSessionDir,
+      });
+      const failingFirst = failingWriter.writeAndAppendEvent({ type: 'worker.ready' });
+      const failingSecond = failingWriter.writeAndAppendEvent({
+        data: { status: 'running' },
+        type: 'worker.heartbeat',
+      });
+      await failingEntered.promise;
+      failingWriter.stopLiveEvents(stopReason);
+      failingRelease.resolve();
+      await expect(failingFirst).rejects.toBe(realError);
+      await expect(failingSecond).rejects.toBe(realError);
+      await expect(failingWriter.drainLiveEvents()).rejects.toBe(realError);
+
+      // Reusing the same Error instance for stopLiveEvents cannot hide an already-failed delivery.
+      const reusedError = new Error('reused delivery failure');
+      const reusedWriter = new WorkerTranscriptWriter({
+        appendEvent: async () => {
+          throw reusedError;
+        },
+        lineage,
+        sessionDir: reusedSessionDir,
+      });
+      await expect(reusedWriter.writeAndAppendEvent({ type: 'worker.ready' })).rejects.toBe(
+        reusedError
+      );
+      reusedWriter.stopLiveEvents(reusedError);
+      await expect(reusedWriter.drainLiveEvents()).rejects.toBe(reusedError);
+    } finally {
+      rmSync(sessionDir, { recursive: true, force: true });
+      rmSync(failingSessionDir, { recursive: true, force: true });
+      rmSync(reusedSessionDir, { recursive: true, force: true });
+    }
+  });
+
+  it('drainLiveEvents preserves a later local append failure after an earlier event is suppressed', async () => {
+    const sessionDir = mkdtempSync(join(tmpdir(), 'openkit-transcript-drain-mixed-eio-'));
+    const eio = Object.assign(new Error('EIO: i/o error, write'), { code: 'EIO' });
+    const stopReason = new Error('live output cancelled');
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const appendEvent = vi.fn(async () => {
+      entered.resolve();
+      await release.promise;
+    });
+    const writer = new WorkerTranscriptWriter({ appendEvent, lineage, sessionDir });
+    appendControl.failIf = (line) => (line.includes('"ordinal":3') ? eio : null);
+    try {
+      const first = writer.writeAndAppendEvent({
+        data: { ordinal: 1, status: 'running' },
+        type: 'worker.heartbeat',
+      });
+      const second = writer.writeAndAppendEvent({
+        data: { ordinal: 2, status: 'running' },
+        type: 'worker.heartbeat',
+      });
+      const third = writer.writeAndAppendEvent({
+        data: { ordinal: 3, status: 'running' },
+        type: 'worker.heartbeat',
+      });
+      await entered.promise;
+      writer.stopLiveEvents(stopReason);
+      release.resolve();
+
+      await first;
+      await expect(second).rejects.toBe(stopReason);
+      await expect(third).rejects.toBe(eio);
+      expect(appendEvent).toHaveBeenCalledTimes(1);
+      expect(writer.liveEventsIncomplete).toBe(true);
+      await expect(writer.drainLiveEvents()).rejects.toBe(eio);
+    } finally {
+      appendControl.failIf = null;
+      release.resolve();
       rmSync(sessionDir, { recursive: true, force: true });
     }
   });
