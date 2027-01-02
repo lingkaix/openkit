@@ -244,8 +244,27 @@ it('UI Tools: publishes a page in the Thread of the Worker, and gives a client i
     structuredContent: { threadId: task.threadId, turnId: task.turnId },
     _meta: { ui: { resourceUri: `ui://openkit/generative/${id}` } },
   });
+  const resourceMessages = JSON.parse(result.content[1].resource.text);
+  expect(resourceMessages).toMatchObject([
+    { version: 'v0.9', createSurface: { surfaceId: 'view' } },
+    { version: 'v0.9', updateComponents: { surfaceId: 'view' } },
+  ]);
   expect(await read('generative-ui.get', { presentationId: id })).toMatchObject({
     fallbackText: 'View teal',
+    messages: [
+      expect.objectContaining({
+        version: 'v0.9',
+        createSurface: expect.objectContaining({ surfaceId: 'view' }),
+      }),
+      expect.objectContaining({
+        version: 'v0.9',
+        updateComponents: expect.objectContaining({ surfaceId: 'view' }),
+      }),
+      expect.objectContaining({
+        version: 'v0.9',
+        updateDataModel: { path: '/', surfaceId: 'view', value: { text: 'Answer teal' } },
+      }),
+    ],
   });
 });
 
@@ -274,16 +293,22 @@ it('Kernel Tools: a change that took effect is told as done, and a read is refus
 });
 
 it('Kernel Tools, UI Tools: refuses a place that the model names, and a Workspace that is not its own', async () => {
-  const { worker, read } = await runWorker(seed);
+  const { worker, read, task } = await runWorker(seed);
   for (const place of [
     { workspaceId: `ws_${randomUUID()}` },
     { threadId: `th_${randomUUID()}` },
     { actor: { kind: 'user', id: 'someone' } },
-  ])
+  ]) {
     expect(await call(worker, 'generative-ui_publish', { ...page('red'), ...place })).toMatchObject(
       { isError: true, structuredContent: { code: 'bound_input_conflict' } }
     );
+  }
+  expect(
+    await call(worker, 'kernel_apps_create', { ...NOTES, workspaceId: `ws_${randomUUID()}` })
+  ).toMatchObject({ isError: true, structuredContent: { code: 'bound_input_conflict' } });
   expect((await read('kernel.apps.list')).items).toEqual([]);
+  const { items: threadItems } = await read('thread.items', { threadId: task.threadId });
+  expect(threadItems.filter((item: { type: string }) => item.type === 'generative-ui')).toEqual([]);
 });
 
 it('A-PRT-73, A-PRT-74: waits for the approval of a person, and then runs exactly the call that they saw', async () => {
@@ -304,7 +329,9 @@ it('A-PRT-73, A-PRT-74: waits for the approval of a person, and then runs exactl
       requestId
     )
   );
-  expect((await read('kernel.apps.list')).items).toMatchObject([{ title: 'Notes' }]);
+  expect((await read('kernel.apps.list')).items).toMatchObject([
+    { title: 'Notes', purpose: 'Keep notes.' },
+  ]);
 });
 
 it('A-PRT-73: a call that its operation would refuse asks nobody for an approval', async () => {

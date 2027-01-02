@@ -389,7 +389,18 @@ it('A-PRT-68: what people asked is shown also when no Turn of the waiting Agent 
   await deny(await ask('Publish?'));
   await deny(personal);
   await deliverOutcomes(fixture.dataRoot, fixture.workspaceId, threadId);
-  expect((await listThreadTurns(core(), threadId)).slice(2)).toMatchObject([{ agentId: null }]);
+  const laterTurns = (await listThreadTurns(core(), threadId)).slice(2);
+  expect(laterTurns).toMatchObject([{ agentId: null }]);
+  const localTurn = await getTurn(core(), laterTurns[0]!.id);
+  expect(localTurn.items).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        type: 'approval-decision',
+        approvalRequestId: personal.requestId,
+        decision: 'denied',
+      }),
+    ])
+  );
   expect(await waiting()).not.toBeNull();
 });
 
@@ -400,7 +411,18 @@ it('A-PRT-70: an outcome that nobody can receive is only shown in its Thread', a
   await deliverOutcomes(fixture.dataRoot, fixture.workspaceId, threadId, lost);
   const turns = await listThreadTurns(core(), threadId);
   expect(turns).toHaveLength(before + 1);
-  expect(turns.filter(({ agentId }) => agentId === null)).toMatchObject([{ status: 'completed' }]);
+  const localTurns = turns.filter(({ agentId }) => agentId === null);
+  expect(localTurns).toMatchObject([{ status: 'completed' }]);
+  const localTurn = await getTurn(core(), localTurns[0]!.id);
+  expect(localTurn.items).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        type: 'approval-decision',
+        approvalRequestId: gate.requestId,
+        decision: 'denied',
+      }),
+    ])
+  );
   expect(await deliveryOf(gate)).toBe('closed-out');
   expect(await waiting()).toBeNull();
   expect(await startForOutcomes()).toBeNull();

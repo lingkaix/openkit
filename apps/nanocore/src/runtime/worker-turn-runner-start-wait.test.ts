@@ -89,7 +89,7 @@ describe('WorkerTurnRunner placement wait guards', () => {
     try {
       const turn = await ctx.enqueueTurn('Wait for first sync');
       await enteredPromise;
-      // Give the pump a couple of turns while first Sync stays open: must NOT take a place.
+      // Hold long enough for off-Main selectReadyTargetForTurn IPC to finish if the first-Sync guard broke: must NOT take a place or inspect an image.
       await new Promise((resolve) => setTimeout(resolve, 100));
       expect(ctx.inspectImageSpy).not.toHaveBeenCalled();
       expect(ctx.runner.turnExecution.startWait(turn.turnId)).toBeNull();

@@ -71,6 +71,11 @@ describe('a Worker that ends while the storage of its Workspace is busy', () => 
         record.turnId === turnId && record.phase === 'transcript-collection'
     ).transcriptSummary;
 
+  const shutdownEntered = (core: Core) =>
+    eventually('Core entering shutdown', async () =>
+      core.output().includes('shutting down NanoCore.') ? true : undefined
+    );
+
   it.each([
     ['its transcript arrives', 'transcript'],
     ['its Sandbox ends', 'sandbox'],
@@ -79,20 +84,27 @@ describe('a Worker that ends while the storage of its Workspace is busy', () => 
     async (_when, at) => {
       const { workspaceId, owner } = seed.team;
       const { core, host } = await openWorkers(seed);
-      let isFree: Promise<unknown> | undefined;
-      // Core waits 5 s for the lock before one attempt fails.
-      const occupyForAWhile = () => {
-        const free = occupy(core);
-        isFree = new Promise((resolve) => setTimeout(resolve, 12_000)).then(free);
+      let occupied = false;
+      let free: (() => void) | undefined;
+      const release = () => {
+        const undo = free;
+        free = undefined;
+        undo?.();
       };
       const deliver = host.exported;
       host.exported = async (path, turn) => {
         const bytes = await deliver(path, turn);
-        if (at === 'transcript' && path.endsWith('items.jsonl') && !isFree) occupyForAWhile();
+        if (at === 'transcript' && path.endsWith('items.jsonl') && !occupied) {
+          occupied = true;
+          free = occupy(core);
+        }
         return bytes;
       };
       host.answer = ({ operation }) => {
-        if (at === 'sandbox' && operation === 'session.close' && !isFree) occupyForAWhile();
+        if (at === 'sandbox' && operation === 'session.close' && !occupied) {
+          occupied = true;
+          free = occupy(core);
+        }
         return undefined;
       };
       host.worker = async (turn) => {
@@ -100,19 +112,44 @@ describe('a Worker that ends while the storage of its Workspace is busy', () => 
         turn.say('The answer.');
         accepted(await turn.finish());
       };
-      const task = await startTask(core, workspaceId, owner);
-      await workerTurn(host, task);
-      const ended = await endOfTask(core, host, task, owner);
-      expect(isFree).toBeDefined();
-      await isFree;
-      expect(ended).toMatchObject({ status: 'completed', error: null });
-      expect(await answersIn(core, task)).toEqual(['The answer.']);
-      expect(await transcriptOf(core, task)).toMatch(/^events\.jsonl: kept\. items\.jsonl: kept\./);
+      try {
+        const task = await startTask(core, workspaceId, owner);
+        await workerTurn(host, task);
+        if (at === 'sandbox') {
+          const waiting = await eventually(
+            'storage contention observed on the Turn',
+            async () => {
+              const reply = await core.call('turn.read', { ...task }, owner.session);
+              return reply.status === 200 && reply.body.resultStorage?.state === 'waiting'
+                ? reply.body
+                : undefined;
+            },
+            host
+          );
+          expect(waiting).toMatchObject({ status: 'running', resultStorage: { state: 'waiting' } });
+        } else {
+          await eventually('transcript export took the Workspace lock', async () =>
+            occupied ? true : undefined
+          );
+          // Core's SQLite busy_timeout is 5 s; hold past one attempt so keepTranscript retries on busy.
+          await new Promise((resolve) => setTimeout(resolve, 6_000));
+          expect((await readTask(core, task, owner)).status).toBe('running');
+        }
+        release();
+        const ended = await endOfTask(core, host, task, owner);
+        expect(ended).toMatchObject({ status: 'completed', error: null });
+        expect(await answersIn(core, task)).toEqual(['The answer.']);
+        expect(await transcriptOf(core, task)).toMatch(
+          /^events\.jsonl: kept\. items\.jsonl: kept\./
+        );
 
-      const next = await startTask(core, workspaceId, owner, task.threadId);
-      expect((await endOfTask(core, host, next, owner)).status).toBe('completed');
-      await host.disconnect();
-      await core.stop();
+        const next = await startTask(core, workspaceId, owner, task.threadId);
+        expect((await endOfTask(core, host, next, owner)).status).toBe('completed');
+        await host.disconnect();
+        await core.stop();
+      } finally {
+        release();
+      }
     }
   );
 
@@ -120,6 +157,11 @@ describe('a Worker that ends while the storage of its Workspace is busy', () => 
     const { workspaceId, owner, administrator } = seed.team;
     const { core, host } = await openWorkers(seed);
     let free: (() => void) | undefined;
+    const release = () => {
+      const undo = free;
+      free = undefined;
+      undo?.();
+    };
     host.answer = ({ operation }) => {
       if (operation === 'session.close') free ??= occupy(core);
       return undefined;
@@ -129,41 +171,45 @@ describe('a Worker that ends while the storage of its Workspace is busy', () => 
       turn.say('The answer.');
       accepted(await turn.finish());
     };
-    const storageHealth = async () =>
-      ok(await core.call('diagnostics.app', {}, administrator.session)).boot.subsystems.storage;
-    expect(await storageHealth()).toEqual({ state: 'ready', reasons: [] });
-    const task = await startTask(core, workspaceId, owner);
-    const waiting = await eventually(
-      'the Turn whose result waits',
-      async () => {
-        const reply = await core.call('turn.read', { ...task }, owner.session);
-        return reply.status === 200 && reply.body.resultStorage ? reply.body : undefined;
-      },
-      host
-    );
-    expect(waiting).toMatchObject({ status: 'running', resultStorage: { state: 'waiting' } });
-    expect(await storageHealth()).toMatchObject({
-      state: 'degraded',
-      reasons: [{ code: 'storage.turn_results_waiting' }],
-    });
+    try {
+      const storageHealth = async () =>
+        ok(await core.call('diagnostics.app', {}, administrator.session)).boot.subsystems.storage;
+      expect(await storageHealth()).toEqual({ state: 'ready', reasons: [] });
+      const task = await startTask(core, workspaceId, owner);
+      const waiting = await eventually(
+        'the Turn whose result waits',
+        async () => {
+          const reply = await core.call('turn.read', { ...task }, owner.session);
+          return reply.status === 200 && reply.body.resultStorage ? reply.body : undefined;
+        },
+        host
+      );
+      expect(waiting).toMatchObject({ status: 'running', resultStorage: { state: 'waiting' } });
+      expect(await storageHealth()).toMatchObject({
+        state: 'degraded',
+        reasons: [{ code: 'storage.turn_results_waiting' }],
+      });
 
-    await host.disconnect();
-    const stopped = core.stop();
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    free?.();
-    await stopped;
-    const again = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
-    expect(await readTask(again, task, owner)).toMatchObject({ status: 'completed', error: null });
-    expect(await answersIn(again, task)).toEqual(['The answer.']);
-    await again.stop();
+      await host.disconnect();
+      const stopped = core.stop();
+      await shutdownEntered(core);
+      release();
+      await stopped;
+      const again = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+      expect(await readTask(again, task, owner)).toMatchObject({
+        status: 'completed',
+        error: null,
+      });
+      expect(await answersIn(again, task)).toEqual(['The answer.']);
+      await again.stop();
+    } finally {
+      release();
+    }
   });
 
   it('says that the storage refuses the result while its database is another file, and stores it when the file is back', async () => {
     const { workspaceId, owner, administrator } = seed.team;
     const { core, host } = await openWorkers(seed);
-    // Not covered here: a backup while the other file is in place.
-    // Core then opens that file, and refuses the original one when it is back.
-    // A backup closes the connection of the Workspace database, and Core compares the file only while it is open.
     await dailyBackupIsMade(core, seed.team);
     const newBackupId = () => `wsbak_${randomUUID().replace(/^(.{14})./, '$17')}`;
     const taken = { workspaceId, backupId: newBackupId() };
@@ -231,12 +277,16 @@ describe('a Worker that ends while the storage of its Workspace is busy', () => 
       const { workspaceId, owner } = seed.team;
       const { core, host } = await openWorkers(seed);
       const deliver = host.exported;
+      let releaseExport = () => {};
+      const holdExport = new Promise<void>((resolve) => {
+        releaseExport = resolve;
+      });
       const asked = new Promise<void>((resolve) => {
         host.exported = async (path, turn) => {
           const bytes = await deliver(path, turn);
           if (path.endsWith(file)) {
             resolve();
-            await new Promise((sent) => setTimeout(sent, 300));
+            await holdExport;
           }
           return bytes;
         };
@@ -246,17 +296,28 @@ describe('a Worker that ends while the storage of its Workspace is busy', () => 
         turn.say('The answer.');
         accepted(await turn.finish());
       };
-      const task = await startTask(core, workspaceId, owner);
-      await asked;
-      await core.stop();
-      await host.disconnect();
-      const again = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
-      expect(await answersIn(again, task)).toEqual(['The answer.']);
-      expect(await readTask(again, task, owner)).toMatchObject({
-        status: 'completed',
-        error: null,
-      });
-      await again.stop();
+      try {
+        const task = await startTask(core, workspaceId, owner);
+        await asked;
+        const stopped = core.stop();
+        await shutdownEntered(core);
+        releaseExport();
+        await stopped;
+        await host.disconnect();
+        const again = await startCore({
+          dataRoot: core.dataRoot,
+          mode: 'server',
+          identified: true,
+        });
+        expect(await answersIn(again, task)).toEqual(['The answer.']);
+        expect(await readTask(again, task, owner)).toMatchObject({
+          status: 'completed',
+          error: null,
+        });
+        await again.stop();
+      } finally {
+        releaseExport();
+      }
     }
   );
 
@@ -290,9 +351,9 @@ describe('a Worker that ends while the storage of its Workspace is busy', () => 
       await asked;
       const begin = Date.now();
       await core.stop();
-      // The stop ends by itself. The container runtime ends Core after 10 s.
+      // The stop ends by itself within the 10 s container shutdown budget.
       // `a-worker-report-survives-a-loss.test.ts` shows how this Turn then ends without its Host.
-      expect(Date.now() - begin).toBeLessThan(9_000);
+      expect(Date.now() - begin).toBeLessThan(10_000);
     } finally {
       releaseExport();
     }

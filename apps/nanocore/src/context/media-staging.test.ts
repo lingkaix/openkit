@@ -182,6 +182,29 @@ it('copies producer-owned bytes, verifies the complete source, and retains priva
   await expect(result).resolves.toBe('processed');
   expect(readdirSync(f.root)).toEqual([]);
   expect(f.releases()).toBe(1);
+
+  // Verify the complete source digest check catches same-length corrupted bytes before consumption.
+  const corrupted = Buffer.from(expected);
+  corrupted[0] = (corrupted[0] ?? 0) ^ 0xff;
+  let corruptedConsumed = false;
+  const corruptedFailure = await stage(
+    f,
+    {
+      ...f.source,
+      async *open() {
+        yield corrupted;
+      },
+    },
+    new AbortController().signal,
+    async () => {
+      corruptedConsumed = true;
+    }
+  ).catch((error: unknown) => error);
+  expect(corruptedFailure).toBeInstanceOf(MediaProcessFailure);
+  expect(corruptedFailure).toMatchObject({ reason: 'source-changed', message: 'source-changed' });
+  expect(corruptedConsumed).toBe(false);
+  expect(readdirSync(f.root)).toEqual([]);
+  expect(f.releases()).toBe(2);
 });
 
 it('cancels a stalled source and cleans up without waiting for its uncooperative return', async () => {

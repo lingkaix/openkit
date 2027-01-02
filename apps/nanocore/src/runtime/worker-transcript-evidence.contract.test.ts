@@ -212,21 +212,36 @@ describe('evidence of a Worker transcript', () => {
 
   it('keeps what an ended Core had stored of a Worker that reported its end', async () => {
     // A-STO-92, A-FLT-57. The files are stored before Core asks for the changes of the Workspace.
+    const preCrashFiles = new Map<string, Buffer>();
     const { core, host, task } = await afterCrash((host, end) => {
+      const deliver = host.exported;
+      host.exported = async (path, turn) => {
+        const bytes = await deliver(path, turn);
+        if (bytes) preCrashFiles.set(path.split('/').at(-1) as string, bytes);
+        return bytes;
+      };
       const report = host.collected;
       host.collected = (mode) => {
         if (mode === 'capture') end();
         return report(mode);
       };
     });
+    const expectedDigests = ['events.jsonl', 'items.jsonl'].map((name) => {
+      const bytes = preCrashFiles.get(name);
+      expect(bytes, `Expected pre-crash export of ${name}`).toBeDefined();
+      return sha256(bytes!);
+    });
+    // Ensure the Host cannot re-export transcripts after reconnect so only what the ended Core already stored satisfies the record.
+    host.exported = () => null;
     await host.connect();
     expect((await endOfTask(core, host, task, seed.team.owner)).status).toBe('completed');
     const { bundles, record } = await evidenceOf(core, task.turnId);
     expect(bundles).toHaveLength(1);
+    expect(bundles[0].contentDigests).toEqual(expectedDigests);
     expect(record).toMatchObject({
       outcome: 'succeeded',
       evidenceBundleIds: [bundles[0].id],
-      contentDigests: bundles[0].contentDigests,
+      contentDigests: expectedDigests,
       transcriptSummary: expect.stringContaining('events.jsonl: kept. items.jsonl: kept.'),
     });
     await host.disconnect();

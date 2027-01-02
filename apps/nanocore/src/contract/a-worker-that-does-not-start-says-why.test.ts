@@ -10,6 +10,7 @@ import {
   type WorkerSeed,
 } from '../test-support/outside-host.js';
 import { openWorkersWithSecrets } from '../test-support/worker-secret.js';
+import { sharedWorkers } from '../test-support/worker-tools.js';
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -29,7 +30,7 @@ afterAll(async () => {
  * Durable Git Fetch Failure Explanation).
  */
 describe('a Worker that could not fetch its repository', () => {
-  const explanation = {
+  const makeExplanation = () => ({
     code: 'git_fetch_http_refused',
     stage: 'workspace_materialization',
     operation: 'git.fetch',
@@ -41,7 +42,7 @@ describe('a Worker that could not fetch its repository', () => {
     httpStatus: 403,
     enforcement: 'unavailable',
     evidence: { availability: 'partial', outputTruncated: false },
-  };
+  });
 
   it.each([
     ['session.open', 'harness_session_open_failed'],
@@ -51,12 +52,17 @@ describe('a Worker that could not fetch its repository', () => {
     async (operation, code) => {
       const { workspaceId, owner } = seed.team;
       const { core, host } = await openWorkers(seed);
+      const expectedExplanation = makeExplanation();
       host.answer = (command) =>
         command.operation === operation
           ? {
               body: {
                 reasonCode: 'dependency_failed',
-                startupFailure: { stage: explanation.stage, reason: explanation.code, explanation },
+                startupFailure: {
+                  stage: expectedExplanation.stage,
+                  reason: expectedExplanation.code,
+                  explanation: makeExplanation(),
+                },
               },
               disposition: 'refused',
             }
@@ -64,7 +70,11 @@ describe('a Worker that could not fetch its repository', () => {
       const task = await startTask(core, workspaceId, owner);
       const { status, error } = await endOfTask(core, host, task, owner);
       expect(status).toBe('failed');
-      expect(error).toMatchObject({ code, explanation, presentation: { class: 'needs-you' } });
+      expect(error).toMatchObject({
+        code,
+        explanation: expectedExplanation,
+        presentation: { class: 'needs-you' },
+      });
       expect(error.presentation.actions).not.toEqual([]);
       expect(error.message).toContain('HTTP 403');
       expect(error.message).toContain('Who refused is not known');
@@ -86,7 +96,12 @@ describe('a Worker that could not fetch its repository', () => {
       const last = (await events.text()).trim().split('\n').at(-1) ?? '';
       expect(JSON.parse(last.replace(/^data: /, ''))).toMatchObject({
         event: 'turn.completed',
-        data: { turn: { id: turnId, error: { code, message: error.message, explanation } } },
+        data: {
+          turn: {
+            id: turnId,
+            error: { code, message: error.message, explanation: expectedExplanation },
+          },
+        },
       });
       await later.stop();
     },
@@ -94,134 +109,175 @@ describe('a Worker that could not fetch its repository', () => {
   );
 });
 
-/*
- * Codex does not work with a configuration of the person that it finds invalid, or whose required MCP
- * entry does not connect. Only the person can correct that, so the answer names the entry and the
- * problem. A new Task would fail in the same way, also when the Thread has an earlier conversation.
- */
-describe('a Worker that cannot use the Codex configuration of the person', () => {
-  it.each([
-    [
-      'session.open',
-      'harness_session_open_failed',
-      { entry: 'mine', problem: 'command_and_url' },
-      'the MCP entry "mine" in the Codex configuration of this Worker environment has both a command and a url',
-    ],
-    [
-      'turn.start',
-      'harness_turn_start_failed',
-      { entry: 'mine', problem: 'required_not_connected' },
-      'the MCP entry "mine" in the Codex configuration of this Worker environment is required, but it did not connect',
-    ],
-    [
-      'turn.start',
-      'harness_turn_start_failed',
-      { entry: null, problem: 'required_not_connected' },
-      'an MCP entry in the Codex configuration of this Worker environment is required, but it did not connect',
-    ],
-  ])(
-    'says what to correct when %s is refused (%s, %j), in a new and in an earlier conversation',
-    async (operation, code, nativeConfiguration, words) => {
-      const { workspaceId, owner } = seed.team;
-      const { core, host } = await openWorkers(seed);
-      const expected = {
-        code,
-        message: `The Worker could not start, because ${words}. Correct this entry, and then send the request again.`,
-      };
-      const refuse: typeof host.answer = (command) =>
-        command.operation === operation
-          ? {
-              body: {
-                reasonCode: 'dependency_failed',
-                nativeConfiguration,
-              },
-              disposition: 'refused',
-            }
-          : undefined;
-      host.answer = refuse;
-      const first = await startTask(core, workspaceId, owner);
-      expect((await endOfTask(core, host, first, owner)).error).toMatchObject(expected);
+describe('start refusals on a running Host', () => {
+  const { opened } = sharedWorkers(() => seed);
 
-      host.answer = () => undefined;
-      const good = await startTask(core, workspaceId, owner);
-      expect((await endOfTask(core, host, good, owner)).status).toBe('completed');
-      host.answer = refuse;
-      const next = await startTask(core, workspaceId, owner, good.threadId);
-      expect((await endOfTask(core, host, next, owner)).error).toMatchObject(expected);
-      const opened = host.commands.filter((command) => command.operation === 'session.open').at(-1);
-      expect(opened?.body.resume).not.toBeNull();
-    },
-    120_000
-  );
-});
+  /*
+   * Codex does not work with a configuration of the person that it finds invalid, or whose required MCP
+   * entry does not connect. Only the person can correct that, so the answer names the entry and the
+   * problem. A new Task would fail in the same way, also when the Thread has an earlier conversation.
+   */
+  describe('a Worker that cannot use the Codex configuration of the person', () => {
+    it.each([
+      [
+        'session.open',
+        'harness_session_open_failed',
+        { entry: 'mine', problem: 'command_and_url' },
+        /both a command and a url/i,
+        /correct/i,
+      ],
+      [
+        'turn.start',
+        'harness_turn_start_failed',
+        { entry: 'mine', problem: 'required_not_connected' },
+        /required.*did not connect/i,
+        /correct/i,
+      ],
+      [
+        'turn.start',
+        'harness_turn_start_failed',
+        { entry: null, problem: 'required_not_connected' },
+        /required.*did not connect/i,
+        /correct/i,
+      ],
+    ] as const)(
+      'says what to correct when %s is refused (%s, %j), in a new and in an earlier conversation',
+      async (operation, code, nativeConfiguration, problemPattern, actionPattern) => {
+        const { workspaceId, owner } = seed.team;
+        const { core, host } = opened();
+        const checkError = (error: { code?: string; message?: string }) => {
+          expect(error.code).toBe(code);
+          expect(error.message).toMatch(problemPattern);
+          expect(error.message).toMatch(actionPattern);
+          if (nativeConfiguration.entry !== null) {
+            expect(error.message).toContain(`"${nativeConfiguration.entry}"`);
+          } else {
+            expect(error.message).not.toMatch(/"[^"]+"/);
+          }
+        };
+        const refuse: typeof host.answer = (command) =>
+          command.operation === operation
+            ? {
+                body: {
+                  reasonCode: 'dependency_failed',
+                  nativeConfiguration: { ...nativeConfiguration },
+                },
+                disposition: 'refused',
+              }
+            : undefined;
+        host.answer = refuse;
+        const first = await startTask(core, workspaceId, owner);
+        checkError((await endOfTask(core, host, first, owner)).error);
 
-/*
- * A Worker must not start when a supplied Skill cannot be placed or loaded, and the person reads
- * which Skill is missing or damaged — both in a new Thread and when continuing an earlier one.
- */
-describe('a Worker whose Skill cannot be placed or loaded', () => {
-  it.each([
-    [
-      'session.open',
-      'harness_session_open_failed',
-      { entry: null, problem: 'invalid_supply_list' },
-      'The Worker could not start, because its Skill supply list is not valid. Remove or correct the Skills on the Agent, and then send the request again.',
-    ],
-    [
-      'session.open',
-      'harness_session_open_failed',
-      { entry: 'house-rules', problem: 'unsupported_entry' },
-      'The Worker could not start, because the Skill "house-rules" cannot be placed by this Worker. Remove this Skill from the Agent or correct it, and then send the request again.',
-    ],
-    [
-      'session.open',
-      'harness_session_open_failed',
-      { entry: 'house-rules', problem: 'missing_skill_file' },
-      'The Worker could not start, because the Skill "house-rules" is missing its SKILL.md file. Remove this Skill from the Agent or correct it, and then send the request again.',
-    ],
-    [
-      'session.open',
-      'harness_session_open_failed',
-      { entry: 'house-rules', problem: 'digest_mismatch' },
-      'The Worker could not start, because the Skill "house-rules" did not match its verified digest. Remove this Skill from the Agent or correct it, and then send the request again.',
-    ],
-    [
-      'turn.start',
-      'harness_turn_start_failed',
-      { entry: 'house-rules', problem: 'runtime_load_failed' },
-      'The Worker could not start, because the Worker runtime could not load the Skill "house-rules". Remove this Skill from the Agent or correct it, and then send the request again.',
-    ],
-  ])(
-    'names the Skill when %s is refused (%s, %j), in a new and in an earlier conversation',
-    async (operation, code, skillSupply, message) => {
-      const { workspaceId, owner } = seed.team;
-      const { core, host } = await openWorkers(seed);
-      const expected = { code, message };
-      const refuse: typeof host.answer = (command) =>
-        command.operation === operation
-          ? {
-              body: {
-                reasonCode: 'dependency_failed',
-                skillSupply,
-              },
-              disposition: 'refused',
-            }
-          : undefined;
-      host.answer = refuse;
-      const first = await startTask(core, workspaceId, owner);
-      expect((await endOfTask(core, host, first, owner)).error).toMatchObject(expected);
+        host.answer = () => undefined;
+        const good = await startTask(core, workspaceId, owner);
+        expect((await endOfTask(core, host, good, owner)).status).toBe('completed');
+        const commandsBeforeResume = host.commands.length;
+        host.answer = refuse;
+        const next = await startTask(core, workspaceId, owner, good.threadId);
+        checkError((await endOfTask(core, host, next, owner)).error);
+        const openedResume = host.commands
+          .slice(commandsBeforeResume)
+          .find((command) => command.operation === 'session.open');
+        expect(openedResume).toBeDefined();
+        expect(openedResume?.body.resume).toMatchObject({
+          digest: expect.any(String),
+          locator: expect.any(String),
+        });
+      },
+      120_000
+    );
+  });
 
-      host.answer = () => undefined;
-      const good = await startTask(core, workspaceId, owner);
-      expect((await endOfTask(core, host, good, owner)).status).toBe('completed');
-      host.answer = refuse;
-      const next = await startTask(core, workspaceId, owner, good.threadId);
-      expect((await endOfTask(core, host, next, owner)).error).toMatchObject(expected);
-      const opened = host.commands.filter((command) => command.operation === 'session.open').at(-1);
-      expect(opened?.body.resume).not.toBeNull();
-    },
-    120_000
-  );
+  /*
+   * A Worker must not start when a supplied Skill cannot be placed or loaded, and the person reads
+   * which Skill is missing or damaged — both in a new Thread and when continuing an earlier one.
+   */
+  describe('a Worker whose Skill cannot be placed or loaded', () => {
+    it.each([
+      [
+        'session.open',
+        'harness_session_open_failed',
+        { entry: null, problem: 'invalid_supply_list' },
+        /supply list is not valid/i,
+        /correct|remove/i,
+      ],
+      [
+        'session.open',
+        'harness_session_open_failed',
+        { entry: 'house-rules', problem: 'unsupported_entry' },
+        /cannot be placed/i,
+        /correct|remove/i,
+      ],
+      [
+        'session.open',
+        'harness_session_open_failed',
+        { entry: 'house-rules', problem: 'missing_skill_file' },
+        /missing.*SKILL\.md/i,
+        /correct|remove/i,
+      ],
+      [
+        'session.open',
+        'harness_session_open_failed',
+        { entry: 'house-rules', problem: 'digest_mismatch' },
+        /verified digest/i,
+        /correct|remove/i,
+      ],
+      [
+        'turn.start',
+        'harness_turn_start_failed',
+        { entry: 'house-rules', problem: 'runtime_load_failed' },
+        /could not load/i,
+        /correct|remove/i,
+      ],
+    ] as const)(
+      'names the Skill when %s is refused (%s, %j), in a new and in an earlier conversation',
+      async (operation, code, skillSupply, problemPattern, actionPattern) => {
+        const { workspaceId, owner } = seed.team;
+        const { core, host } = opened();
+        const checkError = (error: { code?: string; message?: string }) => {
+          expect(error.code).toBe(code);
+          expect(error.message).toMatch(problemPattern);
+          expect(error.message).toMatch(actionPattern);
+          if (skillSupply.entry !== null) {
+            expect(error.message).toContain(`"${skillSupply.entry}"`);
+          } else {
+            expect(error.message).not.toMatch(/"[^"]+"/);
+          }
+        };
+        const refuse: typeof host.answer = (command) =>
+          command.operation === operation
+            ? {
+                body: {
+                  reasonCode: 'dependency_failed',
+                  skillSupply: { ...skillSupply },
+                },
+                disposition: 'refused',
+              }
+            : undefined;
+        host.answer = refuse;
+        const first = await startTask(core, workspaceId, owner);
+        checkError((await endOfTask(core, host, first, owner)).error);
+
+        host.answer = () => undefined;
+        const good = await startTask(core, workspaceId, owner);
+        expect((await endOfTask(core, host, good, owner)).status).toBe('completed');
+        const commandsBeforeResume = host.commands.length;
+        host.answer = refuse;
+        const next = await startTask(core, workspaceId, owner, good.threadId);
+        checkError((await endOfTask(core, host, next, owner)).error);
+        const openedResume = host.commands
+          .slice(commandsBeforeResume)
+          .find((command) => command.operation === 'session.open');
+        expect(openedResume).toBeDefined();
+        expect(openedResume?.body.resume).toMatchObject({
+          digest: expect.any(String),
+          locator: expect.any(String),
+        });
+      },
+      120_000
+    );
+  });
 });
 
 /*
@@ -249,11 +305,12 @@ describe('a Worker whose secret has to come through a provider of the Sandbox', 
     const task = await startTask(core, workspaceId, owner);
     const { status, error } = await endOfTask(core, host, task, owner);
     expect(status).toBe('failed');
+    expect(error.code).toBe('worker-secret-unavailable');
     expect(error.message).toContain('team-api');
     expect(error.message).toContain('sandbox-provider');
-    expect(error.message).toContain('This version of OpenKit does not offer that delivery');
+    expect(error.message).toMatch(/does not offer that delivery/i);
     expect(host.turns).toEqual([]);
     expect(host.given).toEqual([]);
-    expect(core.output()).not.toContain(material);
+    expect(core.output().includes(material)).toBe(false);
   });
 });

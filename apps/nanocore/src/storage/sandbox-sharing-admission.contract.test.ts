@@ -32,6 +32,7 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AuthoredAgentConfigSchema } from '../agents/manifest.js';
 import { type ResolvedAgentSetup, resolveAgentSandboxNetwork } from '../agents/setup-resolver.js';
+import { insertOpenKitAccessTokenRecordInTx } from '../auth/identity-tx.js';
 import { commandSender } from '../catalog/catalog-operations.js';
 import { readSupplyPolicy } from '../catalog/connector-review.js';
 import {
@@ -81,6 +82,7 @@ import {
   createVaultShareOffMain,
   revokeVaultShareOffMain,
 } from '../vault/vault-storage.js';
+import { controlStoreFor } from './control-store.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { applyServerOwnerJournal } from './migrate.js';
@@ -90,6 +92,7 @@ import {
   createStorageFixture,
   initializeFixturePolicy,
   seedFixtureSession,
+  seedFixtureUsers,
 } from './test-support/storage-fixture.js';
 import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 import { publishFixtureWorkspacePolicy } from './test-support/workspace-restore-policy.js';
@@ -339,14 +342,7 @@ async function setupSharingFixture() {
   const otherUserId = allocateEntityId('usr');
   const fixture = createStorageFixture([userId, otherUserId]);
   cleanupFns.push(() => fixture.close());
-
-  for (const id of [userId, otherUserId]) {
-    fixture.core
-      .prepare(
-        `INSERT OR REPLACE INTO users (id, display_name, email, status) VALUES (?, ?, ?, 'active')`
-      )
-      .run(id, `User ${id}`, `${id}@example.test`);
-  }
+  seedFixtureUsers(fixture);
 
   const nhPath = serverStoragePath(fixture.dataRoot, 'nanohost');
   mkdirSync(dirname(nhPath), { recursive: true });
@@ -359,40 +355,28 @@ async function setupSharingFixture() {
   const tokenA = allocateEntityId('tok');
   const tokenB = allocateEntityId('tok');
   const adminToken = allocateEntityId('tok');
-  const sessionA = allocateEntityId('auth');
-  const sessionB = allocateEntityId('auth');
-  const otherUserSession = allocateEntityId('auth');
-  const nowMs = Date.now();
-  for (const [tokenId, scope, ownerUserId] of [
-    [tokenA, 'workspace', userId],
-    [tokenB, 'workspace', userId],
-    [adminToken, 'server-admin', userId],
-  ] as const) {
-    fixture.core
-      .prepare(
-        `INSERT INTO openkit_access_tokens (
-           token_id, token_hash, owner_user_id, scope,
-           status, issued_at, expires_at, schema_version
-         ) VALUES (?, ?, ?, ?, 'active', ?, '2099-12-31T00:00:00.000Z', 1)`
-      )
-      .run(tokenId, sha256Hex(`tok-${tokenId}`), ownerUserId, scope, BASE_TIME);
-    if (scope === 'workspace') {
-      fixture.core
-        .prepare('INSERT INTO token_workspaces (token_id, workspace_id) VALUES (?, ?)')
-        .run(tokenId, fixture.workspaceId);
+  controlStoreFor(fixture.core).write((tx) => {
+    for (const [tokenId, scope, ownerUserId] of [
+      [tokenA, 'workspace', userId],
+      [tokenB, 'workspace', userId],
+      [adminToken, 'server-admin', userId],
+    ] as const) {
+      insertOpenKitAccessTokenRecordInTx(tx, {
+        tokenId,
+        ownerUserId,
+        tokenHash: sha256Hex(`tok-${tokenId}`),
+        scope,
+        workspaceIds: scope === 'workspace' ? [fixture.workspaceId] : [],
+        issuerRef: null,
+        issuedAt: BASE_TIME,
+        expiresAt: '2099-12-31T00:00:00.000Z',
+      });
     }
-  }
-  for (const [sid, sidUserId] of [
-    [sessionA, userId],
-    [sessionB, userId],
-    [otherUserSession, otherUserId],
-  ] as const) {
-    fixture.core
-      .prepare(
-        `INSERT INTO session (id, expires_at, token, created_at, updated_at, user_id) VALUES (?, ?, ?, ?, ?, ?)`
-      )
-      .run(sid, nowMs + 86_400_000, `st-${sid}`, nowMs, nowMs, sidUserId);
-  }
+  });
+  const sessionA = seedFixtureSession(fixture.dataRoot, userId, 'member').actor.sessionId;
+  const sessionB = seedFixtureSession(fixture.dataRoot, userId, 'member').actor.sessionId;
+  const otherUserSession = seedFixtureSession(fixture.dataRoot, otherUserId, 'member').actor
+    .sessionId;
 
   initializeFixturePolicy(fixture);
   const publishWorkspace = (document: PolicyDocumentV1) => {

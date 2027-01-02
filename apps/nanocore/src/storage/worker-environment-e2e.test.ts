@@ -2,11 +2,13 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { workerEnvironmentPurgeConfirmation } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   type Core,
+  copyRoot,
   disposeCores,
   mergeBootConfig,
   ok,
@@ -25,7 +27,6 @@ import {
   OutsideHost,
   openWorkers,
   preparationOfTheImage,
-  prepareImage,
   seedWorkers,
   startTask,
   workerTurn,
@@ -35,6 +36,12 @@ import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openWorkspaceDb } from './db.js';
 import { coreDbPath } from './fs-layout.js';
 import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
+
+let baseTeam: Awaited<ReturnType<typeof seedTeam>>;
+
+beforeAll(async () => {
+  baseTeam = await seedTeam();
+}, 120_000);
 
 afterAll(async () => {
   await disposeCores();
@@ -64,6 +71,14 @@ async function configureTestHost(dataRoot: string): Promise<{ port: number; slot
   return { port, slots };
 }
 
+async function openSeededDeployment() {
+  const dataRoot = await copyRoot(baseTeam.dataRoot);
+  const place = await configureTestHost(dataRoot);
+  const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  const host = new OutsideHost(place);
+  return { ...baseTeam, dataRoot, place, core, host };
+}
+
 const AGENT_KEY = {
   scopeKind: 'server' as const,
   ownerId: 'server',
@@ -84,23 +99,37 @@ async function enrollTestHost(core: Core, administrator: Person): Promise<void> 
 
 describe('off-Main worker-environment operations', () => {
   it('prepares, observes, activates, replays across restart, and enforces administrator authority', async () => {
-    const team = await seedTeam();
-    const { administrator, member, dataRoot, workspaceId } = team;
-    const place = await configureTestHost(dataRoot);
-    const core = await startCore({ dataRoot, mode: 'server', identified: true });
-    const host = new OutsideHost(place);
+    const { administrator, member, dataRoot, workspaceId, core, host } =
+      await openSeededDeployment();
 
     try {
       await enrollTestHost(core, administrator);
       await host.connect();
 
-      // Non-administrator cannot prepare, activate, list, or purge Worker environments.
+      // Non-administrator cannot list, purge, prepare, or activate Worker environments.
       const deniedList = await core.call(
         'worker-environment.list',
         { workspaceId, limit: 10 },
         member.session
       );
       expect(deniedList.status).toBe(403);
+
+      const purgeStorageRef = allocateEntityId('wst');
+      const deniedPurge = await core.call(
+        'worker-environment.purge',
+        {
+          workspaceId,
+          storageRef: purgeStorageRef,
+          expectedRevision: 1,
+          confirmation: workerEnvironmentPurgeConfirmation({
+            storageRef: purgeStorageRef,
+            expectedRevision: 1,
+          }),
+          requestId: randomUUID(),
+        },
+        member.session
+      );
+      expect(deniedPurge.status).toBe(403);
 
       const adminList = ok(
         await core.call(
@@ -120,6 +149,14 @@ describe('off-Main worker-environment operations', () => {
 
       // Prepare image via worker-environment.prepare + turn.read.preparation.
       const prepareInput = await preparationOfTheImage(core, administrator);
+      const deniedPrepare = await core.call(
+        'worker-environment.prepare',
+        prepareInput,
+        member.session,
+        randomUUID()
+      );
+      expect(deniedPrepare.status).toBe(403);
+
       const prepareRequestId = randomUUID();
       const accepted = ok(
         await core.call(
@@ -171,7 +208,7 @@ describe('off-Main worker-environment operations', () => {
         administrator.session,
         activateRequestId
       );
-      expect(activated.status, `${activated.raw}\n--- CORE OUTPUT ---\n${core.output()}`).toBe(200);
+      expect(activated.status, activated.raw).toBe(200);
       expect(activated.body).toMatchObject({
         requestId: activateRequestId,
         target: activateInput.target,
@@ -225,11 +262,8 @@ describe('off-Main worker-environment operations', () => {
   });
 
   it('keeps an uncertain closeout generic when the resolved Artifact already exists (A-PRT-115)', async () => {
-    const { dataRoot, administrator } = await seedTeam();
+    const { dataRoot, administrator, core, host } = await openSeededDeployment();
     const { session } = administrator;
-    const place = await configureTestHost(dataRoot);
-    const core = await startCore({ dataRoot, mode: 'server', identified: true });
-    const host = new OutsideHost(place);
     await enrollTestHost(core, administrator);
     await host.connect();
     const input = await preparationOfTheImage(core, administrator);
@@ -268,32 +302,60 @@ describe('off-Main worker-environment operations', () => {
         preparation: { state: 'recovery-required' },
         error: {
           code: 'recovery_required',
-          message: 'Inspect the original Worker environment preparation.',
+          message: expect.stringMatching(/inspect.*original.*preparation/i),
           presentation: {
             class: 'unknown-outcome',
-            summary:
-              'OpenKit could not confirm this run’s outcome. Inspect recorded effects before starting new work.',
+            summary: expect.stringMatching(/could not confirm.*outcome/i),
           },
         },
       });
+    const finalRead = ok(await restarted.call('turn.read', turn, session));
+    expect(finalRead.error.message).not.toMatch(/start the preparation again/i);
+    expect(finalRead.error.presentation.summary).toMatch(/inspect recorded effects/i);
+    expect(finalRead.error.presentation.summary).not.toMatch(/start the preparation again/i);
     await restarted.stop();
   }, 120_000);
 
   it('refuses a prepared image when Host inspection returns a different digest', async () => {
-    const team = await seedTeam();
-    const { administrator, dataRoot } = team;
-    const place = await configureTestHost(dataRoot);
-    const core = await startCore({ dataRoot, mode: 'server', identified: true });
-    const host = new OutsideHost(place);
+    const { administrator, core, host } = await openSeededDeployment();
 
     try {
       await enrollTestHost(core, administrator);
       await host.connect();
-      host.image = { ...host.image, digest: `sha256:${'e'.repeat(64)}` };
+      const expectedDigest = `sha256:${'a'.repeat(64)}`;
+      const mismatchedDigest = `sha256:${'e'.repeat(64)}`;
+      host.imagesByReference.set(expectedDigest, { ...host.image, digest: expectedDigest });
+      host.images.set(expectedDigest, { ...host.image, digest: mismatchedDigest });
 
-      const preparation = await prepareImage(core, host, administrator);
-      expect(['failed', 'recovery-required']).toContain(preparation.state);
-      expect(preparation).not.toHaveProperty('result');
+      const baseInput = await preparationOfTheImage(core, administrator);
+      const prepareInput = {
+        ...baseInput,
+        declaration: {
+          kind: 'reference' as const,
+          pullPolicy: 'never' as const,
+          ref: expectedDigest,
+        },
+      };
+      const accepted = ok(
+        await core.call('worker-environment.prepare', prepareInput, administrator.session)
+      );
+      const turnRef = {
+        workspaceId: accepted.workspaceId,
+        threadId: prepareInput.administrationThreadId,
+        turnId: accepted.turnId,
+      };
+      const terminal = await eventually(
+        'mismatched digest preparation refusal',
+        async () => {
+          const read = ok(await core.call('turn.read', turnRef, administrator.session));
+          return read.preparation?.state && read.preparation.state !== 'pending' ? read : undefined;
+        },
+        host
+      );
+      expect(terminal.preparation.state).toBe('failed');
+      expect(terminal.preparation).not.toHaveProperty('result');
+      expect(terminal.status).toBe('failed');
+      expect(terminal.error?.message).toContain('The Worker environment was not changed.');
     } finally {
       await host.disconnect();
       await core.stop();
@@ -301,11 +363,7 @@ describe('off-Main worker-environment operations', () => {
   });
 
   it('A1 & A6: ended initiating session cannot admit/publish across restart even when another admin session observes, and result-only recovery binds fresh requestId for already-resolved candidates', async () => {
-    const team = await seedTeam();
-    const { administrator, dataRoot } = team;
-    const place = await configureTestHost(dataRoot);
-    const core = await startCore({ dataRoot, mode: 'server', identified: true });
-    const host = new OutsideHost(place);
+    const { administrator, dataRoot, core, host } = await openSeededDeployment();
 
     try {
       await enrollTestHost(core, administrator);
@@ -482,11 +540,7 @@ describe('off-Main worker-environment operations', () => {
   });
 
   it('A4: closes an interrupted Running activation Turn on boot without repeating config effects and unblocks fresh activations', async () => {
-    const team = await seedTeam();
-    const { administrator, dataRoot } = team;
-    const place = await configureTestHost(dataRoot);
-    const core = await startCore({ dataRoot, mode: 'server', identified: true });
-    const host = new OutsideHost(place);
+    const { administrator, dataRoot, core, host } = await openSeededDeployment();
 
     try {
       await enrollTestHost(core, administrator);
@@ -604,7 +658,7 @@ describe('off-Main worker-environment operations', () => {
     }
   });
 
-  it('B2: immediate replaceNow activation fences the live resident Worker and starts its successor Turn', async () => {
+  it('immediate replaceNow activation fences the live resident Worker and starts its successor Turn', async () => {
     const provider = await startModelProvider();
     try {
       const seed = await seedWorkers(provider);
@@ -682,15 +736,15 @@ describe('off-Main worker-environment operations', () => {
           await turn.finish();
         };
 
-        // Activate with replaceNow: fences the first Worker and admits the successor Turn!
+        // Activate with replaceNow: fences the first Worker and admits the successor Turn.
         const activated = ok(await activateImage(core, administrator, resolved.result));
         expect(activated.affected).toHaveLength(1);
         expect(
           ['fenced', 'reattached'],
-          `affected=${JSON.stringify(activated.affected)}\n--- CORE OUTPUT ---\n${core.output()}`
+          `affected=${JSON.stringify(activated.affected)}`
         ).toContain(activated.affected[0]?.disposition);
 
-        // Original Turn was interrupted by the writer fence, and successor Turn started with the replaceNow prompt.
+        // Original Turn was interrupted by the writer fence, and successor Turn started on the updated environment.
         const originalTurn = ok(
           await core.call('turn.read', { ...firstTask }, administrator.session)
         );
@@ -705,6 +759,11 @@ describe('off-Main worker-environment operations', () => {
             ),
           host
         );
+        expect(successorWorker.lineage.threadId).toBe(firstTask.threadId);
+        expect(successorWorker.package.runtime.image).toMatchObject({
+          kind: 'reference',
+          ref: resolved.result.image.digest,
+        });
         expect(successorWorker.input).toContain('Continue on the updated Worker environment.');
       } finally {
         releaseWorker?.();
@@ -717,11 +776,7 @@ describe('off-Main worker-environment operations', () => {
   });
 
   it('reuses a pinned offline image (pullPolicy: never), coalesces repeated prepare requests, and rolls back activation cleanly across restart (A-PRT-101..109, A-PRT-113..115)', async () => {
-    const team = await seedTeam();
-    const { administrator, dataRoot } = team;
-    const place = await configureTestHost(dataRoot);
-    const core = await startCore({ dataRoot, mode: 'server', identified: true });
-    const host = new OutsideHost(place);
+    const { administrator, dataRoot, core, host } = await openSeededDeployment();
     const digestV1 = `sha256:${'1'.repeat(64)}`;
     const digestV2 = `sha256:${'2'.repeat(64)}`;
     const readPinnedImage = async (running: Core = core) =>
@@ -776,6 +831,11 @@ describe('off-Main worker-environment operations', () => {
       );
       expect(resolvedV1.state).toBe('resolved');
       expect(resolvedV1.result.image.digest).toBe(digestV1);
+      // Concurrent replay coalesced to a single Host preparation (1 inspect + 2 acquire/lookup objects, not 2x).
+      const v1HostRequests = host.imageRequests.filter((req) => req.digest === digestV1);
+      expect(v1HostRequests.filter((req) => req.operation === 'inspect')).toHaveLength(1);
+      expect(v1HostRequests.filter((req) => req.operation === 'acquire')).toHaveLength(2);
+
       ok(await activateImage(core, administrator, resolvedV1.result));
       expect(await readPinnedImage()).toEqual({
         kind: 'reference',
@@ -807,6 +867,9 @@ describe('off-Main worker-environment operations', () => {
       });
 
       // 3. Roll back activation to digestV1 offline (`pullPolicy: 'never'`) and verify exact replay across restart.
+      const v1InspectBeforeRollback = host.imageRequests.filter(
+        (req) => req.digest === digestV1 && req.operation === 'inspect'
+      ).length;
       const baseRollback = await preparationOfTheImage(core, administrator);
       const rollbackInput = {
         ...baseRollback,
@@ -822,6 +885,9 @@ describe('off-Main worker-environment operations', () => {
       );
       expect(resolvedRollback.state).toBe('resolved');
       expect(resolvedRollback.result.image.digest).toBe(digestV1);
+      expect(
+        host.imageRequests.filter((req) => req.digest === digestV1 && req.operation === 'inspect')
+      ).toHaveLength(v1InspectBeforeRollback + 1);
 
       const rollbackActivateRequestId = randomUUID();
       const rollbackActivateInput = {

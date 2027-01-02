@@ -447,21 +447,31 @@ describe('bounded UTF-8 source views', () => {
     const view = await ready(source);
     const controller = new AbortController();
     let entered: (() => void) | undefined;
+    let sourceSignal: AbortSignal | undefined;
+    let sourceAborted = false;
     const reading = new Promise<void>((resolve) => {
       entered = resolve;
     });
     source.read.mockImplementation(async (_offset, _length, signal) => {
+      sourceSignal = signal;
       entered!();
       return new Promise<Buffer>((_resolve, reject) =>
-        signal.addEventListener('abort', () => reject(new Error('PRIVATE cancel cause')), {
-          once: true,
-        })
+        signal.addEventListener(
+          'abort',
+          () => {
+            sourceAborted = true;
+            reject(new Error('PRIVATE cancel cause'));
+          },
+          { once: true }
+        )
       );
     });
     const pending = view.read(undefined, controller.signal);
     await reading;
     controller.abort();
     expect(await pending).toEqual({ status: 'unavailable', reason: 'cancelled' });
+    expect(sourceSignal?.aborted).toBe(true);
+    expect(sourceAborted).toBe(true);
     expect(await openBoundedSourceView(source, limits, controller.signal)).toEqual({
       status: 'unavailable',
       reason: 'cancelled',

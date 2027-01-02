@@ -24,6 +24,16 @@ import {
 
 describe('scheduler queue transitions (#990)', () => {
   it('enforces the closed transition table for every status pair', () => {
+    const expectedTransitions: Record<
+      SchedulerAdmissionStatus,
+      readonly SchedulerAdmissionStatus[]
+    > = {
+      queued: ['admitted', 'denied', 'cancelled', 'expired'],
+      admitted: ['expired'],
+      denied: ['cancelled'],
+      cancelled: [],
+      expired: [],
+    };
     const statuses: readonly SchedulerAdmissionStatus[] = [
       'queued',
       'admitted',
@@ -33,8 +43,8 @@ describe('scheduler queue transitions (#990)', () => {
     ];
     for (const from of statuses) {
       for (const to of statuses) {
-        expect(canTransitionSchedulerAdmission(from, to)).toBe(
-          SCHEDULER_QUEUE_TRANSITIONS[from].includes(to)
+        expect(canTransitionSchedulerAdmission(from, to), `${from}->${to}`).toBe(
+          expectedTransitions[from].includes(to)
         );
       }
     }

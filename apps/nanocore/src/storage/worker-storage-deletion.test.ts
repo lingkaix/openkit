@@ -117,14 +117,11 @@ describe('The deletion of a Worker storage', () => {
       receiptStoreId: STORE_ID,
     });
     const mat1ReqId = randomUUID();
+    let observedPurgeAuthorized: boolean | undefined;
+    let observedPurgeTarget: unknown;
     purgeStorage.mockImplementationOnce(async (effect) => {
-      expect(await effect.authorize()).toBe(true);
-      expect(effect.volumeTarget).toMatchObject({
-        targetId,
-        deploymentId,
-        physicalEpoch,
-        hostStoreId: STORE_ID,
-      });
+      observedPurgeAuthorized = await effect.authorize();
+      observedPurgeTarget = effect.volumeTarget;
       return {
         state: 'purged',
         storageRef: mat1.storageRef,
@@ -147,6 +144,13 @@ describe('The deletion of a Worker storage', () => {
         requestId: mat1ReqId,
       })
     );
+    expect(observedPurgeAuthorized).toBe(true);
+    expect(observedPurgeTarget).toMatchObject({
+      targetId,
+      deploymentId,
+      physicalEpoch,
+      hostStoreId: STORE_ID,
+    });
     expect(mat1Result).toEqual({
       environment: null,
       outcome: 'purged',
@@ -279,14 +283,11 @@ describe('The deletion of a Worker storage', () => {
 
     // NEGATIVE V7 check 1: ordinary `missing` with null digests and empty targets proves only absence -> stays purge-pending (`unknown`)!
     const pendingRev = lostFirst.environment!.revision;
+    let observedInspectAuthorized: boolean | undefined;
+    let observedInspectTarget: unknown;
     inspectStorage.mockImplementationOnce(async (effect) => {
-      expect(await effect.authorize()).toBe(true);
-      expect(effect.volumeTarget).toMatchObject({
-        targetId,
-        deploymentId,
-        physicalEpoch,
-        hostStoreId: STORE_ID,
-      });
+      observedInspectAuthorized = await effect.authorize();
+      observedInspectTarget = effect.volumeTarget;
       return {
         attachment: null,
         capacity: { availableBytes: 100, totalBytes: 100 },
@@ -306,6 +307,13 @@ describe('The deletion of a Worker storage', () => {
         requestId: bareMissingReqId,
       })
     );
+    expect(observedInspectAuthorized).toBe(true);
+    expect(observedInspectTarget).toMatchObject({
+      targetId,
+      deploymentId,
+      physicalEpoch,
+      hostStoreId: STORE_ID,
+    });
     expect(bareMissingResult.outcome).toBe('unknown');
     expect(bareMissingResult.environment?.state).toBe('purge-pending');
     expect(bareMissingResult.environment?.revision).toBe(pendingRev);
@@ -743,7 +751,7 @@ describe('The deletion of a Worker storage', () => {
       );
       expect(readyRes.status, await readyRes.clone().text()).toBe(204);
 
-      // Seed a materialized idle Volume on this exact Host + store.
+      // Seed a materialized idle Volume on this exact Host + store, plus a dedicated Deleting Volume with matching deleteRequestId and active deadline so missing/mismatched volumeTarget probes isolate the pin checks instead of failing on the binding state check.
       const vol = await seedMaterializedIdleVolume({
         fixture,
         dataRoot: fixture.dataRoot,
@@ -755,6 +763,27 @@ describe('The deletion of a Worker storage', () => {
         physicalEpoch,
         receiptStoreId: STORE_ID,
       });
+      const volPinProbe = await seedMaterializedIdleVolume({
+        fixture,
+        dataRoot: fixture.dataRoot,
+        workspaceId: fixture.workspaceId,
+        threadId: workThreadId,
+        userId: env.adminUserId,
+        targetId,
+        deploymentId,
+        physicalEpoch,
+        receiptStoreId: STORE_ID,
+      });
+      const pinProbeDeleteReqId = randomUUID();
+      await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+        kind: 'purge-pending',
+        storageRef: volPinProbe.storageRef,
+        expectedRevision: volPinProbe.revision,
+        deleteRequestId: pinProbeDeleteReqId,
+        deleteDeadlineAt: new Date(Date.now() + 60_000).toISOString(),
+        now: new Date().toISOString(),
+      });
+      const pinProbeObjId = workerEnvironmentEffectRequestId(pinProbeDeleteReqId, 'storage.purge');
 
       // --- verifyStorageAdmission negative checks on composed hosts.objectExchange ---
       const forgedReqId = workerEnvironmentEffectRequestId(randomUUID(), 'storage.purge');
@@ -762,27 +791,27 @@ describe('The deletion of a Worker storage', () => {
       await expect(
         hosts.objectExchange.admitStorageObject({
           operation: 'storage.purge',
-          objectId: forgedReqId,
+          objectId: pinProbeObjId,
           spec: {
             operation: 'purge',
-            storageRef: vol.storageRef,
-            attachmentGeneration: vol.attachmentGeneration,
+            storageRef: volPinProbe.storageRef,
+            attachmentGeneration: volPinProbe.attachmentGeneration,
           },
         })
       ).rejects.toBeInstanceOf(NanoHostEffectNotEnqueuedError);
       expect(
-        await readNanoHostDesiredObjectOffMain(fixture.dataRoot, targetId, forgedReqId)
+        await readNanoHostDesiredObjectOffMain(fixture.dataRoot, targetId, pinProbeObjId)
       ).toBeNull();
 
       // 2. Wrong hostStoreId pin refuses before desired-object write.
       await expect(
         hosts.objectExchange.admitStorageObject({
           operation: 'storage.purge',
-          objectId: forgedReqId,
+          objectId: pinProbeObjId,
           spec: {
             operation: 'purge',
-            storageRef: vol.storageRef,
-            attachmentGeneration: vol.attachmentGeneration,
+            storageRef: volPinProbe.storageRef,
+            attachmentGeneration: volPinProbe.attachmentGeneration,
           },
           volumeTarget: {
             targetId,
@@ -795,7 +824,7 @@ describe('The deletion of a Worker storage', () => {
         })
       ).rejects.toBeInstanceOf(NanoHostEffectNotEnqueuedError);
       expect(
-        await readNanoHostDesiredObjectOffMain(fixture.dataRoot, targetId, forgedReqId)
+        await readNanoHostDesiredObjectOffMain(fixture.dataRoot, targetId, pinProbeObjId)
       ).toBeNull();
 
       // 3. Volume not yet in purge-pending refuses storage.purge before desired-object write.
@@ -1262,18 +1291,17 @@ describe('The deletion of a Worker storage', () => {
       receiptStoreId: STORE_ID,
     });
     const deleteReq1 = randomUUID();
-    const start1 = Date.now();
+    const start1 = Date.now() - 10_000;
     const deleting1 = await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
       kind: 'purge-pending',
       storageRef: vol1.storageRef,
       expectedRevision: vol1.revision,
       deleteRequestId: deleteReq1,
-      deleteDeadlineAt: new Date(start1 + 120).toISOString(),
+      deleteDeadlineAt: new Date(start1 + 5_000).toISOString(),
       now: new Date(start1).toISOString(),
     });
     expect(deleting1.state).toBe('purge-pending');
 
-    await new Promise((r) => setTimeout(r, 200));
     const lateObservedAt = new Date().toISOString();
     expect(Date.parse(lateObservedAt)).toBeGreaterThan(Date.parse(deleting1.deleteDeadlineAt!));
 
@@ -1592,14 +1620,14 @@ describe('The deletion of a Worker storage', () => {
       physicalEpoch,
       receiptStoreId: STORE_ID,
     });
-    const nowMs = Date.now();
+    const nowMs = Date.now() - 10_000;
     const expiredReqId = randomUUID();
     await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
       kind: 'purge-pending',
       storageRef: volExpired.storageRef,
       expectedRevision: volExpired.revision,
       deleteRequestId: expiredReqId,
-      deleteDeadlineAt: new Date(nowMs + 120).toISOString(),
+      deleteDeadlineAt: new Date(nowMs + 5_000).toISOString(),
       now: new Date(nowMs).toISOString(),
     });
     const timelyReqId = randomUUID();
@@ -1608,11 +1636,11 @@ describe('The deletion of a Worker storage', () => {
       storageRef: volTimely.storageRef,
       expectedRevision: volTimely.revision,
       deleteRequestId: timelyReqId,
-      deleteDeadlineAt: new Date(nowMs + 120).toISOString(),
+      deleteDeadlineAt: new Date(nowMs + 5_000).toISOString(),
       now: new Date(nowMs).toISOString(),
     });
     const timelyPurgeObjId = workerEnvironmentEffectRequestId(timelyReqId, 'storage.purge');
-    const timelyObservedAt = new Date(nowMs + 40).toISOString();
+    const timelyObservedAt = new Date(nowMs + 1_000).toISOString();
     const firstReadiness = {
       targetId,
       identityId: targetId,
@@ -1697,11 +1725,10 @@ describe('The deletion of a Worker storage', () => {
       )
     );
 
-    // Simulate Core process shutdown while deadlines elapse.
+    // Simulate Core process shutdown after the deadlines have already elapsed.
     if (fixture.core.open) fixture.core.close();
     if (fixture.workspace.open) fixture.workspace.close();
     await shutdownAllCoreStorageClients();
-    await new Promise((r) => setTimeout(r, 200));
 
     // Brand-new NanoHostObjectExchange after restart (zero in-memory proof cache) resolves original proof durably (B1)!
     const replacementExchange = createNanoHostObjectExchange({
@@ -1812,8 +1839,9 @@ describe('The deletion of a Worker storage', () => {
         ...{ physicalEpoch, connectionGeneration, receiptStoreId: STORE_ID },
         connectionId: `${targetId}:${physicalEpoch}:${connectionGeneration}`,
       });
-      const exchangeWith = (readiness: ReturnType<typeof readinessOf>) =>
+      const exchangeWith = (readiness: ReturnType<typeof readinessOf>, now?: () => string) =>
         createNanoHostObjectExchange({
+          ...(now ? { now } : {}),
           requireExchangeReadiness: () => readiness,
           readCurrentReadiness: () => readiness,
           readFallbackTargetId: () => targetId,
@@ -1829,16 +1857,19 @@ describe('The deletion of a Worker storage', () => {
         ...{ targetId, deploymentId, physicalEpoch: before, receiptStoreId: STORE_ID },
       });
       const deleteRequestId = randomUUID();
-      const deadline = Date.now() + 2_000;
+      const baseMs = Date.now() - 10_000;
+      const deadline = baseMs + 5_000;
+      const timelyProofAt = new Date(baseMs + 1_000).toISOString();
       const pending = await mutateWorkerStorageBindingOffMain(dataRoot, {
         ...{ kind: 'purge-pending', storageRef, expectedRevision: revision, deleteRequestId },
         deleteDeadlineAt: new Date(deadline).toISOString(),
+        now: new Date(baseMs).toISOString(),
       });
 
       // The first process of the Host erases the files, and Core has its proof before the time is over.
       const { attachmentGeneration } = pending;
       const objectId = workerEnvironmentEffectRequestId(deleteRequestId, 'storage.purge');
-      const firstProcess = exchangeWith(readinessOf(before, 1));
+      const firstProcess = exchangeWith(readinessOf(before, 1), () => timelyProofAt);
       await firstProcess.admitStorageObject({
         ...{ objectId, targetId, operation: 'storage.purge' },
         spec: { operation: 'purge', storageRef, attachmentGeneration },
@@ -1885,8 +1916,8 @@ describe('The deletion of a Worker storage', () => {
       const proof = await secondProcess.readStoragePurgeProof(objectId, targetId);
       expect(proof).toMatchObject({ storageRef, physicalEpoch: before });
       expect(Date.parse(proof!.observedAt)).toBeLessThan(deadline);
+      expect(Date.now()).toBeGreaterThan(deadline);
       expect(await readWorkerStorageBindingOffMain(dataRoot, storageRef)).toEqual(pending);
-      await new Promise((resolve) => setTimeout(resolve, deadline + 50 - Date.now()));
 
       const orders = vi.spyOn(secondProcess, 'runStorageObject');
       if (first === 'Core itself') {

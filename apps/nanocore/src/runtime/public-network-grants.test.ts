@@ -52,9 +52,16 @@ describe('public network admission', () => {
   it.each(['localhost.', '127.0.0.1.', '0x7f000001', '[::ffff:127.0.0.1]'])(
     'rejects private canonical public hosts: %s',
     (host) => {
-      expect(() =>
-        assertPublicNetworkGrants(manifest([{ ...publicGrant, host }]), facts())
-      ).toThrow(/private|localhost/i);
+      // Bypass test-helper schema parsing so the raw private host reaches assertPublicNetworkGrants itself.
+      const base = manifest();
+      const raw = {
+        ...base,
+        sandbox: {
+          ...base.sandbox!,
+          network: [{ ...publicGrant, host }],
+        },
+      } as Pick<ResolvedAgentManifest, 'sandbox' | 'mcp'>;
+      expect(() => assertPublicNetworkGrants(raw, facts())).toThrow(/private|localhost/i);
     }
   );
 

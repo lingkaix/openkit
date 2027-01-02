@@ -156,8 +156,8 @@ it('stops a Worker that is about to start on emergency withdrawal, although nobo
   host.answer = async ({ operation }) => {
     if (operation !== 'session.open') return undefined;
     withdrawal = withdraw(core, 'vault.secret-emergency-revoke');
-    // The Harness opened the session and did not say so yet.
-    await new Promise((resolve) => setTimeout(resolve, 2_000));
+    // Hold session.open until emergency withdrawal completes pre-start stop containment.
+    await withdrawal;
     return undefined;
   };
   const task = await startTask(core, seed.team.workspaceId, seed.team.owner);
@@ -171,17 +171,21 @@ it('stops a Worker that is about to start on emergency withdrawal, although nobo
 it('ordinary withdrawal while a Worker starts either blocks delivery or names the Worker', async () => {
   const { core, host } = await openWorkersWithSecret(seed, secret);
   let withdrawal: Promise<Reply> | undefined;
-  host.answer = async ({ operation }) => {
-    if (operation !== 'session.open') return undefined;
+  let secretReachedHost = false;
+  host.answer = async (command) => {
+    if (command.operation !== 'session.open') return undefined;
+    secretReachedHost = JSON.stringify(command.body).includes('value-of-the-stored-token-77d1');
     withdrawal = withdraw(core, 'vault.grant-revoke');
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await withdrawal;
     return undefined;
   };
   host.worker = completeTurn;
   const task = await startTask(core, seed.team.workspaceId, seed.team.owner);
   const end = await endOfTask(core, host, task, seed.team.owner);
   const reply = ok(await withdrawal!);
-  if (end.status === 'completed') {
+  const hostSawSecret =
+    secretReachedHost || JSON.stringify(host.given).includes('value-of-the-stored-token-77d1');
+  if (end.status === 'completed' || hostSawSecret) {
     expect(reply.keptByTurns.turns).toContainEqual({
       threadId: task.threadId,
       turnId: task.turnId,

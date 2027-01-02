@@ -6,6 +6,7 @@ import { disposeCores } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
+  endOfTask,
   firstRun,
   openWorkers,
   scheduleWork,
@@ -75,6 +76,31 @@ it('a polling Automation Worker reports an event and Core starts one Task', asyn
     threadId: first.threadId,
     turnId: first.turnId,
   });
+
+  // Finish the polling run so the Host place frees up and verify Core actually starts the admitted child Task once.
+  accepted(await run.finish());
+  await endOfTask(
+    core,
+    host,
+    { workspaceId, threadId: scheduled.threadId, turnId: run.lineage.turnId },
+    owner
+  );
+  const child = await workerTurn(host, {
+    workspaceId,
+    threadId: first.threadId,
+    turnId: first.turnId,
+  });
+  expect(child.input).toContain(found.input);
+  accepted(await child.finish());
+  expect(
+    await endOfTask(
+      core,
+      host,
+      { workspaceId, threadId: first.threadId, turnId: first.turnId },
+      owner
+    )
+  ).toMatchObject({ status: 'completed' });
+  expect(host.turns.filter(({ lineage }) => lineage.threadId === first.threadId)).toHaveLength(1);
 });
 
 it('does not offer the event Tool when Policy turns the automation group off', async () => {

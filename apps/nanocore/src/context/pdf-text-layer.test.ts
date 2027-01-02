@@ -505,7 +505,9 @@ describe('isolated PDF text-layer representation', () => {
     const first = await processPdfTextLayer(f.input);
     const again = await processPdfTextLayer(f.input);
     const configurationChanged = await processPdfTextLayer({ ...f.input, limits: { maxPages: 1 } });
-    const other = await fixture(pdf(['Beta']));
+    // Use an equal-length distinct PDF so key distinction depends on content digest, not byte length alone.
+    const other = await fixture(pdf(['Bravo']));
+    expect(other.input.source.byteLength).toBe(f.input.source.byteLength);
     const originalChanged = await processPdfTextLayer(other.input);
     for (const r of [first, again, configurationChanged, originalChanged])
       if (r.status === 'unavailable') throw new Error(r.reason);
@@ -769,7 +771,24 @@ describe('isolated PDF text-layer representation', () => {
   it('releases deferred output reservations when enclosing staging cleanup recovers from a one-shot EIO on page.txt', async () => {
     const f = await fixture(pdf(['Alpha cleanup']));
     observations.failNextPageTxtRemove = true;
-    const result = await processPdfTextLayer(f.input);
+    let reservationIndex = 0;
+    let rootEntriesAtOutputRelease: string[] | undefined;
+    const result = await processPdfTextLayer({
+      ...f.input,
+      reserveTemporaryBytes(size: number) {
+        const index = reservationIndex++;
+        const reservation = f.input.reserveTemporaryBytes(size);
+        return {
+          recordWritten(count: bigint) {
+            reservation.recordWritten(count);
+          },
+          release() {
+            if (index === 2) rootEntriesAtOutputRelease = readdirSync(f.root);
+            reservation.release();
+          },
+        };
+      },
+    });
     expect(result).toEqual({
       status: 'unavailable',
       reason: 'cleanup-unavailable',
@@ -777,6 +796,7 @@ describe('isolated PDF text-layer representation', () => {
       provesCompleteBodyAbsence: false,
     });
     expect(observations.failNextPageTxtRemove).toBe(false);
+    expect(rootEntriesAtOutputRelease).toEqual([]);
     expect(f.reserved()).toBe(0);
     expect(await readdir(f.root)).toEqual([]);
   });
@@ -864,15 +884,44 @@ describe('isolated PDF text-layer representation', () => {
     const f = await fixture(pdf(['Text']));
     const controller = new AbortController();
     let childPid: number | undefined;
+    let reservationIndex = 0;
+    const releaseSnapshots: Array<{ index: number; closed: boolean }> = [];
     observations.onSplitter = (pid) => {
       childPid = pid;
-      controller.abort();
     };
-    expect(await processPdfTextLayer({ ...f.input, signal: controller.signal })).toMatchObject({
+    const isSplitterClosed = () => {
+      const splitter = observations.launches.find((launch) =>
+        launch.args.some((arg) => /pdf-text-layer-child\.(ts|js)$/.test(arg))
+      );
+      return Boolean(splitter && (splitter.signal !== null || splitter.code !== undefined));
+    };
+    expect(
+      await processPdfTextLayer({
+        ...f.input,
+        signal: controller.signal,
+        reserveTemporaryBytes(size: number) {
+          const index = reservationIndex++;
+          const reservation = f.input.reserveTemporaryBytes(size);
+          // Abort once the active page reservation exists so cancellation exercises both page and staging release ordering.
+          if (index === 1) controller.abort();
+          return {
+            recordWritten(count: bigint) {
+              reservation.recordWritten(count);
+            },
+            release() {
+              releaseSnapshots.push({ index, closed: isSplitterClosed() });
+              reservation.release();
+            },
+          };
+        },
+      })
+    ).toMatchObject({
       status: 'unavailable',
       reason: 'cancelled',
     });
     expect(childPid).toBeTypeOf('number');
+    expect(releaseSnapshots.map((s) => s.index).sort()).toEqual([0, 1]);
+    expect(releaseSnapshots.every((s) => s.closed)).toBe(true);
     expect(() => process.kill(childPid!, 0)).toThrow();
     await expectClean(f);
   });
@@ -901,21 +950,43 @@ describe('isolated PDF text-layer representation', () => {
   it('bounds stalled source reads by wall time and cancellation', async () => {
     const f = await fixture(pdf(['Text']));
     const started = Date.now();
+    let wallOpened = false;
     const result = await processPdfTextLayer({
       ...f.input,
       source: {
         ...f.input.source,
         async *open() {
+          wallOpened = true;
           await new Promise(() => {});
           yield Buffer.alloc(0);
         },
       },
       limits: { wallTimeMs: 250 },
     });
+    expect(wallOpened).toBe(true);
     expect(result.status).toBe('unavailable');
     if (result.status !== 'unavailable') throw new Error('expected wall limit');
     expect(result.reason).toBe('resource-limited');
     expect(Date.now() - started).toBeLessThan(2000);
+    await expectClean(f);
+
+    const cancelController = new AbortController();
+    let cancelOpened = false;
+    const cancelled = await processPdfTextLayer({
+      ...f.input,
+      signal: cancelController.signal,
+      source: {
+        ...f.input.source,
+        async *open() {
+          cancelOpened = true;
+          cancelController.abort();
+          await new Promise(() => {});
+          yield Buffer.alloc(0);
+        },
+      },
+    });
+    expect(cancelOpened).toBe(true);
+    expect(cancelled).toMatchObject({ status: 'unavailable', reason: 'cancelled' });
     await expectClean(f);
   });
 

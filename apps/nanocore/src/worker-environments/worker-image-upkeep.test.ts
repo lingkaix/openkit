@@ -254,6 +254,15 @@ it('a manual rollback blocks a used release, not a genuinely newer unused releas
   try {
     const previous = await activeWorkerDigest(f.dataRoot, f.agent.runtime.image, release, platform);
     expect(previous).toBeNull();
+    const recorded = new Set<string>([target]);
+    const history = {
+      ...storage.workerImageSelections(f.dataRoot),
+      record: async (agentId: string, d: string) => {
+        recorded.add(d);
+        await f.record(agentId, d);
+      },
+      has: async (_agentId: string, d: string) => recorded.has(d),
+    };
     f.publish(old);
     f.read.mockResolvedValue(settled(old));
     await f.upkeep.recordActive();
@@ -265,9 +274,7 @@ it('a manual rollback blocks a used release, not a genuinely newer unused releas
       layoutDigest: digest('6'),
       releaseTag: 'v0.2.0-rc.7',
     };
-    const write = vi.fn();
-    const history = storage.workerImageSelections(f.dataRoot);
-    await maintainWorkerImage({
+    const blockedNotice = await maintainWorkerImage({
       agentId: f.agent.id,
       reference: old,
       release,
@@ -282,12 +289,43 @@ it('a manual rollback blocks a used release, not a genuinely newer unused releas
         policyRevision: digest('8'),
         responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
       }),
-      prepare: async () => ({ ...active, digest: target, admit: vi.fn() }),
+      prepare: async () => {
+        throw new Error('Used release must be blocked before preparation');
+      },
+      plan: async () => {
+        throw new Error('Used release must be blocked before planning');
+      },
+      reload: async () => true,
+    });
+    expect(blockedNotice).toMatchObject({
+      code: 'worker_image_update_already_selected_previously',
+    });
+
+    // A genuinely newer unused release (later -> digest('8')) is still selected after rollback.
+    const newerDigest = digest('8');
+    const write = vi.fn();
+    const allowedNotice = await maintainWorkerImage({
+      agentId: f.agent.id,
+      reference: old,
+      release: later,
+      history,
+      selected: async () => old,
+      active: async () => active,
+      authorize: async () => ({
+        effect: 'allow',
+        reason: 'association-grant',
+        statementId: 'upkeep',
+        statementDigest: digest('7'),
+        policyRevision: digest('8'),
+        responsibleUserId: 'usr_00000000-0000-7000-8000-000000000001',
+      }),
+      prepare: async () => ({ ...active, digest: newerDigest, admit: vi.fn() }),
       plan: async () => write,
       reload: async () => true,
     });
+    expect(allowedNotice).toBeNull();
     expect(write).toHaveBeenCalledOnce();
-    expect(f.record).toHaveBeenLastCalledWith(f.agent.id, target);
+    expect(f.record).toHaveBeenLastCalledWith(f.agent.id, newerDigest);
   } finally {
     f.close();
   }
@@ -425,6 +463,8 @@ it('keeps published notices across publication only for continuous Agent and ima
 it('checks the live selection after a Host wait ends offline', async () => {
   const f = await configured(old);
   try {
+    // Give the stale pre-wait image a stored platform so failing to re-read the live selection emits an offline apply_failed notice.
+    f.read.mockResolvedValue(settled(old));
     f.exchange.waitForSessionReady.mockImplementation(async () => {
       f.publish(release.reference);
       throw new Error('offline');

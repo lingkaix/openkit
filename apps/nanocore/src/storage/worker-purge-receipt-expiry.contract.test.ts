@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { allocateEntityId } from '@openkit/protocol';
-import Database from 'better-sqlite3';
+import type Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import {
@@ -10,35 +10,36 @@ import {
 import { controlStoreFor, executeRunnerStatement } from './control-store.js';
 import {
   createStorageOperationRegistry,
-  DEFAULT_IDEMPOTENCY_TTL_MS,
   executeRegisteredStorageRead,
   executeRegisteredStorageWrite,
   executeRunnerIdempotencyReceiptDelete,
   storageIdempotencyKey,
 } from './core-write-operation-table.js';
-import { applyNativeScopeMigrations } from './migrate.js';
 import type { StorageCaller } from './storage-caller.js';
 import { StorageOperationRefusalError } from './storage-operation-refusal.js';
+import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+
+/** Seven-day receipt retention window fixed by docs/core/protocol.md (independent of production constants). */
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
 const registry = createStorageOperationRegistry([workerEnvironmentHistoryStorageOperations]);
-const openDbs: Database.Database[] = [];
+const openFixtures: StorageFixture[] = [];
 
-afterEach(() => {
+afterEach(async () => {
   vi.useRealTimers();
-  while (openDbs.length > 0) {
-    openDbs.pop()?.close();
+  while (openFixtures.length > 0) {
+    await openFixtures.pop()?.close();
   }
 });
 
-function createWorkspaceDb(workspaceId: string) {
-  const db = new Database(':memory:');
-  db.pragma('foreign_keys = ON');
-  applyNativeScopeMigrations(db, 'workspace');
-  db.prepare(
-    `INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, '{"kind":"general"}')`
-  ).run(workspaceId);
-  openDbs.push(db);
-  return db;
+function createWorkspaceFixture(memberId: string): {
+  readonly db: Database.Database;
+  readonly workspaceId: string;
+} {
+  const fixture = createStorageFixture([memberId]);
+  fixture.workspace.pragma('foreign_keys = ON');
+  openFixtures.push(fixture);
+  return { db: fixture.workspace, workspaceId: fixture.workspaceId };
 }
 
 function adminCaller(userId: string): StorageCaller {
@@ -87,9 +88,8 @@ describe('Worker environment purge receipt interval & expiry contracts (A-PRT-10
     const baseMs = Date.parse('2026-12-20T10:00:00.000Z');
     vi.setSystemTime(baseMs);
 
-    const workspaceId = allocateEntityId('ws');
-    const db = createWorkspaceDb(workspaceId);
     const actorId = allocateEntityId('usr');
+    const { db, workspaceId } = createWorkspaceFixture(actorId);
     const caller = adminCaller(actorId);
     const dbKey = `workspace:${workspaceId}`;
     const scope = 'workspace' as const;
@@ -121,6 +121,38 @@ describe('Worker environment purge receipt interval & expiry contracts (A-PRT-10
       return { requestKey, semanticInput, purgeResult: write.value.purgeResult };
     };
 
+    // Verify a freshly recorded purge receipt fixes its exact 7-day TTL and replays before expiry.
+    const validRef = 'vol_valid_7d_ttl';
+    const validReqId = randomUUID();
+    const validRecorded = recordOne(validRef, validReqId);
+    const storedReceipt = db
+      .prepare('SELECT created_at, expires_at FROM idempotency_requests WHERE request_key = ?')
+      .get(validRecorded.requestKey) as
+      | { readonly created_at: string; readonly expires_at: string | null }
+      | undefined;
+    expect(storedReceipt).toEqual({
+      created_at: new Date(baseMs).toISOString(),
+      expires_at: new Date(baseMs + SEVEN_DAYS_MS).toISOString(),
+    });
+    vi.setSystemTime(baseMs + SEVEN_DAYS_MS - 1_000);
+    expect(
+      executeRegisteredStorageRead(
+        registry,
+        db,
+        dbKey,
+        scope,
+        undefined,
+        'history.worker-env.check-purge-receipt',
+        {
+          workspaceId,
+          caller,
+          storageRef: validRef,
+          requestId: validReqId,
+          semanticInput: validRecorded.semanticInput,
+        }
+      )
+    ).toEqual({ storageRef: validRef, purgeResult: validRecorded.purgeResult });
+
     const cases: readonly {
       readonly label: string;
       readonly createdAt: string;
@@ -137,13 +169,13 @@ describe('Worker environment purge receipt interval & expiry contracts (A-PRT-10
         label: 'invalid expires_at date',
         createdAt: new Date(baseMs).toISOString(),
         expiresAt: 'not-a-valid-iso-date',
-        checkAtMs: baseMs + DEFAULT_IDEMPOTENCY_TTL_MS + 1_000,
+        checkAtMs: baseMs + SEVEN_DAYS_MS + 1_000,
       },
       {
         label: 'invalid created_at date',
         createdAt: 'not-a-valid-iso-date',
-        expiresAt: new Date(baseMs + DEFAULT_IDEMPOTENCY_TTL_MS).toISOString(),
-        checkAtMs: baseMs + DEFAULT_IDEMPOTENCY_TTL_MS + 1_000,
+        expiresAt: new Date(baseMs + SEVEN_DAYS_MS).toISOString(),
+        checkAtMs: baseMs + SEVEN_DAYS_MS + 1_000,
       },
       {
         label: 'equal created_at and expires_at',
@@ -158,10 +190,16 @@ describe('Worker environment purge receipt interval & expiry contracts (A-PRT-10
         checkAtMs: baseMs + 1_000,
       },
       {
+        label: 'non-7-day TTL (6 days)',
+        createdAt: new Date(baseMs).toISOString(),
+        expiresAt: new Date(baseMs + 6 * 24 * 60 * 60 * 1000).toISOString(),
+        checkAtMs: baseMs + SEVEN_DAYS_MS + 1_000,
+      },
+      {
         label: 'non-7-day TTL (1 hour)',
         createdAt: new Date(baseMs).toISOString(),
         expiresAt: new Date(baseMs + 3_600_000).toISOString(),
-        checkAtMs: baseMs + DEFAULT_IDEMPOTENCY_TTL_MS + 1_000,
+        checkAtMs: baseMs + SEVEN_DAYS_MS + 1_000,
       },
     ];
 
@@ -215,12 +253,11 @@ describe('Worker environment purge receipt interval & expiry contracts (A-PRT-10
   it('treats a valid expired purge receipt identically whether retained (even with differing payload) or pruned, letting intact durable proof govern replay and conflict', () => {
     vi.useFakeTimers();
     const t0 = Date.parse('2026-12-20T10:00:00.000Z');
-    const tExpiry = t0 + DEFAULT_IDEMPOTENCY_TTL_MS;
+    const tExpiry = t0 + SEVEN_DAYS_MS;
     vi.setSystemTime(t0);
 
-    const workspaceId = allocateEntityId('ws');
-    const db = createWorkspaceDb(workspaceId);
     const actorId = allocateEntityId('usr');
+    const { db, workspaceId } = createWorkspaceFixture(actorId);
     const caller = adminCaller(actorId);
     const outsider = unauthorizedCaller(allocateEntityId('usr'));
     const dbKey = `workspace:${workspaceId}`;
@@ -438,9 +475,8 @@ describe('Worker environment purge receipt interval & expiry contracts (A-PRT-10
     const t0 = Date.parse('2026-12-20T10:00:00.000Z');
     vi.setSystemTime(t0);
 
-    const workspaceId = allocateEntityId('ws');
-    const db = createWorkspaceDb(workspaceId);
     const actorId = allocateEntityId('usr');
+    const { db, workspaceId } = createWorkspaceFixture(actorId);
     const caller = adminCaller(actorId);
     const dbKey = `workspace:${workspaceId}`;
     const scope = 'workspace' as const;
@@ -521,7 +557,7 @@ describe('Worker environment purge receipt interval & expiry contracts (A-PRT-10
         workspaceId,
       });
       const createdAt = new Date(t0).toISOString();
-      const expiresAt = new Date(t0 + DEFAULT_IDEMPOTENCY_TTL_MS).toISOString();
+      const expiresAt = new Date(t0 + SEVEN_DAYS_MS).toISOString();
       controlStoreFor(db).write((tx) => {
         executeRunnerStatement(
           tx,
@@ -533,7 +569,7 @@ describe('Worker environment purge receipt interval & expiry contracts (A-PRT-10
           [keyOrphan, reqOrphan, 'a'.repeat(64), refOrphan, createdAt, expiresAt]
         );
       });
-      vi.setSystemTime(expired ? t0 + DEFAULT_IDEMPOTENCY_TTL_MS + 60_000 : t0 + 60_000);
+      vi.setSystemTime(expired ? t0 + SEVEN_DAYS_MS + 60_000 : t0 + 60_000);
       expectRefusal(
         () =>
           executeRegisteredStorageRead(
@@ -607,7 +643,7 @@ describe('Worker environment purge receipt interval & expiry contracts (A-PRT-10
         }
       );
     });
-    vi.setSystemTime(t0 + DEFAULT_IDEMPOTENCY_TTL_MS + 60_000);
+    vi.setSystemTime(t0 + SEVEN_DAYS_MS + 60_000);
     expectRefusal(
       () =>
         executeRegisteredStorageRead(
@@ -650,7 +686,7 @@ describe('Worker environment purge receipt interval & expiry contracts (A-PRT-10
         })
       );
     });
-    vi.setSystemTime(t0 + DEFAULT_IDEMPOTENCY_TTL_MS + 60_000);
+    vi.setSystemTime(t0 + SEVEN_DAYS_MS + 60_000);
     expectRefusal(
       () =>
         executeRegisteredStorageRead(
@@ -676,15 +712,12 @@ describe('Worker environment purge receipt interval & expiry contracts (A-PRT-10
   it('refuses recovery_required on missing or malformed actor_json in a pruned expired purge Audit while preserving per-user separation for a proved different user (A-PRT-104/106/109, 97955e24)', () => {
     vi.useFakeTimers();
     const t0 = Date.parse('2026-12-20T10:00:00.000Z');
-    const tAfterExpiry = t0 + DEFAULT_IDEMPOTENCY_TTL_MS + 60_000;
+    const tAfterExpiry = t0 + SEVEN_DAYS_MS + 60_000;
     vi.setSystemTime(t0);
 
-    const db = createWorkspaceDb(allocateEntityId('ws'));
-    const workspaceId = (
-      db.prepare(`SELECT id FROM control_workspaces LIMIT 1`).get() as { readonly id: string }
-    ).id;
     const actorA = allocateEntityId('usr');
     const actorB = allocateEntityId('usr');
+    const { db, workspaceId } = createWorkspaceFixture(actorA);
     const callerA = adminCaller(actorA);
     const callerB = adminCaller(actorB);
     const dbKey = `workspace:${workspaceId}`;

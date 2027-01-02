@@ -90,7 +90,16 @@ describe('a Worker whose start cannot be recorded', () => {
     expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
     const third = ok(await core.call('task.start', input, owner.session, requestId));
     expect(third.turn.id).toBe(task.turnId);
-    await new Promise((resolve) => setTimeout(resolve, 3_000));
+    const coreRead = new Database(corePath, { readonly: true });
+    try {
+      const admissionCount = coreRead
+        .prepare('SELECT COUNT(*) AS count FROM scheduler_admission_entries WHERE thread_id = ?')
+        .get(threadId) as { readonly count: number };
+      expect(admissionCount.count).toBe(1);
+    } finally {
+      coreRead.close();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
     expect(host.turns).toHaveLength(1);
     expect(host.failure).toBeUndefined();
 
@@ -99,7 +108,7 @@ describe('a Worker whose start cannot be recorded', () => {
   });
 
   /** One Turn that ends without the Host being asked to start its Worker. */
-  const refused = async (core: Core, host: OutsideHost, words: string) => {
+  const refused = async (core: Core, host: OutsideHost, words: string): Promise<string> => {
     const { workspaceId, owner } = seed.team;
     const threadId = ok(
       await core.call(
@@ -116,9 +125,25 @@ describe('a Worker whose start cannot be recorded', () => {
     expect(ended.status).toBe('failed');
     expect(started(host)).toEqual([]);
     expect(await openSandboxes(core)).toEqual([]);
+    return turn.id;
+  };
+
+  const sessionHandoffState = (nanohostPath: string, turnId: string) => {
+    const database = new Database(nanohostPath, { readonly: true });
+    database.pragma('busy_timeout = 5000');
+    try {
+      return database
+        .prepare(
+          'SELECT state, workspace_handoff_state AS handoffState FROM worker_backend_sessions WHERE turn_id = ?'
+        )
+        .get(turnId) as { readonly state: string; readonly handoffState: string } | undefined;
+    } finally {
+      database.close();
+    }
   };
 
   it('ends the Turn before the Host starts the Worker when the place cannot be recorded', async () => {
+    const { workspaceId, owner } = seed.team;
     const { core, host } = await openWorkers(seed);
     const nanohost = serverStoragePath(core.dataRoot, 'nanohost');
     // The running Core already has this database open. The trigger has to land there.
@@ -132,11 +157,16 @@ describe('a Worker whose start cannot be recorded', () => {
          SELECT RAISE(ABORT, 'injected_handoff_failure');
        END`
     );
+    let handoffTurnId: string;
     try {
-      await refused(core, host, 'The handoff cannot be stored');
+      handoffTurnId = await refused(core, host, 'The handoff cannot be stored');
     } finally {
       affect(nanohost, 'DROP TRIGGER IF EXISTS fail_handoff_update');
     }
+    expect(sessionHandoffState(nanohost, handoffTurnId)).toMatchObject({
+      handoffState: 'pending',
+    });
+
     affect(
       nanohost,
       `CREATE TRIGGER fail_launching_update
@@ -146,11 +176,38 @@ describe('a Worker whose start cannot be recorded', () => {
          SELECT RAISE(ABORT, 'injected_launching_failure');
        END`
     );
+    let launchTurnId: string;
     try {
-      await refused(core, host, 'The launch cannot be stored');
+      launchTurnId = await refused(core, host, 'The launch cannot be stored');
     } finally {
       affect(nanohost, 'DROP TRIGGER IF EXISTS fail_launching_update');
     }
+    expect(sessionHandoffState(nanohost, launchTurnId)).toMatchObject({
+      handoffState: 'complete',
+    });
+
+    // After both triggers are removed, a fresh task runs through handoff, launching, and Host start.
+    const controlThreadId = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Control after triggers dropped', visibility: 'workspace' },
+        owner.session
+      )
+    ).id;
+    const control = ok(
+      await core.call(
+        'task.start',
+        { workspaceId, threadId: controlThreadId, input: 'Control after triggers dropped' },
+        owner.session
+      )
+    );
+    const controlTask: WorkerTask = {
+      workspaceId,
+      threadId: controlThreadId,
+      turnId: control.turn.id,
+    };
+    expect(await endOfTask(core, host, controlTask, owner)).toMatchObject({ status: 'completed' });
+    expect(started(host)).toHaveLength(1);
 
     await host.disconnect();
     await core.stop();

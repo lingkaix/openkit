@@ -10,6 +10,7 @@ import {
   applyOneWorkerPerSandbox,
   endOfTask,
   openWorkers,
+  readTask,
   seedWorkers,
   startTask,
   type WorkerSeed,
@@ -153,7 +154,11 @@ it('records the wait in the queue until a Host place is free, and when a waiting
     await workerTurn(host, first);
 
     waitedForPlace = await startTask(core, workspaceId, owner, undefined, promptCanary);
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await expect
+      .poll(async () => (await readTask(core, waitedForPlace, owner)).startWait?.reason, {
+        timeout: 15_000,
+      })
+      .toBe('host_places_in_use');
     cancelledInQueue = await startTask(core, workspaceId, owner, undefined, promptCanary);
     await core.call('turn.interrupt', { ...cancelledInQueue }, owner.session);
     await endOfTask(core, host, cancelledInQueue, owner);
@@ -173,7 +178,11 @@ it('records the wait in the queue until a Host place is free, and when a waiting
     await workerTurn(host, secondHolder);
 
     cancelledWaitingForPlace = await startTask(core, workspaceId, owner, undefined, promptCanary);
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await expect
+      .poll(async () => (await readTask(core, cancelledWaitingForPlace, owner)).startWait?.reason, {
+        timeout: 15_000,
+      })
+      .toBe('host_places_in_use');
     await core.call('turn.interrupt', { ...cancelledWaitingForPlace }, owner.session);
     await endOfTask(core, host, cancelledWaitingForPlace, owner);
     releaseHold();
@@ -193,14 +202,27 @@ it('records the wait in the queue until a Host place is free, and when a waiting
   );
   const waitedQueue = waitedSpans.find((span) => span.name === 'worker.queue.wait');
   const waitedPrep = waitedSpans.find((span) => span.name === 'worker.preparation');
+  const cancelledQueue = spans.find(
+    (span) =>
+      span.name === 'worker.queue.wait' &&
+      textOf(span, 'openkit.turn.id') === cancelledInQueue.turnId
+  );
   expect(stagesOf(spans, waitedForPlace)[0]).toEqual(['worker.queue.wait', 'success']);
   expect(waitedQueue).toBeDefined();
   expect(waitedPrep).toBeDefined();
+  expect(cancelledQueue).toBeDefined();
   expect(textOf(waitedQueue!, 'openkit.workspace.id')).toBe(workspaceId);
   expect(textOf(waitedQueue!, 'openkit.thread.id')).toBe(waitedForPlace.threadId);
   expect(textOf(waitedQueue!, 'openkit.reporting.owner')).toBe('core');
   expect(textOf(waitedQueue!, 'openkit.lifecycle.stage')).toBeUndefined();
   expect(BigInt(waitedQueue!.endTimeUnixNano) > BigInt(waitedQueue!.startTimeUnixNano)).toBe(true);
+  // waitedForPlace was queued before cancelledInQueue and released only after cancelledInQueue ended, so its queue wait must bracket cancelledInQueue.
+  expect(BigInt(waitedQueue!.startTimeUnixNano) <= BigInt(cancelledQueue!.startTimeUnixNano)).toBe(
+    true
+  );
+  expect(BigInt(waitedQueue!.endTimeUnixNano) >= BigInt(cancelledQueue!.endTimeUnixNano)).toBe(
+    true
+  );
   expect(BigInt(waitedQueue!.endTimeUnixNano) <= BigInt(waitedPrep!.startTimeUnixNano)).toBe(true);
 
   expect(stagesOf(spans, cancelledInQueue)).toEqual([['worker.queue.wait', 'cancelled']]);

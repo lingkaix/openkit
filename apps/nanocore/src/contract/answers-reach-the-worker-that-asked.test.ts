@@ -41,7 +41,8 @@ afterAll(async () => {
   await provider?.close();
 });
 
-const moment = () => new Promise((resolve) => setTimeout(resolve, 3000));
+/** Proven negative-evidence wait across a full Core/Coordinator wake window when no positive event marks the absence of an unwanted start. */
+const moment = () => new Promise((resolve) => setTimeout(resolve, 3_000));
 
 /** The Turns that Core started for one Thread, in their order. */
 const turnsIn = (host: OutsideHost, { threadId }: WorkerTask) =>
@@ -248,7 +249,15 @@ describe('the answer to a question of a Worker', () => {
     });
     expect(refused).toMatchObject({ status: 'failed', startedAt: null });
     // The Coordinator may consider that end once. After it nothing happens in the Goal.
-    await moment();
+    await eventually('the Coordinator saw the refused delivery', async () =>
+      Array.isArray(coordinatorSaw) &&
+      coordinatorSaw.some(
+        (entry: { readonly turnId?: string; readonly status?: string }) =>
+          entry.turnId === refused.id && entry.status === 'failed'
+      )
+        ? true
+        : undefined
+    );
     const callsAfterTheEnd = coordinatorCalls;
     await moment();
     expect(await turnsOfTask()).toHaveLength(2);
@@ -389,10 +398,16 @@ describe('the answer to a question of a Worker', () => {
 
     const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
     await host.connect();
-    await moment();
+    const turn = await eventually(
+      'reconciled terminal delivery turn',
+      async () => {
+        const latest = await newestTurn(next, task, owner);
+        return latest.completedAt ? latest : undefined;
+      },
+      host
+    );
     expect(host.failure).toBeUndefined();
     expect(turnsIn(host, task)).toHaveLength(2);
-    const turn = await newestTurn(next, task, owner);
     expect(turn.status).not.toBe('completed');
     expect(turn.error).toMatchObject({ code: expect.any(String), message: expect.any(String) });
   });
@@ -426,7 +441,14 @@ describe('an answer for a person who was removed before its delivery', () => {
     await removeMember(core, workspaceId, owner, member);
     release();
     await endOfTask(core, host, waiting, owner);
-    await moment();
+    await eventually(
+      'closed-out outcome turn after member removal',
+      async () => {
+        const latest = await newestTurn(core, task, owner);
+        return latest.id !== task.turnId && latest.completedAt ? latest : undefined;
+      },
+      host
+    );
   });
 
   it('starts no Worker, in the name of that person or of anybody else', () => {

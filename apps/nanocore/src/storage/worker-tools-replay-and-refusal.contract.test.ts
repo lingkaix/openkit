@@ -13,7 +13,6 @@ import {
   recordMcpToolSchemaSnapshotOffMain,
   startCapabilityCallOffMain,
 } from '../capability/gateway-storage.js';
-import { serverCallDecisionId } from '../history/server-call-item.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn } from '../history/work-history-writes.js';
 import { OperationError } from '../operation-error.js';
@@ -511,6 +510,13 @@ describe('worker-tools replay identity, auditLineage requestId, and waiting-call
     });
     expect(runCount).toBe(1);
 
+    // 1b. A deliberate new call with the exact same input but a different protocol ID MUST run.
+    const sameInputDifferentId = parseToolReply(
+      await (await harness.callEcho(4, 'same-call', { 'x-request-id': randomUUID() })).text()
+    );
+    expect(sameInputDifferentId.isError).not.toBe(true);
+    expect(runCount).toBe(2);
+
     // 2. Two distinct calls sharing the exact same client UUID AND transport x-request-id MUST
     //    both execute (request_id never overrides call_id).
     const sharedUuid = randomUUID();
@@ -523,7 +529,7 @@ describe('worker-tools replay identity, auditLineage requestId, and waiting-call
     );
     expect(distinctA.isError).not.toBe(true);
     expect(distinctB.isError).not.toBe(true);
-    expect(runCount).toBe(3);
+    expect(runCount).toBe(4);
 
     // 3. Earlier unknown outcome returns outcome_unknown on repeat without a second send.
     mode = 'unknown';
@@ -532,13 +538,13 @@ describe('worker-tools replay identity, auditLineage requestId, and waiting-call
       isError: true,
       structuredContent: { code: 'outcome_unknown' },
     });
-    expect(runCount).toBe(4);
+    expect(runCount).toBe(5);
     const unknownRepeat = parseToolReply(await (await harness.callEcho(2, 'drop-call')).text());
     expect(unknownRepeat).toMatchObject({
       isError: true,
       structuredContent: { code: 'outcome_unknown' },
     });
-    expect(runCount).toBe(4);
+    expect(runCount).toBe(5);
 
     // 4. Discovery failure (mcp-server-unavailable) returns the stored error code on repeat
     //    without contacting server.find a second time.
@@ -557,7 +563,7 @@ describe('worker-tools replay identity, auditLineage requestId, and waiting-call
     });
     expect(findCount).toBe(findsBefore + 1);
 
-    // Verify stored rows: all 5 distinct calls kept request_id NULL and linked their Thread Item,
+    // Verify stored rows: all 6 distinct calls kept request_id NULL and linked their Thread Item,
     // while capability.admit & capability.finish Audits retained the validated commandRequestId.
     withReadOnlyTxInWorker(
       workspaceDbPath(harness.fixture.dataRoot, harness.fixture.workspaceId),
@@ -570,7 +576,8 @@ describe('worker-tools replay identity, auditLineage requestId, and waiting-call
         }>(
           "SELECT call_id, request_id, item_id, status FROM capability_calls WHERE operation = 'tools/call' ORDER BY started_at"
         );
-        expect(calls).toHaveLength(5);
+        expect(calls).toHaveLength(6);
+        expect(calls[0]!.call_id).not.toBe(calls[1]!.call_id);
         for (const call of calls) {
           expect(call.request_id).toBeNull();
           expect(call.item_id).toBeTruthy();
@@ -593,8 +600,8 @@ describe('worker-tools replay identity, auditLineage requestId, and waiting-call
           `SELECT capability_call_id, action, request_id FROM audit_events
            WHERE capability_call_id IN (?, ?) AND action IN ('capability.admit', 'capability.finish')
            ORDER BY capability_call_id, action`,
-          calls[1]!.call_id,
-          calls[2]!.call_id
+          calls[2]!.call_id,
+          calls[3]!.call_id
         );
         expect(sharedAudits).toHaveLength(4);
         for (const row of sharedAudits) {
@@ -658,43 +665,58 @@ describe('worker-tools replay identity, auditLineage requestId, and waiting-call
     expect(runCountB).toBe(0);
     expect(revCAllow).not.toBe(revB);
 
+    const replyB2 = parseToolReply(await (await harnessB.callEcho(12, 'waiting-b-second')).text());
+    expect(replyB2.isError).toBe(true);
+    expect(runCountB).toBe(0);
+
     const decisionsB = await listWorkspacePermissionDecisionsOffMain(
       harnessB.fixture.dataRoot,
       harnessB.fixture.workspaceId,
       CORE_CALLER
     );
     const toolDecisionsB = decisionsB.filter((d) => d.enforcementPoint === 'worker.tool-call');
-    expect(toolDecisionsB).toHaveLength(1);
-    expect(toolDecisionsB[0]).toMatchObject({
-      result: 'deny',
-      policySnapshotId: revB,
-      evaluatedRules: {
-        schemaVersion: 1,
-        entries: [
-          {
-            document: 'server',
-            statementId: 'find-block-waiting',
-            digest: effectivePolicyStatementDigest(docB.statements[0]!, docB),
-            role: 'decided',
-          },
-        ],
-        truncated: false,
-      },
-    });
+    expect(toolDecisionsB).toHaveLength(2);
+    expect(toolDecisionsB[0]!.decisionId).toMatch(/^pd_/);
+    expect(toolDecisionsB[1]!.decisionId).toMatch(/^pd_/);
+    expect(toolDecisionsB[0]!.decisionId).not.toBe(toolDecisionsB[1]!.decisionId);
+    for (const decision of toolDecisionsB) {
+      expect(decision).toMatchObject({
+        result: 'deny',
+        policySnapshotId: revB,
+        evaluatedRules: {
+          schemaVersion: 1,
+          entries: [
+            {
+              document: 'server',
+              statementId: 'find-block-waiting',
+              digest: effectivePolicyStatementDigest(docB.statements[0]!, docB),
+              role: 'decided',
+            },
+          ],
+          truncated: false,
+        },
+      });
+    }
     withReadOnlyTxInWorker(
       workspaceDbPath(harnessB.fixture.dataRoot, harnessB.fixture.workspaceId),
       (tx) => {
-        const call = tx.get<{ readonly call_id: string }>(
-          'SELECT call_id FROM capability_calls LIMIT 1'
+        const calls = tx.all<{ readonly call_id: string }>(
+          'SELECT call_id FROM capability_calls ORDER BY started_at'
         );
-        expect(call).toBeDefined();
-        expect(toolDecisionsB[0]!.decisionId).toBe(serverCallDecisionId(call!.call_id));
-        expect(
-          tx.get(
-            'SELECT 1 FROM audit_events WHERE permission_decision_id = ?',
-            toolDecisionsB[0]!.decisionId
-          )
-        ).toBeDefined();
+        expect(calls).toHaveLength(2);
+        const linkedCallIds = new Set<string>();
+        for (const decision of toolDecisionsB) {
+          const decisionCallId = (decision.contextSummary as { capabilityCallId?: string } | null)
+            ?.capabilityCallId;
+          expect(decisionCallId).toBeTruthy();
+          const audit = tx.get<{ readonly capability_call_id: string | null }>(
+            'SELECT capability_call_id FROM audit_events WHERE permission_decision_id = ?',
+            decision.decisionId
+          );
+          expect(audit?.capability_call_id).toBe(decisionCallId);
+          linkedCallIds.add(audit!.capability_call_id!);
+        }
+        expect(linkedCallIds).toEqual(new Set(calls.map((c) => c.call_id)));
       }
     );
 
@@ -780,13 +802,13 @@ describe('worker-tools replay identity, auditLineage requestId, and waiting-call
           'SELECT call_id FROM capability_calls LIMIT 1'
         );
         expect(call).toBeDefined();
-        expect(toolDecisionsC[0]!.decisionId).toBe(serverCallDecisionId(call!.call_id));
+        expect(toolDecisionsC[0]!.decisionId).toMatch(/^pd_/);
         expect(
-          tx.get(
-            'SELECT 1 FROM audit_events WHERE permission_decision_id = ?',
+          tx.get<{ readonly capability_call_id: string | null }>(
+            'SELECT capability_call_id FROM audit_events WHERE permission_decision_id = ?',
             toolDecisionsC[0]!.decisionId
           )
-        ).toBeDefined();
+        ).toEqual({ capability_call_id: call!.call_id });
       }
     );
   });

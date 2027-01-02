@@ -122,7 +122,12 @@ it('rasterizes the explicitly selected second PDF page and proves different page
 it('refuses a small PNG whose header exceeds the independent pixel budget and cleans staging before release', async () => {
   const canvas = createCanvas(8, 4);
   const f = fixture(await canvas.encode('png'), 'image/png');
-  const result = await processVisionView({ ...f.input, limits: { maxPixels: 8 } });
+  // Crop to 2x2 (4 pixels <= maxPixels 8) so only the early PNG header check (32 pixels > 8) rejects it.
+  const result = await processVisionView({
+    ...f.input,
+    crop: { left: 0, top: 0, width: 2, height: 2 },
+    limits: { maxPixels: 8 },
+  });
   expect(result).toEqual({ status: 'unavailable', reason: 'resource_limited' });
   expect(f.releases()).toBe(1);
   expect(f.outstanding()).toBe(0);

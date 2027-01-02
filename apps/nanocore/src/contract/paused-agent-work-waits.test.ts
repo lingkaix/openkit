@@ -39,7 +39,7 @@ afterAll(async () => {
   await provider?.close();
 });
 
-/** Long enough for a Worker to start, if one would. */
+/** Proven negative-evidence wait confirming paused Core/Coordinator work stays idle across a full wake window while no positive event marks silence. */
 const moment = () => setTimeout(5_000);
 
 describe('while the work of agents is paused', () => {
@@ -49,6 +49,9 @@ describe('while the work of agents is paused', () => {
     const task = await startTask(core, workspaceId, owner);
     await pauseAgentWork(core, administrator, true);
     await host.connect();
+    await expect
+      .poll(async () => (await readTask(core, task, owner)).startWait?.reason, { timeout: 15_000 })
+      .toBe('agent_work_paused');
     await moment();
     expect(host.turns).toEqual([]);
     expect(await readTask(core, task, owner)).toMatchObject({ status: 'pending', error: null });
@@ -57,6 +60,9 @@ describe('while the work of agents is paused', () => {
     await core.stop();
     const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
     await host.connect();
+    await expect
+      .poll(async () => (await readTask(next, task, owner)).startWait?.reason, { timeout: 15_000 })
+      .toBe('agent_work_paused');
     await moment();
     expect(host.turns).toEqual([]);
     expect(await readTask(next, task, owner)).toMatchObject({ status: 'pending', error: null });
@@ -177,7 +183,9 @@ describe('while the work of agents is paused', () => {
   }, 240_000);
 
   it('a Goal keeps the selected card and gives its work only after the pause', async () => {
+    let coordinatorCalls = 0;
     const goal = await openGoal(seed, provider, (view: CoordinatorView) => {
+      coordinatorCalls += 1;
       return view.record.tasks.length + view.results.length === 0
         ? dispatchFor(view.record, 'Write the guide.')
         : { text: 'Given.' };
@@ -186,8 +194,12 @@ describe('while the work of agents is paused', () => {
     await goal.selectCard();
     expect((await goal.read()).cards).toMatchObject([{ disposition: 'selected' }]);
     await moment();
+    // Prove the Goal Coordinator itself did not wake or dispatch a Task while paused (not just the Worker queue).
+    expect(coordinatorCalls).toBe(0);
+    expect((await goal.read()).tasks).toEqual([]);
     expect(goal.host.turns).toEqual([]);
     await pauseAgentWork(goal.core(), seed.team.administrator, false);
     expect((await goal.worker()).input).toContain('Write the guide.');
+    expect(coordinatorCalls).toBeGreaterThanOrEqual(1);
   }, 240_000);
 });

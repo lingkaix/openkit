@@ -11,7 +11,7 @@ import {
 import { type AgentConfigV2, AgentConfigV2Schema } from '@openkit/config-schema';
 import { allocateEntityId, type PolicyDocumentV1 } from '@openkit/protocol';
 import { effectivePolicyStatementDigest } from '@openkit/protocol/digest';
-import type Database from 'better-sqlite3';
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { DeploymentAdminRequiredError } from '../auth/access-token-store.js';
@@ -20,6 +20,7 @@ import { disableCanonicalUserOffMain } from '../auth/identity-storage.js';
 import { createExecutionModule } from '../composition/execution.js';
 import {
   agentKindDescriptor,
+  serverRuntimeKindDescriptor,
   workspaceSettingsKindDescriptor,
 } from '../config/config-kind-descriptors.js';
 import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
@@ -48,6 +49,7 @@ import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import { ProviderRegistry } from '../providers/registry.js';
 import {
   claimWorkerTurnOffMain,
+  listOpenWorkerAttemptsOffMain,
   mutateExecutionSandboxLifecycleOffMain,
   updateWorkerAttemptOffMain,
 } from '../runtime/execution-turn-storage-ops.js';
@@ -297,6 +299,23 @@ function seedCoreAgentInSqlite(
     writeInstallationAuditIdInTx(tx, { auditEventId: initAuditId, now: nowIso });
     targetGeneration = readRevisionGenerationContextInTx(tx, []).generationDigest;
     ensureInitialPolicyRevisionInTx(tx, { kind: 'server' });
+    const runtimeKey = {
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      kind: 'server.runtime' as const,
+      instanceId: 'default',
+    };
+    if (!readConfigHeadInTx(tx, serverRuntimeKindDescriptor, runtimeKey)) {
+      initializeConfigRevisionInTx(tx, serverRuntimeKindDescriptor, {
+        key: runtimeKey,
+        origin: 'shipped-defaults',
+        document: serverRuntimeKindDescriptor.parseDocument({ schemaVersion: 1 }, runtimeKey)
+          .document,
+        auditEventId: initAuditId,
+        publishedAt: nowIso,
+        targetGeneration,
+      });
+    }
     const key = {
       scopeKind: 'server' as const,
       ownerId: 'server',
@@ -434,10 +453,11 @@ describe('The preparation of a Worker environment', () => {
     };
 
     const accepted = await preparation.accept({ actor, caller }, request);
-    // Let the first continuation hit ImageAdmissionPending and exit cleanly.
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    expect(admitCalls).toBe(1);
-    expect(savedBinding).not.toBeNull();
+    // Wait for the first continuation to call admit() and record its binding before hitting ImageAdmissionPending.
+    await vi.waitFor(() => {
+      expect(admitCalls).toBe(1);
+      expect(savedBinding).not.toBeNull();
+    });
 
     // A-PRT-116: the receipt itself says who asked, and keeps nothing else.
     const keptFacts = () =>
@@ -552,8 +572,7 @@ describe('The preparation of a Worker environment', () => {
         requestId: request2Id,
       };
       const accepted2 = await preparation.accept({ actor, caller }, request2);
-      await new Promise((resolve) => setTimeout(resolve, 150));
-      expect(admitCalls).toBe(admitted);
+      await vi.waitFor(() => expect(admitCalls).toBe(admitted));
 
       fixture.workspace.prepare(damage).run(request2Id);
 
@@ -591,15 +610,16 @@ describe('The preparation of a Worker environment', () => {
 
       // Boot recovery closes the receipt-less Turn as recovery_required without calling imageObjects.admit.
       await preparation.resumePendingInWorkspaces([fixture.workspaceId]);
-      await new Promise((resolve) => setTimeout(resolve, 150));
-      expect(admitCalls).toBe(admitted);
-      const afterBoot = await readWorkerEnvironmentPreparationOffMain(fixture.dataRoot, {
-        workspaceId: fixture.workspaceId,
-        caller,
-        threadId: adminThreadId,
-        turnId: accepted2.turnId,
+      await vi.waitFor(async () => {
+        const afterBoot = await readWorkerEnvironmentPreparationOffMain(fixture.dataRoot, {
+          workspaceId: fixture.workspaceId,
+          caller,
+          threadId: adminThreadId,
+          turnId: accepted2.turnId,
+        });
+        expect(afterBoot?.state).toBe('recovery-required');
       });
-      expect(afterBoot?.state).toBe('recovery-required');
+      expect(admitCalls).toBe(admitted);
     }
   });
 
@@ -608,6 +628,79 @@ describe('The preparation of a Worker environment', () => {
     const { fixture, actor, caller, admission, adminThreadId, workThreadId } = env;
     const expectedRevision = `sha256:${'2'.repeat(64)}`;
     const updatedRevision = `sha256:${'3'.repeat(64)}`;
+
+    // Exercise the real off-Main selected Agent reader and publisher while forbidding Main-thread SQLite prepare.
+    const liveEnv = await setupAdminFixture();
+    const liveAgentId = 'agent_codex_host';
+    const liveInitialDoc = sampleAgentV2('openkit/codex:latest', liveAgentId);
+    const liveInitial = seedCoreAgentInSqlite(liveEnv.fixture, liveInitialDoc);
+    const liveRuntimeConfig = await openRuntimeConfig({
+      dataRoot: liveEnv.fixture.dataRoot,
+      mode: 'local',
+      hydrate: false,
+    });
+    liveRuntimeConfig.publishCommittedConfigRevision(
+      { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: liveAgentId },
+      liveInitialDoc,
+      false,
+      { revisionId: liveInitial.revisionId, documentDigest: liveInitial.documentDigest }
+    );
+    const origPrepare = Database.prototype.prepare;
+    Database.prototype.prepare = function mainThreadSqliteForbidden() {
+      throw new Error('MAIN_THREAD_SQLITE_PREPARE_FORBIDDEN');
+    };
+    try {
+      const liveSnapshot = await readSelectedAgentConfigurationOffMain(
+        liveEnv.fixture.dataRoot,
+        liveAgentId
+      );
+      expect(liveSnapshot?.readSet.expectedRevision).toBe(liveInitial.revisionId);
+      const liveRead = await readWorkerEnvironmentTargetManifest(
+        (agentId, signal) =>
+          readSelectedAgentConfigurationOffMain(liveEnv.fixture.dataRoot, agentId, signal),
+        {
+          configuration: liveSnapshot!.readSet,
+          target: { kind: 'agent', agentId: liveAgentId },
+        }
+      );
+      expect(liveRead.agentId).toBe(liveAgentId);
+      expect(liveRead.readSet.expectedRevision).toBe(liveInitial.revisionId);
+
+      const liveNextDoc: AgentConfigV2 = {
+        ...liveRead.document,
+        runtime: {
+          ...liveRead.document.runtime,
+          image: { kind: 'reference', pullPolicy: 'never', ref: IMAGE_DIGEST },
+        },
+      };
+      const livePublished = await publishSelectedAgentConfigurationOffMain(
+        { dataRoot: liveEnv.fixture.dataRoot, mode: 'server', runtimeConfig: liveRuntimeConfig },
+        {
+          actor: liveEnv.actor,
+          actorRef: { kind: 'user', id: liveEnv.adminUserId },
+          caller: liveEnv.caller,
+          requestId: randomUUID(),
+          agentId: liveAgentId,
+          text: agentKindDescriptor.formatExportText(liveNextDoc),
+          expectedReadSet: liveRead.readSet,
+          reason: 'Verify off-Main Agent revision publication without Main SQLite',
+        }
+      );
+      expect(livePublished.revisionId).not.toBe(liveInitial.revisionId);
+      expect(livePublished.publishedRevisionActive).toBe(true);
+      const rereadAfterPublish = await readSelectedAgentConfigurationOffMain(
+        liveEnv.fixture.dataRoot,
+        liveAgentId
+      );
+      expect(rereadAfterPublish?.readSet.expectedRevision).toBe(livePublished.revisionId);
+      expect(rereadAfterPublish?.document.runtime.image).toEqual({
+        kind: 'reference',
+        pullPolicy: 'never',
+        ref: IMAGE_DIGEST,
+      });
+    } finally {
+      Database.prototype.prepare = origPrepare;
+    }
 
     const selectedAgent = makeSelectedAgentSnapshot(expectedRevision);
     selectedAgent.document.models.allowedLogicalModelIds = ['smart'];
@@ -1540,6 +1633,7 @@ describe('The preparation of a Worker environment', () => {
       affected: readonly { storageRef: string; expectedRevision: number; disposition: string }[];
       configuration: { readonly revision: string } | null;
     };
+    const openAttemptsBeforeStop = await listOpenWorkerAttemptsOffMain(fixture.dataRoot);
     shutdown.abort();
     await execution.stop?.();
 
@@ -1572,14 +1666,25 @@ describe('The preparation of a Worker environment', () => {
     });
     expect(existsSync(join(fixture.dataRoot, 'config', 'agents', 'codex.agent.jsonc'))).toBe(false);
 
-    // Prior Turn is interrupted and exactly one ordinary successor Turn was admitted on workThreadId.
+    // Prior Turn is interrupted and exactly one ordinary successor Turn was admitted and claimed by runner.turnExecution.begin.
     const turns = await listThreadTurns(
       workspaceHistory(fixture.dataRoot, fixture.workspaceId, caller),
       workThreadId
     );
     expect(turns).toHaveLength(2);
     expect(turns.find((t) => t.id === priorTurn.id)?.status).toBe('interrupted');
-    expect(turns.some((t) => t.id !== priorTurn.id && t.agentId === 'agent_codex_host')).toBe(true);
+    const successorTurn = turns.find(
+      (t) => t.id !== priorTurn.id && t.agentId === 'agent_codex_host'
+    );
+    expect(successorTurn).toBeDefined();
+    expect(
+      openAttemptsBeforeStop.some(
+        (attempt) =>
+          attempt.turnId === successorTurn!.id &&
+          attempt.threadId === workThreadId &&
+          attempt.workspaceId === fixture.workspaceId
+      )
+    ).toBe(true);
   });
 
   it('enforces confirmed publication recheck, per-Turn interrupt admission, finished-Turn no-op, sibling isolation, and proved fencing on immediate replacement', async () => {
@@ -2284,6 +2389,7 @@ describe('The preparation of a Worker environment', () => {
     );
 
     let mode: 'lasting' | 'transient' = 'lasting';
+    let transientAdmitAttempts = 0;
     const lastingReason =
       'Dockerfile input is 300000 UTF-8 bytes, exceeding the 262144-byte limit.';
     const imageObjects = {
@@ -2297,6 +2403,7 @@ describe('The preparation of a Worker environment', () => {
         if (mode === 'lasting') {
           throw new NanoHostObjectExchangeError(400, 'nanohost_build_input_invalid', lastingReason);
         }
+        transientAdmitAttempts += 1;
         throw new NanoHostEffectNotEnqueuedError('image.acquire', 'obj-transient', 'Host offline');
       }),
       result: vi.fn(async () => ({ digest: IMAGE_DIGEST })),
@@ -2379,7 +2486,7 @@ describe('The preparation of a Worker environment', () => {
         target: { kind: 'agent', agentId: 'agent_codex_host' },
       }
     );
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await vi.waitFor(() => expect(transientAdmitAttempts).toBeGreaterThan(0));
     const transientObserved = await preparation.observe(
       { actor, caller },
       {
@@ -2391,7 +2498,7 @@ describe('The preparation of a Worker environment', () => {
     expect(transientObserved?.preparation).toEqual({ state: 'pending' });
     expect(transientObserved?.turn.status).toBe('running');
     shutdown.abort();
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise<void>((resolve) => setImmediate(resolve));
   });
 
   it('reads a retained >262,144-byte authored candidate on resume and fails it with size and limit (DA-1, DA-2, dockerfile-limit-1225)', async () => {
@@ -2505,25 +2612,30 @@ describe('The preparation of a Worker environment', () => {
 
     await preparation.resumePendingInWorkspaces([fixture.workspaceId]);
 
-    let observed: Awaited<ReturnType<typeof preparation.observe>>;
-    for (let attempt = 0; attempt < 40; attempt += 1) {
-      observed = await preparation.observe(
-        { actor, caller },
-        {
-          workspaceId: accepted.workspaceId,
-          threadId: adminThreadId,
-          turnId: accepted.turnId,
-        }
-      );
-      if (observed && observed.preparation.state !== 'pending') break;
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
+    // Poll storage directly so preparation.observe() cannot mask a skipped boot resume.
+    await vi.waitFor(async () => {
+      const stored = await readWorkerEnvironmentPreparationOffMain(fixture.dataRoot, {
+        workspaceId: accepted.workspaceId,
+        caller,
+        threadId: adminThreadId,
+        turnId: accepted.turnId,
+      });
+      expect(stored?.state).toBe('failed');
+    });
+    const observed = await preparation.observe(
+      { actor, caller },
+      {
+        workspaceId: accepted.workspaceId,
+        threadId: adminThreadId,
+        turnId: accepted.turnId,
+      }
+    );
     expect(observed?.preparation).toEqual({ state: 'failed' });
     expect(observed?.turn.status).toBe('failed');
     expect(observed?.turn.error?.message).toContain('300000');
     expect(observed?.turn.error?.message).toContain('262144');
     shutdown.abort();
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise<void>((resolve) => setImmediate(resolve));
   });
 
   describe('when a step of it fails', () => {
@@ -3411,7 +3523,7 @@ describe('The preparation of a Worker environment', () => {
       }
     });
     shutdown.abort();
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise<void>((resolve) => setImmediate(resolve));
     fixture.workspace.close();
     fixture.core.close();
     await shutdownCoreStorageClient(fixture.dataRoot, { drain: true });

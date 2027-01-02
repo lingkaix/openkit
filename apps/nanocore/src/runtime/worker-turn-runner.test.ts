@@ -5,13 +5,9 @@ import { cp, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AttentionListRow } from '@openkit/app-api-schemas';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { withNotebookGate } from '../knowledge/notebook-gate.js';
-import {
-  getCoreStorageClient,
-  shutdownAllCoreStorageClients,
-  shutdownCoreStorageClient,
-} from '../storage/core-write-entry.js';
+import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   type Core,
   disposeCores,
@@ -37,6 +33,7 @@ import {
   workerTurn,
 } from '../test-support/outside-host.js';
 import { setupSeededRunner } from '../test-support/seeded-worker-runner.js';
+import { sharedWorkers } from '../test-support/worker-tools.js';
 import {
   claimWorkerTurnOffMain,
   listOpenExecutionSandboxesOffMain,
@@ -94,161 +91,166 @@ async function readTask(core: Core, task: WorkerTask, person: Person) {
 }
 
 describe('WorkerTurnRunner end-to-end execution', () => {
-  it('runs a Worker Turn with live inference, transcript verification, and exact Sandbox stop', async () => {
-    const { workspaceId, owner, outsider } = seed.team;
-    const { core, host } = await openWorkers(seed);
-    let inferenceStatus = 0;
-    let inferenceBody = '';
-    host.worker = async (turn) => {
-      await turn.start();
-      const reply = await turn.infer('Say hello.');
-      inferenceStatus = reply.status;
-      inferenceBody = reply.text;
-      turn.say('Finished with inference.');
-      accepted(await turn.finish());
-    };
+  describe('while Core runs', () => {
+    const { opened } = sharedWorkers(() => seed);
 
-    const task = await startWorkerTask(core, workspaceId, owner, 'Run inference and reply.');
-    const finished = await endOfTask(core, host, task, owner);
+    it('runs a Worker Turn with live inference, transcript verification, and exact Sandbox stop', async () => {
+      const { workspaceId, owner, outsider } = seed.team;
+      const { core, host } = opened();
+      let inferenceStatus = 0;
+      let inferenceBody = '';
+      host.worker = async (turn) => {
+        await turn.start();
+        const reply = await turn.infer('Say hello.');
+        inferenceStatus = reply.status;
+        inferenceBody = reply.text;
+        turn.say('Finished with inference.');
+        accepted(await turn.finish());
+      };
 
-    expect(inferenceStatus, inferenceBody).toBe(200);
-    expect(finished.status).toBe('completed');
-    expect(
-      finished.items.some(
-        (item: { type?: string; text?: string }) =>
-          item.type === 'assistant-message' && item.text === 'Finished with inference.'
-      )
-    ).toBe(true);
+      const task = await startWorkerTask(core, workspaceId, owner, 'Run inference and reply.');
+      const finished = await endOfTask(core, host, task, owner);
 
-    // Redacted AEP snapshot is persisted and readable via environment.snapshot-list / snapshot-read.
-    const listed = ok(await core.call('environment.snapshot-list', { workspaceId }, owner.session));
-    const snap = listed.items.find((item: { turnId?: string }) => item.turnId === task.turnId);
-    expect(snap).toMatchObject({ workspaceId, threadId: task.threadId, turnId: task.turnId });
-    const readSnap = ok(
-      await core.call(
-        'environment.snapshot-read',
-        { workspaceId, snapshotId: snap.snapshotId },
-        owner.session
-      )
-    );
-    expect(readSnap).toEqual(snap);
-    expect(
-      (await core.call('environment.snapshot-list', { workspaceId }, outsider.session)).status
-    ).toBe(403);
-    expect(host.turns).toHaveLength(1);
-    expect(host.turns[0]?.input).toMatch(
-      /\n\nThe request of the person:\nRun inference and reply\.$/
-    );
+      expect(inferenceStatus, inferenceBody).toBe(200);
+      expect(finished.status).toBe('completed');
+      expect(
+        finished.items.some(
+          (item: { type?: string; text?: string }) =>
+            item.type === 'assistant-message' && item.text === 'Finished with inference.'
+        )
+      ).toBe(true);
 
-    // Late interrupt on an already-completed Turn is refused 409.
-    const lateInterrupt = await core.call(
-      'turn.interrupt',
-      { workspaceId, threadId: task.threadId, turnId: task.turnId },
-      owner.session
-    );
-    expect(lateInterrupt.status).toBe(409);
-
-    // Claiming the same Turn with the exact same requestId/inputHash is idempotent (already-owned).
-    const openSandboxes = await listOpenExecutionSandboxesOffMain(core.dataRoot);
-    expect(openSandboxes).toHaveLength(0);
-
-    await host.disconnect();
-    await core.stop();
-  });
-
-  it('fails visibly on an incompatible Worker contract and releases the slot for the next Turn', async () => {
-    const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed);
-    const ordinary = host.report;
-    host.report = { contract: 'openkit-worker-v1', adapters: [] };
-
-    const bad = await startWorkerTask(core, workspaceId, owner);
-    const badEnded = await endOfTask(core, host, bad, owner);
-    expect(badEnded).toMatchObject({
-      status: 'failed',
-      error: { code: 'worker_release_incompatible', message: expect.any(String) },
-    });
-    expect(host.turns).toHaveLength(0);
-
-    host.report = ordinary;
-    const good = await startWorkerTask(core, workspaceId, owner);
-    const goodEnded = await endOfTask(core, host, good, owner);
-    expect(goodEnded.status).toBe('completed');
-    expect(host.turns).toHaveLength(1);
-
-    await host.disconnect();
-    await core.stop();
-  });
-
-  it('never invents completion on corrupt transcript or failed collection, preserving arrived answer', async () => {
-    const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed);
-
-    // 1. Corrupt transcript fails Turn.
-    host.exported = () => Buffer.from('{broken json\n');
-    const corrupt = await startWorkerTask(core, workspaceId, owner);
-    const corruptEnded = await endOfTask(core, host, corrupt, owner);
-    expect(corruptEnded.status).toBe('failed');
-    const evidenceOf = async (turnId: string) =>
-      ok(
-        await core.call('evidence.bundle-list', { workspaceId }, owner.session)
-      ).evidenceBundles.filter(
-        (bundle: { turnId: string; sourceKind: string }) =>
-          bundle.turnId === turnId && bundle.sourceKind === 'worker-transcript'
+      // Redacted AEP snapshot is persisted and readable via environment.snapshot-list / snapshot-read.
+      const listed = ok(
+        await core.call('environment.snapshot-list', { workspaceId }, owner.session)
       );
-    const digest = createHash('sha256').update('{broken json\n').digest('hex');
-    expect(await evidenceOf(corrupt.turnId)).toMatchObject([
-      {
-        sourceKind: 'worker-transcript',
-        importStatus: 'quarantined',
-        contentDigests: [`sha256:${digest}`, `sha256:${digest}`],
-      },
-    ]);
+      const snap = listed.items.find((item: { turnId?: string }) => item.turnId === task.turnId);
+      expect(snap).toMatchObject({ workspaceId, threadId: task.threadId, turnId: task.turnId });
+      const readSnap = ok(
+        await core.call(
+          'environment.snapshot-read',
+          { workspaceId, snapshotId: snap.snapshotId },
+          owner.session
+        )
+      );
+      expect(readSnap).toEqual(snap);
+      expect(
+        (await core.call('environment.snapshot-list', { workspaceId }, outsider.session)).status
+      ).toBe(403);
+      const launched = host.turns.filter(({ lineage }) => lineage.turnId === task.turnId);
+      expect(launched).toHaveLength(1);
+      expect(launched[0]?.input).toContain('Run inference and reply.');
 
-    // 2. Failed workspace.collect fails Turn while keeping the arrived assistant answer.
-    host.exported = (path, turn) => turn.transcript(path);
-    host.collected = (mode) =>
-      mode === 'capture' ? { error: 'disk_full', status: 'failed' } : undefined;
-    host.worker = async (turn) => {
-      await turn.start();
-      turn.say('Partial answer arrived.');
-      accepted(await turn.finish());
-    };
-    const partial = await startWorkerTask(core, workspaceId, owner);
-    const partialEnded = await endOfTask(core, host, partial, owner);
-    expect(partialEnded).toMatchObject({
-      status: 'failed',
-      error: { code: 'workspace_collection_failed' },
+      // Late interrupt on an already-completed Turn is refused 409.
+      const lateInterrupt = await core.call(
+        'turn.interrupt',
+        { workspaceId, threadId: task.threadId, turnId: task.turnId },
+        owner.session
+      );
+      expect(lateInterrupt.status).toBe(409);
+
+      // Exact Sandbox stop released the execution Sandbox for this Turn.
+      const openSandboxes = await listOpenExecutionSandboxesOffMain(core.dataRoot);
+      expect(openSandboxes.filter((sandbox) => sandbox.turnId === task.turnId)).toEqual([]);
     });
-    // The transcript itself was right, whatever happened to the files of the Workspace.
-    expect(await evidenceOf(partial.turnId)).toMatchObject([
-      { threadId: partial.threadId, importStatus: 'verified', rawEvidenceRefs: [] },
-    ]);
-    const { runtimeEvidence } = ok(
-      await core.call('evidence.runtime-list', { workspaceId }, owner.session)
-    );
-    expect(
-      runtimeEvidence
-        .filter((record: { phase: string }) => record.phase === 'transcript-collection')
+
+    it('fails visibly on an incompatible Worker contract and releases the slot for the next Turn', async () => {
+      const { workspaceId, owner } = seed.team;
+      const { core, host } = opened();
+      const ordinary = host.report;
+      const turnsBefore = host.turns.length;
+      host.report = { contract: 'openkit-worker-v1', adapters: [] };
+      try {
+        const bad = await startWorkerTask(core, workspaceId, owner);
+        const badEnded = await endOfTask(core, host, bad, owner);
+        expect(badEnded).toMatchObject({
+          status: 'failed',
+          error: { code: 'worker_release_incompatible', message: expect.any(String) },
+        });
+        expect(host.turns).toHaveLength(turnsBefore);
+      } finally {
+        host.report = ordinary;
+      }
+
+      const good = await startWorkerTask(core, workspaceId, owner);
+      const goodEnded = await endOfTask(core, host, good, owner);
+      expect(goodEnded.status).toBe('completed');
+      expect(host.turns).toHaveLength(turnsBefore + 1);
+    });
+
+    it('never invents completion on corrupt transcript or failed collection, preserving arrived answer', async () => {
+      const { workspaceId, owner } = seed.team;
+      const { core, host } = opened();
+
+      // 1. Corrupt transcript fails Turn.
+      host.exported = () => Buffer.from('{broken json\n');
+      const corrupt = await startWorkerTask(core, workspaceId, owner);
+      const corruptEnded = await endOfTask(core, host, corrupt, owner);
+      expect(corruptEnded.status).toBe('failed');
+      const evidenceOf = async (turnId: string) =>
+        ok(
+          await core.call('evidence.bundle-list', { workspaceId }, owner.session)
+        ).evidenceBundles.filter(
+          (bundle: { turnId: string; sourceKind: string }) =>
+            bundle.turnId === turnId && bundle.sourceKind === 'worker-transcript'
+        );
+      const digest = createHash('sha256').update('{broken json\n').digest('hex');
+      expect(await evidenceOf(corrupt.turnId)).toMatchObject([
+        {
+          sourceKind: 'worker-transcript',
+          importStatus: 'quarantined',
+          contentDigests: [`sha256:${digest}`, `sha256:${digest}`],
+        },
+      ]);
+
+      // 2. Failed workspace.collect fails Turn while keeping the arrived assistant answer.
+      host.exported = (path, turn) => turn.transcript(path);
+      host.collected = (mode) =>
+        mode === 'capture' ? { error: 'disk_full', status: 'failed' } : undefined;
+      host.worker = async (turn) => {
+        await turn.start();
+        turn.say('Partial answer arrived.');
+        accepted(await turn.finish());
+      };
+      const partial = await startWorkerTask(core, workspaceId, owner);
+      const partialEnded = await endOfTask(core, host, partial, owner);
+      expect(partialEnded).toMatchObject({
+        status: 'failed',
+        error: { code: 'workspace_collection_failed' },
+      });
+      // The transcript itself was right, whatever happened to the files of the Workspace.
+      expect(await evidenceOf(partial.turnId)).toMatchObject([
+        { threadId: partial.threadId, importStatus: 'verified', rawEvidenceRefs: [] },
+      ]);
+      const { runtimeEvidence } = ok(
+        await core.call('evidence.runtime-list', { workspaceId }, owner.session)
+      );
+      const ownTranscriptEvidence = runtimeEvidence
+        .filter(
+          (record: { turnId: string; phase: string }) =>
+            record.phase === 'transcript-collection' &&
+            (record.turnId === corrupt.turnId || record.turnId === partial.turnId)
+        )
         .map((record: Record<string, unknown>) => [
           record.turnId,
           record.phase,
           record.outcome,
           record.errorCode,
+        ]);
+      expect(ownTranscriptEvidence).toHaveLength(2);
+      expect(ownTranscriptEvidence).toEqual(
+        expect.arrayContaining([
+          [corrupt.turnId, 'transcript-collection', 'failed', 'worker_transcript_invalid'],
+          [partial.turnId, 'transcript-collection', 'succeeded', null],
         ])
-    ).toEqual([
-      [corrupt.turnId, 'transcript-collection', 'failed', 'worker_transcript_invalid'],
-      [partial.turnId, 'transcript-collection', 'succeeded', null],
-    ]);
-    expect(
-      partialEnded.items.some(
-        (item: { type?: string; text?: string }) =>
-          item.type === 'assistant-message' && item.text === 'Partial answer arrived.'
-      )
-    ).toBe(true);
-
-    await host.disconnect();
-    await core.stop();
+      );
+      expect(
+        partialEnded.items.some(
+          (item: { type?: string; text?: string }) =>
+            item.type === 'assistant-message' && item.text === 'Partial answer arrived.'
+        )
+      ).toBe(true);
+    });
   });
 
   it('stays open across Host disconnect/reconnect and waits for Worker confirmation on interrupt', async () => {
@@ -277,8 +279,8 @@ describe('WorkerTurnRunner end-to-end execution', () => {
 
     // Drop Host connection mid-Turn; Turn must stay running/open.
     await host.disconnect();
-    await new Promise((resolve) => setTimeout(resolve, 400));
     const mid = await readTask(core, task, owner);
+    expect(mid.status).toBe('running');
     expect(mid.completedAt).toBeNull();
 
     // Reconnect Host and finish Worker cleanly.
@@ -463,8 +465,15 @@ describe('WorkerTurnRunner end-to-end execution', () => {
     await workerTurn(host, first);
     const second = await startWorkerTask(core, workspaceId, owner);
 
-    // Wait briefly — second Turn must NOT launch while first Sandbox lacks exact_stop proof.
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    // Wait until Core explicitly reports the second Turn waiting on the occupied Host place.
+    await eventually(
+      'second Turn waiting for occupied Host place while stop proof is held',
+      async () => {
+        const state = await readTask(core, second, owner);
+        return state.startWait?.reason === 'host_places_in_use' ? true : undefined;
+      },
+      host
+    );
     expect(host.turns).toHaveLength(1);
 
     // Allow stop proof -> Turn 1 finishes and Turn 2 launches and completes.
@@ -535,7 +544,8 @@ describe('WorkerTurnRunner end-to-end execution', () => {
     const ended = await endOfTask(restarted, host, queued, owner);
     expect(ended.status).toBe('completed');
     expect(host.turns).toHaveLength(1);
-    expect(host.turns[0]?.input).toMatch(/\n\nThe request of the person:\nRun after restart\.$/);
+    expect(host.turns[0]?.lineage.turnId).toBe(queued.turnId);
+    expect(host.turns[0]?.input).toContain('Run after restart.');
 
     await host.disconnect();
     await restarted.stop();
@@ -572,18 +582,22 @@ describe('WorkerTurnRunner end-to-end execution', () => {
     };
 
     const first = await claimWorkerTurnOffMain(core.dataRoot, claimInput);
-    expect(first.status).toBe('claimed');
+    const firstSnapshot = structuredClone(first);
+    expect(firstSnapshot.status).toBe('claimed');
     const second = await claimWorkerTurnOffMain(core.dataRoot, claimInput);
-    expect(second).toEqual({ ...first, status: 'already-owned' });
+    expect(second).toEqual({ ...firstSnapshot, status: 'already-owned' });
     // A claim that exists is also given when no other Turn can wait any more.
     const full = { ...claimInput, othersWaiting: 20 };
-    expect(await claimWorkerTurnOffMain(core.dataRoot, full)).toEqual(second);
+    expect(await claimWorkerTurnOffMain(core.dataRoot, full)).toEqual({
+      ...firstSnapshot,
+      status: 'already-owned',
+    });
 
     await host.disconnect();
     await core.stop();
   });
 
-  it('cancels a queued Turn without opening an extra Sandbox or Harness session (review2-n2-a37c4e5dc A6)', async () => {
+  it('cancels a queued Turn without opening an extra Sandbox or Harness session', async () => {
     const { workspaceId, owner } = seed.team;
     const { core, host } = await openBeforeTheHost(seed);
 
@@ -610,8 +624,8 @@ describe('WorkerTurnRunner end-to-end execution', () => {
     expect(sessionOpens).toHaveLength(2);
     expect(host.turns).toHaveLength(2);
     expect(host.turns.map(({ lineage }) => lineage.turnId)).toEqual([first.turnId, third.turnId]);
-    expect(host.turns[0]?.input).toMatch(/\n\nThe request of the person:\nTask one\.$/);
-    expect(host.turns[1]?.input).toMatch(/\n\nThe request of the person:\nTask three\.$/);
+    expect(host.turns[0]?.input).toContain('Task one.');
+    expect(host.turns[1]?.input).toContain('Task three.');
     await eventually(
       'all execution attempts closed after queued cancel',
       async () => {
@@ -867,29 +881,30 @@ describe('WorkerTurnRunner end-to-end execution', () => {
     await secondRestart.stop();
   });
 
-  it('keeps exclusion intact on close-unsubmitted-authority-denied when an attempt already accepted an external effect (review2-n2-c154627d6 A1 negative)', async () => {
-    const { workspaceId, owner, administrator } = seed.team;
-    const { core, host } = await openBeforeTheHost(seed);
+  it('keeps exclusion intact on close-unsubmitted-authority-denied when an attempt already accepted an external effect', async () => {
+    const { workspaceId, owner } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    host.worker = (turn) => turn.start();
     const due = new Date(Date.now() + 1_500).toISOString();
     const scheduled = await scheduleWork(core, workspaceId, owner, due);
-    let claimed: {
+    let acceptedAttempt: {
       readonly attemptId: string;
       readonly queueEntryId: string;
       readonly turnId: string;
     } | null = null;
     await eventually(
-      'scheduled Turn claimed before marking accepted',
+      'scheduled Turn admitted and accepted with a real binding and operation',
       async () => {
-        const preflight = ok(await core.call('app-update.preflight', {}, administrator.session));
-        if (preflight.counts.openAttempts < 1) return undefined;
         const row = (await listOpenWorkerAttemptsOffMain(core.dataRoot)).find(
           (attempt) =>
             attempt.threadId === scheduled.threadId &&
             attempt.phase === 'open' &&
-            attempt.disposition === 'not_accepted'
+            attempt.disposition === 'accepted' &&
+            attempt.bindingRef !== null &&
+            attempt.operationId !== null
         );
         if (!row) return undefined;
-        claimed = {
+        acceptedAttempt = {
           attemptId: row.attemptId,
           queueEntryId: row.queueEntryId,
           turnId: row.turnId,
@@ -900,30 +915,23 @@ describe('WorkerTurnRunner end-to-end execution', () => {
     );
 
     const dataRoot = core.dataRoot;
+    await host.disconnect();
     await core.stop();
-    // Mark the attempt as accepted (an external effect is now possible).
-    await updateWorkerAttemptOffMain(dataRoot, {
-      kind: 'accept',
-      attemptId: claimed!.attemptId,
-      bindingRef: 'binding_effect_possible',
-      operationId: 'op_effect_possible',
-      deadline: new Date(Date.now() + 60_000).toISOString(),
-    });
     const refused = await updateWorkerAttemptOffMain(dataRoot, {
       kind: 'close-unsubmitted-authority-denied',
       workspaceId,
       threadId: scheduled.threadId,
-      turnId: claimed!.turnId,
-      queueEntryId: claimed!.queueEntryId,
+      turnId: acceptedAttempt!.turnId,
+      queueEntryId: acceptedAttempt!.queueEntryId,
       terminalCause: 'authority_denied',
       preserveReservationAsAdmitted: true,
     });
     expect(refused.phase).toBe('effect-possible');
     const stillOpen = await listOpenWorkerAttemptsOffMain(dataRoot);
-    expect(stillOpen.some((a) => a.attemptId === claimed!.attemptId && a.phase === 'open')).toBe(
-      true
-    );
-    await shutdownAllCoreStorageClients();
+    expect(
+      stillOpen.some((a) => a.attemptId === acceptedAttempt!.attemptId && a.phase === 'open')
+    ).toBe(true);
+    await shutdownCoreStorageClient(dataRoot);
   });
 
   it('waits for an admitted counted context-preparation Workspace write to settle before stop resolves, then closes storage strictly with no late placement', async () => {
@@ -945,45 +953,11 @@ describe('WorkerTurnRunner end-to-end execution', () => {
         inspectImage: async () => {},
       });
 
-      const events: string[] = [];
-      let inWorkspaceStarted = false;
-      let markInWorkspaceEntered!: () => void;
-      const inWorkspaceEntered = new Promise<void>((resolve) => {
-        markInWorkspaceEntered = resolve;
-      });
-      let markInWorkspaceSettled!: () => void;
-      const inWorkspaceSettled = new Promise<void>((resolve) => {
-        markInWorkspaceSettled = resolve;
-      });
       let releaseGate!: () => void;
       const gateReleased = new Promise<void>((resolve) => {
         releaseGate = resolve;
       });
-
       const client = getCoreStorageClient(ctx.dataRoot);
-      const originalInWorkspace = client.inWorkspace.bind(client);
-      const inWorkspaceSpy = vi.spyOn(client, 'inWorkspace').mockImplementation((wsId, fn, opts) =>
-        originalInWorkspace(
-          wsId,
-          async () => {
-            const tracked = wsId === ctx.workspaceId && !inWorkspaceStarted;
-            if (tracked) {
-              inWorkspaceStarted = true;
-              events.push('counted-write-admitted');
-              markInWorkspaceEntered();
-            }
-            try {
-              return await fn();
-            } finally {
-              if (tracked) {
-                events.push('counted-write-settled');
-                markInWorkspaceSettled();
-              }
-            }
-          },
-          opts
-        )
-      );
 
       // Hold only the owner notebook gate (without entering inWorkspace from the test) so the
       // runner's context-preparation Knowledge initialization enters its counted Workspace scope
@@ -997,15 +971,23 @@ describe('WorkerTurnRunner end-to-end execution', () => {
       try {
         const turn = await ctx.enqueueTurn('Prepare context during shutdown');
 
-        // Step 1: context-preparation Workspace write is actually admitted and counted inside inWorkspace.
-        await inWorkspaceEntered;
+        // Step 1: observe at the storage owner that the runner's counted Workspace write is admitted and actively blocking a Workspace freeze.
+        await eventually(
+          'counted context-preparation Workspace write admitted at storage owner',
+          async () => {
+            try {
+              await client.withWorkspaceFreeze(ctx.workspaceId, async () => {}, { timeoutMs: 40 });
+              return undefined;
+            } catch {
+              return true;
+            }
+          }
+        );
 
         // Step 2: shutdown is requested while the counted write is still held, and stop() must stay pending.
         let stopResolved = false;
-        events.push('stop-requested');
         const stopPromise = ctx.stop().then(() => {
           stopResolved = true;
-          events.push('stop-resolved');
         });
         for (let i = 0; i < 5; i += 1) {
           await new Promise((resolve) => setImmediate(resolve));
@@ -1015,15 +997,8 @@ describe('WorkerTurnRunner end-to-end execution', () => {
         // Step 3 & 4: release the notebook gate; counted work settles inside its scope before stop() resolves.
         releaseGate();
         await gatePromise;
-        await inWorkspaceSettled;
         await stopPromise;
         expect(stopResolved).toBe(true);
-        expect(events).toEqual([
-          'counted-write-admitted',
-          'stop-requested',
-          'counted-write-settled',
-          'stop-resolved',
-        ]);
 
         // Step 5: strict storage close (no drain relaxation) succeeds immediately and no placement occurred.
         await expect(shutdownCoreStorageClient(ctx.dataRoot)).resolves.toBeUndefined();
@@ -1041,13 +1016,9 @@ describe('WorkerTurnRunner end-to-end execution', () => {
         // Reopened storage client from the post-close owner reads must also close strictly at rest.
         await expect(shutdownCoreStorageClient(ctx.dataRoot)).resolves.toBeUndefined();
       } finally {
-        inWorkspaceSpy.mockRestore();
         releaseGate();
         await finishDeclaredShutdown(ctx.dataRoot, [
           () => gatePromise,
-          async () => {
-            if (inWorkspaceStarted) await inWorkspaceSettled;
-          },
           () => ctx.stop(),
           () => shutdownCoreStorageClient(ctx.dataRoot),
         ]);

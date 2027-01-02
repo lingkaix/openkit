@@ -6,21 +6,25 @@ import { HumanAttentionRowSchema } from '@openkit/app-api-schemas';
 import { allocateEntityId, deriveEntityId, LifecycleGateError } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createExecutionModule } from '../composition/execution.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
+import { recordUnavailableWorkerFiles } from '../files/workspace-snapshot-chain.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { cancelTurn, createThread, createTurn, endTurn } from '../history/work-history-writes.js';
 import { mutateNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
 import { OperationError } from '../operation-error.js';
 import { createExecutionAttentionSource } from '../runtime/execution-attention.js';
 import {
+  claimWorkerTurnOffMain,
   executionTurnStorageOperations,
   listOpenExecutionSandboxesOffMain,
   mutateExecutionSandboxLifecycleOffMain,
+  recordSandboxReleaseHandoffOffMain,
   selectEffectiveAttemptForTurnInTx,
+  updateWorkerAttemptOffMain,
 } from '../runtime/execution-turn-storage-ops.js';
 import { createExternalTriggerOperationImplementations } from '../runtime/external-trigger-operations.js';
 import { admitCoreScheduler } from '../runtime/scheduler-admission-operations.js';
@@ -64,6 +68,7 @@ import {
   readWorkspaceWorkInputOffMain,
   stageWorkspaceWorkInputOffMain,
 } from '../runtime/workspace-work-inputs-storage-ops.js';
+import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import {
   createStorageOperationRegistry,
@@ -76,7 +81,7 @@ import { runLifecycleTransition, runObjectFactWrite } from './lifecycle-commit-p
 import { applyNativeScopeMigrations, applyServerOwnerJournal } from './migrate.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { fenceHost } from './test-support/fenced-host.js';
-import { createStorageFixture } from './test-support/storage-fixture.js';
+import { createStorageFixture, seedFixtureUsers } from './test-support/storage-fixture.js';
 import { createNanoHostDatabase, recordNanoHostDatabase } from './user-database.js';
 import { coreTarget, workspaceTarget } from './workspace-target.js';
 
@@ -302,6 +307,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
       now: '2026-12-22T01:02:00.000Z',
     });
     expect(activated.revision).toBe(3);
+    expect(activated.targets).toHaveLength(1);
     expect(activated.targets.every((t) => t.initialized)).toBe(true);
 
     // Release without cleanup proof fails closed; with proof transitions V2 (Attached -> Ready).
@@ -649,6 +655,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
     const afterFencedAttempts = await readWorkerStorageBindingOffMain(dataRoot, ref4);
     expect(afterFencedAttempts?.revision).toBe(attached4.revision);
     expect(afterFencedAttempts?.state).toBe('attached');
+    expect(afterFencedAttempts?.targets).toHaveLength(1);
     expect(afterFencedAttempts?.targets.every((t) => !t.initialized)).toBe(true);
 
     // Off-Main Harness adapter lookup returns the stored adapter kind and null when absent (B1).
@@ -1162,7 +1169,14 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
             expectedVersion: 1,
             originalKey: 'guard-v5-uninit',
             recordOriginalCommit: false,
-            decide: () => ({ authorized: true, patch: { updatedAt: '2026-12-22T01:02:00.000Z' } }),
+            decide: () => ({
+              authorized: true,
+              patch: {
+                deleteRequestId: 'purge:vol_uninit_guard:1',
+                deleteDeadlineAt: '2026-12-22T01:05:00.000Z',
+                updatedAt: '2026-12-22T01:02:00.000Z',
+              },
+            }),
           });
         },
       },
@@ -1508,6 +1522,134 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
     } finally {
       db.close();
     }
+
+    // H2 (closed generation): allocate + close generation 1 while Unreachable on a clean Host so the closure floor is 1 while connection_generation stays 1; direct H2 on generation 1 MUST refuse on the closure floor, whereas generation 2 after allocate succeeds.
+    const h2Epoch2 = allocateEntityId('hepoch');
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId: 'nh_guard_h2',
+      identityId: 'nh_guard_h2',
+      deploymentId: 'dep_guard',
+      observedAt: '2026-12-22T01:03:00.000Z',
+    });
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'close',
+      targetId: 'nh_guard_h2',
+      closedGeneration: 1,
+      authoritativeGeneration: null,
+      observedAt: '2026-12-22T01:03:10.000Z',
+    });
+    await shutdownAllCoreStorageClients();
+
+    const h2GuardOps = defineOwnerStorageOperations('Hosts', {
+      h2Ready: {
+        kind: 'write',
+        op: 'test.guard.h2-closed-gen',
+        families: ['nanohost'],
+        lifecycleObjects: ['Host'],
+        effects: (
+          _readCtx,
+          p: { readonly connectionGeneration: number; readonly physicalEpoch: string }
+        ) => [
+          {
+            object: 'Host',
+            subjectKey: { targetId: 'nh_guard_h2' },
+            endsIn: ['Online'],
+            expectedVersion: `Unreachable:${p.connectionGeneration}`,
+          },
+        ],
+        validateInput: (p: unknown) =>
+          p as { readonly connectionGeneration: number; readonly physicalEpoch: string },
+        bindSubject: () => 'nanohost',
+        authorize: (): StorageAuthorityDecision<true> => ({ allowed: true, grant: true }),
+        validateOutput: (v: unknown) => v as string,
+        answer: {
+          requested: () => 'nh_guard_h2',
+          key: (r: string) => r,
+          project: () => 'nh_guard_h2',
+        },
+        receipt: { mode: 'none' },
+        handler: (
+          ctx,
+          p: { readonly connectionGeneration: number; readonly physicalEpoch: string }
+        ): void => {
+          runLifecycleTransition(ctx.tx, {
+            object: 'Host',
+            ownerModule: 'Hosts',
+            edgeId: 'H2',
+            subjectKey: { targetId: 'nh_guard_h2' },
+            expectedVersion: `Unreachable:${p.connectionGeneration}`,
+            originalKey: `guard-h2:${p.connectionGeneration}:${p.physicalEpoch}`,
+            evidence: {
+              kind: 'host-ready',
+              connectionGeneration: p.connectionGeneration,
+              physicalEpoch: p.physicalEpoch,
+              receiptStoreId: 'f'.repeat(64),
+              hostSequence: 1,
+              freshEmpty: true,
+              liveSandboxes: [],
+              liveMounts: [],
+            },
+            recordOriginalCommit: false,
+            decide: () => ({
+              authorized: true,
+              patch: {
+                connectionGeneration: p.connectionGeneration,
+                predecessorFenced: true,
+                ready: true,
+                freshEmpty: true,
+                physicalEpoch: p.physicalEpoch,
+                receiptStoreId: 'f'.repeat(64),
+                slotCount: 1,
+                observedAt: '2026-12-22T01:03:15.000Z',
+                reattachPending: false,
+              },
+            }),
+          });
+        },
+      },
+    });
+    const h2Registry = createStorageOperationRegistry([h2GuardOps]);
+    const h2Db = new Database(nhPath);
+    try {
+      expect(() =>
+        executeRegisteredStorageWrite(
+          h2Registry,
+          h2Db,
+          'nanohost',
+          'nanohost',
+          undefined,
+          'test.guard.h2-closed-gen',
+          { connectionGeneration: 1, physicalEpoch: h2Epoch2 }
+        )
+      ).toThrow(/closure floor/);
+    } finally {
+      h2Db.close();
+    }
+    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+      kind: 'allocate',
+      targetId: 'nh_guard_h2',
+      identityId: 'nh_guard_h2',
+      deploymentId: 'dep_guard',
+      observedAt: '2026-12-22T01:03:20.000Z',
+    });
+    await shutdownAllCoreStorageClients();
+    const h2DbOpen = new Database(nhPath);
+    try {
+      expect(
+        executeRegisteredStorageWrite(
+          h2Registry,
+          h2DbOpen,
+          'nanohost',
+          'nanohost',
+          undefined,
+          'test.guard.h2-closed-gen',
+          { connectionGeneration: 2, physicalEpoch: h2Epoch2 }
+        ).value
+      ).toBe('nh_guard_h2');
+    } finally {
+      h2DbOpen.close();
+    }
   });
 
   it('reads and mutates worker_backend_sessions off-Main for Execution and N1 context handoffs', async () => {
@@ -1722,11 +1864,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
     const userId = allocateEntityId('usr');
     const fixture = createStorageFixture([userId]);
     try {
-      fixture.core
-        .prepare(
-          `INSERT INTO users (id, display_name, email, status) VALUES (?, 'Scheduler User', ?, 'active')`
-        )
-        .run(userId, `${userId}@example.invalid`);
+      seedFixtureUsers(fixture);
       const threadId = allocateEntityId('th');
       const turnId = allocateEntityId('tu');
       const queueEntryId = 'sqe_sched_1';
@@ -2238,7 +2376,26 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
         await getWorkerCheckpointOffMain(fixture.dataRoot, fixture.workspaceId, threadId, turnId)
       ).toEqual(created);
 
-      // Reviewer A3: bind refuses on a Queued Turn (not Running) and refuses when no launch is stored for this Turn.
+      // Reviewer A3: bind refuses on a Queued Turn (not Running) even when a matching stored launch exists, and refuses on a Running Turn when no launch is stored for that Turn.
+      const queuedLaunchId = allocateEntityId('launch');
+      const queuedClaim = await claimWorkerTurnOffMain(fixture.dataRoot, {
+        queueEntryId: 'q_ckpt_queued',
+        backendId: 'openshell',
+        requestId: 'req_ckpt_queued',
+        workspaceId: fixture.workspaceId,
+        threadId: queuedThreadId,
+        turnId: queuedTurnId,
+        inputId: 'in_ckpt_queued',
+        inputDigest: 'a'.repeat(64),
+        triggerActor: { kind: 'user', id: memberId },
+        requestedAgentId: 'agent-default',
+        workspaceRoots: [],
+        attemptId: 'att_ckpt_queued',
+        launchId: queuedLaunchId,
+        packageSnapshotId: 'aep_ckpt_queued',
+        othersWaiting: 0,
+      });
+      expect(queuedClaim.status).toBe('claimed');
       await beginWorkerCheckpoint(scope, {
         workspaceId: fixture.workspaceId,
         threadId: queuedThreadId,
@@ -2252,7 +2409,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           workspaceId: fixture.workspaceId,
           threadId: queuedThreadId,
           turnId: queuedTurnId,
-          workerSessionId: launchId,
+          workerSessionId: queuedLaunchId,
           now: () => '2026-12-22T02:00:11.000Z',
         })
       ).rejects.toMatchObject({ code: 'worker_checkpoint_conflict', status: 409 });
@@ -3140,20 +3297,27 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
             expectedVersion: 2,
           },
         ],
-        validateInput: (p: unknown) => p as { readonly highestCarriedGeneration: number },
+        validateInput: (p: unknown) =>
+          p as {
+            readonly j2CarriedGeneration: number;
+            readonly s13CarriedGeneration: number;
+          },
         bindSubject: () => 'nanohost',
         authorize: (): StorageAuthorityDecision<true> => ({ allowed: true, grant: true }),
         validateOutput: (v: unknown) => v as string,
         answer: { requested: () => sbx2, key: (r: string) => r, project: () => sbx2 },
         receipt: { mode: 'none' },
-        handler: (ctx, p: { readonly highestCarriedGeneration: number }): void => {
+        handler: (
+          ctx,
+          p: { readonly j2CarriedGeneration: number; readonly s13CarriedGeneration: number }
+        ): void => {
           runLifecycleTransition(ctx.tx, {
             object: 'SandboxParticipant',
             ownerModule: 'Execution',
             edgeId: 'J2',
             subjectKey: partKey,
             expectedVersion: 2,
-            originalKey: `cg-j2-rep:${p.highestCarriedGeneration}`,
+            originalKey: `cg-j2-rep:${p.j2CarriedGeneration}:${p.s13CarriedGeneration}`,
             evidence: {
               kind: 'participant-dispose',
               sandboxIncarnation: sbx2,
@@ -3163,7 +3327,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
                 kind: 'whole-cover',
                 physicalEpoch: epoch2,
                 receiptStoreId: storeA,
-                highestCarriedGeneration: p.highestCarriedGeneration,
+                highestCarriedGeneration: p.j2CarriedGeneration,
               },
             },
             committedAt: '2026-12-22T06:00:19.000Z',
@@ -3178,7 +3342,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
             edgeId: 'S13',
             subjectKey: { sandboxRuntimeId: sbx2 },
             expectedVersion: 3,
-            originalKey: `cg-s13-rep:${p.highestCarriedGeneration}`,
+            originalKey: `cg-s13-rep:${p.j2CarriedGeneration}:${p.s13CarriedGeneration}`,
             evidence: {
               kind: 'sandbox-lost-stopped',
               sandboxRuntimeId: sbx2,
@@ -3187,7 +3351,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
                 kind: 'qualified-replacement',
                 successorPhysicalEpoch: epoch2,
                 receiptStoreId: storeA,
-                highestCarriedGeneration: p.highestCarriedGeneration,
+                highestCarriedGeneration: p.s13CarriedGeneration,
               },
             },
             committedAt: '2026-12-22T06:00:19.000Z',
@@ -3199,7 +3363,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
     const dbS13 = new Database(nhPath);
     try {
       const reg = createStorageOperationRegistry([s13Ops]);
-      // Closure watermark for epoch1 is 1; highestCarriedGeneration=2 MUST refuse!
+      // Closure watermark for epoch1 is 1; J2 refuses highestCarriedGeneration=2.
       expect(() =>
         executeRegisteredStorageWrite(
           reg,
@@ -3208,10 +3372,22 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           'nanohost',
           undefined,
           'test.cg.s13-replace',
-          { highestCarriedGeneration: 2 }
+          { j2CarriedGeneration: 2, s13CarriedGeneration: 2 }
         )
       ).toThrow(LifecycleGateError);
-      // highestCarriedGeneration=1 <= closure watermark 1 < observing gen 2 SUCCEEDS!
+      // With valid J2 (generation 1), S13 MUST independently refuse highestCarriedGeneration=2!
+      expect(() =>
+        executeRegisteredStorageWrite(
+          reg,
+          dbS13,
+          'nanohost',
+          'nanohost',
+          undefined,
+          'test.cg.s13-replace',
+          { j2CarriedGeneration: 1, s13CarriedGeneration: 2 }
+        )
+      ).toThrow(LifecycleGateError);
+      // highestCarriedGeneration=1 <= closure watermark 1 < observing gen 2 SUCCEEDS for both J2 and S13!
       expect(
         executeRegisteredStorageWrite(
           reg,
@@ -3220,7 +3396,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           'nanohost',
           undefined,
           'test.cg.s13-replace',
-          { highestCarriedGeneration: 1 }
+          { j2CarriedGeneration: 1, s13CarriedGeneration: 1 }
         ).value
       ).toBe(sbx2);
     } finally {
@@ -3556,11 +3732,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
     const fixture = createStorageFixture([memberId, peerId]);
     roots.push(fixture.dataRoot);
     try {
-      for (const uid of [memberId, peerId, outsiderId]) {
-        fixture.core
-          .prepare(`INSERT INTO users (id, display_name, email, status) VALUES (?, ?, ?, 'active')`)
-          .run(uid, uid, `${uid}@example.invalid`);
-      }
+      seedFixtureUsers(fixture, [memberId, peerId, outsiderId]);
       const historyScope = workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
       const scope = { dataRoot: fixture.dataRoot, workspaceId: fixture.workspaceId };
       const sharedThreadId = allocateEntityId('th');
@@ -4000,22 +4172,11 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           )
         ).map((e) => e.checkpoint.turnId)
       ).toEqual([]);
-      // Exact replay by same person answers identically WITHOUT needing a new NanoHost closeout read (review2-n2-a29b30f79 B2).
-      const storageClient = getCoreStorageClient(fixture.dataRoot);
-      const originalRead = storageClient.read.bind(storageClient);
-      let closeoutReadCalls = 0;
-      const readSpy = vi.spyOn(storageClient, 'read').mockImplementation(((
-        target: unknown,
-        op: { readonly op?: string },
-        payload: unknown,
-        options?: unknown
-      ) => {
-        if (op?.op === 'execution.worker-backend.recovery-closeout') {
-          closeoutReadCalls += 1;
-          return Promise.reject(new Error('injected_nanohost_closeout_read_failure'));
-        }
-        return originalRead(target as never, op as never, payload as never, options as never);
-      }) as typeof storageClient.read);
+      // Exact replay by same person answers identically WITHOUT reading NanoHost closeout (review2-n2-a29b30f79 B2).
+      // Temporarily moving the live nanohost DB aside makes any NanoHost closeout read fail with 503 recovery_required.
+      const hiddenNhPath = `${nhPath}.hidden`;
+      nh.close();
+      renameSync(nhPath, hiddenNhPath);
       try {
         expect(
           await retryInterruptedWorkerCheckpointOffMain(fixture.dataRoot, {
@@ -4027,9 +4188,8 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
             timestamp: '2026-12-22T08:02:11.000Z',
           })
         ).toEqual(released);
-        expect(closeoutReadCalls).toBe(0);
       } finally {
-        readSpy.mockRestore();
+        renameSync(hiddenNhPath, nhPath);
       }
       // Different eligible person using the SAME requestId BEFORE receipt expiry MUST refuse 409 stale (B1).
       await expect(
@@ -4095,7 +4255,6 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           timestamp: '2026-12-22T08:03:05.000Z',
         })
       ).rejects.toMatchObject({ code: 'workspace_access_denied', status: 403 });
-      nh.close();
     } finally {
       await fixture.close();
     }
@@ -4106,9 +4265,7 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
     const fixture = createStorageFixture([memberId]);
     roots.push(fixture.dataRoot);
     try {
-      fixture.core
-        .prepare(`INSERT INTO users (id, display_name, email, status) VALUES (?, ?, ?, 'active')`)
-        .run(memberId, 'Member', `${memberId}@example.invalid`);
+      seedFixtureUsers(fixture);
       const historyScope = workspaceHistory(fixture.dataRoot, fixture.workspaceId, CORE_CALLER);
       const scope = { dataRoot: fixture.dataRoot, workspaceId: fixture.workspaceId };
       const threadId = allocateEntityId('th');
@@ -4291,6 +4448,312 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
          SET state = 'cleaned', physical_cleaned_at = '2026-12-22T09:01:00.000Z'
          WHERE attempt_id = ?`
       ).run(attemptId);
+      nh.pragma('wal_checkpoint(TRUNCATE)');
+      nh.close();
+      // Also seed a Goal-owned interrupted checkpoint through owner operations whose closeout is clean: it projects as checkpoint_recovery with inspect-only actions (NO retry_from_checkpoint).
+      const goalThreadId = allocateEntityId('th');
+      const goalTurnId = allocateEntityId('tu');
+      const goalAttemptId = allocateEntityId('attempt');
+      const goalLaunchId = allocateEntityId('launch');
+      const goalId = 'goal_att_1';
+      const goalHostId = 'nh_att_goal';
+      const goalDepId = 'dep_att_goal';
+      const goalEpoch = allocateEntityId('hepoch');
+      const goalStoreId = 'c'.repeat(64);
+      const goalStorageRef = allocateEntityId('wst');
+      const goalSbxId = allocateEntityId('sbxi');
+      const goalBindRef = `sbind_${goalSbxId}`;
+      const goalPkgId = `aep_${goalAttemptId}`;
+      const goalImageDigest = `sha256:${'d'.repeat(64)}`;
+      const goalLayout: WorkerStorageLayout = {
+        family: 'openkit-base',
+        version: '1',
+        uid: 1000,
+        gid: 1000,
+        workingDirectory: '/workspace',
+        platform: { os: 'linux', architecture: 'x86_64' },
+        targets: [{ target: '/workspace' }],
+      };
+      await createThread(historyScope, {
+        id: goalThreadId,
+        owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+        name: 'Goal attention thread',
+        preview: 'Goal attention thread',
+        visibility: 'workspace',
+        entryPath: 'conversation',
+        createdAt: '2026-12-22T09:00:00.000Z',
+        updatedAt: '2026-12-22T09:00:00.000Z',
+        status: 'active',
+      } as never);
+      await createTurn(historyScope, {
+        turn: {
+          id: goalTurnId,
+          owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
+          threadId: goalThreadId,
+          triggerActor: { kind: 'user', id: memberId },
+          error: null,
+          agentId: 'agent-default',
+          agentProfileId: null,
+          configVersion: null,
+          startedAt: null,
+          completedAt: null,
+          durationMs: null,
+        },
+        preview: 'Goal attention turn',
+        start: true,
+        captureCoverage: { scope: 'server', value: 'off' },
+      });
+      await mutateNanoHostRuntimeTargetOffMain(fixture.dataRoot, {
+        kind: 'allocate',
+        targetId: goalHostId,
+        identityId: goalHostId,
+        deploymentId: goalDepId,
+        observedAt: '2026-12-22T09:00:00.000Z',
+      });
+      await mutateNanoHostRuntimeTargetOffMain(fixture.dataRoot, {
+        kind: 'ready',
+        targetId: goalHostId,
+        identityId: goalHostId,
+        deploymentId: goalDepId,
+        connectionGeneration: 1,
+        predecessorFenced: true,
+        ready: true,
+        freshEmpty: true,
+        physicalEpoch: goalEpoch,
+        receiptStoreId: goalStoreId,
+        hostSequence: 1,
+        slotCount: 1,
+        observedAt: '2026-12-22T09:00:01.000Z',
+      });
+      const goalClaim = await claimWorkerTurnOffMain(fixture.dataRoot, {
+        queueEntryId: 'q_att_goal',
+        backendId: 'openshell',
+        requestId: 'req_att_goal',
+        workspaceId: fixture.workspaceId,
+        threadId: goalThreadId,
+        turnId: goalTurnId,
+        inputId: 'in_att_goal',
+        inputDigest: 'b'.repeat(64),
+        triggerActor: { kind: 'user', id: memberId },
+        requestedAgentId: 'agent-default',
+        workspaceRoots: [],
+        attemptId: goalAttemptId,
+        launchId: goalLaunchId,
+        packageSnapshotId: goalPkgId,
+        othersWaiting: 0,
+      });
+      expect(goalClaim.status).toBe('claimed');
+      const goalContributor = prepareWorkerStorageContributor(
+        { storageRef: goalStorageRef, workspaceId: fixture.workspaceId, contributors: [] },
+        {
+          workspaceId: fixture.workspaceId,
+          threadId: goalThreadId,
+          responsibleUserId: memberId,
+          layout: goalLayout,
+          purpose: 'work',
+        },
+        '2026-12-22T09:00:01.000Z',
+        1
+      );
+      const goalReserved = await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+        kind: 'create-and-reserve',
+        storageRef: goalStorageRef,
+        expectedRevision: 1,
+        deploymentId: goalDepId,
+        runtimeTargetId: goalHostId,
+        workspaceId: fixture.workspaceId,
+        layout: goalLayout,
+        responsibleUserId: memberId,
+        threadId: goalThreadId,
+        purpose: 'work',
+        launchId: goalLaunchId,
+        sandboxBindingRef: goalBindRef,
+        authorizedContributorRefs: [goalContributor.contributorRef],
+        hostStoreId: goalStoreId,
+        sandboxAllocation: {
+          sandboxRuntimeId: goalSbxId,
+          sandboxBindingRef: goalBindRef,
+          sandboxIntegrationBindingRef: `sibind_${goalSbxId}`,
+          sandboxCompatibilityKey: `compat-v2:${'9'.repeat(64)}`,
+          originPhysicalEpoch: goalEpoch,
+          imageDigest: goalImageDigest,
+          createRequestId: `creq_${goalSbxId}`,
+          allocDeadlineAt: '2099-01-01T00:05:00.000Z',
+          maxActiveTurns: 1,
+        },
+        now: '2026-12-22T09:00:01.000Z',
+      });
+      await mutateWorkerStorageBindingOffMain(fixture.dataRoot, {
+        kind: 'activate',
+        storageRef: goalStorageRef,
+        expectedRevision: goalReserved.revision,
+        attachmentGeneration: goalReserved.attachmentGeneration,
+        sandboxBindingRef: goalBindRef,
+        targets: goalReserved.targets.map((target) => ({ ...target, initialized: true })),
+        createOriginPhysicalEpoch: goalEpoch,
+      });
+      await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+        kind: 'sandbox-ready',
+        sandboxRuntimeId: goalSbxId,
+        physicalEpoch: goalEpoch,
+        receiptStoreId: goalStoreId,
+        createRequestId: `creq_${goalSbxId}`,
+      });
+      await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+        kind: 'join-participant',
+        sandboxRuntimeId: goalSbxId,
+        sandboxBindingRef: goalBindRef,
+        workspaceId: fixture.workspaceId,
+        threadId: goalThreadId,
+        turnId: goalTurnId,
+        attemptId: goalAttemptId,
+        launchId: goalLaunchId,
+        agentId: 'agent-default',
+        principalId: memberId,
+        adapterId: 'codex',
+        adapterVersion: '0.180.0',
+        runtimeFamily: 'codex',
+        imageDigest: goalImageDigest,
+        storageRef: goalStorageRef,
+        attachmentGeneration: goalReserved.attachmentGeneration,
+        workSlotRef: goalContributor.workSlotRef,
+        harnessInstanceId: 'hinst_att_goal',
+        harnessHandleId: 'hnd_att_goal',
+        participantId: 'part_att_goal',
+      });
+      await mutateWorkerBackendSessionOffMain(fixture.dataRoot, {
+        kind: 'materializing',
+        attemptId: goalAttemptId,
+        identity: {
+          launchId: goalLaunchId,
+          backendKind: 'openshell',
+          backendSessionId: goalSbxId,
+          deploymentId: goalDepId,
+          packageSnapshotId: goalPkgId,
+          runtimeTargetId: goalHostId,
+          stagingDirectoryRef: '/tmp/att/goal',
+          transientProviderInstanceId: null,
+        },
+        backendVersion: '1.0.0',
+        backendLineage: { kind: 'reference', imageRef: 'ghcr.io/openkit/worker:v2' },
+        lineage: { workspaceId: fixture.workspaceId, threadId: goalThreadId, turnId: goalTurnId },
+        sandboxBindingRef: goalBindRef,
+        observedAt: '2026-12-22T09:00:01.000Z',
+      });
+      await mutateWorkerBackendSessionOffMain(fixture.dataRoot, {
+        kind: 'handoff',
+        attemptId: goalAttemptId,
+      });
+      await mutateWorkerBackendSessionOffMain(fixture.dataRoot, {
+        kind: 'transition',
+        attemptId: goalAttemptId,
+        fromState: 'materializing',
+        toState: 'cleanup-pending',
+      });
+      await mutateWorkerBackendSessionOffMain(fixture.dataRoot, {
+        kind: 'transition',
+        attemptId: goalAttemptId,
+        fromState: 'cleanup-pending',
+        toState: 'physical-cleaned',
+        observedAt: '2026-12-22T09:01:00.000Z',
+      });
+      await mutateWorkerBackendSessionOffMain(fixture.dataRoot, {
+        kind: 'retire-orphan',
+        attemptId: goalAttemptId,
+        observedAt: '2026-12-22T09:01:00.000Z',
+      });
+      await updateWorkerAttemptOffMain(fixture.dataRoot, {
+        kind: 'accept',
+        attemptId: goalAttemptId,
+        bindingRef: goalBindRef,
+        operationId: 'op_att_goal',
+        deadline: '2026-12-22T09:30:00.000Z',
+      });
+      await beginWorkerCheckpoint(scope, {
+        workspaceId: fixture.workspaceId,
+        threadId: goalThreadId,
+        turnId: goalTurnId,
+        goalId,
+        requestId: 'req_att_goal',
+        requestInputHash: 'c'.repeat(64),
+        now: () => '2026-12-22T09:00:02.000Z',
+      });
+      await bindWorkerCheckpoint(scope, {
+        workspaceId: fixture.workspaceId,
+        threadId: goalThreadId,
+        turnId: goalTurnId,
+        workerSessionId: goalLaunchId,
+        now: () => '2026-12-22T09:00:03.000Z',
+      });
+      await cancelTurn(historyScope, goalTurnId, { outcome: 'interrupted' });
+      const goalColId = allocateEntityId('col');
+      controlStoreFor(fixture.workspace).write((tx) => {
+        recordUnavailableWorkerFiles(
+          tx,
+          {
+            workspaceId: fixture.workspaceId,
+            storageRef: goalStorageRef,
+            scopeDigest: goalReserved.scopeDigest,
+            attachmentGeneration: goalReserved.attachmentGeneration,
+            sandboxId: goalSbxId,
+            workSlot: goalContributor.workSlotRef,
+            collectionId: goalColId,
+            threadId: goalThreadId,
+            turnId: goalTurnId,
+            launchId: goalLaunchId,
+            packageSnapshotId: goalPkgId,
+          },
+          'host_could_not_read',
+          '2026-12-22T09:00:30.000Z'
+        );
+      });
+      await recordSandboxReleaseHandoffOffMain(fixture.dataRoot, {
+        sandboxRuntimeId: goalSbxId,
+        sandboxBindingRef: goalBindRef,
+        workspaceId: fixture.workspaceId,
+        threadId: goalThreadId,
+        turnId: goalTurnId,
+        attemptId: goalAttemptId,
+        launchId: goalLaunchId,
+        packageSnapshotId: goalPkgId,
+        storageRef: goalStorageRef,
+        scopeDigest: goalReserved.scopeDigest,
+        attachmentGeneration: goalReserved.attachmentGeneration,
+        workSlot: goalContributor.workSlotRef,
+        collectionId: goalColId,
+      });
+      const goalStopReqId = `sreq_${goalSbxId}`;
+      await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+        kind: 'begin-stop',
+        sandboxRuntimeId: goalSbxId,
+        stopRequestId: goalStopReqId,
+        stopDeadlineAt: '2099-01-01T00:10:00.000Z',
+      });
+      await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+        kind: 'dispose-participant',
+        sandboxRuntimeId: goalSbxId,
+        participantId: 'part_att_goal',
+        closeRef: goalStopReqId,
+        proof: {
+          kind: 'member-stopped',
+          physicalEpoch: goalEpoch,
+          receiptStoreId: goalStoreId,
+        },
+      });
+      await updateWorkerAttemptOffMain(fixture.dataRoot, {
+        kind: 'close',
+        attemptId: goalAttemptId,
+        terminalCause: 'aborted',
+      });
+      await fenceHost(fixture.dataRoot, goalHostId, memberId);
+      await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+        kind: 'complete-stop',
+        sandboxRuntimeId: goalSbxId,
+        physicalEpoch: goalEpoch,
+        receiptStoreId: goalStoreId,
+        stopProof: { kind: 'host-fenced' },
+      });
+
       const rowsAfter = await attention({
         workspaceId: fixture.workspaceId,
         context: {
@@ -4302,10 +4765,19 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           },
         } as never,
       });
+      for (const row of rowsAfter) {
+        expect(HumanAttentionRowSchema.safeParse(row).success, row.id).toBe(true);
+      }
       expect(rowsAfter.some((row) => row.id === `execution-attempt:${attemptId}`)).toBe(false);
-      const ckptAfter = rowsAfter.find((row) => row.kind === 'checkpoint_recovery')!;
+      const ckptAfter = rowsAfter.find(
+        (row) => row.kind === 'checkpoint_recovery' && row.turnId === turnId
+      )!;
       expect(ckptAfter.actions.some((a) => a.kind === 'retry_from_checkpoint')).toBe(true);
-      nh.close();
+      const goalCkptAfter = rowsAfter.find(
+        (row) => row.kind === 'checkpoint_recovery' && row.turnId === goalTurnId
+      )!;
+      expect(goalCkptAfter).toBeDefined();
+      expect(goalCkptAfter.actions.map((a) => a.kind)).toEqual(['open_thread']);
 
       // automation.event-admit refuses non-worker or mismatched lineage callers with 403.
       const extOps = createExternalTriggerOperationImplementations({
@@ -4480,6 +4952,29 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
     });
 
     // complete-stop without want='absent' and exact_stop proof refuses worker_storage_fenced; hold stays intact.
+    await expect(
+      mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+        kind: 'complete-stop',
+        sandboxRuntimeId,
+        physicalEpoch,
+        receiptStoreId,
+        stopProof: { kind: 'exact-stop', stopRequestId },
+      })
+    ).rejects.toMatchObject({ code: 'worker_storage_fenced' });
+    expect(await listOpenExecutionSandboxesOffMain(dataRoot)).toHaveLength(1);
+    expect((await readWorkerStorageBindingOffMain(dataRoot, reserved.storageRef))?.state).toBe(
+      'attached'
+    );
+
+    // Advance want='absent' while keeping phase='unknown' (still NO exact_stop proof) -> complete-stop MUST still refuse specifically on missing exact_stop proof!
+    core
+      .prepare(
+        `UPDATE host_desired_objects
+         SET want = 'absent',
+             updated_at = '2026-12-22T00:01:30.000Z'
+         WHERE target_id = ? AND object_id = ?`
+      )
+      .run(targetId, sandboxRuntimeId); // write-time-exception: fault-injection row has stub spec_json and unknown status without exact_stop proof so desired-object owner rejects withdrawal
     await expect(
       mutateExecutionSandboxLifecycleOffMain(dataRoot, {
         kind: 'complete-stop',

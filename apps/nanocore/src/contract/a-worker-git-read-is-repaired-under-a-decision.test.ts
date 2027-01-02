@@ -58,10 +58,19 @@ const AGENT_KEY = {
   kind: 'agent',
   instanceId: WORKER_AGENT,
 };
+const PROVIDER_KEY = {
+  scopeKind: 'server' as const,
+  ownerId: 'server',
+  kind: 'provider',
+  instanceId: 'provider_stand_in',
+};
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
 let administrator: Person;
+
+type NetworkRule = { readonly method: string; readonly path: string };
+type NetworkGrant = { readonly id: string; readonly rules: readonly NetworkRule[] };
 
 async function agentDocument(core: Core) {
   const current = await readStandingConfig(core, administrator.session, AGENT_KEY);
@@ -69,6 +78,21 @@ async function agentDocument(core: Core) {
     throw new Error(`Expected selected Server Agent configuration for ${WORKER_AGENT}.`);
   }
   return current;
+}
+
+/** Independently derives the expected post-repair Git read rules from the pre-dispatch grant snapshot. */
+function expectedRepairedRules(beforeDocument: Record<string, unknown>): NetworkRule[] {
+  const sandbox = beforeDocument.sandbox as { network: readonly NetworkGrant[] };
+  const prior = sandbox.network.find(({ id }) => id === GRANT);
+  if (!prior) throw new Error(`Expected grant ${GRANT} in Agent configuration.`);
+  const surviving = prior.rules.filter(
+    (rule) => !(rule.method === 'GET' && rule.path === '/example/widgets.git/info/refs')
+  );
+  return [
+    { method: 'GET', path: '/example/widgets.git/info/refs*' },
+    { method: 'POST', path: '/example/widgets.git/git-upload-pack' },
+    ...surviving.map((rule) => ({ ...rule })),
+  ];
 }
 
 beforeAll(async () => {
@@ -83,7 +107,7 @@ beforeAll(async () => {
     ...(current.document.sandbox as Record<string, unknown>),
     network: (
       (current.document.sandbox as { network: Array<{ id: string; rules: unknown }> }).network ?? []
-    ).map((grant) => (grant.id === GRANT ? { ...grant, rules: BEFORE } : grant)),
+    ).map((grant) => (grant.id === GRANT ? { ...grant, rules: structuredClone(BEFORE) } : grant)),
   };
   await applyStandingConfig(
     core,
@@ -136,7 +160,7 @@ async function attachRepository(core: Core) {
   );
 }
 
-const explanation = {
+const makeExplanation = () => ({
   code: 'git_fetch_http_refused',
   stage: 'workspace_materialization',
   operation: 'git.fetch',
@@ -148,7 +172,7 @@ const explanation = {
   httpStatus: 403,
   enforcement: 'unavailable',
   evidence: { availability: 'partial', outputTruncated: false },
-};
+});
 
 /** A Task whose Worker did not start, because it could not fetch the repository. */
 async function failedTask(
@@ -158,18 +182,25 @@ async function failedTask(
   person = seed.team.owner
 ): Promise<WorkerTask> {
   const usual = host.answer;
+  const expectedExplanation = makeExplanation();
   host.answer = (command) =>
     command.operation === 'session.open'
       ? {
           body: {
             reasonCode: 'dependency_failed',
-            startupFailure: { stage: explanation.stage, reason: explanation.code, explanation },
+            startupFailure: {
+              stage: expectedExplanation.stage,
+              reason: expectedExplanation.code,
+              explanation: makeExplanation(),
+            },
           },
           disposition: 'refused',
         }
       : undefined;
   const task = await startTask(core, workspaceId, person);
-  expect((await endOfTask(core, host, task, person)).error).toMatchObject({ explanation });
+  expect((await endOfTask(core, host, task, person)).error).toMatchObject({
+    explanation: expectedExplanation,
+  });
   host.answer = usual;
   return task;
 }
@@ -188,7 +219,7 @@ const repair =
       expectedRevision: read.configuration.expectedRevision,
       ...(read.configuration.readSet !== undefined ? { readSet: read.configuration.readSet } : {}),
       failure,
-      changes: { networkGrantId: GRANT, rules: AFTER },
+      changes: { networkGrantId: GRANT, rules: structuredClone(AFTER) },
       ...over,
     },
   });
@@ -314,7 +345,8 @@ async function rulesOfNextWorker(core: Core, host: OutsideHost) {
 describe('a repair of the Git read of a Worker', () => {
   it('is applied when a person confirms it, and changes nothing else', async () => {
     const { core, host } = await openWorkers(seed);
-    const before = (await agentDocument(core)).document;
+    const before = structuredClone((await agentDocument(core)).document);
+    const expectedRules = expectedRepairedRules(before);
     const failure = await failedTask(core, host);
     const { results, ...place } = await administer(core, provider, administrator, [
       readAgent,
@@ -326,7 +358,7 @@ describe('a repair of the Git read of a Worker', () => {
       targetId: WORKER_AGENT,
       failure,
       before: { networkGrantId: GRANT, rules: BEFORE },
-      after: { networkGrantId: GRANT, rules: AFTER },
+      after: { networkGrantId: GRANT, rules: expectedRules },
     });
     expect((await agentDocument(core)).document).toEqual(before);
 
@@ -337,16 +369,18 @@ describe('a repair of the Git read of a Worker', () => {
     const expected = structuredClone(before) as {
       sandbox: { network: Array<{ id: string; rules: unknown }> };
     };
-    expected.sandbox.network.find(({ id }) => id === GRANT)!.rules = AFTER;
+    expected.sandbox.network.find(({ id }) => id === GRANT)!.rules = expectedRules;
     expect(after).toEqual(expected);
 
-    expect(await rulesOfNextWorker(core, host)).toMatchObject({ rules: AFTER });
+    expect(await rulesOfNextWorker(core, host)).toMatchObject({ rules: expectedRules });
     await host.disconnect();
     await core.stop();
   }, 180_000);
 
   it('is applied by the Assistant while the Server Policy allows it, once', async () => {
     const { core, host } = await openWorkers(seed);
+    const before = structuredClone((await agentDocument(core)).document);
+    const expectedRules = expectedRepairedRules(before);
     await assign(core);
     const failure = await failedTask(core, host);
     const requestId = randomUUID();
@@ -366,7 +400,8 @@ describe('a repair of the Git read of a Worker', () => {
         network: Array<{ id: string; rules: unknown }>;
       }
     ).network.find(({ id }) => id === GRANT)!;
-    expect(rules).toEqual(AFTER);
+    expect(rules).toEqual(expectedRules);
+    expect(await rulesOfNextWorker(core, host)).toMatchObject({ rules: expectedRules });
     expect(await decisions(core)).toMatchObject([{ result: 'allow' }]);
     await host.disconnect();
     await core.stop();
@@ -494,14 +529,23 @@ describe('a repair of the Git read of a Worker', () => {
   it('is the only change that the Assistant applies without a person', async () => {
     const { core, host } = await openWorkers(seed);
     await assign(core);
+    const providerBefore = structuredClone(
+      (await readStandingConfig(core, administrator.session, PROVIDER_KEY)).document
+    );
     const { results, ...place } = await administer(core, provider, administrator, [
       ...renameProvider('A clearer name'),
       dispatch(),
     ]);
     const [, proposal, refused] = results;
     expect(refused).toMatchObject({ code: 'configuration_delegation_required' });
+    expect((await readStandingConfig(core, administrator.session, PROVIDER_KEY)).document).toEqual(
+      providerBefore
+    );
     expect(await shown(core, place)).toEqual([proposal.preview]);
     expect(ok(await confirm(core, proposal))).toMatchObject({ persisted: true });
+    expect(
+      (await readStandingConfig(core, administrator.session, PROVIDER_KEY)).document
+    ).toMatchObject({ displayName: 'A clearer name' });
     await host.disconnect();
     await core.stop();
   }, 180_000);

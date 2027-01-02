@@ -147,7 +147,24 @@ it('reports hostCapacity with closing and heldUnproved slots when readable and o
     await shutdownAllCoreStorageClients();
     restoreAside();
 
+    // 1b. Host store open with the real recovered closing Sandbox -> occupiedSlots = 1, closingSlots = 1, heldUnprovedSlots = 0.
+    await getCoreStorageClient(dataRoot).openDb(nanohostTarget(dataRoot));
+    const closing = await createStoppedWorkOperations(dataRoot, () => null).operations[
+      'administration.cleanup-read'
+    ]({}, adminContext);
+    expect(closing.hostCapacity).toEqual([
+      {
+        runtimeTargetId: expect.any(String),
+        connected: false,
+        slotCount: 1,
+        occupiedSlots: 1,
+        closingSlots: 1,
+        heldUnprovedSlots: 0,
+      },
+    ]);
+
     // 2. Host store open with a lost/unproved Sandbox -> heldUnprovedSlots = 1, closingSlots = 0.
+    await shutdownAllCoreStorageClients();
     const hostDb = new Database(dbPath);
     try {
       hostDb

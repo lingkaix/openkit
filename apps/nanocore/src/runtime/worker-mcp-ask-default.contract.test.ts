@@ -17,18 +17,23 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { listWorkspacePermissionDecisionsOffMain } from '../policy/permission-decisions.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { publishServerPolicy } from '../test-support/conversation-policy.js';
 import {
   applyStandingConfig,
-  copyRoot,
+  type Core,
   disposeCores,
   endsWhenItsCaseEnds,
   ok,
+  openSession,
+  type Person,
   readStandingConfig,
   removeMember,
   startCore,
 } from '../test-support/core-process.js';
-import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
+import {
+  type ModelProvider,
+  proposePolicy,
+  startModelProvider,
+} from '../test-support/model-provider-stub.js';
 import {
   accepted,
   endOfTask,
@@ -92,12 +97,17 @@ interface UpstreamStub {
     readonly message: string;
     readonly auth: string | null;
   }[];
+  readonly httpRequests: {
+    readonly method: string;
+    readonly rpcMethod: string | null;
+  }[];
   close(): Promise<void>;
 }
 
 async function startCustomMcpStub(): Promise<UpstreamStub> {
   const calls: { readonly name: string; readonly message: string; readonly auth: string | null }[] =
     [];
+  const httpRequests: { readonly method: string; readonly rpcMethod: string | null }[] = [];
   const sessions = new Map<
     string,
     { mcp: McpServer; transport: WebStandardStreamableHTTPServerTransport }
@@ -144,6 +154,13 @@ async function startCustomMcpStub(): Promise<UpstreamStub> {
             .json()
             .catch(() => null)
         : null;
+    httpRequests.push({
+      method: c.req.method,
+      rpcMethod:
+        body && typeof body === 'object' && 'method' in body && typeof body.method === 'string'
+          ? body.method
+          : null,
+    });
     const sessionId = c.req.header('mcp-session-id');
     const session = sessionId
       ? sessions.get(sessionId)
@@ -177,6 +194,7 @@ async function startCustomMcpStub(): Promise<UpstreamStub> {
   const stub: UpstreamStub = {
     url: `http://127.0.0.1:${address.port}/mcp`,
     calls,
+    httpRequests,
     close: async () => {
       await Promise.all(
         [...sessions.values()].map(({ mcp }) => mcp.close().catch(() => undefined))
@@ -343,18 +361,25 @@ async function callTeamTool(
   return resultOf(reply);
 }
 
-async function seedWithStatements(statements: PolicyDocumentV1['statements']): Promise<WorkerSeed> {
-  const { workspaceId, administrator } = seed.team;
-  const dataRoot = await copyRoot(seed.team.dataRoot);
-  try {
-    await publishServerPolicy(dataRoot, administrator.userId, {
-      schemaVersion: 1,
-      statements,
-    });
-  } finally {
-    await shutdownCoreStorageClient(dataRoot);
-  }
-  return { ...seed, team: { ...seed.team, dataRoot, workspaceId } };
+/** Replaces the active Server Policy statements on a running Core through the public configuration owner. */
+async function setLiveServerPolicy(
+  core: Core,
+  statements: PolicyDocumentV1['statements'],
+  by: Person = seed.team.administrator
+): Promise<void> {
+  const proposal = await proposePolicy(core, provider, by, (document) => ({
+    ...document,
+    statements,
+  }));
+  const applied = ok(
+    await core.call(
+      'administration.configuration-apply',
+      { candidate: proposal.candidate, confirmation: proposal.confirmation },
+      by.session,
+      randomUUID()
+    )
+  );
+  expect(applied).toMatchObject({ persisted: true, reload: 'applied' });
 }
 
 function makeWriteException(
@@ -400,6 +425,10 @@ function makeWriteException(
   };
 }
 
+function toolCallHttpRequests(since: number) {
+  return upstream.httpRequests.slice(since).filter((req) => req.rpcMethod === 'tools/call');
+}
+
 describe('Worker outside MCP default-ask and A-POL-102 exception contract (SUP-MCP-WORKER-ASK-DEFAULT-1228)', () => {
   it('asks by default on unmarked outside MCP tools with zero contact before approval, runs once after approval across restart, and keeps internal Core tools distinct', async () => {
     const { workspaceId, owner } = seed.team;
@@ -413,7 +442,8 @@ describe('Worker outside MCP default-ask and A-POL-102 exception contract (SUP-M
     accepted(peerListReply);
     expect(resultOf(peerListReply).isError).not.toBe(true);
 
-    const before = upstream.calls.length;
+    const beforeCalls = upstream.calls.length;
+    const beforeHttp = upstream.httpRequests.length;
     const pending = await callTeamTool(turn, 'write_note', 'unmarked-default', 'w-1');
     expect(pending).toMatchObject({
       isError: true,
@@ -422,7 +452,8 @@ describe('Worker outside MCP default-ask and A-POL-102 exception contract (SUP-M
         requestId: expect.any(String),
       },
     });
-    expect(upstream.calls.slice(before)).toEqual([]);
+    expect(upstream.calls.slice(beforeCalls)).toEqual([]);
+    expect(toolCallHttpRequests(beforeHttp)).toEqual([]);
 
     const approvalRequestId = pending.structuredContent.requestId as string;
 
@@ -445,11 +476,12 @@ describe('Worker outside MCP default-ask and A-POL-102 exception contract (SUP-M
       id: approvalRequestId,
       status: 'granted',
     });
-    expect(upstream.calls.slice(before)).toEqual([
+    expect(upstream.calls.slice(beforeCalls)).toEqual([
       { name: 'write_note', message: 'unmarked-default', auth: `Bearer ${WORKER_SECRET}` },
     ]);
 
     // Repeating the same approval response does not contact the upstream server a second time.
+    const beforeReplayHttp = upstream.httpRequests.length;
     ok(
       await restarted.call(
         'approval.respond',
@@ -458,7 +490,8 @@ describe('Worker outside MCP default-ask and A-POL-102 exception contract (SUP-M
         respondRequestId
       )
     );
-    expect(upstream.calls.slice(before)).toHaveLength(1);
+    expect(upstream.calls.slice(beforeCalls)).toHaveLength(1);
+    expect(upstream.httpRequests.slice(beforeReplayHttp)).toEqual([]);
 
     // Decision evidence records the approval-bound execution decision.
     await restarted.stop();
@@ -531,17 +564,20 @@ describe('Worker outside MCP default-ask and A-POL-102 exception contract (SUP-M
     const task = await startTask(core, workspaceId, member);
     const turn = await workerTurn(host, task);
 
-    const before = upstream.calls.length;
+    const beforeCalls = upstream.calls.length;
+    const beforeHttp = upstream.httpRequests.length;
     const pending = await callTeamTool(turn, 'write_note', 'withdraw-before-approve', 'wd-1');
     expect(pending).toMatchObject({
       isError: true,
       structuredContent: { status: 'pending-approval' },
     });
     const approvalRequestId = pending.structuredContent.requestId as string;
-    expect(upstream.calls.slice(before)).toEqual([]);
+    expect(upstream.calls.slice(beforeCalls)).toEqual([]);
+    expect(toolCallHttpRequests(beforeHttp)).toEqual([]);
 
     // Remove the responsible member before the administrator attempts to grant the pending request.
     await removeMember(core, workspaceId, administrator, member);
+    const afterRemoveHttp = upstream.httpRequests.length;
     const respondRequestId = randomUUID();
     const response = await core.call(
       'approval.respond',
@@ -550,7 +586,8 @@ describe('Worker outside MCP default-ask and A-POL-102 exception contract (SUP-M
       respondRequestId
     );
     expect(response.status, response.raw).toBe(409);
-    expect(upstream.calls.slice(before)).toEqual([]);
+    expect(upstream.calls.slice(beforeCalls)).toEqual([]);
+    expect(upstream.httpRequests.slice(afterRemoveHttp)).toEqual([]);
 
     // Release the single-slot Host before starting the owner's Turn.
     accepted(await turn.finish());
@@ -562,9 +599,16 @@ describe('Worker outside MCP default-ask and A-POL-102 exception contract (SUP-M
     const ownerTurn = await workerTurn(host, ownerTask);
     const operator = await openOperator(core, administrator);
     ok(await core.call('vault.server-mcp-grant-revoke', { grantId: workerGrantId }, operator));
+    const beforeRevokeHttp = upstream.httpRequests.length;
     const afterRevoke = await callTeamTool(ownerTurn, 'read_note', 'after-grant-revoke', 'gr-1');
-    expect(afterRevoke.isError).toBe(true);
-    expect(upstream.calls.slice(before)).toEqual([]);
+    expect(afterRevoke).toMatchObject({
+      isError: true,
+      structuredContent: { code: 'mcp-denied' },
+    });
+    expect(upstream.calls.slice(beforeCalls)).toEqual([]);
+    expect(upstream.httpRequests.slice(beforeRevokeHttp)).toEqual([]);
+    accepted(await ownerTurn.finish());
+    await endOfTask(core, host, ownerTask, owner);
   }, 60_000);
 
   it('requires approval for self-declared readOnlyHint tools and drifted read definitions, while allowing matching administrator-classified reads unless Policy restricts them', async () => {
@@ -574,32 +618,81 @@ describe('Worker outside MCP default-ask and A-POL-102 exception contract (SUP-M
     const task = await startTask(core, workspaceId, owner);
     const turn = await workerTurn(host, task);
 
-    const before = upstream.calls.length;
+    const beforeCalls = upstream.calls.length;
+    const beforeSelfHttp = upstream.httpRequests.length;
 
-    // 1. Self-declared readOnlyHint alone STILL asks with zero contact.
+    // 1. Self-declared readOnlyHint alone STILL asks with zero HTTP contact.
     const selfRead = await callTeamTool(turn, 'self_read', 'self-declared', 'sr-1');
     expect(selfRead).toMatchObject({
       isError: true,
       structuredContent: { status: 'pending-approval' },
     });
-    expect(upstream.calls.slice(before)).toEqual([]);
+    expect(upstream.calls.slice(beforeCalls)).toEqual([]);
+    expect(toolCallHttpRequests(beforeSelfHttp)).toEqual([]);
 
-    // 2. Drifted server definition (differs from admin personActions definition) STILL asks.
+    // 2. Drifted server definition (differs from admin personActions definition) STILL asks with zero tool-call contact.
+    const beforeDriftedHttp = upstream.httpRequests.length;
     const drifted = await callTeamTool(turn, 'drifted_read', 'drifted', 'dr-1');
     expect(drifted).toMatchObject({
       isError: true,
       structuredContent: { status: 'pending-approval' },
     });
-    expect(upstream.calls.slice(before)).toEqual([]);
+    expect(upstream.calls.slice(beforeCalls)).toEqual([]);
+    expect(toolCallHttpRequests(beforeDriftedHttp)).toEqual([]);
 
     // 3. Matching administrator-classified read runs directly without asking.
     const knownRead = await callTeamTool(turn, 'read_note', 'trusted-read', 'kr-1');
     expect(knownRead).toEqual({ content: [{ type: 'text', text: 'read_note:trusted-read' }] });
-    expect(upstream.calls.slice(before)).toEqual([
+    expect(upstream.calls.slice(beforeCalls)).toEqual([
       { name: 'read_note', message: 'trusted-read', auth: `Bearer ${WORKER_SECRET}` },
     ]);
 
-    // 4. Reclassifying read_note back to write makes it ask again with zero contact.
+    // 4. action.read require_approval Policy statement forces even a known read to ask with zero HTTP contact.
+    await setLiveServerPolicy(core, [
+      {
+        id: 'approve-all-reads',
+        kind: 'permission',
+        state: 'active',
+        effect: 'require_approval',
+        grant: { kind: 'ordinary' },
+        author: { kind: 'human', id: seed.team.administrator.userId },
+        authority: { kind: 'human', userId: seed.team.administrator.userId },
+        authoredAt: '2026-12-27T00:00:00.000Z',
+        lifetime: {
+          anchor: {
+            owner: { kind: 'workspace', workspaceId },
+            kind: 'workspace',
+            id: workspaceId,
+          },
+        },
+        scope: {
+          subjects: [{ kind: 'human', id: owner.userId }],
+          actions: ['action.read'],
+          resources: [
+            {
+              kind: 'container',
+              container: {
+                owner: { kind: 'workspace', workspaceId },
+                kind: 'workspace',
+                id: workspaceId,
+              },
+            },
+          ],
+        },
+      },
+    ]);
+    const beforeRestrictedCalls = upstream.calls.length;
+    const beforeRestrictedHttp = upstream.httpRequests.length;
+    const restrictedRead = await callTeamTool(turn, 'read_note', 'restricted-read', 'rr-1');
+    expect(restrictedRead).toMatchObject({
+      isError: true,
+      structuredContent: { status: 'pending-approval' },
+    });
+    expect(upstream.calls.slice(beforeRestrictedCalls)).toEqual([]);
+    expect(upstream.httpRequests.slice(beforeRestrictedHttp)).toEqual([]);
+
+    // Clear Policy restriction, then reclassify read_note back to write so it asks again with zero HTTP contact.
+    await setLiveServerPolicy(core, []);
     const operator = await openOperator(core, seed.team.administrator);
     const { entry, readSet } = ok(
       await core.call('administration.server-mcp-read', { mcpId: SERVER }, operator)
@@ -638,70 +731,29 @@ describe('Worker outside MCP default-ask and A-POL-102 exception contract (SUP-M
         operator
       )
     );
-    const beforeReclassified = upstream.calls.length;
+    const beforeReclassifiedCalls = upstream.calls.length;
+    const beforeReclassifiedHttp = upstream.httpRequests.length;
     const reclassified = await callTeamTool(turn, 'read_note', 'now-write', 'kr-2');
     expect(reclassified).toMatchObject({
       isError: true,
       structuredContent: { status: 'pending-approval' },
     });
-    expect(upstream.calls.slice(beforeReclassified)).toEqual([]);
+    expect(upstream.calls.slice(beforeReclassifiedCalls)).toEqual([]);
+    expect(toolCallHttpRequests(beforeReclassifiedHttp)).toEqual([]);
 
-    // 5. action.read require_approval Policy statement forces even a known read to ask.
-    const readRestrictedSeed = await seedWithStatements([
-      {
-        id: 'approve-all-reads',
-        kind: 'permission',
-        state: 'active',
-        effect: 'require_approval',
-        grant: { kind: 'ordinary' },
-        author: { kind: 'human', id: seed.team.administrator.userId },
-        authority: { kind: 'human', userId: seed.team.administrator.userId },
-        authoredAt: '2026-12-27T00:00:00.000Z',
-        lifetime: {
-          anchor: {
-            owner: { kind: 'workspace', workspaceId },
-            kind: 'workspace',
-            id: workspaceId,
-          },
-        },
-        scope: {
-          subjects: [{ kind: 'human', id: owner.userId }],
-          actions: ['action.read'],
-          resources: [
-            {
-              kind: 'container',
-              container: {
-                owner: { kind: 'workspace', workspaceId },
-                kind: 'workspace',
-                id: workspaceId,
-              },
-            },
-          ],
-        },
-      },
-    ]);
-    const restricted = await openWorkers(readRestrictedSeed);
-    restricted.host.worker = (t) => t.start();
-    const rTask = await startTask(restricted.core, workspaceId, owner);
-    const rTurn = await workerTurn(restricted.host, rTask);
-    const beforeRestricted = upstream.calls.length;
-    const restrictedRead = await callTeamTool(rTurn, 'read_note', 'restricted-read', 'rr-1');
-    expect(restrictedRead).toMatchObject({
-      isError: true,
-      structuredContent: { status: 'pending-approval' },
-    });
-    expect(upstream.calls.slice(beforeRestricted)).toEqual([]);
+    accepted(await turn.finish());
+    await endOfTask(core, host, task, owner);
   }, 60_000);
 
-  it('skips the default write question ONLY on an exact A-POL-102 external-action exception and rejects near misses and stronger restrictions', async () => {
+  it('skips the default write question ONLY on an exact external-action exception and rejects near misses and stronger restrictions', async () => {
     const { workspaceId, owner, member, administrator } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    host.worker = (t) => t.start();
 
-    // 1. Exact match allows write_note without asking and records the exception in PermissionDecision.
-    const exactSeed = await seedWithStatements([makeWriteException()]);
-    const exactRun = await openWorkers(exactSeed);
-    exactRun.host.worker = (t) => t.start();
-    const ownerTask = await startTask(exactRun.core, workspaceId, owner);
-    const ownerTurn = await workerTurn(exactRun.host, ownerTask);
+    // 1. Exact match allows write_note without asking and records the exception in PermissionDecision for this Turn.
+    await setLiveServerPolicy(core, [makeWriteException()]);
+    const ownerTask = await startTask(core, workspaceId, owner);
+    const ownerTurn = await workerTurn(host, ownerTask);
     const beforeExact = upstream.calls.length;
     const exactReply = await callTeamTool(ownerTurn, 'write_note', 'exact-exception', 'ex-1');
     expect(exactReply).toEqual({ content: [{ type: 'text', text: 'write_note:exact-exception' }] });
@@ -709,38 +761,83 @@ describe('Worker outside MCP default-ask and A-POL-102 exception contract (SUP-M
       { name: 'write_note', message: 'exact-exception', auth: `Bearer ${WORKER_SECRET}` },
     ]);
     accepted(await ownerTurn.finish());
-    await endOfTask(exactRun.core, exactRun.host, ownerTask, owner);
+    await endOfTask(core, host, ownerTask, owner);
+    const { capabilityCalls: exactCalls } = ok(
+      await core.call('usage.read', { workspaceId }, owner.session)
+    );
+    const exactCall = exactCalls.find(
+      (call: { turnId?: string; operation?: string; capabilityId?: string; status?: string }) =>
+        call.turnId === ownerTask.turnId &&
+        call.operation === 'tools/call' &&
+        call.capabilityId?.endsWith('.write_note') &&
+        call.status === 'succeeded'
+    ) as { id: string } | undefined;
+    expect(exactCall).toBeDefined();
 
-    // 2. Near miss: different person (member is not named by owner's exception) STILL asks.
-    const memberTask = await startTask(exactRun.core, workspaceId, member);
-    const memberTurn = await workerTurn(exactRun.host, memberTask);
-    const beforeMember = upstream.calls.length;
+    // 2. Near miss: different person (member is not named by owner's exception) STILL asks with zero tool-call contact.
+    const memberTask = await startTask(core, workspaceId, member);
+    const memberTurn = await workerTurn(host, memberTask);
+    const beforeMemberCalls = upstream.calls.length;
+    const beforeMemberHttp = upstream.httpRequests.length;
     const memberReply = await callTeamTool(memberTurn, 'write_note', 'wrong-person', 'ex-2');
     expect(memberReply).toMatchObject({
       isError: true,
       structuredContent: { status: 'pending-approval' },
     });
-    expect(upstream.calls.slice(beforeMember)).toEqual([]);
+    expect(upstream.calls.slice(beforeMemberCalls)).toEqual([]);
+    expect(toolCallHttpRequests(beforeMemberHttp)).toEqual([]);
+    accepted(await memberTurn.finish());
+    await endOfTask(core, host, memberTask, member);
 
-    const exactDataRoot = exactRun.core.dataRoot;
-    await exactRun.core.stop();
-    const decisions = await listWorkspacePermissionDecisionsOffMain(
-      exactDataRoot,
-      workspaceId,
-      CORE_CALLER
-    );
-    expect(
-      decisions.some(
-        (d) =>
-          d.result === 'allow' &&
-          d.evaluatedRules?.entries.some(
-            (entry) => entry.statementId === 'allow-team-write' && entry.role === 'decided'
-          )
+    // 3. Author loses Server administrator authority after authoring a live working exception.
+    const secondAdmin = await openSession(core, 'second-admin', 'sign-up');
+    const secondAdminToken = ok(
+      await core.call(
+        'token.create',
+        {
+          scope: 'server-admin',
+          ownerUserId: secondAdmin.userId,
+          expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+        },
+        administrator.session
       )
-    ).toBe(true);
-    await shutdownCoreStorageClient(exactDataRoot);
+    );
+    await setLiveServerPolicy(
+      core,
+      [makeWriteException({ id: 'second-admin-write', authorId: secondAdmin.userId })],
+      secondAdmin
+    );
+    const activeAuthorTask = await startTask(core, workspaceId, owner);
+    const activeAuthorTurn = await workerTurn(host, activeAuthorTask);
+    const beforeActiveAuthor = upstream.calls.length;
+    expect(await callTeamTool(activeAuthorTurn, 'write_note', 'active-author', 'aa-1')).toEqual({
+      content: [{ type: 'text', text: 'write_note:active-author' }],
+    });
+    expect(upstream.calls.slice(beforeActiveAuthor)).toEqual([
+      { name: 'write_note', message: 'active-author', auth: `Bearer ${WORKER_SECRET}` },
+    ]);
+    // Revoke secondAdmin's server-admin authority -> the exact same exception must stop authorizing writes.
+    ok(
+      await core.call(
+        'credential.revoke',
+        { kind: 'access-token', id: secondAdminToken.record.tokenId },
+        administrator.session
+      )
+    );
+    const beforeLostAuthorCalls = upstream.calls.length;
+    const beforeLostAuthorHttp = upstream.httpRequests.length;
+    expect(
+      await callTeamTool(activeAuthorTurn, 'write_note', 'author-lost-admin', 'aa-2')
+    ).toMatchObject({
+      isError: true,
+      structuredContent: { status: 'pending-approval' },
+    });
+    expect(upstream.calls.slice(beforeLostAuthorCalls)).toEqual([]);
+    expect(toolCallHttpRequests(beforeLostAuthorHttp)).toEqual([]);
+    accepted(await activeAuthorTurn.finish());
+    await endOfTask(core, host, activeAuthorTask, owner);
 
-    // 3. Near misses: wrong actionVersion, wrong connectionId, expired notAfter, author lost admin authority, or stronger require_approval.
+    // 4. Near misses on the same live Core: wrong actionVersion, wrong connectionId, expired notAfter, stronger require_approval.
     const nearMissCases: readonly [string, PolicyDocumentV1['statements']][] = [
       [
         'wrong actionVersion',
@@ -751,10 +848,6 @@ describe('Worker outside MCP default-ask and A-POL-102 exception contract (SUP-M
         [makeWriteException({ resource: { connectionId: `sha256:${'d'.repeat(64)}` } })],
       ],
       ['expired notAfter', [makeWriteException({ notAfter: '2020-01-01T00:00:00.000Z' })]],
-      [
-        'non-admin author cannot activate write exception (A-POL-93)',
-        [makeWriteException({ authorId: owner.userId })],
-      ],
       [
         'stronger require_approval beats exception',
         [
@@ -795,22 +888,45 @@ describe('Worker outside MCP default-ask and A-POL-102 exception contract (SUP-M
     ];
 
     for (const [label, statements] of nearMissCases) {
-      const missSeed = await seedWithStatements(statements);
-      const missRun = await openWorkers(missSeed);
-      missRun.host.worker = (t) => t.start();
-      const missTask = await startTask(missRun.core, workspaceId, owner);
-      const missTurn = await workerTurn(missRun.host, missTask);
-      const beforeMiss = upstream.calls.length;
+      await setLiveServerPolicy(core, statements);
+      const missTask = await startTask(core, workspaceId, owner);
+      const missTurn = await workerTurn(host, missTask);
+      const beforeMissCalls = upstream.calls.length;
+      const beforeMissHttp = upstream.httpRequests.length;
       const reply = await callTeamTool(missTurn, 'write_note', label, `nm-${label}`);
       expect(reply, label).toMatchObject({
         isError: true,
         structuredContent: { status: 'pending-approval' },
       });
-      expect(upstream.calls.slice(beforeMiss), label).toEqual([]);
-      await eventually('core stop', async () => {
-        await missRun.core.stop();
-        return true;
-      });
+      expect(upstream.calls.slice(beforeMissCalls), label).toEqual([]);
+      expect(toolCallHttpRequests(beforeMissHttp), label).toEqual([]);
+      accepted(await missTurn.finish());
+      await endOfTask(core, host, missTask, owner);
     }
+
+    const dataRoot = core.dataRoot;
+    await host.disconnect();
+    await core.stop();
+    const decisions = await listWorkspacePermissionDecisionsOffMain(
+      dataRoot,
+      workspaceId,
+      CORE_CALLER
+    );
+    const matchedDecision = decisions.find(
+      (d) =>
+        d.action === 'tool.use' &&
+        (d.contextSummary as { capabilityCallId?: string } | null)?.capabilityCallId ===
+          exactCall!.id
+    );
+    expect(matchedDecision).toMatchObject({
+      action: 'tool.use',
+      result: 'allow',
+    });
+    expect(
+      matchedDecision?.evaluatedRules?.entries.some(
+        (entry) => entry.statementId === 'allow-team-write' && entry.role === 'decided'
+      )
+    ).toBe(true);
+    await shutdownCoreStorageClient(dataRoot);
   }, 120_000);
 });

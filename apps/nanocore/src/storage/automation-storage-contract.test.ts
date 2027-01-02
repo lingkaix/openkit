@@ -1,12 +1,11 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { AutomationHistoryResponseSchema } from '@openkit/app-api-schemas';
 import { allocateEntityId, deriveEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { policyDigest, sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
+import { insertOpenKitAccessTokenRecordInTx } from '../auth/identity-tx.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createExecutionModule } from '../composition/execution.js';
@@ -75,21 +74,26 @@ import { controlStoreFor } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import type { CoreDb } from './db.js';
-import { coreDbPath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
+import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { readRevisionGenerationContextInTx } from './installation-audit.js';
-import { applyNativeScopeMigrations } from './migrate.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
+import {
+  addUserDatabase,
+  createStorageFixture,
+  type StorageFixture,
+  seedFixtureUsers,
+} from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
-const roots: string[] = [];
+const fixtures: StorageFixture[] = [];
 
 /** No Turn waits in Execution. */
 const alone = <T>(store: (othersWaiting: number) => Promise<T>) => store(0);
 
 afterEach(async () => {
   await shutdownAllCoreStorageClients();
-  for (const root of roots.splice(0)) {
-    rmSync(root, { recursive: true, force: true });
+  while (fixtures.length > 0) {
+    await fixtures.pop()?.close();
   }
 });
 
@@ -119,13 +123,20 @@ function administratorAuth(
   expiresAt = '2099-01-01T00:00:00.000Z'
 ) {
   const tokenId = allocateEntityId('tok');
-  const core = new Database(coreDbPath(dataRoot));
+  const core = new Database(coreDbPath(dataRoot), { fileMustExist: true });
   try {
-    core
-      .prepare(`INSERT INTO openkit_access_tokens
-      (token_id, token_hash, owner_user_id, scope, status, issued_at, expires_at)
-      VALUES (?, ?, ?, 'server-admin', 'active', '2000-01-01T00:00:00.000Z', ?)`)
-      .run(tokenId, sha256Hex(tokenId), caller.userId, expiresAt);
+    controlStoreFor(core).write((tx) => {
+      insertOpenKitAccessTokenRecordInTx(tx, {
+        tokenId,
+        ownerUserId: caller.userId,
+        tokenHash: sha256Hex(tokenId),
+        scope: 'server-admin',
+        workspaceIds: [],
+        issuerRef: null,
+        issuedAt: '2000-01-01T00:00:00.000Z',
+        expiresAt,
+      });
+    });
   } finally {
     core.close();
   }
@@ -136,54 +147,26 @@ function administratorAuth(
 }
 
 function createAutomationFixture(): AutomationFixture {
-  const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-auto-contract-'));
-  roots.push(dataRoot);
-  const workspaceId = allocateEntityId('ws');
   const userId = allocateEntityId('usr');
   const secondMemberUserId = allocateEntityId('usr');
   const nonMemberUserId = allocateEntityId('usr');
   const adminNonMemberUserId = allocateEntityId('usr');
   const threadId = allocateEntityId('th');
 
-  const corePath = coreDbPath(dataRoot);
-  mkdirSync(dirname(corePath), { recursive: true });
-  const core = new Database(corePath);
-  applyNativeScopeMigrations(core, 'core');
-  core.pragma('foreign_keys = OFF');
-  for (const uid of [userId, secondMemberUserId, nonMemberUserId, adminNonMemberUserId]) {
-    core
-      .prepare(`INSERT INTO users (id, display_name, email, status) VALUES (?, ?, ?, 'active')`)
-      .run(uid, `User ${uid.slice(-6)}`, `${uid}@example.invalid`);
-  }
-  core
-    .prepare(
-      `INSERT INTO workspace_registry
-         (workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, revision, created_at, updated_at)
-       VALUES (?, ?, 'active', 'active', 1, 1, '2026-12-22T00:00:00.000Z', '2026-12-22T00:00:00.000Z')`
-    )
-    .run(workspaceId, userId);
-  core.close();
-
+  const storageFixture = createStorageFixture([userId, secondMemberUserId]);
+  fixtures.push(storageFixture);
+  seedFixtureUsers(storageFixture, [
+    userId,
+    secondMemberUserId,
+    nonMemberUserId,
+    adminNonMemberUserId,
+  ]);
+  addUserDatabase(storageFixture, userId);
+  const { dataRoot, workspaceId } = storageFixture;
   const wsPath = workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1);
-  mkdirSync(dirname(wsPath), { recursive: true });
-  const ws = new Database(wsPath);
-  applyNativeScopeMigrations(ws, 'workspace');
-  ws.prepare(
-    `INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, '{"kind":"shared"}')`
-  ).run(workspaceId);
-  for (const memberId of [userId, secondMemberUserId]) {
-    ws.prepare(
-      `INSERT INTO workspace_members (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
-       VALUES (?, ?, 'active', '2026-12-22T00:00:00.000Z', 1, '2026-12-22T00:00:00.000Z', '2026-12-22T00:00:00.000Z')`
-    ).run(workspaceId, memberId);
-  }
-  ws.close();
-
-  const uPath = userDbPath(dataRoot, userId);
-  mkdirSync(dirname(uPath), { recursive: true });
-  const udb = new Database(uPath);
-  applyNativeScopeMigrations(udb, 'user');
-  udb.close();
+  // Release arrangement handles immediately so the storage worker owns the database files cleanly.
+  storageFixture.workspace.close();
+  storageFixture.core.close();
 
   // Pass a minimal CoreDb-compatible object with dataRoot only — proves no Main-thread SQLite access.
   const coreDb = { dataRoot } as CoreDb;
@@ -2116,6 +2099,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     const cancelBothItem = cancelBothHist.items.find(
       (item) => item.kind === 'occurrence' && item.record.id === occCancelAfter.id
     );
+    expect(cancelBothItem?.kind).toBe('occurrence');
     if (cancelBothItem?.kind === 'occurrence') {
       expect(cancelBothItem.record.state).toBe('cancelled');
       expect(cancelBothItem.record.publicationIssue).toBeNull();
@@ -2352,12 +2336,20 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       packageSnapshotId: 'pkg_poll_snap_2',
       triggerActor: pollSlot2!.snapshot.actor,
     };
+    const crossPollLaunches: Array<{
+      readonly workspaceId: string;
+      readonly threadId: string;
+      readonly turnId: string;
+      readonly queueEntryId: string;
+    }> = [];
     const triggerOps = createExternalTriggerOperationImplementations({
       dataRoot,
       automationStore: reopenedStore2,
       resolveSelection: deps.resolveSelection,
       whileAdmitting: alone,
-      beginAutomationTurn: async () => {},
+      beginAutomationTurn: async (turn) => {
+        crossPollLaunches.push(turn);
+      },
       verifyPollWorker: deps.verifyPollWorker,
     });
     const crossPollDup = await triggerOps['automation.event-admit'](
@@ -2383,9 +2375,18 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     expect(crossPollDup.duplicate).toBe(true);
     expect(crossPollDup.turnId).toBe(firstPoll.turn.id);
     expect(crossPollDup.sourceTurnId).toBe(pollSlot!.turnId);
+    expect(crossPollLaunches).toEqual([
+      {
+        workspaceId,
+        threadId: firstPoll.occurrence.snapshot.threadId,
+        turnId: firstPoll.turn.id,
+        queueEntryId: firstPoll.occurrence.queueEntryId,
+      },
+    ]);
 
     // review2-n2-5f4758cdc B1: if the poll Turn stops during the publication wait,
     // automation.event-admit refuses 403 external_event_denied while preserving any accepted child work.
+    const stoppingLaunches: unknown[] = [];
     const stoppingTriggerOps = createExternalTriggerOperationImplementations({
       dataRoot,
       automationStore: reopenedStore2,
@@ -2397,7 +2398,9 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
         });
         return deps.resolveSelection();
       },
-      beginAutomationTurn: async () => {},
+      beginAutomationTurn: async (turn) => {
+        stoppingLaunches.push(turn);
+      },
       verifyPollWorker: deps.verifyPollWorker,
     });
     await expect(
@@ -2422,6 +2425,7 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
         } as never
       )
     ).rejects.toMatchObject({ code: 'external_event_denied', status: 403 });
+    expect(stoppingLaunches).toEqual([]);
   });
 
   it('review2-n3-0cf0f2dc2 A1: unproved selection refusal holds an idle slot open across restart without committing refusal', async () => {
@@ -3384,6 +3388,15 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       prompt: 'Check status.',
     });
 
+    const historyScope = workspaceHistory(fixture.dataRoot, workspaceId, CORE_CALLER);
+    const readySelection = () => ({
+      kind: 'ready' as const,
+      agentId: 'agent-default',
+      profileRef: null,
+      modelId: null,
+      captureCoverage: { scope: 'server' as const, value: 'on' as const },
+    });
+
     // Rev 2: A starts at 00:00 -> scan at 01:00 collapses an expired range and emits an occurrence for A.
     const rev2 = await store.updateAutomation(memberAuth, workspaceId, created.id, {
       expectedRevision: created.revision,
@@ -3393,6 +3406,14 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     const occsA1 = await store.collectScanCandidates('2026-12-22T01:00:00.000Z');
     expect(occsA1.length).toBeGreaterThan(0);
     expect(occsA1[0]!.snapshot.actor.responsibleUserId).toBe(userA);
+    const pubA1 = await publishAutomationOccurrence(
+      { schedules: store, resolveSelection: readySelection, whileAdmitting: alone },
+      occsA1[0]!
+    );
+    expect(pubA1.status).toBe('accepted');
+    if (pubA1.status !== 'accepted') throw new Error('Expected accepted occurrence for A1.');
+    await recordTurn(historyScope, pubA1.turn.id, { start: true });
+    await endTurn(historyScope, pubA1.turn.id, { outcome: 'completed' });
 
     // Rev 3 -> Rev 4: admin B pauses and starts at 02:00 -> scan at 03:00 emits expired range + occurrence for B.
     const rev3 = await store.updateAutomation(adminBAuth, workspaceId, created.id, {
@@ -3407,6 +3428,14 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     const occsB = await store.collectScanCandidates('2026-12-22T03:00:00.000Z');
     const bSlot = occsB.find((o) => o.definitionRevision === rev4.revision);
     expect(bSlot?.snapshot.actor.responsibleUserId).toBe(userB);
+    const pubB = await publishAutomationOccurrence(
+      { schedules: store, resolveSelection: readySelection, whileAdmitting: alone },
+      bSlot!
+    );
+    expect(pubB.status).toBe('accepted');
+    if (pubB.status !== 'accepted') throw new Error('Expected accepted occurrence for B.');
+    await recordTurn(historyScope, pubB.turn.id, { start: true });
+    await endTurn(historyScope, pubB.turn.id, { outcome: 'completed' });
 
     // Rev 5 -> Rev 6: A pauses and starts at 04:00 -> scan at 05:00 emits expired range + occurrence for A.
     const rev5 = await store.updateAutomation(memberAuth, workspaceId, created.id, {
@@ -3421,8 +3450,13 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
     const occsA2 = await store.collectScanCandidates('2026-12-22T05:00:00.000Z');
     const a2Slot = occsA2.find((o) => o.definitionRevision === rev6.revision);
     expect(a2Slot?.snapshot.actor.responsibleUserId).toBe(userA);
+    const pubA2 = await publishAutomationOccurrence(
+      { schedules: store, resolveSelection: readySelection, whileAdmitting: alone },
+      a2Slot!
+    );
+    expect(pubA2.status).toBe('accepted');
 
-    // Export and validate portable history: A -> B -> A with both occurrences and expired ranges passes!
+    // Export and validate portable history: A -> B -> A with accepted occurrences and expired ranges passes!
     await shutdownAllCoreStorageClients();
     const ws = new Database(wsPath);
     try {
@@ -3431,6 +3465,13 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
         all: <T>(sql: string, ...params: unknown[]) => ws.prepare(sql).all(...params) as T[],
       };
       const exported = exportRecurringPortableHistory(tx, workspaceId);
+      const acceptedOccurrences = exported.occurrences.filter(
+        (o) => o.outcome?.kind === 'accepted'
+      );
+      expect(acceptedOccurrences.map((o) => o.snapshot.actor.responsibleUserId)).toEqual(
+        expect.arrayContaining([userA, userB])
+      );
+      expect(acceptedOccurrences.length).toBeGreaterThanOrEqual(3);
       expect(exported.expiredRanges.length).toBeGreaterThanOrEqual(3);
       expect(exported.expiredRanges.map((r) => r.snapshot.actor.responsibleUserId)).toContain(
         userA
@@ -3440,6 +3481,26 @@ describe('Execution Automation, Scheduler, and Idempotency shared off-Main stora
       );
       expect(exported.occurrences.map((o) => o.snapshot.actor.responsibleUserId)).toContain(userA);
       expect(exported.occurrences.map((o) => o.snapshot.actor.responsibleUserId)).toContain(userB);
+
+      // Positive validation against real exported Thread and accepted Turn references!
+      const threadRows = ws.prepare('SELECT id FROM control_threads').all() as Array<{
+        readonly id: string;
+      }>;
+      const turnRows = ws.prepare('SELECT id, thread_id FROM control_turns').all() as Array<{
+        readonly id: string;
+        readonly thread_id: string;
+      }>;
+      const acceptedExport = {
+        ...exported,
+        occurrences: acceptedOccurrences,
+      };
+      const validated = readRecurringPortableHistory(acceptedExport, {
+        workspaceId,
+        threadIds: new Set(threadRows.map((r) => r.id)),
+        turns: new Map(turnRows.map((r) => [r.id, r.thread_id])),
+      });
+      expect(validated.occurrences).toHaveLength(acceptedOccurrences.length);
+      expect(validated.expiredRanges).toHaveLength(exported.expiredRanges.length);
 
       // Negative check: two different starters within the SAME definitionRevision must be refused!
       const badRange = exported.expiredRanges.find((r) => r.definitionRevision === rev4.revision)!;

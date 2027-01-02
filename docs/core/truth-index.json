@@ -5051,79 +5051,79 @@
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
       "to": "C-S1",
-      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:4815"
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:5310"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
       "to": "C-S2",
-      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:4828"
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:5323"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
       "to": "C-S4",
-      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:4819"
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:5314"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
       "to": "C-S6",
-      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:4838"
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:5333"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
       "to": "C-S8",
-      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:4851"
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:5346"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
       "to": "C-S9",
-      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:3087"
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:3244"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
       "to": "C-V1",
-      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:271"
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:276"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
       "to": "C-V2",
-      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:386"
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:392"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
       "to": "C-V4",
-      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:3242"
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:3418"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
       "to": "C-V5",
-      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:408"
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:414"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
       "to": "C-V6",
-      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:575"
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:581"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
       "to": "C-V7",
-      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:497"
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:503"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
       "to": "C-V8",
-      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:545"
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:551"
     },
     {
       "kind": "test-tag",

@@ -146,12 +146,22 @@ it('says the files are kept when the Turn ends as if the answer was lost', async
 });
 
 it('keeps the same files once when Core repeats the write', async () => {
-  const files = [stage('events.jsonl', 'one line\n'), stage('items.jsonl', 'the answer\n')];
+  const events = stage('events.jsonl', 'one line\n');
+  const items = stage('items.jsonl', 'the answer\n');
+  const files = [events, items];
   await keep(files);
   const stored = await listEvidenceBundles(history());
-  await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(stored).toHaveLength(1);
+  expect(stored[0]).toMatchObject({
+    sourceKind: 'worker-transcript',
+    importStatus: 'verified',
+    contentDigests: [events.contentDigest, items.contentDigest],
+  });
   await keep(files);
   expect(await listEvidenceBundles(history())).toEqual(stored);
-  await expect(keep([stage('events.jsonl', 'another line\n')])).rejects.toThrow();
+  await expect(keep([stage('events.jsonl', 'another line\n')])).rejects.toMatchObject({
+    code: 'sql-failed',
+    message: 'Control database writer operation failed.',
+  });
   expect(await listEvidenceBundles(history())).toEqual(stored);
 });

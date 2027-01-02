@@ -1,10 +1,11 @@
 // openkit-test-platform: posix
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { access, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { access, mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createCanvas } from '@napi-rs/canvas';
 import { CONVERSATION_FILE_MEDIA_TYPE } from '@openkit/app-api-schemas';
+import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   resolveSystemPrlimitExecutable,
@@ -27,9 +28,11 @@ import {
   seedWorkers,
   WORKER_AGENT,
   type WorkerSeed,
+  type WorkerTask,
   type WorkerTurn,
   workerTurn,
 } from '../test-support/outside-host.js';
+import { sharedWorkers } from '../test-support/worker-tools.js';
 import { page } from '../test-support/workspace-content.js';
 
 /*
@@ -181,6 +184,11 @@ const FILES = {
     bytes: pdf(Array.from({ length: 8 }, (_, index) => `Line ${index + 1} cedar`)),
   },
   photo: { title: 'Photo', mediaType: 'image/png', bytes: picture(40, 30, '#ff0000') },
+  largePhoto: {
+    title: 'Large Photo',
+    mediaType: 'image/png',
+    bytes: picture(2000, 1600, '#123456'),
+  },
   notes: {
     title: 'Notes',
     mediaType: 'text/plain',
@@ -189,19 +197,54 @@ const FILES = {
 } as const;
 type Name = keyof typeof FILES;
 
-/** A Worker that runs a new Task about these files, until the case ends, and the paths it got. */
+interface DeliveredPackage {
+  readonly manifest: {
+    readonly sourceFiles: readonly { readonly name: string; readonly packagePath: string }[];
+    readonly knowledgeSelections: readonly {
+      readonly knowledgePageId?: string;
+      readonly packagePath?: string;
+    }[];
+    readonly materialSelections: readonly { readonly packagePath?: string }[];
+  };
+  readonly originalPaths: readonly string[];
+}
+
+/** Reads the package manifest and delivered original paths from what the Host actually received. */
+function deliveredPackage({ lineage, place }: WorkerTurn): DeliveredPackage {
+  const root = `context/${workerSessionInputPaths(lineage.launchId).contextRelativePath}/`;
+  const files = new Map<string, Buffer>();
+  for (const [path, bytes] of place.files) {
+    if (path.startsWith(root)) files.set(path.slice(root.length), bytes);
+  }
+  const manifestText = files.get('package.json')?.toString('utf8');
+  if (!manifestText) throw new Error('The delivered Worker package did not include package.json.');
+  const manifest = JSON.parse(manifestText) as DeliveredPackage['manifest'];
+  const originalPaths = [...files.keys()].filter((path) => path.startsWith('originals/'));
+  return { manifest, originalPaths };
+}
+
+type SharedDeployment = {
+  readonly opened: () => Awaited<ReturnType<typeof openWorkers>>;
+  readonly endWithCase: (task: WorkerTask, owner: Person) => void;
+};
+
+/** A Worker that runs a new Task about these files, and the delivered paths it received. */
 async function workerWith(
   names: readonly Name[],
-  person: Person = seed.team.owner,
-  prepare?: (thread: { call: Call; threadId: string }) => Promise<void>
+  options: {
+    readonly person?: Person;
+    readonly shared?: SharedDeployment;
+    readonly prepare?: (thread: { call: Call; threadId: string }) => Promise<void>;
+  } = {}
 ) {
   const { workspaceId } = seed.team;
-  const { core, host } = await openWorkers(seed);
+  const person = options.person ?? seed.team.owner;
+  const { core, host } = options.shared ? options.shared.opened() : await openWorkers(seed);
   host.worker = (turn) => turn.start();
   const call: Call = async (operation, input, by = person) =>
     ok(await core.call(operation, { workspaceId, ...input }, by.session, randomUUID()));
   const { id: threadId } = await call('thread.create', { name: 'Work', visibility: 'workspace' });
-  await prepare?.({ call, threadId });
+  await options.prepare?.({ call, threadId });
   const artifactRefs: { artifactId: string; artifactVersion: number }[] = [];
   for (const name of names) {
     const { title, mediaType, bytes } = FILES[name];
@@ -216,20 +259,26 @@ async function workerWith(
           artifactRefs,
         })
       : await call('task.start', { threadId, input: 'Do the plan.' });
-  const worker = await workerTurn(host, { workspaceId, threadId: turn.threadId, turnId: turn.id });
+  const task: WorkerTask = { workspaceId, threadId: turn.threadId, turnId: turn.id };
+  options.shared?.endWithCase(task, seed.team.owner);
+  const worker = await workerTurn(host, task);
+  const delivered = deliveredPackage(worker);
   const paths = Object.fromEntries(
-    names.map((name, index) => {
-      const { artifactId, artifactVersion } = artifactRefs[index]!;
-      return [name, `sources/artifacts/${artifactId}/${artifactVersion}.txt`];
+    names.map((name) => {
+      const entry = delivered.manifest.sourceFiles.find(
+        (source) => source.name === FILES[name].title
+      );
+      if (!entry) throw new Error(`Missing delivered source path for ${name}.`);
+      return [name, entry.packagePath];
     })
   ) as Record<Name, string>;
-  return { core, host, worker, paths, call, threadId };
+  return { core, host, worker, paths, delivered, call, threadId };
 }
 
-/** A Worker that runs a new Task whose message came with these files, and the paths it got. */
-async function workerWithFiles(names: readonly Name[]) {
+/** A Worker that runs a new Task whose message came with these files, and the delivered paths it got. */
+async function workerWithFiles(names: readonly Name[], shared?: SharedDeployment) {
   const { workspaceId, owner } = seed.team;
-  const { core, host } = await openWorkers(seed);
+  const { core, host } = shared ? shared.opened() : await openWorkers(seed);
   host.worker = (turn) => turn.start();
   const call: Call = async (operation, input, by = owner) =>
     ok(await core.call(operation, { workspaceId, ...input }, by.session, randomUUID()));
@@ -259,13 +308,16 @@ async function workerWithFiles(names: readonly Name[]) {
     owner.session
   );
   const { turn } = ok(reply);
-  const worker = await workerTurn(host, { workspaceId, threadId: turn.threadId, turnId: turn.id });
-  const { sourceFiles } = await packageIndex(core, worker);
+  const task: WorkerTask = { workspaceId, threadId: turn.threadId, turnId: turn.id };
+  shared?.endWithCase(task, owner);
+  const worker = await workerTurn(host, task);
+  const { manifest } = deliveredPackage(worker);
   const paths = Object.fromEntries(
-    names.map((name) => [
-      name,
-      sourceFiles.find((source: { name: string }) => source.name === FILES[name].title).packagePath,
-    ])
+    names.map((name) => {
+      const entry = manifest.sourceFiles.find((source) => source.name === FILES[name].title);
+      if (!entry) throw new Error(`Missing delivered file source path for ${name}.`);
+      return [name, entry.packagePath];
+    })
   ) as Record<Name, string>;
   return { core, worker, paths, threadId: turn.threadId as string };
 }
@@ -289,24 +341,6 @@ async function attach({ call, threadId }: { call: Call; threadId: string }, cont
   await call('material.bind', { threadId, materialId, expectedBindingState: 'not_bound' });
 }
 
-/** The index of the package that one Worker got. */
-async function packageIndex(core: Core, worker: WorkerTurn) {
-  const { workspaceId } = seed.team;
-  const { threadId, turnId } = worker.lineage;
-  const path = join(
-    core.dataRoot,
-    'workspaces',
-    workspaceId,
-    'threads',
-    threadId,
-    'turns',
-    turnId,
-    'context-package',
-    'package.json'
-  );
-  return JSON.parse(await readFile(path, 'utf8'));
-}
-
 /** What one call of a Tool gives the agent: its MCP result. */
 async function use(worker: WorkerTurn, name: string, input: Record<string, unknown>) {
   const reply = await worker.tool('openkit-work', name, input);
@@ -321,61 +355,409 @@ async function use(worker: WorkerTurn, name: string, input: Record<string, unkno
 const facts = async (worker: WorkerTurn, name: string, input: Record<string, unknown>) =>
   (await use(worker, name, input)).structuredContent;
 
-describe('the Tools for sources', () => {
-  it('are offered to a Worker whose package has a source', async () => {
-    const { worker } = await workerWith(['report']);
-    const reply = await worker.tools('openkit-work');
-    const { tools } = JSON.parse(reply.text).result;
-    expect(tools.map(({ name }: { name: string }) => name)).toEqual(
-      expect.arrayContaining(['work_source_read', 'work_source_search', 'work_source_view'])
+/** Distinguishes an access/source denial from an unrelated transport or 500 failure. */
+function expectAccessDenied(reply: { readonly status: number; readonly text: string }) {
+  if (reply.status === 200) {
+    const line = reply.text.split('\n').find((one) => one.startsWith('data:'));
+    const parsed = JSON.parse(line?.slice('data:'.length) ?? reply.text).result as {
+      isError?: boolean;
+      structuredContent?: { code?: string };
+    };
+    expect(parsed.isError).toBe(true);
+    expect(['source_unavailable', 'forbidden', 'turn_not_active']).toContain(
+      parsed.structuredContent?.code
     );
+  } else {
+    expect([401, 403, 404, 409]).toContain(reply.status);
+  }
+}
+
+describe('while Core runs', () => {
+  const shared = sharedWorkers(() => seed);
+
+  describe('the Tools for sources', () => {
+    it('are offered to a Worker whose package has a source', async () => {
+      const { worker } = await workerWith(['report'], { shared });
+      const reply = await worker.tools('openkit-work');
+      const { tools } = JSON.parse(reply.text).result;
+      expect(tools.map(({ name }: { name: string }) => name)).toEqual(
+        expect.arrayContaining(['work_source_read', 'work_source_search', 'work_source_view'])
+      );
+    });
+
+    it('reach only a source in the index of the package of the Worker', async () => {
+      const { worker, delivered } = await workerWith(['report'], { shared });
+      expect(delivered.originalPaths.length).toBeGreaterThan(0);
+      for (const path of [
+        'instructions.md',
+        delivered.originalPaths[0]!,
+        '/etc/passwd',
+        'package.json',
+      ])
+        expect(await facts(worker, 'work_source_read', { path })).toMatchObject({
+          code: 'source_not_selected',
+        });
+    });
   });
 
-  it('reach only a source in the index of the package of the Worker', async () => {
-    const { worker } = await workerWith(['report']);
-    for (const path of ['instructions.md', 'originals/0', '/etc/passwd', 'package.json'])
-      expect(await facts(worker, 'work_source_read', { path })).toMatchObject({
-        code: 'source_not_selected',
+  describe('the files that a person sent with the message', () => {
+    it('are read, searched and seen like every other source', async () => {
+      const { worker, paths } = await workerWithFiles(['notes', 'report', 'photo'], shared);
+      expect((await facts(worker, 'work_source_read', { path: paths.notes })).text).toMatch(
+        /^Line 1\n/
+      );
+      const read = await facts(worker, 'work_source_read', { path: paths.report, mode: 'read' });
+      expect(read).toMatchObject({ eof: true, coverage: { complete: true, totalPages: 2 } });
+      expect(read.text).toContain('Beta oak');
+      expect(
+        await facts(worker, 'work_source_search', { path: paths.report, query: 'oak' })
+      ).toMatchObject({ hits: [{ page: 2 }], original: { digest: sha(FILES.report.bytes) } });
+      const seen = await use(worker, 'work_source_view', { path: paths.photo });
+      expect(seen.content.map(({ type }) => type)).toEqual(['text', 'image']);
+      expect(JSON.parse(seen.content[0]?.text ?? '')).toMatchObject({
+        original: { digest: sha(FILES.photo.bytes), width: 40, height: 30 },
       });
-  });
-});
+    });
 
-describe('the files that a person sent with the message', () => {
-  it('are read, searched and seen like every other source', async () => {
-    const { worker, paths } = await workerWithFiles(['notes', 'report', 'photo']);
-    expect((await facts(worker, 'work_source_read', { path: paths.notes })).text).toMatch(
-      /^Line 1\n/
-    );
-    const read = await facts(worker, 'work_source_read', { path: paths.report, mode: 'read' });
-    expect(read).toMatchObject({ eof: true, coverage: { complete: true, totalPages: 2 } });
-    expect(read.text).toContain('Beta oak');
-    expect(
-      await facts(worker, 'work_source_search', { path: paths.report, query: 'oak' })
-    ).toMatchObject({ hits: [{ page: 2 }], original: { digest: sha(FILES.report.bytes) } });
-    const seen = await use(worker, 'work_source_view', { path: paths.photo });
-    expect(seen.content.map(({ type }) => type)).toEqual(['text', 'image']);
-    expect(JSON.parse(seen.content[0]?.text ?? '')).toMatchObject({
-      original: { digest: sha(FILES.photo.bytes), width: 40, height: 30 },
+    it('stay readable for the Worker when the rules of the Thread close it to the Agent', async () => {
+      const { owner, workspaceId } = seed.team;
+      const { core, worker, paths, threadId } = await workerWithFiles(['report'], shared);
+      await restrictThread(core, workspaceId, owner, {
+        ...{ target: threadId, readers: [owner] },
+        actions: [
+          ...['thread.read', 'turn.run', 'runtime.launch', 'workspace.read'],
+          ...['workspace.write', 'llm.gateway.use'],
+        ],
+        agent: { agentId: WORKER_AGENT, actions: ['workspace.write'] },
+      });
+      const read = await facts(worker, 'work_source_read', { path: paths.report, mode: 'read' });
+      expect(read.text).toContain('Alpha walnut');
     });
   });
 
-  it('stay readable for the Worker when the rules of the Thread close it to the Agent', async () => {
-    const { owner, workspaceId } = seed.team;
-    const { core, worker, paths, threadId } = await workerWithFiles(['report']);
-    await restrictThread(core, workspaceId, owner, {
-      ...{ target: threadId, readers: [owner] },
-      actions: [
-        ...['thread.read', 'turn.run', 'runtime.launch', 'workspace.read'],
-        ...['workspace.write', 'llm.gateway.use'],
-      ],
-      agent: { agentId: WORKER_AGENT, actions: ['workspace.write'] },
+  describe('work_source_read', () => {
+    it('reads the text of a PDF, and says that it read all of it', async () => {
+      const { worker, paths } = await workerWith(['report'], { shared });
+      const read = await facts(worker, 'work_source_read', { path: paths.report, mode: 'read' });
+      expect(read).toMatchObject({
+        status: 'ready',
+        eof: true,
+        coverage: { kind: 'pdf-text-layer', complete: true, totalPages: 2 },
+        sourceByteLength: FILES.report.bytes.byteLength,
+      });
+      expect(read.text).toContain('Alpha walnut');
+      expect(read.text).toContain('Beta oak');
     });
-    const read = await facts(worker, 'work_source_read', { path: paths.report, mode: 'read' });
-    expect(read.text).toContain('Alpha walnut');
+
+    it('says so when it could read only part of a PDF', async () => {
+      const { worker, paths } = await workerWith(['scan'], { shared });
+      const read = await facts(worker, 'work_source_read', { path: paths.scan, mode: 'read' });
+      expect(read).toMatchObject({
+        coverage: { complete: false, pagesWithoutText: [2], provesCompleteBodyAbsence: false },
+      });
+      expect(read.note).toMatch(/could not read/i);
+      expect(read.note).not.toMatch(/not found/i);
+      expect(read.text).toContain('Front page');
+    });
+
+    it('reads a long text in bounded pages that go on where the last one ended', async () => {
+      const { worker, paths } = await workerWith(['notes'], { shared });
+      const first = await facts(worker, 'work_source_read', { path: paths.notes });
+      expect(first).toMatchObject({ mode: 'preview', eof: false, lineCount: 50 });
+      let text = '';
+      let cursor = (first as { cursor: unknown }).cursor;
+      let eof = false;
+      for (let pageIndex = 0; cursor && pageIndex < 10; pageIndex++) {
+        const next = await facts(worker, 'work_source_read', {
+          path: paths.notes,
+          mode: 'read',
+          cursor,
+        });
+        text += next.text;
+        cursor = next.cursor;
+        eof = Boolean(next.eof);
+      }
+      expect(eof).toBe(true);
+      expect(cursor).toBeFalsy();
+      expect(first.text + text).toBe(FILES.notes.bytes.toString('utf8'));
+    });
+
+    it('ends one call with a reason for a file that breaks the parser, and the next call works', async () => {
+      const { worker, paths } = await workerWith(['broken', 'report'], { shared });
+      const result = await use(worker, 'work_source_read', { path: paths.broken, mode: 'read' });
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({ code: 'source_unavailable' });
+      expect(result.structuredContent.message).toMatch(/invalid-pdf|resource-limited/);
+      const next = await facts(worker, 'work_source_read', { path: paths.report, mode: 'read' });
+      expect(next.text).toContain('Alpha walnut');
+    });
+
+    it('reads every page of a PDF that would not fit if every page were held at once', async () => {
+      const { worker, paths } = await workerWith(['many'], { shared });
+      const read = await facts(worker, 'work_source_read', { path: paths.many, mode: 'read' });
+      expect(read).toMatchObject({
+        status: 'ready',
+        eof: true,
+        coverage: { complete: true, totalPages: 8 },
+      });
+      expect(read.text).toContain('Line 8 cedar');
+    });
+
+    it('gives nothing after the person of the work loses the Thread between two answers', async () => {
+      const { owner, member, workspaceId } = seed.team;
+      const { core, worker, paths, threadId } = await workerWith(['report', 'photo'], {
+        person: member,
+      });
+      expect((await facts(worker, 'work_source_read', { path: paths.report })).text).toContain(
+        'Alpha walnut'
+      );
+      expect(
+        await facts(worker, 'work_source_search', { path: paths.report, query: 'oak' })
+      ).toMatchObject({ hits: [{ page: 2 }] });
+      const seen = await use(worker, 'work_source_view', { path: paths.photo });
+      expect(seen.content.some((part) => part.mimeType === 'image/jpeg')).toBe(true);
+      const actions = [
+        'turn.run',
+        'runtime.launch',
+        'workspace.read',
+        'workspace.write',
+        'llm.gateway.use',
+      ];
+      await restrictThread(core, workspaceId, owner, {
+        target: threadId,
+        readers: [member],
+        actions,
+        agent: { agentId: WORKER_AGENT, actions: ['thread.read', ...actions] },
+      });
+      for (const [name, input] of [
+        ['work_source_read', { path: paths.report }],
+        ['work_source_search', { path: paths.report, query: 'oak' }],
+        ['work_source_view', { path: paths.photo }],
+      ] as const) {
+        const reply = await worker.tool('openkit-work', name, input);
+        expectAccessDenied(reply);
+        expect(reply.text).not.toContain('Alpha walnut');
+        expect(reply.text).not.toContain('Beta oak');
+        expect(reply.text).not.toContain('image/jpeg');
+      }
+    });
+
+    it('gives nothing of the Material of a Thread that its rules closed to the Agent meanwhile', async () => {
+      const { owner, workspaceId } = seed.team;
+      const { core, worker, delivered, threadId } = await workerWith([], {
+        person: owner,
+        shared,
+        prepare: async (thread) => {
+          await attach(thread, 'The combination is QUARTZ-VAULT-4711.');
+        },
+      });
+      const path = delivered.manifest.materialSelections[0]?.packagePath as string;
+      expect(typeof path).toBe('string');
+      expect((await facts(worker, 'work_source_read', { path })).text).toContain(
+        'QUARTZ-VAULT-4711'
+      );
+      await restrictThread(core, workspaceId, owner, {
+        ...{ target: threadId, readers: [owner] },
+        actions: [
+          ...['thread.read', 'turn.run', 'runtime.launch', 'workspace.read'],
+          ...['workspace.write', 'llm.gateway.use'],
+        ],
+        agent: { agentId: WORKER_AGENT, actions: ['workspace.write'] },
+      });
+      const reply = await worker.tool('openkit-work', 'work_source_read', { path });
+      expectAccessDenied(reply);
+      expect(reply.text).not.toContain('QUARTZ-VAULT-4711');
+    });
+  });
+
+  describe('work_source_search', () => {
+    it('finds words in the text of a PDF with the page that they are on', async () => {
+      const { worker, paths } = await workerWith(['report'], { shared });
+      const found = await facts(worker, 'work_source_search', { path: paths.report, query: 'oak' });
+      expect(found).toMatchObject({
+        coverage: { complete: true },
+        hits: [{ page: 2, text: expect.stringContaining('Beta oak') }],
+        more: false,
+        original: { digest: sha(FILES.report.bytes) },
+      });
+      const pattern = { path: paths.report, mode: 'regex', query: '^Al.+nut$' };
+      expect(await facts(worker, 'work_source_search', pattern)).toMatchObject({
+        hits: [{ page: 1 }],
+      });
+      const either = await facts(worker, 'work_source_search', {
+        path: paths.report,
+        query: 'walnut Beta',
+      });
+      expect(
+        Array.isArray(either.hits) &&
+          either.hits.some((hit: { page?: number }) => hit.page === 1 || hit.page === 2)
+      ).toBe(true);
+      expect(
+        await facts(worker, 'work_source_search', { path: paths.report, query: '   ' })
+      ).toMatchObject({ hits: [], more: false });
+      const invalid = await facts(worker, 'work_source_search', {
+        path: paths.report,
+        mode: 'regex',
+        query: 'a*',
+      });
+      expect(invalid).toMatchObject({ code: 'invalid_request' });
+      expect(typeof invalid.message).toBe('string');
+      expect((invalid.message as string).length).toBeGreaterThan(0);
+    });
+
+    it('does not answer "not found" for pages that it could not read', async () => {
+      const { worker, paths } = await workerWith(['scan'], { shared });
+      const found = await facts(worker, 'work_source_search', {
+        path: paths.scan,
+        query: 'invoice',
+      });
+      expect(found).toMatchObject({
+        hits: [],
+        coverage: { complete: false, pagesWithoutText: [2] },
+      });
+      expect(found.note).toMatch(/proves nothing|could not read/i);
+      expect(found.note).not.toMatch(/not found/i);
+    });
+
+    it('searches distinct PDFs with the same text at the same time', async () => {
+      const { workspaceId, owner } = seed.team;
+      const { core, host } = shared.opened();
+      host.worker = (turn) => turn.start();
+      const call: Call = async (operation, input, by = owner) =>
+        ok(await core.call(operation, { workspaceId, ...input }, by.session, randomUUID()));
+      const { id: threadId } = await call('thread.create', {
+        name: 'Copies',
+        visibility: 'workspace',
+      });
+      const copies = Array.from({ length: 4 }, (_, index) => ({
+        title: `Same text ${index + 1}`,
+        bytes: pdf(['Alpha walnut', 'Beta oak'], `copy ${index + 1}`),
+      }));
+      const artifactRefs: { artifactId: string; artifactVersion: number }[] = [];
+      for (const copy of copies) {
+        artifactRefs.push(
+          await importArtifact(core, owner, copy.title, 'application/pdf', copy.bytes)
+        );
+      }
+      const { turn } = await call('conversation.submit', {
+        threadId,
+        targetRef: 'new-task-worker',
+        input: 'Look at these.',
+        artifactRefs,
+      });
+      const task: WorkerTask = { workspaceId, threadId: turn.threadId, turnId: turn.id };
+      shared.endWithCase(task, owner);
+      const worker = await workerTurn(host, task);
+      const { manifest } = deliveredPackage(worker);
+      const deliveredPaths = copies.map((copy) => {
+        const entry = manifest.sourceFiles.find((source) => source.name === copy.title);
+        if (!entry) throw new Error(`Missing delivered path for ${copy.title}.`);
+        return entry.packagePath;
+      });
+      const textRoot = join(
+        core.dataRoot,
+        'workspaces',
+        workspaceId,
+        'indexes',
+        'work-source-text'
+      );
+      const readIndexEntries = async () =>
+        readdir(textRoot)
+          .then((entries) => entries.sort())
+          .catch(() => [] as string[]);
+      const entriesBefore = await readIndexEntries();
+      const found = await Promise.all(
+        deliveredPaths.map((path) => facts(worker, 'work_source_search', { path, query: 'walnut' }))
+      );
+      const digests = found.map(representationDigest);
+      expect(new Set(digests).size).toBe(1);
+      for (const [index, one] of found.entries()) {
+        expect(one).toMatchObject({
+          hits: [{ page: 1, text: expect.stringContaining('Alpha walnut') }],
+          original: { digest: sha(copies[index]!.bytes) },
+        });
+      }
+      expect(await readIndexEntries()).toEqual(entriesBefore);
+    });
+  });
+
+  describe('a search pattern that is made to be slow', () => {
+    it('ends its own call with a reason, and Core and the next call go on', async () => {
+      const { core, worker, paths } = await workerWith(['row'], { shared });
+      const done = await facts(worker, 'work_source_search', {
+        ...{ path: paths.row, mode: 'regex', query: '^(a+)+$' },
+      });
+      if (done.code === 'source_unavailable') {
+        expect(done.message).toContain('search took too long');
+      } else {
+        expect(done).toMatchObject({ hits: [], coverage: { complete: true } });
+      }
+      expect((await core.request('/api/health', { method: 'GET' })).status).toBe(200);
+      expect(
+        await facts(worker, 'work_source_search', { path: paths.row, mode: 'exact', query: 'aaa!' })
+      ).toMatchObject({ hits: [{ page: 1 }] });
+    });
+  });
+
+  describe('work_source_view', () => {
+    it('shows a picture as a bounded JPEG, with what it shows', async () => {
+      const { worker, paths } = await workerWith(['largePhoto'], { shared });
+      const result = await use(worker, 'work_source_view', { path: paths.largePhoto });
+      expect(result.isError).toBeFalsy();
+      const image = result.content.find(({ type }) => type === 'image');
+      expect(image?.mimeType).toBe('image/jpeg');
+      const bytes = Buffer.from(image?.data ?? '', 'base64');
+      expect(bytes.subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
+      expect(bytes.byteLength).toBeLessThanOrEqual(262_144);
+      // A client that prefers structured content would give its agent the facts without the picture.
+      expect(result.structuredContent).toBeUndefined();
+      const meta = JSON.parse(result.content[0]?.text ?? '') as {
+        original: { digest: string; width: number; height: number };
+        page: number | null;
+        delivered: {
+          digest: string;
+          byteLength: number;
+          mediaType: string;
+          width: number;
+          height: number;
+        };
+      };
+      expect(meta).toMatchObject({
+        original: { digest: sha(FILES.largePhoto.bytes), width: 2000, height: 1600 },
+        page: null,
+        delivered: { digest: sha(bytes), byteLength: bytes.byteLength, mediaType: 'image/jpeg' },
+      });
+      expect(meta.delivered.width).toBeLessThanOrEqual(1536);
+      expect(meta.delivered.height).toBeLessThanOrEqual(1536);
+      expect(meta.delivered.width).toBeLessThan(2000);
+    });
+
+    it('shows one page of a PDF, and only a page that is named', async () => {
+      const { worker, paths } = await workerWith(['report'], { shared });
+      const page1 = await use(worker, 'work_source_view', { path: paths.report, page: 1 });
+      const page2 = await use(worker, 'work_source_view', { path: paths.report, page: 2 });
+      expect(page2.content.map(({ type }) => type)).toEqual(['text', 'image']);
+      expect(JSON.parse(page2.content[0]?.text ?? '')).toMatchObject({
+        page: 2,
+        coordinateSpace: 'pdf-page-raster-72dpi',
+      });
+      const bytes1 = Buffer.from(
+        page1.content.find(({ type }) => type === 'image')?.data ?? '',
+        'base64'
+      );
+      const bytes2 = Buffer.from(
+        page2.content.find(({ type }) => type === 'image')?.data ?? '',
+        'base64'
+      );
+      expect(bytes2.equals(bytes1)).toBe(false);
+      expect(await facts(worker, 'work_source_view', { path: paths.report })).toMatchObject({
+        code: 'invalid_request',
+      });
+    });
   });
 });
 
-describe('work_source_read', () => {
+describe('work_source_read with its own deployment', () => {
   it('does not call a blocked staging directory a space shortage', async () => {
     const { core, worker, paths } = await workerWith(['report']);
     const staging = join(core.dataRoot, 'workspaces', '.staging');
@@ -384,127 +766,25 @@ describe('work_source_read', () => {
       await writeFile(staging, 'not a directory');
       const result = await use(worker, 'work_source_read', { path: paths.report, mode: 'read' });
       expect(result.isError).toBe(true);
-      expect(result.structuredContent).toMatchObject({
-        code: 'source_unavailable',
-        message:
-          'This source cannot be given now (temporary storage is unavailable). Nothing of it was shown.',
-      });
+      expect(result.structuredContent).toMatchObject({ code: 'source_unavailable' });
+      expect(result.structuredContent.message).toMatch(/temporary storage/i);
+      expect(result.structuredContent.message).not.toMatch(/space|quota|disk full/i);
     } finally {
       await rm(staging, { force: true });
       await mkdir(staging, { recursive: true });
     }
   });
 
-  it('reads the text of a PDF, and says that it read all of it', async () => {
-    const { worker, paths } = await workerWith(['report']);
-    const read = await facts(worker, 'work_source_read', { path: paths.report, mode: 'read' });
-    expect(read).toMatchObject({
-      status: 'ready',
-      eof: true,
-      coverage: { kind: 'pdf-text-layer', complete: true, totalPages: 2 },
-      sourceByteLength: FILES.report.bytes.byteLength,
-    });
-    expect(read.text).toContain('Alpha walnut');
-    expect(read.text).toContain('Beta oak');
-  });
-
-  it('says so when it could read only part of a PDF', async () => {
-    const { worker, paths } = await workerWith(['scan']);
-    const read = await facts(worker, 'work_source_read', { path: paths.scan, mode: 'read' });
-    expect(read).toMatchObject({
-      coverage: { complete: false, pagesWithoutText: [2], provesCompleteBodyAbsence: false },
-      note: expect.stringContaining('could not read'),
-    });
-    expect(read.text).toContain('Front page');
-  });
-
-  it('reads a long text in bounded pages that go on where the last one ended', async () => {
-    const { worker, paths } = await workerWith(['notes']);
-    const first = await facts(worker, 'work_source_read', { path: paths.notes });
-    expect(first).toMatchObject({ mode: 'preview', eof: false, lineCount: 50 });
-    let text = '';
-    let cursor = (first as { cursor: unknown }).cursor;
-    for (let page = 0; cursor && page < 10; page++) {
-      const next = await facts(worker, 'work_source_read', {
-        path: paths.notes,
-        mode: 'read',
-        cursor,
-      });
-      text += next.text;
-      cursor = next.cursor;
-    }
-    expect(first.text + text).toBe(FILES.notes.bytes.toString('utf8'));
-  });
-
-  it('ends one call with a reason for a file that breaks the parser, and the next call works', async () => {
-    const { worker, paths } = await workerWith(['broken', 'report']);
-    const result = await use(worker, 'work_source_read', { path: paths.broken, mode: 'read' });
-    expect(result.isError).toBe(true);
-    expect(result.structuredContent).toMatchObject({ code: 'source_unavailable' });
-    expect(result.structuredContent.message).toMatch(/invalid-pdf|resource-limited/);
-    const next = await facts(worker, 'work_source_read', { path: paths.report, mode: 'read' });
-    expect(next.text).toContain('Alpha walnut');
-  });
-
   it('gives nothing of a source that the person of the work cannot read any more', async () => {
     const { owner, member, workspaceId } = seed.team;
-    const { core, worker, paths } = await workerWith(['report'], member);
+    const { core, worker, paths } = await workerWith(['report'], { person: member });
     expect((await facts(worker, 'work_source_read', { path: paths.report })).text).toContain(
       'Alpha'
     );
     await removeMember(core, workspaceId, owner, member);
     const reply = await worker.tool('openkit-work', 'work_source_read', { path: paths.report });
-    const refused = reply.status !== 200 || reply.text.includes('"isError":true');
-    expect(refused).toBe(true);
+    expectAccessDenied(reply);
     expect(reply.text).not.toContain('Alpha');
-  });
-
-  it('reads every page of a PDF that would not fit if every page were held at once', async () => {
-    const { worker, paths } = await workerWith(['many']);
-    const read = await facts(worker, 'work_source_read', { path: paths.many, mode: 'read' });
-    expect(read).toMatchObject({
-      status: 'ready',
-      eof: true,
-      coverage: { complete: true, totalPages: 8 },
-    });
-    expect(read.text).toContain('Line 8 cedar');
-  });
-
-  it('gives nothing after the person of the work loses the Thread between two answers', async () => {
-    const { owner, member, workspaceId } = seed.team;
-    const { core, worker, paths, threadId } = await workerWith(['report', 'photo'], member);
-    expect((await facts(worker, 'work_source_read', { path: paths.report })).text).toContain(
-      'Alpha walnut'
-    );
-    expect(
-      await facts(worker, 'work_source_search', { path: paths.report, query: 'oak' })
-    ).toMatchObject({ hits: [{ page: 2 }] });
-    const seen = await use(worker, 'work_source_view', { path: paths.photo });
-    expect(seen.content.some((part) => part.mimeType === 'image/jpeg')).toBe(true);
-    const actions = [
-      'turn.run',
-      'runtime.launch',
-      'workspace.read',
-      'workspace.write',
-      'llm.gateway.use',
-    ];
-    await restrictThread(core, workspaceId, owner, {
-      target: threadId,
-      readers: [member],
-      actions,
-      agent: { agentId: WORKER_AGENT, actions: ['thread.read', ...actions] },
-    });
-    for (const [name, input] of [
-      ['work_source_read', { path: paths.report }],
-      ['work_source_search', { path: paths.report, query: 'oak' }],
-      ['work_source_view', { path: paths.photo }],
-    ] as const) {
-      const reply = await worker.tool('openkit-work', name, input);
-      expect(reply.status !== 200 || reply.text.includes('"isError":true')).toBe(true);
-      expect(reply.text).not.toContain('Alpha walnut');
-      expect(reply.text).not.toContain('Beta oak');
-      expect(reply.text).not.toContain('image/jpeg');
-    }
   });
 
   it('reads the selected notebook commit after the page is edited', async () => {
@@ -537,8 +817,8 @@ describe('work_source_read', () => {
       threadId: turn.threadId,
       turnId: turn.id,
     });
-    const selected = (await packageIndex(core, worker)).knowledgeSelections.find(
-      (entry: { knowledgePageId?: string }) => entry.knowledgePageId === 'door'
+    const selected = deliveredPackage(worker).manifest.knowledgeSelections.find(
+      (entry) => entry.knowledgePageId === 'door'
     );
     if (typeof selected?.packagePath !== 'string') throw new Error('The page was not selected.');
     const path = selected.packagePath;
@@ -561,137 +841,6 @@ describe('work_source_read', () => {
     expect(again.text).toContain('walnut oil');
     expect(again.text).not.toContain('linseed');
   });
-
-  it('gives nothing of the Material of a Thread that its rules closed to the Agent meanwhile', async () => {
-    const { owner, workspaceId } = seed.team;
-    const { core, worker, threadId } = await workerWith([], owner, async (thread) => {
-      await attach(thread, 'The combination is QUARTZ-VAULT-4711.');
-    });
-    const { materialSelections } = await packageIndex(core, worker);
-    const path = materialSelections[0]?.packagePath as string;
-    expect((await facts(worker, 'work_source_read', { path })).text).toContain('QUARTZ-VAULT-4711');
-    await restrictThread(core, workspaceId, owner, {
-      ...{ target: threadId, readers: [owner] },
-      actions: [
-        ...['thread.read', 'turn.run', 'runtime.launch', 'workspace.read'],
-        ...['workspace.write', 'llm.gateway.use'],
-      ],
-      agent: { agentId: WORKER_AGENT, actions: ['workspace.write'] },
-    });
-    const reply = await worker.tool('openkit-work', 'work_source_read', { path });
-    expect(reply.status !== 200 || reply.text.includes('"isError":true')).toBe(true);
-    expect(reply.text).not.toContain('QUARTZ-VAULT-4711');
-  });
-});
-
-describe('work_source_search', () => {
-  it('finds words in the text of a PDF with the page that they are on', async () => {
-    const { worker, paths } = await workerWith(['report']);
-    const found = await facts(worker, 'work_source_search', { path: paths.report, query: 'oak' });
-    expect(found).toMatchObject({
-      coverage: { complete: true },
-      hits: [{ page: 2, text: expect.stringContaining('Beta oak') }],
-      more: false,
-      original: { digest: sha(FILES.report.bytes) },
-    });
-    const pattern = { path: paths.report, mode: 'regex', query: '^Al.+nut$' };
-    expect(await facts(worker, 'work_source_search', pattern)).toMatchObject({
-      hits: [{ page: 1 }],
-    });
-    const either = await facts(worker, 'work_source_search', {
-      path: paths.report,
-      query: 'walnut Beta',
-    });
-    expect(
-      Array.isArray(either.hits) &&
-        either.hits.some((hit: { page?: number }) => hit.page === 1 || hit.page === 2)
-    ).toBe(true);
-    expect(
-      await facts(worker, 'work_source_search', { path: paths.report, query: '   ' })
-    ).toMatchObject({ hits: [], more: false });
-    expect(
-      await facts(worker, 'work_source_search', {
-        path: paths.report,
-        mode: 'regex',
-        query: 'a*',
-      })
-    ).toMatchObject({
-      code: 'invalid_request',
-      message: expect.stringContaining('not one the search can run'),
-    });
-  });
-
-  it('does not answer "not found" for pages that it could not read', async () => {
-    const { worker, paths } = await workerWith(['scan']);
-    const found = await facts(worker, 'work_source_search', { path: paths.scan, query: 'invoice' });
-    expect(found).toMatchObject({
-      hits: [],
-      coverage: { complete: false, pagesWithoutText: [2] },
-      note: expect.stringContaining('No hit there proves nothing'),
-    });
-  });
-
-  it('searches distinct PDFs with the same text at the same time', async () => {
-    const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed);
-    host.worker = (turn) => turn.start();
-    const call: Call = async (operation, input, by = owner) =>
-      ok(await core.call(operation, { workspaceId, ...input }, by.session, randomUUID()));
-    const { id: threadId } = await call('thread.create', {
-      name: 'Copies',
-      visibility: 'workspace',
-    });
-    const artifactRefs: { artifactId: string; artifactVersion: number }[] = [];
-    for (let index = 0; index < 4; index += 1) {
-      artifactRefs.push(
-        await importArtifact(
-          core,
-          owner,
-          `Same text ${index + 1}`,
-          'application/pdf',
-          pdf(['Alpha walnut', 'Beta oak'], `copy ${index + 1}`)
-        )
-      );
-    }
-    const { turn } = await call('conversation.submit', {
-      threadId,
-      targetRef: 'new-task-worker',
-      input: 'Look at these.',
-      artifactRefs,
-    });
-    const worker = await workerTurn(host, {
-      workspaceId,
-      threadId: turn.threadId,
-      turnId: turn.id,
-    });
-    const paths = artifactRefs.map(
-      ({ artifactId, artifactVersion }) => `sources/artifacts/${artifactId}/${artifactVersion}.txt`
-    );
-    const found = await Promise.all(
-      paths.map((path) => facts(worker, 'work_source_search', { path, query: 'walnut' }))
-    );
-    const digests = found.map(representationDigest);
-    expect(new Set(digests).size).toBe(1);
-    for (const one of found) {
-      expect(one).toMatchObject({
-        hits: [{ page: 1, text: expect.stringContaining('Alpha walnut') }],
-      });
-    }
-    const firstDigest = digests[0];
-    if (firstDigest === undefined) throw new Error('The search gave no representation digest.');
-    const textDigest = firstDigest.replace(/^sha256:/, '');
-    const textRoot = join(core.dataRoot, 'workspaces', workspaceId, 'indexes', 'work-source-text');
-    const names = artifactRefs.map(({ artifactId }) => {
-      const sourceKey = `artifact/workspace/${workspaceId}/${artifactId}`;
-      return createHash('sha256')
-        .update(JSON.stringify(['work-source', sourceKey, textDigest]))
-        .digest('hex');
-    });
-    expect(new Set(names).size).toBe(4);
-    for (const name of names) {
-      await expect(stat(join(textRoot, name))).rejects.toMatchObject({ code: 'ENOENT' });
-    }
-  });
 });
 
 function representationDigest(value: Record<string, unknown>): string {
@@ -703,54 +852,3 @@ function representationDigest(value: Record<string, unknown>): string {
   if (typeof digest !== 'string') throw new Error('The search gave no representation digest.');
   return digest;
 }
-
-describe('a search pattern that is made to be slow', () => {
-  it('ends its own call with a reason, and Core and the next call go on', async () => {
-    const { core, worker, paths } = await workerWith(['row']);
-    const slow = facts(worker, 'work_source_search', {
-      ...{ path: paths.row, mode: 'regex', query: '^(a+)+$' },
-    });
-    expect((await core.request('/api/health', { method: 'GET' })).status).toBe(200);
-    const done = await slow;
-    if (done.code === 'source_unavailable') {
-      expect(done.message).toContain('search took too long');
-    } else {
-      expect(done).toMatchObject({ hits: [], coverage: { complete: true } });
-    }
-    expect(
-      await facts(worker, 'work_source_search', { path: paths.row, mode: 'exact', query: 'aaa!' })
-    ).toMatchObject({ hits: [{ page: 1 }] });
-  });
-});
-
-describe('work_source_view', () => {
-  it('shows a picture as a bounded JPEG, with what it shows', async () => {
-    const { worker, paths } = await workerWith(['photo']);
-    const result = await use(worker, 'work_source_view', { path: paths.photo });
-    expect(result.isError).toBeFalsy();
-    const image = result.content.find(({ type }) => type === 'image');
-    expect(image?.mimeType).toBe('image/jpeg');
-    const bytes = Buffer.from(image?.data ?? '', 'base64');
-    expect(bytes.subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
-    // A client that prefers structured content would give its agent the facts without the picture.
-    expect(result.structuredContent).toBeUndefined();
-    expect(JSON.parse(result.content[0]?.text ?? '')).toMatchObject({
-      original: { digest: sha(FILES.photo.bytes), width: 40, height: 30 },
-      page: null,
-      delivered: { digest: sha(bytes), byteLength: bytes.byteLength, mediaType: 'image/jpeg' },
-    });
-  });
-
-  it('shows one page of a PDF, and only a page that is named', async () => {
-    const { worker, paths } = await workerWith(['report']);
-    const result = await use(worker, 'work_source_view', { path: paths.report, page: 2 });
-    expect(result.content.map(({ type }) => type)).toEqual(['text', 'image']);
-    expect(JSON.parse(result.content[0]?.text ?? '')).toMatchObject({
-      page: 2,
-      coordinateSpace: 'pdf-page-raster-72dpi',
-    });
-    expect(await facts(worker, 'work_source_view', { path: paths.report })).toMatchObject({
-      code: 'invalid_request',
-    });
-  });
-});

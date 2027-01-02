@@ -54,9 +54,9 @@ function fixture() {
       .fn<MaintenanceInput['history']['audit']>()
       .mockResolvedValue('aud_00000000-0000-7000-8000-000000000001'),
   };
-  const write = vi.fn(async () => {
-    current = next;
-    changes.push(`pin:${next}`);
+  const write = vi.fn(async (targetDigest: string) => {
+    current = targetDigest;
+    changes.push(`pin:${targetDigest}`);
   });
   const input: MaintenanceInput = {
     agentId: 'worker-a',
@@ -67,7 +67,7 @@ function fixture() {
     active: vi.fn(async () => active),
     authorize: async () => decision,
     prepare: vi.fn(async () => prepared),
-    plan: async () => write,
+    plan: async (_author, targetDigest) => () => write(targetDigest),
     reload: async () => true,
   };
   return {
@@ -98,7 +98,7 @@ describe('Worker image selection', () => {
         previous: old,
         digest: next,
         outcome: 'succeeded',
-        decision: allow,
+        decision: structuredClone(allow),
       })
     );
     expect(await maintainWorkerImage(f.input)).toMatchObject({
@@ -124,15 +124,20 @@ describe('Worker image selection', () => {
 
   it('does not ask for permission for a matching index or platform image, or an older App', async () => {
     const f = fixture();
+    const unexpectedAuthorize = async (): Promise<WorkerMaintenanceDecision> => {
+      throw new Error('Unexpected permission check');
+    };
+    for (const reference of [release.reference, next])
+      expect(
+        await maintainWorkerImage({ ...f.input, reference, authorize: unexpectedAuthorize })
+      ).toBeNull();
+    f.active.releaseTag = 'v0.2.0-rc.11';
+    expect(await maintainWorkerImage({ ...f.input, authorize: unexpectedAuthorize })).toBeNull();
     f.changePolicy({
       effect: 'deny',
       reason: 'no_permission',
       policyRevision: allow.policyRevision,
     });
-    for (const reference of [release.reference, next])
-      expect(await maintainWorkerImage({ ...f.input, reference })).toBeNull();
-    f.active.releaseTag = 'v0.2.0-rc.11';
-    expect(await maintainWorkerImage(f.input)).toBeNull();
     f.active.releaseTag = 'v0.2.0-rc.9';
     expect(await maintainWorkerImage(f.input)).toMatchObject({
       code: 'worker_image_update_no_permission',
@@ -154,9 +159,9 @@ describe('Worker image selection', () => {
     'stops at a live %s decision before either write',
     async (reason) => {
       const f = fixture();
-      const plan = async () => {
+      const plan: MaintenanceInput['plan'] = async (_author, targetDigest) => {
         f.changePolicy({ effect: 'deny', reason, policyRevision: allow.policyRevision });
-        return f.write;
+        return () => f.write(targetDigest);
       };
       const notice = await maintainWorkerImage({ ...f.input, plan });
       expect(notice?.code).toBe(`worker_image_update_${reason}`);
@@ -193,6 +198,7 @@ describe('Worker image selection', () => {
 
   it('reports a permission that expired while acquiring the paired image', async () => {
     const f = fixture();
+    let authorizedDuringAcquire: boolean | undefined;
     const notice = await maintainWorkerImage({
       ...f.input,
       prepare: async (_reference, authorize) => {
@@ -201,10 +207,12 @@ describe('Worker image selection', () => {
           reason: 'permission_expired',
           policyRevision: allow.policyRevision,
         });
-        if (!(await authorize())) throw new Error('Denied');
+        authorizedDuringAcquire = await authorize();
+        if (!authorizedDuringAcquire) throw new Error('Denied');
         return f.prepared;
       },
     });
+    expect(authorizedDuringAcquire).toBe(false);
     expect(notice?.code).toBe('worker_image_update_permission_expired');
     expect(f.write).not.toHaveBeenCalled();
     expect(f.history.audit).not.toHaveBeenCalled();
@@ -255,12 +263,25 @@ describe('Worker image selection', () => {
   it('does not ask for judgment on a successful selection or when Audit could not commit', async () => {
     for (const fails of [false, true]) {
       const f = fixture();
+      let audited = false;
+      f.history.audit.mockImplementation(async () => {
+        audited = true;
+        if (fails) throw new Error('Audit unavailable');
+        return 'aud_00000000-0000-7000-8000-000000000001';
+      });
       if (fails) {
         f.write.mockRejectedValue(new Error('changed revision'));
-        f.history.audit.mockRejectedValue(new Error('Audit unavailable'));
       }
       const onOutcome = vi.fn();
-      await maintainWorkerImage({ ...f.input, onOutcome });
+      const notice = await maintainWorkerImage({ ...f.input, onOutcome });
+      if (fails) {
+        expect(notice).toMatchObject({ code: 'worker_image_update_apply_failed' });
+        expect(f.current()).toBe(old);
+      } else {
+        expect(notice).toBeNull();
+        expect(f.current()).toBe(next);
+      }
+      expect(audited).toBe(true);
       expect(onOutcome).toHaveBeenCalledExactlyOnceWith(null);
     }
   });
