@@ -288,15 +288,18 @@ ${markdownBody}
       }
     );
     await notebook.syncPublishedRefAsync(candidateRevision);
-    await recordWorkspaceAuditEvent(team.dataRoot, {
-      workspaceId,
-      actor,
-      authentication: registerAudit!.authentication,
-      action: 'knowledge.source.register',
-      resource: `knowledge-source:${editedTellId}`,
-      outcome: 'succeeded',
-      summary: 'Seeded literal edited-body tell source.',
-    });
+    // Each has the record of its teller, so only the missing Thread excludes the imported one.
+    for (const sourceId of [editedTellId, importedTellId]) {
+      await recordWorkspaceAuditEvent(team.dataRoot, {
+        workspaceId,
+        actor,
+        authentication: registerAudit!.authentication,
+        action: 'knowledge.source.register',
+        resource: `knowledge-source:${sourceId}`,
+        outcome: 'succeeded',
+        summary: 'Seeded literal tell source.',
+      });
+    }
   } finally {
     await shutdownAllCoreStorageClients();
   }

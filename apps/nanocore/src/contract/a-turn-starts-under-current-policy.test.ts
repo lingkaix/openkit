@@ -19,6 +19,7 @@ import {
   openWorkers,
   scheduleWork,
   seedWorkers,
+  startTask,
   WORKER_AGENT,
   type WorkerSeed,
   type WorkerTask,
@@ -362,23 +363,26 @@ describe('a Turn starts under the current Policy', () => {
     const answered = await answerQuestion(core, member, task, requestId, 'Left');
     expect(answered.status, answered.raw).toBe(200);
 
-    await expect
-      .poll(
-        async () => {
-          const dashboard = ok(
-            await core.call(
-              'thread.dashboard',
-              { workspaceId, threadId: task.threadId },
-              owner.session
-            )
-          );
-          return dashboard.pendingRequests?.length ?? 0;
-        },
-        { timeout: 15_000 }
-      )
-      .toBe(0);
-    await new Promise((resolve) => setTimeout(resolve, 2_000));
-    expect(host.turns).toHaveLength(1);
+    // Nobody may go on here, so Core writes the answer on a completed Turn that runs no agent.
+    const readAnswers = async () => {
+      const list = { workspaceId, threadId: task.threadId, limit: 100 };
+      const { items } = ok(await core.call('thread.items', list, owner.session));
+      return items.filter(({ type }: { type: string }) => type === 'user-input-response');
+    };
+    await expect.poll(async () => (await readAnswers()).length, { timeout: 15_000 }).toBe(1);
+    const [answer] = await readAnswers();
+    expect(answer).toMatchObject({ userInputRequestId: requestId, answers: { side: ['Left'] } });
+
+    // Work that came after the answer runs to its end, and the closed Thread started nothing before it.
+    const later = await startTask(core, workspaceId, member);
+    expect((await endOfTask(core, host, later, member)).status).toBe('completed');
+    expect(host.turns.map(({ lineage }) => lineage.turnId)).toEqual([task.turnId, later.turnId]);
+    const { turns, pendingRequests } = ok(
+      await core.call('thread.dashboard', { workspaceId, threadId: task.threadId }, owner.session)
+    );
+    expect(turns).toMatchObject([{ id: answer.turnId, status: 'completed' }]);
+    expect(answer.turnId).not.toBe(task.turnId);
+    expect(pendingRequests ?? []).toEqual([]);
     expect(host.failure).toBeUndefined();
   }, 120_000);
 

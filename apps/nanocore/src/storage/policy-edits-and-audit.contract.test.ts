@@ -6,7 +6,6 @@ import {
 } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
 import { listServerAuditEvents } from '../audit-events.js';
-import { hashOpenKitAccessTokenSecret } from '../auth/access-token.js';
 import type { OpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import type { Actor } from '../auth/identity.js';
 import {
@@ -30,16 +29,19 @@ import {
   listServerPermissionDecisionsOffMain,
   policyWritesInTx,
 } from '../policy/permission-decisions.js';
-import {
-  ensureInitialPolicyRevisionInTx,
-  policyRevisionKind,
-} from '../policy/policy-revision-kind.js';
+import { policyRevisionKind } from '../policy/policy-revision-kind.js';
 import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import { EMPTY_POLICY_DOCUMENT } from '../policy/statements.js';
 import { publishServerPolicy } from '../test-support/conversation-policy.js';
 import { controlStoreFor } from './control-store.js';
 import { CORE_CALLER } from './storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  type StorageFixture,
+  seedFixtureSession,
+  seedFixtureUsers,
+} from './test-support/storage-fixture.js';
 
 const NOW_ISO = '2026-12-27T12:00:00.000Z';
 const NOW = new Date(NOW_ISO);
@@ -121,42 +123,13 @@ const server = { kind: 'server' } as const;
 const readHead = (dataRoot: string) =>
   revisions.readHead<PolicyDocumentV1>(dataRoot, 'policy', server, CORE_CALLER);
 
-function initializePolicy(target: StorageFixture, adminId: string, adminTokenId: string) {
-  const sessionId = allocateEntityId('auth');
-  const credentialExpiry = new Date(Date.now() + 86_400_000).toISOString();
-  target.core
-    .prepare(
-      `INSERT INTO users (id, display_name, email, status, kind, personal_workspace_id) VALUES (?, 'Admin', 'admin@example.test', 'active', 'human', ?)`
-    )
-    .run(adminId, target.workspaceId);
-  target.core
-    .prepare(
-      `INSERT INTO session (id, expires_at, token, created_at, updated_at, user_id) VALUES (?, ?, ?, ?, ?, ?)`
-    )
-    .run(
-      sessionId,
-      Date.parse(credentialExpiry),
-      randomUUID(),
-      Date.parse(PAST),
-      Date.parse(PAST),
-      adminId
-    );
-  target.core
-    .prepare(
-      `INSERT INTO openkit_access_tokens (token_id, token_hash, owner_user_id, scope, schema_version, status, issued_at, expires_at) VALUES (?, ?, ?, 'server-admin', 1, 'active', ?, ?)`
-    )
-    .run(
-      adminTokenId,
-      hashOpenKitAccessTokenSecret(`okt_${randomUUID()}`),
-      adminId,
-      PAST,
-      credentialExpiry
-    );
-  controlStoreFor(target.core).write((tx) => ensureInitialPolicyRevisionInTx(tx, server));
-  controlStoreFor(target.workspace).write((tx) =>
-    ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId: target.workspaceId })
-  );
-  return sessionId;
+/** Creates the people and their first Policy, and returns the signed-in administrator. */
+function initializePolicy(target: StorageFixture, adminId: string) {
+  seedFixtureUsers(target);
+  initializeFixturePolicy(target);
+  const { actor } = seedFixtureSession(target.dataRoot, adminId, 'administrator');
+  if (!('adminTokenId' in actor)) throw new Error('The session has no administrator grant.');
+  return actor as typeof actor & { readonly adminTokenId: string };
 }
 
 async function publishEdit(
@@ -187,26 +160,17 @@ async function publishEdit(
   return recorded;
 }
 
-describe('Policy edits, bidirectional Audit, non-caching pending answers, and isolated credential revocation (A-POL-23/102-104/118, ENG-SPC-RULES-1227)', () => {
+// Rules: A-POL-23, A-POL-102 to A-POL-104, A-POL-118 and ENG-SPC-RULES-1227.
+describe('Policy edits, Audit in both directions, and decisions from current facts', () => {
   it('applies Policy edits and records Audit in both directions (adding and removing outside-write exception and read approval)', async () => {
     const adminId = allocateEntityId('usr');
     const aliceId = allocateEntityId('usr');
-    const adminTokenId = allocateEntityId('tok');
     const aliceTokenId = allocateEntityId('tok');
     fixture = createStorageFixture([adminId, aliceId]);
     const { dataRoot, workspaceId } = fixture;
 
-    const sessionId = initializePolicy(fixture, adminId, adminTokenId);
-    fixture.core
-      .prepare('INSERT INTO users (id, display_name, email, status) VALUES (?, ?, ?, ?)')
-      .run(aliceId, 'Alice', `${aliceId}@example.test`, 'active');
-
-    const adminActor: Actor = {
-      kind: 'session',
-      userId: adminId,
-      sessionId,
-      adminTokenId,
-    };
+    const adminActor = initializePolicy(fixture, adminId);
+    const { adminTokenId } = adminActor;
     const aliceActor: Actor = {
       kind: 'session',
       userId: aliceId,
@@ -522,17 +486,17 @@ describe('Policy edits, bidirectional Audit, non-caching pending answers, and is
     }
   });
 
-  it('never caches a pending answer across queued revocation or restart, and isolates revocation of one damaged/revoked Token', async () => {
+  it('decides each request again from the current Token, Policy and membership, and keeps a revoked Token apart from its sibling', async () => {
     const adminId = allocateEntityId('usr');
     const aliceId = allocateEntityId('usr');
-    const tokenDamagedId = allocateEntityId('tok');
+    const tokenRevokedId = allocateEntityId('tok');
     const tokenHealthyId = allocateEntityId('tok');
     fixture = createStorageFixture([adminId, aliceId]);
     const { dataRoot, workspaceId } = fixture;
 
-    let tokenDamagedStatus: 'active' | 'revoked' = 'active';
+    let tokenRevokedStatus: 'active' | 'revoked' = 'active';
     let aliceMemberStatus: 'active' | 'removed' = 'active';
-    initializePolicy(fixture, adminId, allocateEntityId('tok'));
+    initializePolicy(fixture, adminId);
     // Empty and absent groups are distinct documents with the same outside-write behavior.
     const emptyGroups = { ...EMPTY_POLICY_DOCUMENT, groups: [] };
     for (let i = 0; i < 10; i++) {
@@ -544,9 +508,7 @@ describe('Policy edits, bidirectional Audit, non-caching pending answers, and is
     }
     const target = makeTarget(workspaceId, { effect: 'write' });
 
-    const runFreshRestartEval = async (
-      caller: Extract<ActionAuthorityCaller, { readonly actor: Actor }>
-    ) => {
+    const decide = async (caller: Extract<ActionAuthorityCaller, { readonly actor: Actor }>) => {
       const owner: ActionConditionOwner = { dataRoot };
       const authority: WorkspaceAuthorityCoreSnapshot = {
         dataRoot,
@@ -569,10 +531,10 @@ describe('Policy edits, bidirectional Audit, non-caching pending answers, and is
           },
         },
         tokensById: {
-          [tokenDamagedId]: makeToken(tokenDamagedId, aliceId, {
+          [tokenRevokedId]: makeToken(tokenRevokedId, aliceId, {
             workspaceIds: [workspaceId],
-            status: tokenDamagedStatus,
-            revokedAt: tokenDamagedStatus === 'revoked' ? NOW_ISO : null,
+            status: tokenRevokedStatus,
+            revokedAt: tokenRevokedStatus === 'revoked' ? NOW_ISO : null,
           }),
           [tokenHealthyId]: makeToken(tokenHealthyId, aliceId, {
             workspaceIds: [workspaceId],
@@ -639,12 +601,12 @@ describe('Policy edits, bidirectional Audit, non-caching pending answers, and is
       );
     };
 
-    const damagedCaller: Extract<ActionAuthorityCaller, { readonly actor: Actor }> = {
+    const revokedCaller: Extract<ActionAuthorityCaller, { readonly actor: Actor }> = {
       kind: 'delegated',
       actor: {
         kind: 'token',
         userId: aliceId,
-        tokenId: tokenDamagedId,
+        tokenId: tokenRevokedId,
         tokenScope: 'workspace',
         tokenWorkspaceIds: [workspaceId],
       },
@@ -662,34 +624,34 @@ describe('Policy edits, bidirectional Audit, non-caching pending answers, and is
       actorRef: { kind: 'user', id: aliceId },
     };
 
-    // Capture queued pending decision at policyWrites=10.
-    const queuedAsk = await runFreshRestartEval(damagedCaller);
-    expect(queuedAsk.decision, JSON.stringify(queuedAsk)).toBe('ask');
-    expect(queuedAsk.approvalRequirement?.policyWrites).toBe(10);
-    expect(queuedAsk.invalidatingFacts.policyWrites).toBe(10);
+    // The first decision asks, and names the ten Policy edits that it has seen.
+    const firstAsk = await decide(revokedCaller);
+    expect(firstAsk.decision, JSON.stringify(firstAsk)).toBe('ask');
+    expect(firstAsk.approvalRequirement?.policyWrites).toBe(10);
+    expect(firstAsk.invalidatingFacts.policyWrites).toBe(10);
 
-    // Isolate revocation of one damaged Token while queued: damaged Token is denied, healthy sibling Token keeps working.
-    tokenDamagedStatus = 'revoked';
-    const afterSingleTokenRevoke = await runFreshRestartEval(damagedCaller);
+    // After the revocation of one Token only that Token is denied.
+    tokenRevokedStatus = 'revoked';
+    const afterSingleTokenRevoke = await decide(revokedCaller);
     expect(afterSingleTokenRevoke.decision).toBe('deny');
     expect(afterSingleTokenRevoke.reasons[0]?.code).toBe('denied_ordinary_rights');
 
-    const siblingTokenDecision = await runFreshRestartEval(healthyCaller);
+    const siblingTokenDecision = await decide(healthyCaller);
     expect(siblingTokenDecision.decision).toBe('ask');
     expect(siblingTokenDecision.reasons[0]?.code).toBe('approval_required_default_outside_write');
 
-    // Policy revision bump invalidates earlier pending answer's policyWrites binding (never cached).
+    // A later Policy edit changes the facts that the first decision was bound to.
     await publishServerPolicy(dataRoot, adminId, emptyGroups);
-    const afterPolicyBump = await runFreshRestartEval(healthyCaller);
+    const afterPolicyBump = await decide(healthyCaller);
     expect(afterPolicyBump.invalidatingFacts.policyWrites).toBe(11);
     expect(afterPolicyBump.invalidatingFacts.policyWrites).not.toBe(
-      queuedAsk.invalidatingFacts.policyWrites
+      firstAsk.invalidatingFacts.policyWrites
     );
 
-    // Simulated restart after member removal while queued: fresh re-evaluation immediately denies.
+    // A removed member is denied.
     aliceMemberStatus = 'removed';
-    const afterRestartRevoke = await runFreshRestartEval(healthyCaller);
-    expect(afterRestartRevoke.decision).toBe('deny');
-    expect(afterRestartRevoke.reasons[0]?.code).toBe('denied_ordinary_rights');
+    const afterRemoval = await decide(healthyCaller);
+    expect(afterRemoval.decision).toBe('deny');
+    expect(afterRemoval.reasons[0]?.code).toBe('denied_ordinary_rights');
   });
 });

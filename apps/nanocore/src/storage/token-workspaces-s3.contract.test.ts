@@ -648,17 +648,18 @@ describe('S3 §4.2 token_workspaces Core 0014 migration and identity owner', () 
     }
   );
 
-  it('keeps creation, verification, rotation, revocation, and fail-closed contradiction checks atomic on token_workspaces', () => {
-    const dataRoot = createTempDir();
+  it('keeps creation, verification, rotation, revocation, and fail-closed contradiction checks atomic on token_workspaces', async () => {
+    const ownerId = allocateEntityId('usr');
+    const fixture = createStorageFixture([ownerId]);
+    seedFixtureUsers(fixture);
+    const { dataRoot } = fixture;
     const coreDb = openCoreDb(dataRoot);
     try {
       applyMigrations(coreDb);
       expectCurrentTokens(coreDb.sqlite);
       const store = controlStoreFor(coreDb.sqlite);
-      const ownerId = allocateEntityId('usr');
       const wsA = 'ws_00000000-0000-7000-8000-000000000011';
       const wsB = 'ws_00000000-0000-7000-8000-000000000012';
-      seedHumanUser(coreDb.sqlite, ownerId);
 
       const readonlyTokenId = allocateEntityId('tok');
       const readonlySecret = createOpenKitAccessTokenSecret();
@@ -827,19 +828,18 @@ describe('S3 §4.2 token_workspaces Core 0014 migration and identity owner', () 
       ).toEqual({ count: 0 });
     } finally {
       coreDb.sqlite.close();
+      await fixture.close();
     }
   });
 
   it('checks zero token_workspaces rows on administration recovery and same-path lost-reply retry', async () => {
-    const dataRoot = createTempDir();
-    const coreDb = openCoreDb(dataRoot);
     const ownerId = allocateEntityId('usr');
-    try {
-      applyMigrations(coreDb);
-      seedHumanUser(coreDb.sqlite, ownerId, 'Admin');
-    } finally {
-      coreDb.sqlite.close();
-    }
+    const fixture = createStorageFixture([ownerId]);
+    seedFixtureUsers(fixture);
+    const { dataRoot } = fixture;
+    // The recovery works on a stopped deployment, where nothing else has the database open.
+    fixture.core.close();
+    fixture.workspace.close();
 
     const outputPath = join(createTempDir(), 'recovery.json');
     const expiresAt = '2026-12-28T20:00:00.000Z';
@@ -877,17 +877,20 @@ describe('S3 §4.2 token_workspaces Core 0014 migration and identity owner', () 
     await expect(
       runOpenKitOperatorCli(args, { now: () => NOW, write() {} })
     ).rejects.toBeInstanceOf(AdminRecoveryError);
+    await fixture.close();
   });
 
-  it('reconciles narrowed workspace bindings, workspace-readonly changes, revoked tokens, and Channel revocation on whole restore', () => {
-    const stagedRoot = createTempDir('openkit-staged-');
-    const replacedRoot = createTempDir('openkit-replaced-');
-    const stagedDb = openCoreDb(stagedRoot);
-    const replacedDb = openCoreDb(replacedRoot);
+  it('reconciles narrowed workspace bindings, workspace-readonly changes, revoked tokens, and Channel revocation on whole restore', async () => {
+    const ownerId = allocateEntityId('usr');
+    const staged = createStorageFixture([ownerId]);
+    const replaced = createStorageFixture([ownerId]);
+    seedFixtureUsers(staged);
+    seedFixtureUsers(replaced);
+    const stagedDb = openCoreDb(staged.dataRoot);
+    const replacedDb = openCoreDb(replaced.dataRoot);
     try {
       applyMigrations(stagedDb);
       applyMigrations(replacedDb);
-      const ownerId = allocateEntityId('usr');
       const wsA = 'ws_00000000-0000-7000-8000-000000000021';
       const wsB = 'ws_00000000-0000-7000-8000-000000000022';
       const narrowedTokenId = allocateEntityId('tok');
@@ -900,7 +903,6 @@ describe('S3 §4.2 token_workspaces Core 0014 migration and identity owner', () 
       const channelReadonlyHash = hashOpenKitAccessTokenSecret(createOpenKitAccessTokenSecret());
 
       for (const db of [stagedDb.sqlite, replacedDb.sqlite]) {
-        seedHumanUser(db, ownerId);
         const store = controlStoreFor(db);
         store.write((tx) => {
           insertOpenKitAccessTokenRecordInTx(tx, {
@@ -998,6 +1000,8 @@ describe('S3 §4.2 token_workspaces Core 0014 migration and identity owner', () 
     } finally {
       stagedDb.sqlite.close();
       replacedDb.sqlite.close();
+      await staged.close();
+      await replaced.close();
     }
   });
 });

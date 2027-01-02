@@ -459,11 +459,15 @@ describe('Workspace current-fact Policy projection', () => {
     }
 
     // Pending deletion keeps workspace.read open for eligible owners/admins while denying vault.read and vault.admin.
-    const pendingDeletionTarget = {
-      ...ownerTarget,
-      deletionAccess: { eligible: true, owner: true, pending: true },
-    };
-    for (const callerFacts of [facts, adminFacts]) {
+    // The administrator is not the owner, so each of the two reads through its own association.
+    for (const [callerFacts, owner] of [
+      [facts, true],
+      [adminFacts, false],
+    ] as const) {
+      const pendingDeletionTarget = {
+        ...(owner ? ownerTarget : nonMemberTarget),
+        deletionAccess: { eligible: true, owner, pending: true },
+      };
       expect(
         evaluatePolicyKernel({
           facts: callerFacts,
@@ -602,6 +606,9 @@ describe('Workspace current-fact Policy projection', () => {
       });
       expect(administrator.effect).toBe('allow');
       expect(administrator.trace.user).toBe(`user:${facts.userId}`);
+      // A member needs no administrator, and a person who is neither has nothing.
+      const write = { target: currentTarget, operation: 'workspace.write', mutating: true };
+      expect(evaluatePolicyKernel({ ...write, facts }).effect).toBe(membership ? 'allow' : 'deny');
     }
   });
 

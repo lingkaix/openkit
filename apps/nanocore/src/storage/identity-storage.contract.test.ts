@@ -28,6 +28,7 @@ import {
 import { verifyOpenKitAccessTokenRecord } from '../auth/access-token-verification.js';
 import { runOpenKitOperatorCli } from '../auth/admin-recovery.js';
 import { createBetterAuth } from '../auth/better-auth.js';
+import { applyControlBetterAuthInTx } from '../auth/better-auth-native.js';
 import { ensureServerBootstrapTokenForStartup } from '../auth/bootstrap-ensure.js';
 import { consumeServerBootstrapToken } from '../auth/bootstrap-token.js';
 import {
@@ -43,6 +44,7 @@ import {
 } from '../auth/identity-storage.js';
 import { requireWorkspaceMembershipWriter } from '../auth/workspace-membership-context.js';
 import { OperationError } from '../operation-error.js';
+import { controlStoreFor } from './control-store.js';
 import { configureOwnedSqlite } from './control-store-config.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
@@ -112,14 +114,34 @@ async function setupBootstrappedCore(prefix: string) {
 
 function insertHumanUser(coreDb: ReturnType<typeof openCoreDb>, email: string): string {
   const userId = allocateEntityId('usr');
-  const nowMs = Date.now();
-  coreDb.sqlite
-    .prepare(
-      `INSERT INTO users (
-        id, display_name, email, email_verified, image, created_at, updated_at, kind, status
-      ) VALUES (?, ?, ?, 1, NULL, ?, ?, 'human', 'active')`
+  const now = new Date();
+  // The owner's write puts its guards on the connection that it uses. Keep them off the connection of the case.
+  const own = new Database(coreDb.sqlite.name);
+  configureOwnedSqlite(own);
+  controlStoreFor(own).write((tx) =>
+    applyControlBetterAuthInTx(
+      tx,
+      {
+        kind: 'human-create',
+        requireBootstrap: false,
+        record: {
+          id: userId,
+          displayName: 'Member User',
+          email,
+          emailVerified: true,
+          image: null,
+          createdAt: now,
+          updatedAt: now,
+          kind: 'human',
+          lastSeenAt: null,
+          status: 'active',
+          disabledAt: null,
+        },
+      },
+      now
     )
-    .run(userId, 'Member User', email, nowMs, nowMs);
+  );
+  own.close();
   return userId;
 }
 
@@ -322,7 +344,7 @@ describe('Identity Tier 1 storage contracts', () => {
   });
 
   it('disables a User atomically, enforces receipt replay/authorization/prior-effect checks, and refuses the next request', async () => {
-    const { dataRoot, coreDb, adminSessionActor } = await setupBootstrappedCore(
+    const { dataRoot, coreDb, adminSessionActor, adminTokenId } = await setupBootstrappedCore(
       'openkit-id-contract-disable-'
     );
     const targetUserId = insertHumanUser(coreDb, 'member@example.test');
@@ -399,6 +421,24 @@ describe('Identity Tier 1 storage contracts', () => {
         requestId,
       })
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+    // The person who made a request gets its answer again only while that person is an administrator.
+    const ownRequest = {
+      actor: adminSessionActor,
+      targetUserId: otherUserId,
+      requestId: randomUUID(),
+    };
+    await disableCanonicalUserOffMain(dataRoot, ownRequest);
+    expect((await disableCanonicalUserOffMain(dataRoot, ownRequest)).replayed).toBe(true);
+    await applyAccessTokenLifecycleOffMain(dataRoot, {
+      kind: 'revoke',
+      actor: adminSessionActor,
+      tokenId: adminTokenId,
+    });
+    await expect(disableCanonicalUserOffMain(dataRoot, ownRequest)).rejects.toMatchObject({
+      code: 'forbidden',
+      status: 403,
+    });
   });
 
   it('observes removed Workspace membership immediately and allows archived reads while closing deleted Workspaces (RG-TA-1)', async () => {
@@ -491,17 +531,10 @@ describe('Identity Tier 1 storage contracts', () => {
   it('commits stopped-server admin recovery atomically, leaves no WAL/SHM sidecars at rest, and refuses duplicate writes', async () => {
     const dataRoot = createRoot('openkit-id-contract-recovery-');
     const setupDb = openCoreDb(dataRoot);
-    const userId = allocateEntityId('usr');
+    let userId: string;
     try {
       applyMigrations(setupDb);
-      const nowMs = Date.now();
-      setupDb.sqlite
-        .prepare(
-          `INSERT INTO users (
-            id, display_name, email, email_verified, image, created_at, updated_at, kind, status
-          ) VALUES (?, 'Recovery Admin', 'recover@example.test', 1, NULL, ?, ?, 'human', 'active')`
-        )
-        .run(userId, nowMs, nowMs);
+      userId = insertHumanUser(setupDb, 'recover@example.test');
     } finally {
       setupDb.sqlite.close();
     }
@@ -594,17 +627,23 @@ describe('Identity Tier 1 storage contracts', () => {
       lifecycleState: 'active',
     });
 
-    const coreOnly = await readCoreAuthorityOffMain(dataRoot, {
-      dataRoot,
-      mode: 'none',
-      actor: {
-        kind: 'token',
-        userId: adminUserId,
-        tokenId: adminTokenId,
-        tokenScope: 'server-admin',
-      },
-      extraUserIds: [memberUserId],
-    });
+    const readAuthority = (mode: 'none' | 'all') =>
+      readCoreAuthorityOffMain(dataRoot, {
+        dataRoot,
+        mode,
+        actor: {
+          kind: 'token',
+          userId: adminUserId,
+          tokenId: adminTokenId,
+          tokenScope: 'server-admin',
+        },
+        extraUserIds: [memberUserId],
+      });
+    // Without the list of Workspaces, only a read that does not need it can succeed.
+    coreDb.sqlite.exec('ALTER TABLE workspace_registry RENAME TO lost_registry'); // write-time-exception: damage, the list of Workspaces is lost
+    await expect(readAuthority('all')).rejects.toThrow();
+    const coreOnly = await readAuthority('none');
+    coreDb.sqlite.exec('ALTER TABLE lost_registry RENAME TO workspace_registry'); // write-time-exception: undo that damage
     expect(coreOnly.authority.mode).toBe('none');
     expect(coreOnly.authority.workspacesComplete).toBe(false);
     expect(coreOnly.authority.workspaces).toEqual({});

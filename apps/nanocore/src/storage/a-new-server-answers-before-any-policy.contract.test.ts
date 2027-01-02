@@ -225,6 +225,8 @@ it('goes on after a first Policy that was refused after its decision, and accept
   expect(await greet()).toEqual({ private: ANSWERED, shared: ANSWERED });
   await applyPolicy(ALL, unrelated());
   expect(await greet()).toEqual({ private: ANSWERED, shared: ANSWERED });
+  // A saved Policy no longer has the shipped defaults beside it.
+  expect(await readPolicy()).not.toHaveProperty('shippedDefaults');
 });
 
 it.each([
@@ -321,4 +323,5 @@ it('answers nobody with an unproved active Policy and accepts a new publication 
   });
   await applyPolicy(ALL);
   expect(await greet()).toEqual({ private: ANSWERED, shared: ANSWERED });
+  expect(await readPolicy()).not.toHaveProperty('shippedDefaults');
 });

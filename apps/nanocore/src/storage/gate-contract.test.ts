@@ -664,6 +664,8 @@ describe('Gate public operation contract on the one off-Main shape', () => {
     expect(decidedGate?.resolution).toBe('granted');
     expect(decidedGate?.claim).toBe('finished');
     expect(decidedGate?.executionCallId).toBe(executionCallIdForGate(approvalId));
+    // Each Gate has its own call, so that one cannot stand for another.
+    expect(decidedGate?.executionCallId).not.toBe(executionCallIdForGate(allocateEntityId('ar')));
     expect(decidedGate?.disposition).toBe('approved-executed');
 
     const resumedTurn = readPersistedParentTurn(
@@ -2286,15 +2288,15 @@ describe('Cut-Order Check 3 — Registry, lifecycle edges, and mandatory replay 
     expect(conflict.status).toBe(409);
     expect((conflict.json.error as Record<string, unknown>).code).toBe('idempotency_key_conflict');
 
-    // Expire receipt while prior Gate effect exists -> MUST refuse 409 recovery_required!
+    // After the receipt expires, the records of the Gate prove the same request and its result.
     await shutdownAllCoreStorageClients();
     const expireReceiptDb = new Database(fixture.dbPath);
     try {
       expireReceiptDb
         .prepare(
-          `UPDATE idempotency_requests SET created_at = '2019-12-26T00:00:00.000Z', expires_at = '2020-01-01T00:00:00.000Z' WHERE request_id = ?`
+          `UPDATE idempotency_requests SET created_at = '2019-12-25T00:00:00.000Z', expires_at = '2020-01-01T00:00:00.000Z' WHERE request_id = ?`
         )
-        .run(reqId);
+        .run(reqId); // write-time-exception: no operation changes the time of a stored receipt
     } finally {
       expireReceiptDb.close();
     }
@@ -2309,8 +2311,8 @@ describe('Cut-Order Check 3 — Registry, lifecycle edges, and mandatory replay 
         decision: 'granted',
       },
     });
-    expect(expiredReplay.status).toBe(409);
-    expect((expiredReplay.json.error as Record<string, unknown>).code).toBe('recovery_required');
+    expect(expiredReplay.status).toBe(200);
+    expect(expiredReplay.json).toEqual(first.json);
 
     // Safe diagnostics: raw errors with secret text / paths / SQL never escape `serializeStorageError`.
     const leakedRaw = new Error(
@@ -2487,6 +2489,8 @@ describe('Cut-Order Check 4 — Representative load across open/close/write/read
     for (let i = 0; i < cycles; i += 1) {
       if (i === 4) {
         await client.closeDb(fixture.target.dbKey);
+        // The close reached the worker: a clean close leaves no write-ahead log.
+        expect(existsSync(`${fixture.dbPath}-wal`)).toBe(false);
         await client.openDb(fixture.target);
       }
       const { threadId, turnId } = workloadPairs[i]!;
@@ -3133,33 +3137,65 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
     expect(nullExpiryReplay.status).toBe(409);
     expect((nullExpiryReplay.json.error as Record<string, unknown>).code).toBe('recovery_required');
 
-    // Part 2: Mismatched stored command_name / response_id with future expiry must be refused.
+    // Part 2: Each stored identity that does not match must be refused on its own.
     await shutdownAllCoreStorageClients();
-    const tamper2 = new Database(fixture.dbPath);
-    try {
-      tamper2
-        .prepare(
-          `UPDATE idempotency_requests
-           SET command_name = 'other.command', response_id = ?, expires_at = ?
-           WHERE request_id = ?`
-        )
-        .run(approvalB, relativeIso(24 * 60 * 60 * 1000), reqId);
-    } finally {
-      tamper2.close();
+    const live = new Database(fixture.dbPath);
+    const now = Date.now();
+    live
+      .prepare(
+        'UPDATE idempotency_requests SET created_at = ?, expires_at = ? WHERE request_id = ?'
+      )
+      .run(relativeIso(0, now), relativeIso(7 * 24 * 60 * 60 * 1000, now), reqId); // write-time-exception: undo the damage of part 1
+    const stored = live
+      .prepare(
+        'SELECT request_key, command_name, request_id, scope_json, response_id FROM idempotency_requests WHERE request_id = ?'
+      )
+      .get(reqId) as Record<string, string>;
+    live.close();
+    const restore = () => {
+      const db = new Database(fixture.dbPath);
+      db.prepare(
+        `UPDATE idempotency_requests SET command_name = @command_name, request_id = @request_id,
+           scope_json = @scope_json, response_id = @response_id WHERE request_key = @request_key`
+      ).run(stored); // write-time-exception: undo the damage of one column
+      db.close();
+    };
+    const replay = async () => {
+      const reply = await fixture.postOperation('approval.respond', {
+        actor: makeActor(OWNER_USER_ID),
+        requestId: reqId,
+        body: {
+          approvalRequestId: approvalA,
+          workspaceId: WORKSPACE_ID,
+          threadId: THREAD_ID,
+          turnId: fixture.turnId,
+          decision: 'granted',
+        },
+      });
+      return {
+        status: reply.status,
+        code: (reply.json.error as { code: string } | undefined)?.code,
+      };
+    };
+    expect(await replay()).toMatchObject({ status: 200 });
+    for (const [column, value] of [
+      ['command_name', 'other.command'],
+      ['request_id', 'other-request'],
+      ['scope_json', '{"other":"scope"}'],
+      ['response_id', approvalB],
+    ] as const) {
+      await shutdownAllCoreStorageClients();
+      const db = new Database(fixture.dbPath);
+      db.prepare(`UPDATE idempotency_requests SET ${column} = ? WHERE request_key = ?`).run(
+        value,
+        stored.request_key
+      ); // write-time-exception: damage, one stored identity does not match
+      expect(db.prepare('SELECT changes() AS rows').get(), column).toEqual({ rows: 1 });
+      db.close();
+      expect(await replay(), column).toEqual({ status: 409, code: 'recovery_required' });
+      await shutdownAllCoreStorageClients();
+      restore();
     }
-    const mismatchedReplay = await fixture.postOperation('approval.respond', {
-      actor: makeActor(OWNER_USER_ID),
-      requestId: reqId,
-      body: {
-        approvalRequestId: approvalA,
-        workspaceId: WORKSPACE_ID,
-        threadId: THREAD_ID,
-        turnId: fixture.turnId,
-        decision: 'granted',
-      },
-    });
-    expect(mismatchedReplay.status).toBe(409);
-    expect((mismatchedReplay.json.error as Record<string, unknown>).code).toBe('recovery_required');
   });
 
   it('B3: reports failed drain and failed clean close explicitly from shutdown()', async () => {
@@ -3192,7 +3228,6 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
           approval: { kind: 'permission', title: 'Locked', description: 'Held lock.' },
         } as never
       );
-      await new Promise((res) => setTimeout(res, 20));
       const [writeResult, shutdownResult] = await Promise.allSettled([
         inFlight,
         client1.shutdown({ drain: true, drainTimeoutMs: 15 }),
@@ -3238,6 +3273,9 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
     // Part 1: every lifecycle object refuses registration when effects are omitted.
     const boundByOwner = [
       { owner: 'History', object: 'Agent', family: 'workspace' },
+      { owner: 'History', object: 'Item', family: 'workspace' },
+      { owner: 'History', object: 'Turn', family: 'workspace' },
+      { owner: 'History', object: 'Gate', family: 'workspace' },
       { owner: 'History', object: 'Goal', family: 'workspace' },
       { owner: 'History', object: 'Task', family: 'workspace' },
       { owner: 'Hosts', object: 'Host', family: 'nanohost' },

@@ -32,7 +32,7 @@ const secrets: string[] = [];
 
 beforeAll(async () => {
   team = await seedTeam();
-  core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  core = await startCore({ dataRoot: team.dataRoot, mode: 'server', movableClock: true });
   const { owner, member } = team;
   otherId = ok(await core.call('workspace.create', { name: 'Unnamed' }, owner.session)).id;
   await joinWorkspace(core, otherId, owner, member);
@@ -42,7 +42,7 @@ afterAll(disposeCores);
 
 async function crash(): Promise<void> {
   await core.kill();
-  core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
+  core = await startCore({ dataRoot: core.dataRoot, mode: 'server', movableClock: true });
 }
 
 const bearer = (token: string): Caller => {
@@ -91,7 +91,10 @@ async function expectLimited(caller: Caller): Promise<void> {
   expect(await status(caller, otherId)).toBe(403);
   const refused = await core.call('thread.create', { workspaceId: otherId, name: 'No' }, caller);
   expect(refused.status).toBe(403);
-  expect((await core.call('workspace.list', {}, caller)).raw).not.toContain(otherId);
+  const listed = ok(await core.call('workspace.list', {}, caller));
+  expect(listed.items.map((item: { workspace: { id: string } }) => item.workspace.id)).toEqual([
+    workspaceId,
+  ]);
   // Its owner has both.
   expect(await status(member.session, otherId)).toBe(200);
 }
@@ -119,10 +122,9 @@ describe('an access Token', () => {
   it('ends after the grace period of its rotation', async () => {
     // A-IDN-7, A-IDN-28
     const first = await issue();
-    const next = await rotate(first.tokenId, 3);
-    const rotated = Date.now();
+    const next = await rotate(first.tokenId, 60);
     expect(await status(first.caller)).toBe(200);
-    await new Promise((resolve) => setTimeout(resolve, rotated + 3100 - Date.now()));
+    await core.passTime(60_000);
     expect(await status(first.caller)).toBe(401);
     expect(await status(next.caller)).toBe(200);
   });

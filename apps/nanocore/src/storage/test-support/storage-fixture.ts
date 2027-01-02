@@ -18,7 +18,12 @@ import {
 import { ensureInitialPolicyRevisionInTx } from '../../policy/policy-revision-kind.js';
 import { controlStoreFor } from '../control-store.js';
 import { shutdownCoreStorageClient } from '../core-write-entry.js';
-import { coreDbPath, userDbPath, workspaceGenerationPath } from '../fs-layout.js';
+import {
+  coreDbPath,
+  ensureLayoutDirectories,
+  userDbPath,
+  workspaceGenerationPath,
+} from '../fs-layout.js';
 import { applyNativeScopeMigrations } from '../migrate.js';
 import { CORE_CALLER } from '../storage-caller.js';
 
@@ -230,11 +235,26 @@ export function addWorkspace(fixture: StorageFixture, memberIds: readonly string
   return workspaceId;
 }
 
+/** Makes a fixture Workspace the personal one of its owner. */
+export function makeWorkspacePersonal(fixture: StorageFixture, workspaceId: string): void {
+  const db = new Database(
+    workspaceGenerationPath(join(fixture.dataRoot, 'workspaces', workspaceId), workspaceId, 1)
+  );
+  try {
+    db.prepare(
+      `UPDATE control_workspaces SET record_json = '{"kind":"personal"}' WHERE id = ?`
+    ).run(workspaceId);
+  } finally {
+    db.close();
+  }
+}
+
 /** Creates a data root on the current baselines. The first member owns the Workspace. */
 export function createStorageFixture(memberIds: readonly string[]): StorageFixture {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-storage-'));
   const unregisterPolicy = registerLoadedServerPolicy(dataRoot, () => EMPTY_COMPILED_SERVER_POLICY);
   const workspaceId = allocateEntityId('ws');
+  ensureLayoutDirectories(dataRoot, undefined);
   const core = openBaseline(coreDbPath(dataRoot), 'core');
   const workspace = openWorkspace(dataRoot, core, workspaceId, memberIds);
   return {

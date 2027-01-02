@@ -48,7 +48,7 @@ beforeEach(async () => {
       timeout: 30_000,
     }
   );
-  core = await startCore({ dataRoot, mode: 'server' });
+  core = await startCore({ dataRoot, mode: 'server', movableClock: true });
 });
 
 afterAll(disposeCores);
@@ -145,8 +145,12 @@ describe('a new account', () => {
     expect(listed.raw).not.toContain(workspaceId);
     const read = await core.call('workspace.read', { workspaceId }, guest.session);
     expect(read.status).toBe(403);
-    const refused = await core.call('user.registration-invite', {}, guest.session);
-    expect(refused.status, refused.raw).toBeGreaterThanOrEqual(400);
+    const invitation = {
+      email: 'other@example.invalid',
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+    };
+    const refused = await core.call('user.registration-invite', invitation, guest.session);
+    expect(refused.status, refused.raw).toBe(403);
   });
 
   it('reads an invitation without using it, then shows a renamed display name to someone else', async () => {
@@ -262,8 +266,8 @@ describe('a new account', () => {
     // A-IDN-1
     ok(await setUpAdministrator(core, setupToken));
     const administrator = await openSession(core, 'administrator');
-    const code = await invite(administrator, 'slow', 1500);
-    await new Promise((resolve) => setTimeout(resolve, 1600));
+    const code = await invite(administrator, 'slow', 60_000);
+    await core.passTime(60_001);
     expect(await register(code, 'slow')).toBeGreaterThanOrEqual(400);
     expect(await known(administrator, ['slow'])).toEqual([]);
   });

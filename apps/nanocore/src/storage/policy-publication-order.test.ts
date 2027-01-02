@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { MessageChannel, type Worker } from 'node:worker_threads';
 import {
   allocateEntityId,
@@ -49,10 +49,13 @@ import {
 } from './core-write-entry.js';
 import { executeRegisteredStorageWrite, type StorageReadTx } from './core-write-operation-table.js';
 import { workspaceGenerationPath } from './fs-layout.js';
-import { applyNativeScopeMigrations } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { wireStorageWorker } from './storage-worker.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  addWorkspace as addFixtureWorkspace,
+  createStorageFixture,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
 import { coreTarget, workspaceGenerationTarget } from './workspace-target.js';
 
 const PAST = '2026-12-01T00:00:00.000Z';
@@ -88,37 +91,18 @@ interface MultiWorkspaceHarness {
 function addWorkspace(
   fixture: StorageFixture,
   ownerUserId: string,
-  memberIds: readonly string[],
-  kind: 'personal' | 'general' = 'general'
+  memberIds: readonly string[]
 ): { readonly workspaceId: string; readonly dbPath: string } {
-  const workspaceId = allocateEntityId('ws');
-  fixture.core
-    .prepare(
-      `INSERT INTO workspace_registry
-         (workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, revision, created_at, updated_at)
-       VALUES (?, ?, 'active', 'active', 1, 1, ?, ?)`
-    )
-    .run(workspaceId, ownerUserId, PAST, PAST);
+  // The first member of a fixture Workspace owns it.
+  const workspaceId = addFixtureWorkspace(fixture, [
+    ownerUserId,
+    ...memberIds.filter((userId) => userId !== ownerUserId),
+  ]);
   const dbPath = workspaceGenerationPath(
     join(fixture.dataRoot, 'workspaces', workspaceId),
     workspaceId,
     1
   );
-  mkdirSync(dirname(dbPath), { recursive: true });
-  const ws = new Database(dbPath);
-  applyNativeScopeMigrations(ws, 'workspace');
-  ws.pragma('foreign_keys = OFF');
-  ws.prepare(
-    `INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, ?)`
-  ).run(workspaceId, JSON.stringify({ kind }));
-  for (const userId of memberIds) {
-    ws.prepare(
-      `INSERT INTO workspace_members
-         (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
-       VALUES (?, ?, 'active', ?, 1, ?, ?)`
-    ).run(workspaceId, userId, PAST, PAST, PAST);
-  }
-  ws.close();
   return { workspaceId, dbPath };
 }
 
@@ -208,8 +192,8 @@ function createMultiWorkspaceHarness(options?: {
     .run(historyWorkspaceId);
   hDb.close();
 
-  const targetWs = addWorkspace(fixture, adminUserId, [adminUserId, memberUserId], 'general');
-  const unrelatedWs = addWorkspace(fixture, memberUserId, [memberUserId], 'general');
+  const targetWs = addWorkspace(fixture, adminUserId, [adminUserId, memberUserId]);
+  const unrelatedWs = addWorkspace(fixture, memberUserId, [memberUserId]);
 
   fixture.core
     .prepare(

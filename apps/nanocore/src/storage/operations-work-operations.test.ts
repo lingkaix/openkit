@@ -11,7 +11,7 @@ import {
 } from '../administration/operations-work-operations.js';
 import { listUnfinishedCoreTurns } from '../history/conversation-turns.js';
 import { getThread, listThreadTurns, serverHistory } from '../history/work-history.js';
-import { endTurn } from '../history/work-history-writes.js';
+import { cancelTurn, endTurn } from '../history/work-history-writes.js';
 import { OperationError } from '../operation-error.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -28,6 +28,21 @@ afterEach(async () => {
     await fixtures.pop()?.close();
   }
 });
+
+/** Moves both times of one receipt back, so that it has expired and keeps its valid length. */
+function expireReceipt(fixture: StorageFixture, requestId: string): void {
+  const row = fixture.core
+    .prepare('SELECT created_at, expires_at FROM idempotency_requests WHERE request_id = ?')
+    .get(requestId) as { created_at: string; expires_at: string };
+  const shiftMs = 7 * 24 * 60 * 60 * 1000;
+  fixture.core
+    .prepare('UPDATE idempotency_requests SET created_at = ?, expires_at = ? WHERE request_id = ?')
+    .run(
+      new Date(Date.parse(row.created_at) - shiftMs).toISOString(),
+      new Date(Date.parse(row.expires_at) - shiftMs).toISOString(),
+      requestId
+    ); // write-time-exception: no operation changes the time of a stored receipt
+}
 
 describe('operations-work storage invariants (Server-owned administration Thread & idempotency)', () => {
   it('uses deterministic Thread/Turn IDs without administrator ID, survives receipt expiry, and counts failed/interrupted Turns as handled', async () => {
@@ -122,20 +137,7 @@ describe('operations-work storage invariants (Server-owned administration Thread
       targetDigest: TARGET_A,
       reason: 'defaults_or_layout_changed',
     });
-    // Shift both created_at and expires_at backward together so the receipt is expired while keeping its valid TTL.
-    const receiptRow = fixture.core
-      .prepare('SELECT created_at, expires_at FROM idempotency_requests WHERE request_id = ?')
-      .get(requestId) as { created_at: string; expires_at: string };
-    const shiftMs = 7 * 24 * 60 * 60 * 1000;
-    fixture.core
-      .prepare(
-        'UPDATE idempotency_requests SET created_at = ?, expires_at = ? WHERE request_id = ?'
-      )
-      .run(
-        new Date(Date.parse(receiptRow.created_at) - shiftMs).toISOString(),
-        new Date(Date.parse(receiptRow.expires_at) - shiftMs).toISOString(),
-        requestId
-      );
+    expireReceipt(fixture, requestId);
 
     // After receipt expiry and administrator change, the failed Turn STILL replays as already handled (no failure refusal, no second Turn).
     const afterExpiry = await client.write(
@@ -167,6 +169,30 @@ describe('operations-work storage invariants (Server-owned administration Thread
       SERVER_ADMINISTRATION_THREAD_ID
     );
     expect(turns).toHaveLength(1);
+
+    // An interrupted Turn counts as handled too.
+    const other = {
+      agentId: 'codex',
+      targetDigest: TARGET_B,
+      reason: 'defaults_or_layout_changed' as const,
+    };
+    const startOther = () =>
+      client.write(target, operationsWorkOperations.ops.startWorkerImageTurn, {
+        ...other,
+        contentRoot,
+        actor: { kind: 'agent', id: ADMINISTRATION_AGENT_ID, responsibleUserId: adminB },
+        delegatedBy: [{ kind: 'user', id: adminB }],
+        summary: 'Defaults changed again.',
+        captureCoverage: { scope: 'server', value: 'off' },
+      });
+    const second = await startOther();
+    await cancelTurn(serverHistory(dataRoot, CORE_CALLER), second.value.id, {
+      outcome: 'interrupted',
+    });
+    expireReceipt(fixture, operationsWorkerImageRequestId(other));
+    const handled = await startOther();
+    expect(handled.replayed).toBe(true);
+    expect(handled.value.id).toBe(second.value.id);
   });
 
   it('leaves nothing behind when the Server administration Thread is busy or archived so the case retries cleanly', async () => {

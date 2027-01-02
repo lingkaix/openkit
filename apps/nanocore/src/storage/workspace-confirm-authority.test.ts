@@ -8,6 +8,7 @@ import {
 } from '../test-support/workspace-fixture.js';
 import { confirmWorkspaceRestore } from '../workspace/workspace-snapshot-service.js';
 import { coreDbPath } from './fs-layout.js';
+import { seedFixtureSession } from './test-support/storage-fixture.js';
 
 const time = '2026-12-01T00:00:00.000Z';
 const restoreId = 'a'.repeat(64);
@@ -74,11 +75,7 @@ it('reads ownership and the delegation again inside the confirmation write', asy
       confirmWorkspaceRestore(dataRoot, { kind: 'local', userId }, input)
     ).rejects.toThrow();
     expect(confirmedBy(db)).toBeNull();
-    const sessionId = allocateEntityId('auth');
-    db.prepare(
-      'INSERT INTO session(id,expires_at,token,updated_at,user_id) VALUES (?,?,?, ?,?)'
-    ).run(sessionId, Date.now() + 3600000, 'synthetic', Date.now(), userId);
-    const owner = { kind: 'session' as const, userId, sessionId };
+    const owner = seedFixtureSession(dataRoot, userId, 'member').actor;
     db.prepare('UPDATE workspace_registry SET owner_user_id=? WHERE workspace_id=?').run(
       next,
       workspaceId

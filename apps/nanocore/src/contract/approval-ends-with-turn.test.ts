@@ -3,14 +3,16 @@ import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { pendingResult } from '../runtime/openkit-work-tools.js';
 import { BirdApp } from '../test-support/app-actions.js';
-import { disposeCores, ok, startCore } from '../test-support/core-process.js';
+import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
   endOfTask,
   eventually,
   seedWorkers,
+  startTask,
   type WorkerSeed,
+  workerTurn,
 } from '../test-support/outside-host.js';
 import {
   reportOf,
@@ -51,7 +53,22 @@ afterAll(async () => {
   await provider?.close();
 });
 
-const moment = () => new Promise((resolve) => setTimeout(resolve, 1_500));
+/**
+ * The next Turn that a person starts is the second one of the Thread, and it still carries the ended
+ * request. A Turn that Core had started for that request would stand between them and would have taken it.
+ */
+async function expectNoRelaunch(
+  core: Core,
+  { host, task, owner }: Pick<Awaited<ReturnType<typeof runWorker>>, 'host' | 'task' | 'owner'>,
+  approvalRequestId: string
+) {
+  const { workspaceId, threadId, turnId } = task;
+  const next = await startTask(core, workspaceId, owner, threadId, 'Go on.');
+  const { input } = await workerTurn(host, next);
+  const turns = host.turns.filter(({ lineage }) => lineage.threadId === threadId);
+  expect(turns.map(({ lineage }) => lineage.turnId)).toEqual([turnId, next.turnId]);
+  expect(input).toContain(approvalRequestId);
+}
 
 it('a held receipt says first that the call did not run and does not tell what the person decided, in both variants', () => {
   for (const endsWithTurn of [false, true]) {
@@ -120,8 +137,7 @@ it('A-POL-106: ends an open openkit-work approval when its Turn completes normal
     expect(reply.body).toMatchObject({ code: 'pending_request_already_decided' });
   }
   expect((await read('artifact.list')).items).toEqual([]);
-  await moment();
-  expect(host.turns.filter(({ lineage }) => lineage.threadId === threadId)).toHaveLength(1);
+  await expectNoRelaunch(core, { host, task, owner }, approvalRequestId);
 });
 
 it('A-POL-106: ends an open non-Action openkit-generative approval when its Turn completes normally, while keeping an Action approval open', async () => {
@@ -323,10 +339,7 @@ it('A-POL-106: ends an open Turn-bound approval when the Turn is interrupted or 
   );
   expect(stoppedReply.status, stoppedReply.raw).toBe(409);
   expect(stoppedReply.body).toMatchObject({ code: 'pending_request_already_decided' });
-  await moment();
-  expect(
-    interrupted.host.turns.filter(({ lineage }) => lineage.threadId === interrupted.task.threadId)
-  ).toHaveLength(1);
+  await expectNoRelaunch(interrupted.core, interrupted, stoppedApprovalId);
 
   // Crashed and restarted Core.
   const crashed = await runWorker(await restrictTool(seed, SUBMIT, 'require_approval'));
@@ -396,8 +409,5 @@ it('A-POL-106: ends an open Turn-bound approval when the Turn is interrupted or 
       )
     ).items
   ).toEqual([]);
-  await moment();
-  expect(
-    crashed.host.turns.filter(({ lineage }) => lineage.threadId === crashed.task.threadId)
-  ).toHaveLength(1);
+  await expectNoRelaunch(restarted, crashed, crashApprovalId);
 });

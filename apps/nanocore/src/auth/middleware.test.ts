@@ -100,7 +100,10 @@ describe('createAuthMiddleware', () => {
     const localApp = new Hono<{ Variables: AuthVariables }>();
     localApp.use(
       '/api/*',
-      createAuthMiddleware('local', undefined, { canonicalUserActive: () => false })
+      createAuthMiddleware('local', undefined, {
+        canonicalUserActive: () => false,
+        localUserId: 'usr_00000000-0000-7000-8000-000000000001',
+      })
     );
     localApp.get('/api/private', (c) => c.json(c.get('actor')));
 
@@ -421,25 +424,17 @@ describe('createAuthMiddleware', () => {
   });
 
   it('authenticates without inferring Workspace authorization from HTTP requests', async () => {
-    let membershipVerifierCalls = 0;
     const options = {
       accessTokenVerifier: async () => ({
         actor: {
           userId: 'usr_00000000-0000-7837-b2a3-59c3cee3392b',
           kind: 'token' as const,
           tokenScope: 'workspace-readonly' as const,
-          tokenWorkspaceIds: [
-            'ws_00000000-0000-7f29-bd5e-f9ef21ea57f9',
-            'ws_00000000-0000-7c47-bbc0-d7fccb581796',
-            'ws_00000000-0000-7cb9-b186-f0d729d2a660',
-          ],
+          // The Token names none of the Workspaces that the requests name.
+          tokenWorkspaceIds: ['ws_00000000-0000-7000-8000-000000000999'],
         },
         tokenId: 'tok_00000000-0000-71d2-a336-a862021357ff',
       }),
-      workspaceMembershipVerifier: async () => {
-        membershipVerifierCalls += 1;
-        return true;
-      },
     };
     const tokenApp = new Hono<{ Variables: AuthVariables }>();
 
@@ -502,7 +497,6 @@ describe('createAuthMiddleware', () => {
       kind: 'session',
       userId: 'usr_00000000-0000-7691-add4-fc1fc8769319',
     });
-    expect(membershipVerifierCalls).toBe(0);
   });
 
   /**

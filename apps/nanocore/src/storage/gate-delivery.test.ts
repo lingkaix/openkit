@@ -12,7 +12,7 @@ import {
   respondGate,
   withdrawGate,
 } from '../history/gate.js';
-import { deliverOutcomes, recoverOutcomes } from '../history/gate-delivery.js';
+import { deliverOutcomes, recoverOutcomes, waitingWorker } from '../history/gate-delivery.js';
 import { changeThread, openThread } from '../history/thread-commands.js';
 import { getTurn, listThreadTurns, workspaceHistory } from '../history/work-history.js';
 import { cancelTurn, createTurn, endTurn } from '../history/work-history-writes.js';
@@ -173,11 +173,30 @@ it('puts more than sixteen outcomes on more than one Turn', async () => {
 });
 
 it('leaves the outcome of an agent for the next Turn of that agent', async () => {
-  const gate = await ask(raisingTurnId, { requesterKind: 'worker' });
+  const gate = await ask(raisingTurnId, { requesterKind: 'worker', agentId: 'codex' });
   await endTurn(core(), raisingTurnId, { outcome: 'completed' });
   await decide(gate, 'granted');
   await deliver();
   expect(await laterTurns()).toEqual([]);
+  expect(await waitingWorker(fixture.dataRoot, fixture.workspaceId, threadId)).toMatchObject({
+    agentId: 'codex',
+    userId: USER,
+  });
+});
+
+it('starts no Worker for a request that only its own Turn ended', async () => {
+  // A-POL-106
+  const gate = await ask(raisingTurnId, {
+    requesterKind: 'worker',
+    agentId: 'codex',
+    call: { ...CALL, serverId: 'openkit-work', toolName: 'work_artifact_submit' },
+  });
+  await endTurn(core(), raisingTurnId, { outcome: 'completed' });
+  expect(await getGate(fixture.dataRoot, await target(), gate.requestId, READER)).toMatchObject({
+    state: 'ended',
+    invalidatingEvent: 'turn_ended',
+  });
+  expect(await waitingWorker(fixture.dataRoot, fixture.workspaceId, threadId)).toBeNull();
 });
 
 const CALL = {

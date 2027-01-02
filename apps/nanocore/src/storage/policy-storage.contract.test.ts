@@ -14,9 +14,9 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { allocateEntityId, type PolicyDocumentV1 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
@@ -32,10 +32,8 @@ import {
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   compileServerPolicy,
-  EMPTY_COMPILED_SERVER_POLICY,
   readAdmittedPolicyDocumentOffMain,
   readAdmittedServerPolicy,
-  registerLoadedServerPolicy,
   runWithAdmittedPolicySnapshot,
 } from '../policy/admitted-document.js';
 import { preparePolicyConfiguration } from '../policy/configuration.js';
@@ -75,20 +73,26 @@ import { shutdownAllCoreStorageClients, shutdownCoreStorageClient } from './core
 import { bindWorkspaceSqlite, openCoreDb, openUserDb, openWorkspaceDb, type UserDb } from './db.js';
 import { userDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { writeInstallationAuditIdInTx } from './installation-audit.js';
-import { applyMigrations, applyNativeScopeMigrations, applyScopedMigrations } from './migrate.js';
+import { applyMigrations, applyScopedMigrations } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { expectZeroMainSqlitePrepares } from './test-support/main-sqlite-prepare-guard.js';
+import {
+  addUserDatabase,
+  createStorageFixture,
+  type StorageFixture,
+  seedFixtureUsers,
+} from './test-support/storage-fixture.js';
 
 const roots: string[] = [];
 const handles: Database.Database[] = [];
-const cleanups: (() => void)[] = [];
+const fixtures: StorageFixture[] = [];
 
 afterEach(async () => {
-  for (const cleanup of cleanups.splice(0)) cleanup();
   for (const sqlite of handles.splice(0)) {
     if (sqlite.open) sqlite.close();
   }
   await shutdownAllCoreStorageClients();
+  for (const fixture of fixtures.splice(0)) await fixture.close();
   for (const root of roots.splice(0)) {
     rmSync(root, { recursive: true, force: true });
   }
@@ -100,71 +104,27 @@ function createRoot(prefix: string): string {
   return root;
 }
 
-function setupCoreWithUserAndWorkspace(prefix: string) {
-  const dataRoot = createRoot(prefix);
-  cleanups.push(registerLoadedServerPolicy(dataRoot, () => EMPTY_COMPILED_SERVER_POLICY));
-  const coreDb = openCoreDb(dataRoot);
-  handles.push(coreDb.sqlite);
-  applyMigrations(coreDb);
-
+function setupCoreWithUserAndWorkspace() {
   const ownerUserId = allocateEntityId('usr');
   const memberUserId = allocateEntityId('usr');
   const outsiderUserId = allocateEntityId('usr');
-  const workspaceId = allocateEntityId('ws');
-  const nowMs = Date.now();
-  const nowIso = new Date(nowMs).toISOString();
+  const fixture = createStorageFixture([ownerUserId, memberUserId]);
+  fixtures.push(fixture);
+  seedFixtureUsers(fixture, [ownerUserId, memberUserId, outsiderUserId]);
+  addUserDatabase(fixture, ownerUserId);
+  const { dataRoot, workspaceId } = fixture;
+  // The case uses its own connections. Another open one would stop the clean close of the storage worker.
+  fixture.core.close();
+  fixture.workspace.close();
+  const coreDb = openCoreDb(dataRoot);
+  handles.push(coreDb.sqlite);
 
-  for (const [id, name, email] of [
-    [ownerUserId, 'Owner', 'owner@example.test'],
-    [memberUserId, 'Member', 'member@example.test'],
-    [outsiderUserId, 'Outsider', 'outsider@example.test'],
-  ] as const) {
-    coreDb.sqlite
-      .prepare(
-        `INSERT INTO users (
-          id, display_name, email, email_verified, image, created_at, updated_at, kind, status
-        ) VALUES (?, ?, ?, 1, NULL, ?, ?, 'human', 'active')`
-      )
-      .run(id, name, email, nowMs, nowMs);
-  }
-
-  coreDb.sqlite
-    .prepare(
-      `INSERT INTO workspace_registry (
-        workspace_id, owner_user_id, status, lifecycle_state, active_db_generation,
-        delete_after, revision, created_at, updated_at
-      ) VALUES (?, ?, 'active', 'active', 1, 0, 1, ?, ?)`
-    )
-    .run(workspaceId, ownerUserId, nowIso, nowIso);
-
-  const wsPath = workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1);
-  mkdirSync(dirname(wsPath), { recursive: true });
-  const wsSqlite = new Database(wsPath);
+  const wsSqlite = new Database(workspacePath(dataRoot, workspaceId));
   handles.push(wsSqlite);
   configureOwnedSqlite(wsSqlite);
-  applyNativeScopeMigrations(wsSqlite, 'workspace');
-  wsSqlite
-    .prepare(
-      `INSERT INTO control_workspaces (id, schema_version, revision, record_json)
-       VALUES (?, 1, 1, '{"kind":"general"}')`
-    )
-    .run(workspaceId);
-  for (const uid of [ownerUserId, memberUserId]) {
-    wsSqlite
-      .prepare(
-        `INSERT INTO workspace_members (
-          workspace_id, user_id, status, invitation_id, joined_at, removed_at, revision, created_at, updated_at
-        ) VALUES (?, ?, 'active', NULL, ?, NULL, 1, ?, ?)`
-      )
-      .run(workspaceId, uid, nowIso, nowIso, nowIso);
-  }
-
-  const uPath = userDbPath(dataRoot, ownerUserId);
-  mkdirSync(dirname(uPath), { recursive: true });
-  const userSqlite = new Database(uPath);
+  const userSqlite = new Database(userDbPath(dataRoot, ownerUserId));
   handles.push(userSqlite);
   configureOwnedSqlite(userSqlite);
-  applyNativeScopeMigrations(userSqlite, 'user');
   const userDb: UserDb = {
     scope: 'user',
     sqlite: userSqlite,
@@ -184,11 +144,14 @@ function setupCoreWithUserAndWorkspace(prefix: string) {
   };
 }
 
+function workspacePath(dataRoot: string, workspaceId: string): string {
+  return workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1);
+}
+
 describe('Policy Tier 1 storage contracts', () => {
   it('commits permission decisions atomically with linked audits across core, workspace, and user scopes', async () => {
-    const { coreDb, workspaceDb, userDb, workspaceId, ownerUserId } = setupCoreWithUserAndWorkspace(
-      'openkit-pol-contract-atomic-'
-    );
+    const { coreDb, workspaceDb, userDb, workspaceId, ownerUserId } =
+      setupCoreWithUserAndWorkspace();
 
     const serverDecisionId = allocateEntityId('pd');
     await recordProductPermissionDecision({
@@ -330,7 +293,7 @@ describe('Policy Tier 1 storage contracts', () => {
 
   it('enforces finite-use Policy statement limits atomically and counts uses off-Main across scopes', async () => {
     const { dataRoot, workspaceDb, userDb, workspaceId, ownerUserId } =
-      setupCoreWithUserAndWorkspace('openkit-pol-contract-uses-');
+      setupCoreWithUserAndWorkspace();
 
     const statementRef = {
       id: 'stmt.finite.1',
@@ -443,7 +406,7 @@ describe('Policy Tier 1 storage contracts', () => {
       ownerUserId,
       memberUserId,
       outsiderUserId,
-    } = setupCoreWithUserAndWorkspace('openkit-pol-contract-auth-');
+    } = setupCoreWithUserAndWorkspace();
 
     await recordProductPermissionDecision({
       coreDb,
@@ -554,9 +517,7 @@ describe('Policy Tier 1 storage contracts', () => {
   });
 
   it('fails the list of a Workspace in one same way, whichever part of a decision is damaged', async () => {
-    const { dataRoot, workspaceDb, workspaceId, memberUserId } = setupCoreWithUserAndWorkspace(
-      'openkit-pol-contract-damaged-'
-    );
+    const { dataRoot, workspaceDb, workspaceId, memberUserId } = setupCoreWithUserAndWorkspace();
     const decisionId = allocateEntityId('pd');
     await recordProductPermissionDecision({
       workspaceDb,
@@ -601,7 +562,7 @@ describe('Policy Tier 1 storage contracts', () => {
   });
 
   it('keeps boot policy self-check idempotent and refuses contradictory state with recovery_required', async () => {
-    const { coreDb } = setupCoreWithUserAndWorkspace('openkit-pol-contract-boot-');
+    const { coreDb } = setupCoreWithUserAndWorkspace();
     const kernel = loadBootPolicyKernel();
     const bootId = 'boot-contract-1';
 
@@ -638,7 +599,7 @@ describe('Policy Tier 1 storage contracts', () => {
 
   it('decides serving authorization from { dataRoot } snapshots only and throws typed 503 when absent', async () => {
     const { dataRoot, coreDb, workspaceDb, workspaceId, ownerUserId, memberUserId } =
-      setupCoreWithUserAndWorkspace('openkit-pol-contract-auth-');
+      setupCoreWithUserAndWorkspace();
     // Initialize on the stopped owner connection; the fixture handle arranges registry rows below.
     const initial = openCoreDb(dataRoot);
     try {
@@ -999,7 +960,7 @@ describe('Policy Tier 1 storage contracts', () => {
 
   it('enforces admitted Policy revision identically across owner shapes with zero Main SQLite reads and loads shadow evidence off Main', async () => {
     const { dataRoot, coreDb, workspaceDb, workspaceId, ownerUserId } =
-      setupCoreWithUserAndWorkspace('openkit-pol-contract-admitted-');
+      setupCoreWithUserAndWorkspace();
     // Match a local baseline deployment where the active owner is a local User.
     coreDb.sqlite.prepare("UPDATE users SET kind = 'local' WHERE id = ?").run(ownerUserId);
     const ownerOnly = { dataRoot };
@@ -1449,9 +1410,7 @@ describe('Policy Tier 1 storage contracts', () => {
   });
 
   it('keeps an exhausted personal permission statement used up after a storage worker restart (family 31)', async () => {
-    const { dataRoot, coreDb, workspaceDb, userDb, ownerUserId } = setupCoreWithUserAndWorkspace(
-      'openkit-pol-contract-user-restart-'
-    );
+    const { dataRoot, coreDb, workspaceDb, userDb, ownerUserId } = setupCoreWithUserAndWorkspace();
     // Close test-only fixture SQLite handles so clean-at-rest restart closes WAL files cleanly.
     userDb.sqlite.close();
     workspaceDb.sqlite.close();
@@ -1529,9 +1488,7 @@ describe('Policy Tier 1 storage contracts', () => {
   });
 
   it('enforces evaluated_rules_json SQL CHECK in core, workspace, and user databases, keeps legacy NULL rows readable, and fails closed on damaged JSON in copy verification', () => {
-    const { dataRoot, coreDb, workspaceId, ownerUserId } = setupCoreWithUserAndWorkspace(
-      'openkit-pol-eval-rules-check-'
-    );
+    const { dataRoot, coreDb, workspaceId, ownerUserId } = setupCoreWithUserAndWorkspace();
     const wsDb = openWorkspaceDb(dataRoot, workspaceId);
     const userDb = openUserDb(dataRoot, ownerUserId);
     applyScopedMigrations(wsDb);
@@ -1577,11 +1534,18 @@ describe('Policy Tier 1 storage contracts', () => {
         .prepare('SELECT * FROM permission_decisions WHERE decision_id = ?')
         .all(damagedId) as Record<string, unknown>[];
       expect(() => readPermissionDecisionRowV1(damagedRows[0])).toThrow();
-      expect(() =>
+      // A copy without the work-policy tables, so that only the decision rows can be refused.
+      const verifyCopy = (rows: unknown[]) =>
         policyCopy[0]!.verify({
-          rows: (table: string) => (table === 'permission_decisions' ? damagedRows : []),
-        } as unknown as Parameters<NonNullable<(typeof policyCopy)[0]['verify']>>[0])
-      ).toThrow();
+          rows: (table: string) => (table === 'permission_decisions' ? rows : []),
+          tx: { get: () => undefined },
+        } as unknown as Parameters<NonNullable<(typeof policyCopy)[0]['verify']>>[0]);
+      const readableRows = wsDb.sqlite
+        .prepare('SELECT * FROM permission_decisions WHERE decision_id != ?')
+        .all(damagedId);
+      expect(readableRows).toHaveLength(1);
+      expect(() => verifyCopy(readableRows)).not.toThrow();
+      expect(() => verifyCopy(damagedRows)).toThrow();
     } finally {
       wsDb.sqlite.close();
       userDb.sqlite.close();
@@ -1590,7 +1554,7 @@ describe('Policy Tier 1 storage contracts', () => {
 
   it('A-POL-33/34: neither mutable inputs nor compiled copies can supply or replace the active Server Policy', async () => {
     const { dataRoot, coreDb, workspaceDb, userDb, workspaceId, ownerUserId, memberUserId } =
-      setupCoreWithUserAndWorkspace('openkit-pol-offmain-mutable-');
+      setupCoreWithUserAndWorkspace();
     const rawPolicy = {
       schemaVersion: 1 as const,
       groups: [{ id: 'contractors', members: [] as string[] }],

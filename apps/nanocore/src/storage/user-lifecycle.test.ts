@@ -1,6 +1,3 @@
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
 import {
@@ -19,7 +16,7 @@ import {
 import { disableCanonicalUserInTx } from '../auth/user-lifecycle.js';
 import type { StorageWriteTx } from './core-write-operation-table.js';
 import { type CoreDb, openCoreDb } from './db.js';
-import { applyMigrations } from './migrate.js';
+import { createStorageFixture, seedFixtureUsers } from './test-support/storage-fixture.js';
 
 function txAdapter(coreDb: CoreDb): StorageWriteTx {
   return {
@@ -34,16 +31,20 @@ function txAdapter(coreDb: CoreDb): StorageWriteTx {
   };
 }
 
-/** Inserts one active canonical user for lifecycle tests. */
-function insertUser(coreDb: ReturnType<typeof openCoreDb>): void {
-  const now = Date.now();
-  coreDb.sqlite
-    .prepare(
-      `INSERT INTO users (
-        id, display_name, email, email_verified, image, created_at, updated_at, kind, last_seen_at
-      ) VALUES ('usr_00000000-0000-745a-abae-746e1401d9c4', 'Target', 'target@example.com', false, NULL, ?, ?, 'human', NULL)`
-    )
-    .run(now, now);
+const TARGET_USER_ID = 'usr_00000000-0000-745a-abae-746e1401d9c4';
+
+/** One Core database with one active canonical User. */
+function openCoreWithUser() {
+  const fixture = createStorageFixture([TARGET_USER_ID]);
+  seedFixtureUsers(fixture);
+  const coreDb = openCoreDb(fixture.dataRoot);
+  return {
+    coreDb,
+    close: async () => {
+      coreDb.sqlite.close();
+      await fixture.close();
+    },
+  };
 }
 
 describe('canonical user lifecycle', () => {
@@ -51,53 +52,44 @@ describe('canonical user lifecycle', () => {
     'user_legacy',
     'ws_00000000-0000-7000-8000-000000000001',
     'usr_00000000-0000-5000-8000-000000000001',
-  ])('does not authorize a malformed retained User identity %s', (userId) => {
-    const root = mkdtempSync(join(tmpdir(), 'openkit-user-kind-'));
-    const coreDb = openCoreDb(root);
+  ])('does not authorize a malformed retained User identity %s', async (userId) => {
+    const { coreDb, close } = openCoreWithUser();
     try {
-      applyMigrations(coreDb);
-      insertUser(coreDb);
+      // Only damage gives a stored User such an identity, so the references to it do not follow.
+      coreDb.sqlite.pragma('foreign_keys = OFF');
       coreDb.sqlite.prepare('UPDATE users SET id = ?').run(userId);
       expect(isCanonicalUserActive(coreDb, userId)).toBe(false);
       expect(coreDb.sqlite.prepare('SELECT status FROM users WHERE id = ?').get(userId)).toEqual({
         status: 'active',
       });
     } finally {
-      coreDb.sqlite.close();
-      rmSync(root, { recursive: true, force: true });
+      await close();
     }
   });
 
-  it('fails closed for missing and disabled canonical users', () => {
-    const root = mkdtempSync(join(tmpdir(), 'openkit-user-active-'));
-    const coreDb = openCoreDb(root);
-
+  it('fails closed for missing and disabled canonical users', async () => {
+    const { coreDb, close } = openCoreWithUser();
     try {
-      applyMigrations(coreDb);
-      insertUser(coreDb);
-
       expect(isCanonicalUserActive(coreDb, 'usr_00000000-0000-745a-abae-746e1401d9c4')).toBe(true);
       expect(isCanonicalUserActive(coreDb, 'usr_00000000-0000-7241-80d8-0d46cb74b40d')).toBe(false);
 
-      coreDb.sqlite
-        .prepare("UPDATE users SET status = 'disabled', disabled_at = ? WHERE id = ?")
-        .run('2026-07-19T01:02:03.000Z', 'usr_00000000-0000-745a-abae-746e1401d9c4');
+      disableCanonicalUserInTx(
+        txAdapter(coreDb),
+        'usr_00000000-0000-745a-abae-746e1401d9c4',
+        new Date('2026-07-19T01:02:03.000Z')
+      );
 
       expect(isCanonicalUserActive(coreDb, 'usr_00000000-0000-745a-abae-746e1401d9c4')).toBe(false);
     } finally {
-      coreDb.sqlite.close();
-      rmSync(root, { recursive: true, force: true });
+      await close();
     }
   });
 
-  it('finds no administrator, and no error, when a person without a usable Token has an unreadable default', () => {
-    const root = mkdtempSync(join(tmpdir(), 'openkit-user-default-token-'));
-    const coreDb = openCoreDb(root);
+  it('finds no administrator, and no error, when a person without a usable Token has an unreadable default', async () => {
+    const { coreDb, close } = openCoreWithUser();
     const userId = 'usr_00000000-0000-745a-abae-746e1401d9c4';
 
     try {
-      applyMigrations(coreDb);
-      insertUser(coreDb);
       coreDb.sqlite
         .prepare(
           'INSERT INTO server_settings (key, value, updated_at, schema_version) VALUES (?, ?, ?, 99)'
@@ -106,18 +98,14 @@ describe('canonical user lifecycle', () => {
 
       expect(resolveSessionDeploymentAdminTokenIdInTx(txAdapter(coreDb), userId)).toBeNull();
     } finally {
-      coreDb.sqlite.close();
-      rmSync(root, { recursive: true, force: true });
+      await close();
     }
   });
 
-  it('keeps a Channel binding private and refuses bearer use and rotation without mutating it', () => {
-    const root = mkdtempSync(join(tmpdir(), 'openkit-channel-principal-'));
-    const coreDb = openCoreDb(root);
+  it('keeps a Channel binding private and refuses bearer use and rotation without mutating it', async () => {
+    const { coreDb, close } = openCoreWithUser();
     const tx = txAdapter(coreDb);
     try {
-      applyMigrations(coreDb);
-      insertUser(coreDb);
       const ownerUserId = 'usr_00000000-0000-745a-abae-746e1401d9c4';
       const tokenId = allocateEntityId('tok');
       const now = new Date('2026-07-19T00:01:00.000Z');
@@ -223,19 +211,15 @@ describe('canonical user lifecycle', () => {
       replace.run(JSON.stringify({ ...input.principalRef, channel: { id: channel.id } }), tokenId);
       expect(() => getOpenKitAccessTokenRecordInTx(tx, tokenId)).toThrow();
     } finally {
-      coreDb.sqlite.close();
-      rmSync(root, { recursive: true, force: true });
+      await close();
     }
   });
 
-  it('disables once inside the canonical transaction helper and invalidates sessions and tokens', () => {
-    const root = mkdtempSync(join(tmpdir(), 'openkit-user-disable-'));
-    const coreDb = openCoreDb(root);
+  it('disables once inside the canonical transaction helper and invalidates sessions and tokens', async () => {
+    const { coreDb, close } = openCoreWithUser();
     const tx = txAdapter(coreDb);
 
     try {
-      applyMigrations(coreDb);
-      insertUser(coreDb);
       coreDb.sqlite
         .prepare(
           `INSERT INTO session (id, expires_at, token, created_at, updated_at, user_id)
@@ -343,8 +327,7 @@ describe('canonical user lifecycle', () => {
         id: 'usr_00000000-0000-745a-abae-746e1401d9c4',
       });
     } finally {
-      coreDb.sqlite.close();
-      rmSync(root, { recursive: true, force: true });
+      await close();
     }
   });
 });

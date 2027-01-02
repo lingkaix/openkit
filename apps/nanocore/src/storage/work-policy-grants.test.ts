@@ -29,6 +29,15 @@ import {
 import { readGoal } from './lifecycle-bindings-agents.js';
 import { applyNativeScopeMigrations } from './migrate.js';
 
+/** Stores the decision that the uses of a statement belong to. */
+function storeDecision(tx: StorageWriteTx, decisionId: string, uses = 1): void {
+  tx.run(
+    `INSERT INTO permission_decisions (decision_id, result, consumption_count) VALUES (?, 'allow', ?)`,
+    decisionId,
+    uses
+  ); // write-time-exception: this database holds only the tables of the use counter, and the writer of decisions needs all of them
+}
+
 function createWorkPolicyTestDb(): { db: Database.Database; tx: StorageWriteTx } {
   const db = new Database(':memory:');
   db.pragma('foreign_keys = ON');
@@ -177,10 +186,7 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
 
       // First spend wins g1 and closes g1 atomically.
       const d1 = allocateEntityId('pd');
-      tx.run(
-        `INSERT INTO permission_decisions (decision_id, result, consumption_count) VALUES (?, 'allow', 1)`,
-        d1
-      );
+      storeDecision(tx, d1);
       const edges1 = commitPolicyConsumptionEdgesInTx(tx, {
         decisionId: d1,
         edges: [
@@ -194,10 +200,7 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
 
       // Second spend on g1 conflicts immediately.
       const d2 = allocateEntityId('pd');
-      tx.run(
-        `INSERT INTO permission_decisions (decision_id, result, consumption_count) VALUES (?, 'allow', 1)`,
-        d2
-      );
+      storeDecision(tx, d2);
       expect(() =>
         commitPolicyConsumptionEdgesInTx(tx, {
           decisionId: d2,
@@ -221,10 +224,7 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
       // Transactional rollback when a second edge fails leaves the first edge unspent.
       const d3 = allocateEntityId('pd');
       const runBatch = db.transaction(() => {
-        tx.run(
-          `INSERT INTO permission_decisions (decision_id, result, consumption_count) VALUES (?, 'allow', 2)`,
-          d3
-        );
+        storeDecision(tx, d3, 2);
         commitPolicyConsumptionEdgesInTx(tx, {
           decisionId: d3,
           edges: [
@@ -248,6 +248,19 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
       expect(() => runBatch()).toThrow();
       expect(readVerifiedStatementUseCountInTx(tx, { kind: 'work', grantId: g2 })).toBe(0);
 
+      // The second approval still spends its own use.
+      const d4 = allocateEntityId('pd');
+      storeDecision(tx, d4);
+      const [edge] = commitPolicyConsumptionEdgesInTx(tx, {
+        decisionId: d4,
+        edges: [
+          { statementId: 'stmt-same-text', statementDigest: 'sha256:aaaa', grantId: g2, limit: 1 },
+        ],
+        nowMs: Date.parse('2026-12-28T00:01:03.000Z'),
+        auditEventId: allocateEntityId('aud'),
+      });
+      expect(edge?.useNo).toBe(1);
+
       // Historical inspection reconstructs exhausted g1 after operational removal.
       const history = inspectWorkPolicyStatementHistoryInTx(tx, g1);
       expect(history?.statement.responsibleUserId).toBe(userId);
@@ -262,10 +275,7 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
     const { db, tx } = createWorkPolicyTestDb();
     try {
       const d1 = allocateEntityId('pd');
-      tx.run(
-        `INSERT INTO permission_decisions (decision_id, result, consumption_count) VALUES (?, 'allow', 1)`,
-        d1
-      );
+      storeDecision(tx, d1);
       commitPolicyConsumptionEdgesInTx(tx, {
         decisionId: d1,
         edges: [
@@ -290,15 +300,34 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
         })
       ).toBe(0);
 
-      // Corrupting by dropping the sole edge is caught by consumption_count cardinality check!
-      db.exec(`DELETE FROM policy_statement_uses WHERE decision_id = '${d1}'`);
-      expect(() => verifyPolicyConsumptionIntegrityInTx(tx)).toThrow();
+      // Spend B, then return to A: the one use that A has left is the last one.
+      const spend = db.transaction((statementDigest: string) => {
+        const decisionId = allocateEntityId('pd');
+        storeDecision(tx, decisionId);
+        const [edge] = commitPolicyConsumptionEdgesInTx(tx, {
+          decisionId,
+          edges: [{ statementId: 'standing-a', statementDigest, grantId: null, limit: 2 }],
+          nowMs: Date.parse('2026-12-28T00:02:00.000Z'),
+          auditEventId: allocateEntityId('aud'),
+        });
+        return { decisionId, useNo: edge?.useNo };
+      });
+      const spentB = spend('sha256:digestB');
+      expect(spentB.useNo).toBe(1);
+      expect(spend('sha256:digestA').useNo).toBe(2);
+      expect(() => spend('sha256:digestA')).toThrow(expect.objectContaining({ code: 'conflict' }));
+      verifyPolicyConsumptionIntegrityInTx(tx);
+      const damaged = expect.objectContaining({ code: 'recovery_required' });
 
-      // Re-insert with a gap (use_no = 2 without 1) is caught by dense 1..N sequence check!
+      // Without its only use, B has no sequence left to check. Only the count of its decision shows the loss.
+      db.exec(`DELETE FROM policy_statement_uses WHERE decision_id = '${spentB.decisionId}'`); // write-time-exception: damage, a use is lost
+      expect(() => verifyPolicyConsumptionIntegrityInTx(tx)).toThrow(damaged);
+
+      // With the use back as number 2 the count agrees, and only the gap in the sequence shows the damage.
       db.exec(
-        `INSERT INTO policy_statement_uses VALUES ('${d1}', 0, 'standing-a', 'sha256:digestA', NULL, 2)`
-      );
-      expect(() => verifyPolicyConsumptionIntegrityInTx(tx)).toThrow();
+        `INSERT INTO policy_statement_uses VALUES ('${spentB.decisionId}', 0, 'standing-a', 'sha256:digestB', NULL, 2)`
+      ); // write-time-exception: damage, a gap in the numbers of the uses
+      expect(() => verifyPolicyConsumptionIntegrityInTx(tx)).toThrow(damaged);
     } finally {
       db.close();
     }
@@ -475,10 +504,7 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
         `INSERT INTO audit_events VALUES (?, 'permission.decision', 'succeeded')`,
         liveAudId
       );
-      live.tx.run(
-        `INSERT INTO permission_decisions (decision_id, result, consumption_count) VALUES (?, 'allow', 2)`,
-        liveDecId
-      );
+      storeDecision(live.tx, liveDecId, 2);
       commitPolicyConsumptionEdgesInTx(live.tx, {
         decisionId: liveDecId,
         edges: [
@@ -544,10 +570,7 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
       const forkedBackup = createFullRestoreDb();
       try {
         const forkDecId = allocateEntityId('pd');
-        forkedBackup.tx.run(
-          `INSERT INTO permission_decisions (decision_id, result, consumption_count) VALUES (?, 'allow', 1)`,
-          forkDecId
-        );
+        storeDecision(forkedBackup.tx, forkDecId);
         commitPolicyConsumptionEdgesInTx(forkedBackup.tx, {
           decisionId: forkDecId,
           edges: [

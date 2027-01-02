@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { allocateEntityId, type PolicyDocumentV1 } from '@openkit/protocol';
 
 type PolicyStatementV1 = PolicyDocumentV1['statements'][number];
@@ -30,10 +30,14 @@ import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { writeInstallationAuditIdInTx } from './installation-audit.js';
-import { applyNativeScopeMigrations } from './migrate.js';
 import type { StorageCaller } from './storage-caller.js';
 import { withReadOnlySqliteCopy } from './test-support/read-sqlite-copy.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  addWorkspace as addFixtureWorkspace,
+  createStorageFixture,
+  makeWorkspacePersonal,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
 import { coreTarget } from './workspace-target.js';
 
 const PAST = '2026-12-01T00:00:00.000Z';
@@ -73,33 +77,18 @@ function addWorkspace(
   kind: 'personal' | 'general' = 'general',
   skipInitialPolicy = false
 ): { readonly workspaceId: string; readonly dbPath: string } {
-  const workspaceId = allocateEntityId('ws');
-  fixture.core
-    .prepare(
-      `INSERT INTO workspace_registry
-         (workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, revision, created_at, updated_at)
-       VALUES (?, ?, 'active', 'active', 1, 1, ?, ?)`
-    )
-    .run(workspaceId, ownerUserId, PAST, PAST);
+  // The first member of a fixture Workspace owns it.
+  const workspaceId = addFixtureWorkspace(fixture, [
+    ownerUserId,
+    ...memberIds.filter((userId) => userId !== ownerUserId),
+  ]);
   const dbPath = workspaceGenerationPath(
     join(fixture.dataRoot, 'workspaces', workspaceId),
     workspaceId,
     1
   );
-  mkdirSync(dirname(dbPath), { recursive: true });
+  if (kind === 'personal') makeWorkspacePersonal(fixture, workspaceId);
   const ws = new Database(dbPath);
-  applyNativeScopeMigrations(ws, 'workspace');
-  ws.pragma('foreign_keys = OFF');
-  ws.prepare(
-    `INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, ?)`
-  ).run(workspaceId, JSON.stringify({ kind }));
-  for (const userId of memberIds) {
-    ws.prepare(
-      `INSERT INTO workspace_members
-         (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
-       VALUES (?, ?, 'active', ?, 1, ?, ?)`
-    ).run(workspaceId, userId, PAST, PAST, PAST);
-  }
   if (!skipInitialPolicy) {
     controlStoreFor(ws).write((tx) => {
       ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId });
@@ -128,10 +117,8 @@ function createHarness(options?: {
     personalWorkspaceId,
     1
   );
+  makeWorkspacePersonal(fixture, personalWorkspaceId);
   const personalDb = new Database(personalDbPath);
-  personalDb
-    .prepare(`UPDATE control_workspaces SET record_json = '{"kind":"personal"}' WHERE id = ?`)
-    .run(personalWorkspaceId);
   if (!skipInitialPolicy) {
     controlStoreFor(personalDb).write((tx) => {
       ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId: personalWorkspaceId });
@@ -1348,6 +1335,7 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
     cleanups.push(h.close);
     const service = createRevisionService();
 
+    // One rationale throughout, so that only the installation can make a review stale.
     // Installation I: capture preview of edit against head A.
     const headA = await service.readHead<PolicyDocumentV1>(
       h.dataRoot,
@@ -1366,7 +1354,7 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
       {
         expectedHeadRevisionId: headA.headRevisionId,
         proposed,
-        rationale: 'Reviewed under installation I',
+        rationale: 'Pending edit',
         proposer: { kind: 'human', id: h.adminUserId },
         serverMode: true,
       },
@@ -1412,7 +1400,7 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
           requestId: randomUUID(),
           expectedHeadRevisionId: headA.headRevisionId,
           proposed,
-          rationale: 'Reviewed under installation I',
+          rationale: 'Pending edit',
           proposer: { kind: 'human', id: h.adminUserId },
           actor: toStoragePolicyActor(h.adminActor),
           serverMode: true,
@@ -1430,7 +1418,7 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
       {
         expectedHeadRevisionId: headA.headRevisionId,
         proposed,
-        rationale: 'Reviewed under installation J',
+        rationale: 'Pending edit',
         proposer: { kind: 'human', id: h.adminUserId },
         serverMode: true,
       },
@@ -1453,7 +1441,7 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
             requestId: randomUUID(),
             expectedHeadRevisionId: headA.headRevisionId,
             proposed,
-            rationale: 'Stale review on K',
+            rationale: 'Pending edit',
             proposer: { kind: 'human', id: h.adminUserId },
             actor: toStoragePolicyActor(h.adminActor),
             serverMode: true,
@@ -1472,7 +1460,7 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
       {
         expectedHeadRevisionId: headA.headRevisionId,
         proposed,
-        rationale: 'Fresh review on K',
+        rationale: 'Pending edit',
         proposer: { kind: 'human', id: h.adminUserId },
         serverMode: true,
       },
@@ -1486,7 +1474,7 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
         requestId: randomUUID(),
         expectedHeadRevisionId: headA.headRevisionId,
         proposed,
-        rationale: 'Fresh review on K',
+        rationale: 'Pending edit',
         proposer: { kind: 'human', id: h.adminUserId },
         actor: toStoragePolicyActor(h.adminActor),
         serverMode: true,
@@ -1672,6 +1660,21 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
         h.adminCaller
       );
     await expect(substitutedApproval()).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
+
+    // An expired receipt that is still stored answers from the records too.
+    await shutdownAllCoreStorageClients();
+    const ageDb = new Database(coreDbPath(h.dataRoot));
+    ageDb
+      .prepare(
+        `UPDATE idempotency_requests
+         SET created_at = strftime('%Y-%m-%dT%H:%M:%fZ', created_at, '-30 days'),
+             expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', expires_at, '-30 days')`
+      )
+      .run(); // write-time-exception: no operation changes the time of a stored receipt
+    const { rows } = ageDb.prepare('SELECT changes() AS rows').get() as { rows: number };
+    ageDb.close();
+    expect(rows).toBeGreaterThan(0);
+    expect(await freshCredential()).toEqual(live);
 
     // Prune idempotency_requests to simulate normal receipt expiry!
     await shutdownAllCoreStorageClients();
@@ -1920,6 +1923,34 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
         },
       })
     ).rejects.toMatchObject({ code: 'invalid_request' });
+
+    // Refuses a confirmation of another scope, of another base revision, or without a reason.
+    const confirmed = {
+      scope: { kind: 'server' as const },
+      baseRevisionId: head0.headRevisionId,
+      proposedContentDigest: proposedDigest,
+      reason: 'Emergency offline recovery',
+    };
+    for (const wrong of [
+      { scope: { kind: 'workspace' as const, workspaceId: h.sharedWorkspaceId } },
+      { baseRevisionId: 'another-revision' },
+      { reason: ' ' },
+    ]) {
+      await expect(
+        applyPolicyOffline({
+          dataRoot: h.dataRoot,
+          scope: { kind: 'server' },
+          requestId: randomUUID(),
+          expectedHeadRevisionId: head0.headRevisionId,
+          proposed: docRecovery,
+          rationale: 'Offline recovery',
+          actor: toStoragePolicyActor(h.adminActor),
+          reviewContextDigest: recoveryReview,
+          confirmation: { ...confirmed, ...wrong },
+        }),
+        JSON.stringify(wrong)
+      ).rejects.toMatchObject({ code: 'invalid_request' });
+    }
 
     await expect(
       applyPolicyOffline({

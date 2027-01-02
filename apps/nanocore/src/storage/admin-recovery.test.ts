@@ -15,10 +15,11 @@ import { Hono } from 'hono';
 import { describe, expect, it, vi } from 'vitest';
 import { verifyOpenKitAccessTokenRecord } from '../auth/access-token-verification.js';
 import { runOpenKitOperatorCli } from '../auth/admin-recovery.js';
+import { applyControlBetterAuthInTx } from '../auth/better-auth-native.js';
 import { type AuthVariables, createAuthMiddleware } from '../auth/middleware.js';
 import { disableCanonicalUserInTx } from '../auth/user-lifecycle.js';
 import { acquireDataRootLock, DataRootLockError, dataRootLockPath } from '../bootstrap/lock.js';
-import type { StorageWriteTx } from './core-write-operation-table.js';
+import { controlStoreFor } from './control-store.js';
 import { openCoreDb } from './db.js';
 import { applyMigrations } from './migrate.js';
 
@@ -32,26 +33,36 @@ function createRecoveryDataRoot(): string {
 
   try {
     applyMigrations(coreDb);
-    const insert = coreDb.sqlite.prepare(
-      `INSERT INTO users (id, display_name, email, email_verified, created_at, updated_at, status)
-       VALUES (?, ?, ?, 1, ?, ?, ?)`
-    );
-    insert.run(
-      'usr_00000000-0000-7a88-a815-8b9385f27463',
-      'Active User',
-      '  ACTIVE@Example.COM  ',
-      1,
-      1,
-      'active'
-    );
-    insert.run(
-      'usr_00000000-0000-7e63-b85a-c188de8ee1c3',
-      'Disabled User',
-      'disabled@example.com',
-      1,
-      1,
-      'disabled'
-    );
+    const createdAt = new Date(1);
+    controlStoreFor(coreDb.sqlite).write((tx) => {
+      for (const [id, displayName, email] of [
+        ['usr_00000000-0000-7a88-a815-8b9385f27463', 'Active User', '  ACTIVE@Example.COM  '],
+        ['usr_00000000-0000-7e63-b85a-c188de8ee1c3', 'Disabled User', 'disabled@example.com'],
+      ] as const) {
+        applyControlBetterAuthInTx(
+          tx,
+          {
+            kind: 'human-create',
+            requireBootstrap: false,
+            record: {
+              id,
+              displayName,
+              email,
+              emailVerified: true,
+              image: null,
+              createdAt,
+              updatedAt: createdAt,
+              kind: 'human',
+              lastSeenAt: null,
+              status: 'active',
+              disabledAt: null,
+            },
+          },
+          createdAt
+        );
+      }
+      disableCanonicalUserInTx(tx, 'usr_00000000-0000-7e63-b85a-c188de8ee1c3', createdAt);
+    });
   } finally {
     coreDb.sqlite.close();
   }
@@ -85,20 +96,39 @@ function recoveryArgs(
 /** Disables the recovery owner through the canonical lifecycle transaction helper. */
 function disableRecoveryOwner(dataRoot: string): void {
   const coreDb = openCoreDb(dataRoot);
-  const tx: StorageWriteTx = {
-    get: <T>(sqlText: string, ...params: unknown[]) =>
-      coreDb.sqlite.prepare(sqlText).get(...params) as T | undefined,
-    all: <T>(sqlText: string, ...params: unknown[]) =>
-      coreDb.sqlite.prepare(sqlText).all(...params) as T[],
-    run: (sqlText: string, ...params: unknown[]) => {
-      const result = coreDb.sqlite.prepare(sqlText).run(...params);
-      return { changes: result.changes, lastInsertRowid: result.lastInsertRowid };
-    },
-  };
   try {
-    coreDb.sqlite.transaction(() =>
+    controlStoreFor(coreDb.sqlite).write((tx) =>
       disableCanonicalUserInTx(tx, 'usr_00000000-0000-7a88-a815-8b9385f27463', NOW)
-    )();
+    );
+  } finally {
+    coreDb.sqlite.close();
+  }
+}
+
+/** Requires one Token and one issue in the Audit of the whole deployment, and a summary that names both. */
+function expectRecordedOnce(
+  dataRoot: string,
+  envelope: { requestId: string; tokenId: string },
+  result: unknown
+): void {
+  const coreDb = openCoreDb(dataRoot);
+  try {
+    const tokens = coreDb.sqlite
+      .prepare('SELECT token_id AS tokenId FROM openkit_access_tokens')
+      .all();
+    const audits = coreDb.sqlite
+      .prepare(
+        `SELECT audit_event_id AS auditEventId, request_id AS requestId FROM audit_events
+         WHERE action = 'auth.admin-recovery.issue'`
+      )
+      .all() as { auditEventId: string; requestId: string }[];
+    expect(tokens).toEqual([{ tokenId: envelope.tokenId }]);
+    expect(audits).toMatchObject([{ requestId: envelope.requestId }]);
+    expect(result).toMatchObject({
+      status: 'completed',
+      tokenId: envelope.tokenId,
+      auditEventId: audits[0]?.auditEventId,
+    });
   } finally {
     coreDb.sqlite.close();
   }
@@ -503,7 +533,7 @@ describe('stopped-server administrator recovery', () => {
 
     const result = await runOpenKitOperatorCli(args, { now: () => NOW, write() {} });
     expect(JSON.parse(readFileSync(outputPath, 'utf8'))).toEqual(envelopeBefore);
-    expect(result).toMatchObject({ status: 'completed', tokenId: envelopeBefore.tokenId });
+    expectRecordedOnce(dataRoot, envelopeBefore, result);
   });
 
   it('re-establishes file and parent durability before retrying a written envelope', async () => {
@@ -800,21 +830,6 @@ describe('stopped-server administrator recovery', () => {
       tokenId: string;
     };
     const result = await runOpenKitOperatorCli(args, { now: () => NOW, write() {} });
-    const coreDb = openCoreDb(dataRoot);
-    try {
-      expect(result).toMatchObject({ status: 'completed', tokenId: envelope.tokenId });
-      expect(
-        coreDb.sqlite
-          .prepare('SELECT count(*) AS count FROM openkit_access_tokens WHERE token_id = ?')
-          .get(envelope.tokenId)
-      ).toEqual({ count: 1 });
-      expect(
-        coreDb.sqlite
-          .prepare('SELECT count(*) AS count FROM audit_events WHERE request_id = ?')
-          .get(envelope.requestId)
-      ).toEqual({ count: 1 });
-    } finally {
-      coreDb.sqlite.close();
-    }
+    expectRecordedOnce(dataRoot, envelope, result);
   });
 });

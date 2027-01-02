@@ -1,10 +1,4 @@
-import {
-  type ActorRef,
-  AuditEventSchema,
-  DELEGATED_BY_MAX_ENTRIES,
-  DelegatedBySchema,
-  TurnSchema,
-} from '@openkit/protocol';
+import { type ActorRef, AuditEventSchema, DelegatedBySchema, TurnSchema } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
 import { OperationError } from '../operation-error.js';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
@@ -132,7 +126,7 @@ describe('Audit delegation chain attribution', () => {
 
     // 7 previous entries -> 8 entries allowed
     const seven: ActorRef[] = [
-      ...Array.from({ length: DELEGATED_BY_MAX_ENTRIES - 2 }, (_, idx) => ({
+      ...Array.from({ length: 8 - 2 }, (_, idx) => ({
         kind: 'agent' as const,
         id: `hop-${idx}`,
         responsibleUserId: userId,
@@ -145,7 +139,7 @@ describe('Audit delegation chain attribution', () => {
       previousActor: workerActor,
       previousDelegatedBy: seven,
     });
-    expect(eight).toHaveLength(DELEGATED_BY_MAX_ENTRIES);
+    expect(eight).toHaveLength(8);
 
     // 8 previous entries -> 9th entry refused with DELEGATION_DEPTH_EXCEEDED
     try {

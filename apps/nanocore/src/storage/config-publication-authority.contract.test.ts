@@ -41,6 +41,8 @@ import {
   addUserDatabase,
   createStorageFixture,
   type StorageFixture,
+  seedFixtureSession,
+  seedFixtureUsers,
 } from './test-support/storage-fixture.js';
 
 const fixtures: StorageFixture[] = [];
@@ -57,23 +59,12 @@ const key = {
 } as const;
 function setup() {
   const userId = allocateEntityId('usr');
-  const sessionId = allocateEntityId('auth');
   const adminTokenId = allocateEntityId('tok');
   const fixture = createStorageFixture([userId]);
   fixtures.push(fixture);
+  seedFixtureUsers(fixture);
   const { core, workspace, workspaceId } = fixture;
   const now = new Date();
-  const expires = now.getTime() + 60_000;
-  core
-    .prepare(
-      `INSERT INTO users(id, display_name, email, status, kind, personal_workspace_id) VALUES (?, 'Admin', 'admin@example.test', 'active', 'human', ?)`
-    )
-    .run(userId, workspaceId);
-  core
-    .prepare(
-      `INSERT INTO session(id, user_id, expires_at, token, created_at, updated_at) VALUES (?,?,?,?,?,?)`
-    )
-    .run(sessionId, userId, expires, randomUUID(), now.getTime(), now.getTime());
   const store = controlStoreFor(core);
   store.write((tx) => {
     insertOpenKitAccessTokenRecordInTx(tx, {
@@ -84,7 +75,7 @@ function setup() {
       workspaceIds: [],
       issuerRef: null,
       issuedAt: now.toISOString(),
-      expiresAt: new Date(expires + 60_000).toISOString(),
+      expiresAt: new Date(now.getTime() + 7_200_000).toISOString(),
     });
     const auditEventId = allocateEntityId('aud');
     appendAuditEvent(
@@ -104,8 +95,12 @@ function setup() {
   controlStoreFor(workspace).write((tx) =>
     ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId })
   );
+  // The Token above gives the person the administrator grant, so the session finds it.
+  const { actor } = seedFixtureSession(fixture.dataRoot, userId, 'administrator');
+  // The session lasts one hour from its creation, so it has ended at this time.
+  const expires = Date.now() + 3_601_000;
   const input: ConfigPublicationAuthorityInput = {
-    actor: { kind: 'session', userId, sessionId, adminTokenId },
+    actor,
     actorRef: { kind: 'user', id: userId },
     caller: { kind: 'user', userId, isDeploymentAdministrator: true },
     serverMode: true,
@@ -279,7 +274,7 @@ it.each(['expiry', 'revocation', 'second member'] as const)(
   }
 );
 
-it('rechecks the exact single-key Supply entry and the presented credential before a replay lookup', () => {
+it('asks for a session for a Supply entry and refuses a presented credential after its revocation', () => {
   const { store, input, userId, adminTokenId } = setup();
   const bearer: ConfigPublicationAuthorityInput = {
     ...input,
