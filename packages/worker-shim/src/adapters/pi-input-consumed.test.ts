@@ -18,6 +18,7 @@ it('rejects Pi prompt echoes in tool output and accepts a current text message',
   const observe = createInputConsumptionObserver('pi', 'lease', input, append)!;
   for (const role of ['assistant', 'tool', 'system'])
     await observe('/inference/v1/chat/completions', { messages: [{ role, content: input }] });
+  await observe('/worker-control/event-append', { messages: [{ role: 'user', content: input }] });
   expect(append).not.toHaveBeenCalled();
   await observe('/inference/v1/chat/completions', { messages: [{ role: 'user', content: input }] });
   expect(append).toHaveBeenCalledOnce();

@@ -295,7 +295,26 @@ describe('Codex retaining close context proof', () => {
     {
       thread: {
         ...history.thread,
-        turns: [{ ...history.thread.turns[0], items: [{ type: 'agentMessage', text: 'changed' }] }],
+        turns: [
+          {
+            ...history.thread.turns[0],
+            items: [
+              { type: 'userMessage', content: [{ type: 'text', text: 'changed' }] },
+              history.thread.turns[0]!.items[1],
+            ],
+          },
+        ],
+      },
+    },
+    {
+      thread: {
+        ...history.thread,
+        turns: [
+          {
+            ...history.thread.turns[0],
+            items: [history.thread.turns[0]!.items[0], { type: 'agentMessage', text: 'changed' }],
+          },
+        ],
       },
     },
   ])('refuses a mismatched read-barrier history %j', (value) => {
@@ -374,7 +393,13 @@ describe('Codex retaining close context proof', () => {
     if (mode === 'torn') bytes = bytes.subarray(0, bytes.length - 1);
     if (mode === 'malformed') bytes = Buffer.concat([bytes, Buffer.from('broken\n')]);
     if (mode === 'missing-prefix') bytes = encode([sessionMetaFrame, assistantFrame]);
-    if (mode === 'invalid-utf8') bytes = Buffer.concat([bytes, Buffer.from([0xff, 0x0a])]);
+    if (mode === 'invalid-utf8')
+      bytes = Buffer.concat([
+        bytes,
+        Buffer.from(`{"ordinal":${frames.length},"type":"event_msg","payload":{"text":"`),
+        Buffer.from([0xff]),
+        Buffer.from('"}}\n'),
+      ]);
     if (mode === 'unsupported-frame' || mode === 'compacted' || mode === 'orphaned-checkpoint')
       bytes = encode([
         ...frames,
@@ -392,7 +417,11 @@ describe('Codex retaining close context proof', () => {
     if (mode === 'child-writer')
       bytes = encode([
         ...frames,
-        { type: 'event_msg', payload: { type: 'collab_spawn_begin', turn_id: terminal.id } },
+        {
+          ordinal: frames.length,
+          type: 'event_msg',
+          payload: { type: 'collab_spawn_begin', turn_id: terminal.id },
+        },
       ]);
     await writeFile(path, bytes);
     await expect(readCodexCloseRollout(path, THREAD)).rejects.toThrow();
@@ -405,6 +434,10 @@ describe('Codex retaining close context proof', () => {
     await writeFile(path, encode());
     expect(await readCodexCloseRollout(path, THREAD)).toEqual(encode());
     await expect(readCodexCloseRollout(path, 'sibling')).rejects.toThrow(/identity/);
+    await writeFile(path, Buffer.alloc(0));
+    await expect(readCodexCloseRollout(path, THREAD)).rejects.toThrow(/inspection bound/);
+    await writeFile(path, Buffer.alloc(16 * 1024 * 1024 + 1, 0x20));
+    await expect(readCodexCloseRollout(path, THREAD)).rejects.toThrow(/inspection bound/);
   });
 });
 

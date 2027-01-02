@@ -524,6 +524,26 @@ it('RET E1 shares the selected log allowance across source publications and retr
   expect(
     received.filter(({ record, body }) => record.sourceRef === 'retry-stderr' && body)
   ).toEqual([]);
+  // Replaying the same coordinate with identical bytes preserves the recorded allowance, while conflicting bytes at the same coordinate are rejected.
+  const beforeReplay = received.length;
+  await emitRuntimeFact(
+    input,
+    { sourceRef: 'stderr', sourceSequence: 0 },
+    e1LogFact(0, 4, 'stderr'),
+    {
+      bytes: Buffer.from([0, 0xe2, 0x82, 0xac]),
+      mediaType: 'application/octet-stream',
+      boundary: 'native-content-v1',
+    } as Parameters<typeof emitRuntimeFact>[3]
+  );
+  expect(received[beforeReplay]?.body).toEqual(Buffer.from([0, 0xe2, 0x82, 0xac]));
+  await expect(
+    emitRuntimeFact(input, { sourceRef: 'stderr', sourceSequence: 0 }, e1LogFact(0, 4, 'stderr'), {
+      bytes: Buffer.from('diff'),
+      mediaType: 'application/octet-stream',
+      boundary: 'native-content-v1',
+    } as Parameters<typeof emitRuntimeFact>[3])
+  ).rejects.toThrow('Native log replay content conflict.');
 });
 
 // RET Capture Safety / Native Transcripts: missing authority never defaults native capture to an allowance.

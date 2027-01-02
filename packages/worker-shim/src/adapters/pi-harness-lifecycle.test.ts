@@ -814,12 +814,14 @@ describe('Pi real Integration lifecycle', () => {
           body: { reasonCode: 'conflict' },
         });
         expect(rival.bindings).toHaveLength(0);
-        await vi.waitFor(() =>
-          expect(
-            f.finalStatuses.filter(
-              (status) => status.lineage.turnId === 'tu_00000000-0000-7e49-8268-e35715b55d0c'
-            )
-          ).toHaveLength(1)
+        await vi.waitFor(
+          () =>
+            expect(
+              f.finalStatuses.filter(
+                (status) => status.lineage.turnId === 'tu_00000000-0000-7e49-8268-e35715b55d0c'
+              )
+            ).toHaveLength(1),
+          { timeout: 20000 }
         );
         expect(
           f.finalStatuses.find(
@@ -827,16 +829,28 @@ describe('Pi real Integration lifecycle', () => {
           )!.body.status
         ).toBe('failed');
         const afterFinal = f.upstream.length;
-        await new Promise((resolve) => setTimeout(resolve, 100));
-        expect(f.upstream).toHaveLength(afterFinal);
         expect((await f.run('tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4', 1)).disposition).toBe(
           'refused'
         );
+        expect(f.upstream).toHaveLength(afterFinal);
         expect(f.events).not.toContain('drain-start');
       } else {
         await waitIdle(f);
         expect(f.bindings[0]!.childState()).toBe('absent');
-        expect(f.finalStatuses.every((status) => status.body.status !== 'completed')).toBe(true);
+        await vi.waitFor(
+          () =>
+            expect(
+              f.finalStatuses.filter(
+                (status) => status.lineage.turnId === 'tu_00000000-0000-7e49-8268-e35715b55d0c'
+              )
+            ).toHaveLength(1),
+          { timeout: 20000 }
+        );
+        expect(
+          f.finalStatuses.find(
+            (status) => status.lineage.turnId === 'tu_00000000-0000-7e49-8268-e35715b55d0c'
+          )!.body.status
+        ).toBe('failed');
         if (f.events.includes('drain-start'))
           expect(f.events.indexOf('exit')).toBeLessThan(f.events.indexOf('drain-start'));
         expect((await f.run('tu_00000000-0000-7fe3-9c5f-b9c81a62a0b4', 1)).disposition).toBe(
@@ -868,7 +882,7 @@ describe('Pi real Integration lifecycle', () => {
           observeChannel: (value) => {
             channel = value;
           },
-          // Long enough for the first Turn on a busy machine; the silent interrupt waits for all of it.
+          // Keep the first Turn inside the IPC request deadline on loaded runners.
           requestTimeoutMs: 5000,
         }
       );
@@ -1029,7 +1043,10 @@ describe('Pi real Integration lifecycle', () => {
           })
         ).disposition
       ).toBe('succeeded');
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(
+        (await f.send('session.inspect', f.selector('launch_00000000-0000-7ccb-a600-607d092dffc8')))
+          .disposition
+      ).toBe('succeeded');
       expect(f.capability.log).toHaveLength(count);
       expect(
         (
@@ -1145,7 +1162,7 @@ describe('Pi real Integration lifecycle', () => {
       expect(readFileSync(reference.path).subarray(0, retained.length).equals(retained)).toBe(true);
       const requests = f.inference.requests.length,
         calls = f.capability.log.filter((r) => r.method === 'tools/call').length;
-      await new Promise((resolve) => setTimeout(resolve, 100));
+      await Promise.resolve();
       expect(f.inference.requests).toHaveLength(requests);
       expect(f.capability.log.filter((r) => r.method === 'tools/call')).toHaveLength(calls);
     },

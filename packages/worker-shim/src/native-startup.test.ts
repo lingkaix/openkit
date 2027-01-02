@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { LIFECYCLE_DEFAULTS, LifecycleDeadline } from './lifecycle-deadline.js';
-import { NativeStartupAdmission } from './native-startup.js';
+import { LIFECYCLE_DEFAULTS, type WorkerClock } from './lifecycle-deadline.js';
+import { createNativeOpenControl, runNativeOpenAdmission } from './native-open-control.js';
+import { NativeStartupAdmission, nativeStartupAdmission } from './native-startup.js';
 
 /** Holds native acceptance independently of the admitted Turn's later settlement. */
 function gate() {
@@ -40,26 +41,67 @@ it('admits twenty simultaneous Turn starts in bounded FIFO batches without holdi
   settlement.resolve();
 });
 
-it('starts the owned eight-second RPC deadline after a queue wait longer than eight seconds', async () => {
-  vi.useFakeTimers();
-  const admission = new NativeStartupAdmission(1);
-  const first = gate();
-  const held = admission.run(() => first.promise);
-  let deadline: LifecycleDeadline | undefined;
-  const queued = admission.run(async () => {
-    deadline = new LifecycleDeadline(LIFECYCLE_DEFAULTS.nativeRequestMs);
-    await new Promise((resolve) => setTimeout(resolve, 7_999));
-    expect(deadline.remainingMs()).toBe(1);
-    return 'accepted';
-  });
-  await vi.advanceTimersByTimeAsync(9_000);
-  expect(deadline).toBeUndefined();
-  first.resolve();
-  await held;
-  await vi.advanceTimersByTimeAsync(0);
-  expect(deadline!.remainingMs()).toBe(8_000);
-  await vi.advanceTimersByTimeAsync(7_999);
-  expect(await queued).toBe('accepted');
+it('aborts a queued native open when its shared open-control work budget expires before admission', async () => {
+  let now = 0;
+  const waiters: Array<{ at: number; resolve: () => void; reject: (error: unknown) => void }> = [];
+  const clock: WorkerClock = {
+    now: () => now,
+    epochMs: () => now,
+    sleep: (ms, signal) =>
+      new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(signal.reason);
+          return;
+        }
+        const entry = { at: now + ms, resolve, reject };
+        const onAbort = () => {
+          const idx = waiters.indexOf(entry);
+          if (idx >= 0) waiters.splice(idx, 1);
+          reject(signal?.reason);
+        };
+        signal?.addEventListener('abort', onAbort, { once: true });
+        waiters.push(entry);
+      }),
+  };
+  const advance = async (ms: number) => {
+    now += ms;
+    for (const entry of [...waiters]) {
+      if (entry.at <= now) {
+        const idx = waiters.indexOf(entry);
+        if (idx >= 0) waiters.splice(idx, 1);
+        entry.resolve();
+      }
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+  };
+
+  const blockers = Array.from({ length: LIFECYCLE_DEFAULTS.nativeStartupConcurrency }, () => ({
+    entered: gate(),
+    release: gate(),
+  }));
+  const held = blockers.map((slot) =>
+    nativeStartupAdmission.run(async () => {
+      slot.entered.resolve();
+      await slot.release.promise;
+    })
+  );
+  await Promise.all(blockers.map((slot) => slot.entered.promise));
+
+  const control = createNativeOpenControl(20_000, 15_000, clock);
+  const work = vi.fn(async () => 'should-not-run');
+  const queued = runNativeOpenAdmission(control, clock, work);
+  const rejected = expect(queued).rejects.toThrow('Native session open deadline expired.');
+
+  try {
+    await advance(5_000);
+    await rejected;
+    expect(work).not.toHaveBeenCalled();
+  } finally {
+    control.disarm();
+    for (const slot of blockers) slot.release.resolve();
+    await Promise.all(held);
+  }
 });
 
 it('removes cancelled queued starts without launching and leaves the current start unchanged', async () => {

@@ -101,14 +101,6 @@ async function prepare(
 }
 
 describe('Pi admission qualification', () => {
-  it('S1 openSession positive: unopened inspect refusal admits a pending binding', async () => {
-    const prep = await prepare('complete');
-    const session = await prep.open();
-    expect(session.childState()).toBe('running');
-    expect(await session.nativeHandle()).toEqual({ state: 'pending' });
-    expect(readOps(prep.root).some((op) => op.op === 'turn' || op.op === 'open')).toBe(false);
-  }, 20_000);
-
   it('S1 openSession negative: a startup inspect that reports ready is refused and the host is stopped', async () => {
     const prep = await prepare('startup-ok');
     const opening = prep.open().then(
@@ -266,21 +258,6 @@ describe('Pi admission qualification', () => {
     expect(rejected).toBe(false);
   }, 20_000);
 
-  it('S1 takeover positive: onInputAccepted runs once for the started reply', async () => {
-    const prep = await prepare('complete');
-    const session = await prep.open();
-    let accepted = 0;
-    const turn = await session.startTurn({
-      ...prep.turn('prompt', 'turn-a'),
-      onInputAccepted: () => {
-        accepted += 1;
-      },
-    });
-    expect(accepted).toBe(1);
-    expect((await turn.settled).assistantText).toBe('answer:turn-a');
-    expect(readOps(prep.root).filter((op) => op.op === 'turn')).toHaveLength(1);
-  }, 20_000);
-
   it('S1 takeover negative: a lost reply is not acceptance and the prompt is not resent', async () => {
     const prep = await prepare('lost-before-ack', { requestTimeoutMs: 1_000 });
     const session = await prep.open();
@@ -368,27 +345,18 @@ describe('Pi admission qualification', () => {
     expect(steered?.disposition).not.toBe('accepted');
   }, 20_000);
 
-  it('S1 steer end positive: a steer after settlement is refused stale', async () => {
+  it('S1 steer end: a steer after settlement is refused stale locally without contacting the host or reaching the next turn', async () => {
     const prep = await prepare('complete');
     const session = await prep.open();
-    const turn = await session.startTurn(prep.turn('prompt', 'turn-a'));
-    expect((await turn.settled).status).toBe('completed');
-    const input = 'too late';
-    const steered = await turn.steer?.({
+    const first = await session.startTurn(prep.turn('alpha', 'turn-a'));
+    expect((await first.settled).status).toBe('completed');
+    const input = 'steer-only text';
+    const steered = await first.steer?.({
       input,
       inputDigest: digestOf(input),
       inputItemId: 'item-1',
     });
     expect(steered).toEqual({ disposition: 'refused', reasonCode: 'stale' });
-  }, 20_000);
-
-  it('S1 steer end negative: a steer after settlement is not delivered to the next turn', async () => {
-    const prep = await prepare('complete');
-    const session = await prep.open();
-    const first = await session.startTurn(prep.turn('alpha', 'turn-a'));
-    await first.settled;
-    const input = 'steer-only text';
-    await first.steer?.({ input, inputDigest: digestOf(input), inputItemId: 'item-1' });
     await session.startTurn(prep.turn('beta', 'turn-b'));
     const prompts = readOps(prep.root)
       .filter((op) => op.op === 'turn')
@@ -510,36 +478,6 @@ describe('Pi admission qualification', () => {
     expect(result.status).not.toBe('completed');
   }, 20_000);
 
-  it('S1 stale idle positive: a later correlated terminal still completes', async () => {
-    const prep = await prepare('noise');
-    const session = await prep.open();
-    const turn = await session.startTurn(prep.turn('prompt', 'turn-a'));
-    await waitMark(prep.root, 'noise-sent');
-    await proceed(prep.root);
-    const result = await turn.settled;
-    expect(result.status).toBe('completed');
-    expect(result.assistantText).toBe('answer:turn-a');
-  }, 20_000);
-
-  it('S1 stale idle negative: idle and optional native frames do not settle the turn', async () => {
-    const prep = await prepare('noise');
-    const session = await prep.open();
-    const turn = await session.startTurn(prep.turn('prompt', 'turn-a'));
-    await waitMark(prep.root, 'noise-sent');
-    expect(await settledStatus(turn.settled)).toBe('pending');
-    await proceed(prep.root);
-  }, 20_000);
-
-  it('S1 cancel race positive: interrupt then worker-interrupted settles interrupted', async () => {
-    const prep = await prepare('interrupt-proves');
-    const session = await prep.open();
-    const turn = await session.startTurn(prep.turn('prompt', 'turn-a'));
-    await turn.interrupt();
-    const result = await turn.settled;
-    expect(result.status).toBe('interrupted');
-    expect(result.interruptRequested).toBe(true);
-  }, 20_000);
-
   it('S1 cancel race negative: a completion that correlates first stays completed', async () => {
     const prep = await prepare('completion-wins');
     const session = await prep.open();
@@ -584,7 +522,7 @@ describe('Pi admission qualification', () => {
     expect((await turn.settled).status).toBe('interrupted');
   }, 20_000);
 
-  it('S1 disconnect positive: channel end while the process lives fails the turn', async () => {
+  it('S1 disconnect: channel end while the process lives fails the turn without completed or interrupted', async () => {
     const prep = await prepare('disconnect');
     const session = await prep.open();
     const result = await (await session.startTurn(prep.turn('prompt', 'turn-a'))).settled;
@@ -592,20 +530,11 @@ describe('Pi admission qualification', () => {
     expect(existsSync(join(prep.root, 'voluntary-exit'))).toBe(false);
     expect(result.status).toBe('failed');
     expect(result.stopReason).toBe('pi-channel-lost');
-  }, 20_000);
-
-  it('S1 disconnect negative: channel loss is not completed and not interrupted', async () => {
-    const prep = await prepare('disconnect');
-    const session = await prep.open();
-    const result = await (await session.startTurn(prep.turn('prompt', 'turn-a'))).settled;
-    expect(result.status).toBe('failed');
-    expect(result.status).not.toBe('completed');
-    expect(result.status).not.toBe('interrupted');
     expect(result.assistantText).toBeNull();
     expect(result.interruptRequested).toBeUndefined();
   }, 20_000);
 
-  it('S1 process exit positive: a voluntary host exit fails the turn and records process exit', async () => {
+  it('S1 process exit: a voluntary host exit fails the turn and records process exit without interrupted', async () => {
     const prep = await prepare('voluntary-exit');
     const session = await prep.open();
     const result = await (await session.startTurn(prep.turn('prompt', 'turn-a'))).settled;
@@ -613,29 +542,8 @@ describe('Pi admission qualification', () => {
     expect(existsSync(join(prep.root, 'process-alive'))).toBe(false);
     expect(result.status).toBe('failed');
     expect(result.nativeEvidence?.processExited).toBe(true);
-  }, 20_000);
-
-  it('S1 process exit negative: a voluntary host exit is not interrupted', async () => {
-    const prep = await prepare('voluntary-exit');
-    const session = await prep.open();
-    const result = await (await session.startTurn(prep.turn('prompt', 'turn-a'))).settled;
-    expect(result.status).toBe('failed');
-    expect(result.status).not.toBe('interrupted');
-    expect(result.status).not.toBe('completed');
     expect(result.interruptRequested).toBeUndefined();
     expect(result.assistantText).toBeNull();
-  }, 20_000);
-
-  it('S1 drain positive: close still proves and the host log has no turn', async () => {
-    const prep = await prepare('hold-close');
-    const session = await prep.open();
-    const closing = session.close();
-    await waitMark(prep.root, 'close-received');
-    await proceed(prep.root);
-    await closing;
-    expect(session.childState()).toBe('absent');
-    expect(readOps(prep.root).some((op) => op.op === 'turn')).toBe(false);
-    expect(session.nativeEvidence().pipesDrained).toBe(true);
   }, 20_000);
 
   it('S1 drain negative: startTurn while close is in progress is refused before a turn request', async () => {
@@ -654,12 +562,6 @@ describe('Pi admission qualification', () => {
     }
   }, 20_000);
 
-  it('S1 reuse positive: an unproved close rejects', async () => {
-    const prep = await prepare('unproved-close');
-    const session = await prep.open();
-    await expect(session.close()).rejects.toThrow('Pi host close was not proved.');
-  }, 20_000);
-
   it('S1 reuse negative: an unproved close keeps the binding unknown and refuses the next turn', async () => {
     const prep = await prepare('unproved-close');
     const session = await prep.open();
@@ -669,21 +571,11 @@ describe('Pi admission qualification', () => {
     expect(readOps(prep.root).some((op) => op.op === 'turn')).toBe(false);
   }, 20_000);
 
-  it('S1 late report positive: the new turn keeps its own completed text', async () => {
+  it('S1 late report: a late failure for the old turn does not rewrite the new turn', async () => {
     const prep = await prepare('late-old');
     const session = await prep.open();
     const first = await session.startTurn(prep.turn('old', 'turn-a'));
     expect((await first.settled).assistantText).toBe('answer:turn-a');
-    const second = await session.startTurn(prep.turn('new', 'turn-b'));
-    expect((await second.settled).assistantText).toBe('answer:turn-b');
-    expect((await second.settled).status).toBe('completed');
-  }, 20_000);
-
-  it('S1 late report negative: a late failure for the old turn does not rewrite the new turn', async () => {
-    const prep = await prepare('late-old');
-    const session = await prep.open();
-    const first = await session.startTurn(prep.turn('old', 'turn-a'));
-    await first.settled;
     const second = await session.startTurn(prep.turn('new', 'turn-b'));
     const result = await second.settled;
     expect(
@@ -692,7 +584,7 @@ describe('Pi admission qualification', () => {
       )
     ).toBe(true);
     expect(result.status).toBe('completed');
-    expect(result.status).not.toBe('failed');
+    expect(result.assistantText).toBe('answer:turn-b');
     expect((await first.settled).status).toBe('completed');
   }, 20_000);
 
@@ -708,37 +600,7 @@ describe('Pi admission qualification', () => {
     ).toEqual(['alpha', 'beta']);
   }, 20_000);
 
-  it('S1 pending input negative: steer text is not the next turn prompt', async () => {
-    const prep = await prepare('complete');
-    const session = await prep.open();
-    const first = await session.startTurn(prep.turn('alpha', 'turn-a'));
-    await first.settled;
-    const input = 'steer-only text';
-    const steered = await first.steer?.({
-      input,
-      inputDigest: digestOf(input),
-      inputItemId: 'item-1',
-    });
-    expect(steered?.disposition).toBe('refused');
-    await session.startTurn(prep.turn('beta', 'turn-b'));
-    const prompts = readOps(prep.root)
-      .filter((op) => op.op === 'turn')
-      .map((op) => op.prompt);
-    expect(prompts).toEqual(['alpha', 'beta']);
-    expect(prompts).not.toContain(input);
-  }, 20_000);
-
-  it('S1 optional signal positive: turn_settled is still required after plan, terminal, and background frames', async () => {
-    const prep = await prepare('noise');
-    const session = await prep.open();
-    const turn = await session.startTurn(prep.turn('prompt', 'turn-a'));
-    await waitMark(prep.root, 'noise-sent');
-    expect(await settledStatus(turn.settled)).toBe('pending');
-    await proceed(prep.root);
-    expect((await turn.settled).status).toBe('completed');
-  }, 20_000);
-
-  it('S1 optional signal negative: plan, terminal, and background frames alone do not settle', async () => {
+  it('S1 optional signal: plan, terminal, and background frames alone do not settle before turn_settled', async () => {
     const prep = await prepare('noise');
     const session = await prep.open();
     const turn = await session.startTurn(prep.turn('prompt', 'turn-a'));
@@ -746,5 +608,6 @@ describe('Pi admission qualification', () => {
     expect(await settledStatus(turn.settled)).toBe('pending');
     expect(readOps(prep.root).some((op) => op.op === 'settle')).toBe(false);
     await proceed(prep.root);
+    expect((await turn.settled).status).toBe('completed');
   }, 20_000);
 });

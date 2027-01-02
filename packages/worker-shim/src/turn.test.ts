@@ -17,7 +17,7 @@ import { classifyDeepSeekStop, deepseekResidentAdapter } from './adapters/deepse
 import { createOpenCodeAdapter, OPENCODE_PROVIDER_ID } from './adapters/opencode.js';
 import { projectPiTurnSettlement } from './adapters/pi.js';
 import type { SandboxIntegrationClient } from './integration-client.js';
-import { emitRuntimeFact } from './runtime-capture.js';
+import { NativeRuntimeCapture } from './runtime-capture.js';
 import type { FakeChildProcess } from './test-support/fake-child-process.js';
 import { isNativeSettlementUnknown, redactDiagnosticOutput, runResidentTurn } from './turn.js';
 
@@ -828,35 +828,17 @@ async function e8Admission(bound: unknown, value: 'on' | 'off' = 'on', publishNa
         nativeHandle: async () => ({ state: 'pending' }),
         startTurn: async (input) => {
           capture = input.runtimeCapture;
-          if (publishNative)
-            await emitRuntimeFact(
-              input.runtimeCapture,
-              { sourceRef: 'e8-native', sourceSequence: 0 },
-              {
-                kind: 'runtime-log',
-                runtimeOriginRef: null,
-                coverage: 'collecting',
-                native: {
-                  harness: 'pi',
-                  authoredVersion: 'authored-label-not-measured',
-                  measuredVersion: null,
-                  imageDigest: null,
-                  format: 'application/octet-stream',
-                  preLaunchWatermark: 0,
-                  range: { start: 0, end: 2 },
-                  observedBytes: 2,
-                  retainedBytes: 2,
-                  omittedBytes: 0,
-                  sourceEnded: false,
-                  logSource: 'stderr',
-                },
-              },
-              {
-                bytes: Buffer.from('ok'),
-                mediaType: 'application/octet-stream',
-                boundary: 'native-content-v1',
-              } as Parameters<typeof emitRuntimeFact>[3]
-            );
+          if (publishNative) {
+            const nativeCapture = new NativeRuntimeCapture(input.runtimeCapture);
+            await nativeCapture.write('e8-native', Buffer.from('ok'), {
+              harness: 'pi',
+              format: 'application/octet-stream',
+              runtimeOriginRef: null,
+              logSource: 'stderr',
+            });
+            nativeCapture.end('e8-native');
+            await nativeCapture.finish();
+          }
           return {
             interrupt: async () => undefined,
             settled: Promise.resolve({
@@ -876,17 +858,35 @@ async function e8Admission(bound: unknown, value: 'on' | 'off' = 'on', publishNa
 
 // RET Native Transcripts And Runtime Logs: pass the selected immutable bound and authored provenance, never measured identity.
 it('RET E8 supplies the selected AEP bound and authored version without manufacturing measured identity', async () => {
-  const f = await e8Admission(7);
+  const f = await e8Admission(7, 'on', true);
   expect(f.result).toEqual({ status: 'completed' });
   expect(f.capture).toMatchObject({
     nativeLogMaxBytes: 7,
     authoredVersion: 'authored-label-not-measured',
   });
   expect(f.capture?.captureCoverage).toEqual({ scope: 'workspace', value: 'on' });
-  expect((f.capture as unknown as { measuredVersion?: unknown }).measuredVersion ?? null).toBe(
-    null
-  );
-  expect((f.capture as unknown as { imageDigest?: unknown }).imageDigest ?? null).toBe(null);
+  const recorded = f.transmitted
+    .filter((record) => record.event.type === 'observation.recorded')
+    .map(
+      (record) =>
+        record.event.data as {
+          content: { state: string };
+          fact: {
+            native?: {
+              authoredVersion: string;
+              measuredVersion: unknown;
+              imageDigest: unknown;
+            };
+          };
+        }
+    )
+    .find((data) => data.fact.native !== undefined);
+  expect(recorded?.content.state).toBe('expected');
+  expect(recorded?.fact.native).toMatchObject({
+    authoredVersion: 'authored-label-not-measured',
+    measuredVersion: null,
+    imageDigest: null,
+  });
   const off = await e8Admission(7, 'off');
   expect(off.capture?.captureCoverage).toEqual({ scope: 'workspace', value: 'off' });
   expect(off.capture).toMatchObject({ nativeLogMaxBytes: 7 });

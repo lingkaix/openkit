@@ -7,7 +7,7 @@
  * - docs/core/sandbox.md#draining
  */
 
-import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
+import { type ChildProcess, spawnSync } from 'node:child_process';
 import { EventEmitter, once } from 'node:events';
 import * as fs from 'node:fs';
 import {
@@ -621,21 +621,47 @@ os.read(0, 1)
 
     const proc = await startSupervisedProcess({
       command: process.execPath,
-      args: ['-e', 'setInterval(() => {}, 1000)'],
+      args: ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000)'],
       env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
     });
     const rootStat = readRealProcStat(proc.pid)!;
     trackedSurvivors.push({ pid: proc.pid, startTimeTicks: rootStat.startTimeTicks });
 
+    // Synthetic PIDs placed in /proc:
+    // - recycledSeedPid shares root's ppid and session but has earlier startTimeTicks (rejected by >= parentTicks / >= rootTicks).
+    // - knownChildPid is a valid child on census 1 (recorded in knownMembers) and recycled on census 2+ (rejected by startTimeTicks equality at census).
+    // - preSignalReusedPid stays valid through census 1 and census 2, then changes identity right before the immediate pre-signal read in signalVerifiedClosure.
     const recycledSeedPid = 999_991;
     const victimChildPid = 999_992;
-    const wrappedTicks = String(BigInt(rootStat.startTimeTicks) + 50_000n);
+    const knownChildPid = 999_993;
+    const reusedVictimPid = 999_994;
+    const unrelatedSessionPid = 999_995;
+    const preSignalReusedPid = 999_996;
+    const fictitiousPids = new Set([
+      recycledSeedPid,
+      victimChildPid,
+      knownChildPid,
+      reusedVictimPid,
+      unrelatedSessionPid,
+      preSignalReusedPid,
+    ]);
     const earlyTicks = String(BigInt(rootStat.startTimeTicks) - 100n);
+    const knownInitialTicks = String(BigInt(rootStat.startTimeTicks) + 10n);
+    const wrappedTicks = String(BigInt(rootStat.startTimeTicks) + 50_000n);
+    let knownReads = 0;
+    let preSignalReads = 0;
 
     vi.mocked(fs.readdirSync).mockImplementation(((targetPath: fs.PathLike, options?: unknown) => {
       if (String(targetPath) === '/proc') {
         const real = actualFs.readdirSync('/proc');
-        return [...real, String(recycledSeedPid), String(victimChildPid)] as never;
+        return [
+          ...real,
+          String(recycledSeedPid),
+          String(victimChildPid),
+          String(knownChildPid),
+          String(preSignalReusedPid),
+          ...(knownReads >= 1 ? [String(reusedVictimPid)] : []),
+        ] as never;
       }
       return actualFs.readdirSync(targetPath, options as never);
     }) as typeof fs.readdirSync);
@@ -646,54 +672,113 @@ os.read(0, 1)
     ) => {
       const textPath = String(targetPath);
       if (textPath === `/proc/${recycledSeedPid}/stat`) {
-        // Different session AND startTimeTicks earlier than root: must be rejected before walking victimChildPid.
-        return `${recycledSeedPid} (recycled) S 1 ${recycledSeedPid} ${recycledSeedPid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${earlyTicks} 0 0\n` as never;
+        return `${recycledSeedPid} (recycled) S ${proc.pid} ${proc.pid} ${proc.pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${earlyTicks} 0 0\n` as never;
       }
       if (textPath === `/proc/${victimChildPid}/stat`) {
         return `${victimChildPid} (victim) S ${recycledSeedPid} ${recycledSeedPid} ${recycledSeedPid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${wrappedTicks} 0 0\n` as never;
       }
-      return actualFs.readFileSync(targetPath, options as never);
-    }) as typeof fs.readFileSync);
-
-    const killSpy = vi.spyOn(process, 'kill');
-    const stopped = await proc.stop({
-      deadline: new LifecycleDeadline(1_500, 800),
-      termGraceMs: 100,
-    });
-    expect(stopped.stopProved).toBe(true);
-    const signaledPids = killSpy.mock.calls.map(([target]) => target);
-    expect(signaledPids).not.toContain(recycledSeedPid);
-    expect(signaledPids).not.toContain(-recycledSeedPid);
-    expect(signaledPids).not.toContain(victimChildPid);
-    expect(signaledPids).not.toContain(-victimChildPid);
-
-    // Subcase B: wrapped root startTimeTicks proves session ended and sends zero signals; non-leader spawnOverride never sends -pid.
-    killSpy.mockClear();
-    const nonLeader = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    const nonLeaderStat = readRealProcStat(nonLeader.pid!)!;
-    trackedSurvivors.push({ pid: nonLeader.pid!, startTimeTicks: nonLeaderStat.startTimeTicks });
-    const wrappedProc = await startSupervisedProcess({
-      command: process.execPath,
-      args: [],
-      env: {},
-      spawnOverride: () => nonLeader,
-    });
-    vi.mocked(fs.readFileSync).mockImplementation(((
-      targetPath: fs.PathOrFileDescriptor,
-      options?: unknown
-    ) => {
-      if (String(targetPath) === `/proc/${nonLeader.pid}/stat`) {
-        return `${nonLeader.pid} (wrapped) S 1 ${nonLeader.pid} ${nonLeader.pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${String(BigInt(nonLeaderStat.startTimeTicks) + 999n)} 0 0\n` as never;
+      if (textPath === `/proc/${knownChildPid}/stat`) {
+        knownReads += 1;
+        if (knownReads === 1) {
+          return `${knownChildPid} (child) S ${proc.pid} ${proc.pid} ${proc.pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${knownInitialTicks} 0 0\n` as never;
+        }
+        return `${knownChildPid} (reused) S 1 ${knownChildPid} ${knownChildPid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${wrappedTicks} 0 0\n` as never;
+      }
+      if (textPath === `/proc/${reusedVictimPid}/stat`) {
+        if (knownReads < 2) {
+          const err = new Error('ENOENT') as NodeJS.ErrnoException;
+          err.code = 'ENOENT';
+          throw err;
+        }
+        return `${reusedVictimPid} (reused-child) S ${knownChildPid} ${knownChildPid} ${knownChildPid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${wrappedTicks} 0 0\n` as never;
+      }
+      if (textPath === `/proc/${preSignalReusedPid}/stat`) {
+        preSignalReads += 1;
+        if (preSignalReads <= 2) {
+          return `${preSignalReusedPid} (pre-signal-child) S ${proc.pid} ${proc.pid} ${proc.pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${knownInitialTicks} 0 0\n` as never;
+        }
+        return `${preSignalReusedPid} (pre-signal-reused) S 1 ${preSignalReusedPid} ${preSignalReusedPid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${wrappedTicks} 0 0\n` as never;
       }
       return actualFs.readFileSync(targetPath, options as never);
     }) as typeof fs.readFileSync);
-    nonLeader.stdout.destroy();
-    nonLeader.stderr.destroy();
-    await wrappedProc.stop({ deadline: new LifecycleDeadline(300, 150), termGraceMs: 50 });
-    expect(killSpy.mock.calls.map(([target]) => target)).not.toContain(-nonLeader.pid!);
-    expect(killSpy.mock.calls.map(([target]) => target)).not.toContain(nonLeader.pid!);
+
+    const realKill = process.kill.bind(process);
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation(((
+      target: number,
+      signal?: string | number
+    ) => {
+      if (fictitiousPids.has(Math.abs(target))) {
+        return true;
+      }
+      return realKill(target, signal);
+    }) as typeof process.kill);
+    try {
+      const stopped = await proc.stop({
+        deadline: new LifecycleDeadline(1_500, 800),
+        termGraceMs: 100,
+      });
+      expect(stopped.stopProved).toBe(true);
+      expect(knownReads).toBeGreaterThanOrEqual(2);
+      expect(preSignalReads).toBeGreaterThanOrEqual(3);
+      const signaledPids = killSpy.mock.calls.map(([target]) => target);
+      for (const pid of [
+        recycledSeedPid,
+        victimChildPid,
+        knownChildPid,
+        reusedVictimPid,
+        preSignalReusedPid,
+      ]) {
+        expect(signaledPids).not.toContain(pid);
+        expect(signaledPids).not.toContain(-pid);
+      }
+
+      // Subcase B: wrapped session-leader root startTimeTicks proves the original session ended and sends zero signals even when an unrelated process shares the old session ID.
+      killSpy.mockClear();
+      const leaderProc = await startSupervisedProcess({
+        command: process.execPath,
+        args: ['-e', 'setInterval(() => {}, 1000)'],
+        env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+      });
+      const leaderStat = readRealProcStat(leaderProc.pid)!;
+      trackedSurvivors.push({ pid: leaderProc.pid, startTimeTicks: leaderStat.startTimeTicks });
+      vi.mocked(fs.readdirSync).mockImplementation(((
+        targetPath: fs.PathLike,
+        options?: unknown
+      ) => {
+        if (String(targetPath) === '/proc') {
+          const real = actualFs.readdirSync('/proc');
+          return [...real, String(unrelatedSessionPid)] as never;
+        }
+        return actualFs.readdirSync(targetPath, options as never);
+      }) as typeof fs.readdirSync);
+      vi.mocked(fs.readFileSync).mockImplementation(((
+        targetPath: fs.PathOrFileDescriptor,
+        options?: unknown
+      ) => {
+        const textPath = String(targetPath);
+        if (textPath === `/proc/${leaderProc.pid}/stat`) {
+          return `${leaderProc.pid} (wrapped) S 1 ${leaderProc.pid} ${leaderProc.pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${String(BigInt(leaderStat.startTimeTicks) + 999n)} 0 0\n` as never;
+        }
+        if (textPath === `/proc/${unrelatedSessionPid}/stat`) {
+          return `${unrelatedSessionPid} (unrelated) S 1 ${leaderProc.pid} ${leaderProc.pid} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 ${String(BigInt(leaderStat.startTimeTicks) + 1000n)} 0 0\n` as never;
+        }
+        return actualFs.readFileSync(targetPath, options as never);
+      }) as typeof fs.readFileSync);
+      leaderProc.stdout.destroy();
+      leaderProc.stderr.destroy();
+      const wrappedStopped = await leaderProc.stop({
+        deadline: new LifecycleDeadline(300, 150),
+        termGraceMs: 50,
+      });
+      expect(wrappedStopped.stopProved).toBe(true);
+      const subcaseBSignals = killSpy.mock.calls.map(([target]) => target);
+      expect(subcaseBSignals).not.toContain(-leaderProc.pid);
+      expect(subcaseBSignals).not.toContain(leaderProc.pid);
+      expect(subcaseBSignals).not.toContain(unrelatedSessionPid);
+      expect(subcaseBSignals).not.toContain(-unrelatedSessionPid);
+    } finally {
+      killSpy.mockRestore();
+    }
   });
 
   it('W3 distinguishes cwd_invalid, executable_missing, permission_denied, and pre-aborted signal', async () => {
@@ -795,7 +880,7 @@ os.read(0, 1)
         return res;
       });
 
-    await delay(30);
+    await vi.waitFor(() => expect(clock.pendingSleepers()).toBeGreaterThan(0));
     expect(settled).toBe(false);
 
     // Advance workRemainingMs (nativeStopMs 10_000 - nativeStopCleanupTailMs 4_000 = 6_000 ms) so graceful times out into SIGTERM.

@@ -378,8 +378,8 @@ it('gives a fresh home the neutral identity and keeps the requested objective', 
     const text = requestTexts(request!).join('\n');
     expect(text).toContain(identity);
     expect(text).toContain(prompt);
-    expect(text).not.toContain('You are OpenCode, a coding agent');
-    expect(JSON.stringify(request!.body.tools ?? '')).not.toBe('[]');
+    expect(text).not.toContain('You are an AI agent running in OpenCode, a coding agent harness');
+    expect(Array.isArray(request!.body.tools) && request!.body.tools.length > 0).toBe(true);
   }
   const slot = readFileSync(join(home, 'opencode.json'), 'utf8');
   expect(slot).toContain(identity);

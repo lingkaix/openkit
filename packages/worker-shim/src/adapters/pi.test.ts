@@ -853,7 +853,21 @@ describe('Pi frame projection', () => {
   it('ignores unknown events and bounds the frame reader', () => {
     expect(PI_CHANNEL_FRAME_MAX_BYTES).toBe(6 * PI_RESULT_CONTENT_MAX_BYTES + 64 * 1024);
     expect(parsePiHostFrame('{"event":"future_widget","detail":1}')).toEqual({ kind: 'ignored' });
-    expect(parsePiHostFrame('{"event":"turn_settled","turnId":"t"}')).toEqual({ kind: 'invalid' });
+    expect(
+      parsePiHostFrame(
+        '{"event":"turn_settled","turnId":"t","nativeHandle":{"state":"pending"},"compactionEntryIds":[]}'
+      )
+    ).toEqual({ kind: 'invalid' });
+    expect(
+      parsePiHostFrame(
+        '{"event":"turn_settled","turnId":"t","outcome":{"status":"completed","assistantText":"ok","reason":"pi-stop"},"compactionEntryIds":[]}'
+      )
+    ).toEqual({ kind: 'invalid' });
+    expect(
+      parsePiHostFrame(
+        '{"event":"turn_settled","turnId":"t","outcome":{"status":"completed","assistantText":"ok","reason":"pi-stop"},"nativeHandle":{"state":"pending"}}'
+      )
+    ).toEqual({ kind: 'invalid' });
     expect(
       parsePiHostFrame('{"id":1,"ok":false,"error":{"code":"future-code","message":"no"}}')
     ).toEqual({ kind: 'invalid' });
@@ -2050,67 +2064,67 @@ describe('Pi controlled channel faults', () => {
     expect(kill).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['malformed', 'partial', 'duplicate', 'native', 'native-inline', 'omitted'])(
+  it.each(['clean', 'malformed', 'partial', 'duplicate', 'native', 'native-inline', 'omitted'])(
     'landing parses the %s channel tail after exit before close proof',
     async (tail) => {
       let channel!: Duplex;
       const { dirs, session } = await peer('ordinary', undefined, {
-        closeExitTimeoutMs: 100,
+        closeExitTimeoutMs: 1_000,
         observeChannel: (value) => {
           channel = value;
         },
       });
       await (await session.startTurn(turnInput(dirs))).settled;
-      const child = spawnControl.children.at(-1)!;
-      const write = channel.write.bind(channel);
-      vi.spyOn(channel, 'write').mockImplementation(((
-        bytes: unknown,
-        callback?: (error?: Error) => void
-      ) => {
-        const request = JSON.parse(String(bytes));
-        if (request.op !== 'close') return write(bytes as string);
-        callback?.();
-        channel.emit(
-          'data',
-          Buffer.from(
-            `${JSON.stringify({ id: request.id, ok: true, result: { state: 'closed' } })}\n${tail === 'native-inline' ? `${JSON.stringify({ event: 'native', turnId: 'tu_00000000-0000-7e49-8268-e35715b55d0c', data: { type: 'message_end' } })}\n` : ''}`
-          )
-        );
-        setImmediate(() => {
-          child.emit('exit', 0, null);
-          channel.emit(
-            'data',
-            Buffer.from(
-              tail === 'native-inline'
-                ? '\n'
-                : tail === 'malformed'
-                  ? '{bad}\n'
-                  : tail === 'partial'
-                    ? '{"event":'
-                    : tail === 'omitted'
-                      ? `${JSON.stringify({ event: 'native_omitted', turnId: 'tu_00000000-0000-7e49-8268-e35715b55d0c' })}\n`
-                      : tail === 'native'
-                        ? `${JSON.stringify({ event: 'native', turnId: 'tu_00000000-0000-7e49-8268-e35715b55d0c', data: { type: 'message_end' } })}\n`
-                        : `${JSON.stringify({
-                            event: 'turn_settled',
-                            turnId: 'tu_00000000-0000-7e49-8268-e35715b55d0c',
-                            outcome: { status: 'failed', reason: 'pi-prompt-failed' },
-                            nativeHandle: { state: 'pending' },
-                            compactionEntryIds: [],
-                          })}\n`
-            )
-          );
-          channel.emit('end');
-          child.stdout!.emit('end');
-          child.stderr!.emit('end');
-        });
-        return true;
-      }) as typeof channel.write);
-      await expect(session.close()).rejects.toThrow('not proved');
-      expect(session.nativeEvidence?.()).toMatchObject({
-        processExited: true,
+      const emit = channel.emit.bind(channel);
+      let injectedTail = false;
+      vi.spyOn(channel, 'emit').mockImplementation((event, ...args) => {
+        if (event === 'data' && tail === 'native-inline') {
+          const text = Buffer.from(args[0] as Buffer).toString('utf8');
+          if (text.includes('"state":"closed"')) {
+            return emit(
+              event,
+              Buffer.from(
+                `${text}${JSON.stringify({ event: 'native', turnId: 'tu_00000000-0000-7e49-8268-e35715b55d0c', data: { type: 'message_end' } })}\n`
+              )
+            );
+          }
+        }
+        if (event === 'end' && !injectedTail) {
+          injectedTail = true;
+          const tailPayload =
+            tail === 'clean' || tail === 'native-inline'
+              ? '\n'
+              : tail === 'malformed'
+                ? '{bad}\n'
+                : tail === 'partial'
+                  ? '{"event":'
+                  : tail === 'omitted'
+                    ? `${JSON.stringify({ event: 'native_omitted', turnId: 'tu_00000000-0000-7e49-8268-e35715b55d0c' })}\n`
+                    : tail === 'native'
+                      ? `${JSON.stringify({ event: 'native', turnId: 'tu_00000000-0000-7e49-8268-e35715b55d0c', data: { type: 'message_end' } })}\n`
+                      : `${JSON.stringify({
+                          event: 'turn_settled',
+                          turnId: 'tu_00000000-0000-7e49-8268-e35715b55d0c',
+                          outcome: { status: 'failed', reason: 'pi-prompt-failed' },
+                          nativeHandle: { state: 'pending' },
+                          compactionEntryIds: [],
+                        })}\n`;
+          emit('data', Buffer.from(tailPayload));
+        }
+        return emit(event, ...args);
       });
-      expect(session.nativeEvidence?.()).not.toHaveProperty('persistencePreservingClose');
+      if (tail === 'clean') {
+        await expect(session.close()).resolves.toBeUndefined();
+        expect(session.nativeEvidence?.()).toMatchObject({
+          processExited: true,
+          pipesDrained: true,
+        });
+      } else {
+        await expect(session.close()).rejects.toThrow('not proved');
+        expect(session.nativeEvidence?.()).toMatchObject({
+          processExited: true,
+        });
+      }
     }
   );
 
@@ -2481,7 +2495,7 @@ describe('Pi controlled channel faults', () => {
 });
 
 it.each(['setting', 'project-setting', 'late-registration'] as const)(
-  'M4 adapter permits user-configured codemode from %s',
+  'M4 Turn runs with user-configured codemode from %s and exposes codemode only on late-registration',
   async (source) => {
     const f = await fixture(() => ({ text: 'codemode setup permitted' }));
     const agentDir = piAgentDirectory(f.dirs.stateRoot);
@@ -2526,6 +2540,12 @@ export default function(pi) { pi.on('session_start', () => {
     expect(await readFile(join(agentDir, 'mcp.json'), 'utf8')).toBe(nativeMcp);
     expect(local.log.filter((entry) => entry.method === 'tools/call')).toHaveLength(0);
     expect(f.inference.requests).toHaveLength(1);
+    const toolNames = f.inference.requests[0]?.body.tools?.map((tool) => tool.function.name) ?? [];
+    if (source === 'late-registration') {
+      expect(toolNames).toContain('codemode');
+    } else {
+      expect(toolNames).not.toContain('codemode');
+    }
     expect(f.capability.log.filter((entry) => entry.method === 'tools/call')).toHaveLength(0);
     await session.close();
   },
@@ -2933,7 +2953,6 @@ describe('Pi resident host', () => {
       expect(f.inference.requests).toHaveLength(beforeInspect);
       if (ready.state !== 'ready') throw new Error('handle was not ready');
       const text = handleText(ready.reference);
-      expect(digestOf(ready.reference)).toBe(digestOf(text));
       const { path } = JSON.parse(text) as { path: string };
       const planted = join(f.dirs.stateRoot, 'memory', 'notes.md');
       await mkdir(dirname(planted), { recursive: true });
@@ -3362,10 +3381,9 @@ export default function (pi) {
         choice: null,
         type: 'permission',
       });
-      expect(session.unsupportedUiMethods).toEqual(
-        expect.arrayContaining(['confirm', 'setWidget', 'select'])
+      expect(new Set(session.unsupportedUiMethods)).toEqual(
+        new Set(['confirm', 'setWidget', 'select'])
       );
-      expect(session.unsupportedUiMethods).not.toContain('allow');
       const ready = await session.nativeHandle();
       if (ready.state !== 'ready') throw new Error('handle was not ready');
       const { path } = JSON.parse(handleText(ready.reference)) as { path: string };

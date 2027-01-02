@@ -334,7 +334,11 @@ describe('incremental Codex capture', () => {
             record.fact.kind !== 'coverage'
         )
       ).toEqual([]);
-      expect(JSON.stringify(f.received)).not.toContain('untrusted descendant body');
+      const receivedText = [
+        JSON.stringify(f.received.map(({ record }) => record)),
+        ...f.received.map(({ body }) => (body ? Buffer.from(body).toString('utf8') : '')),
+      ].join('\n');
+      expect(receivedText).not.toContain('untrusted descendant body');
     } finally {
       await capture.invalidate();
       await rm(f.home, { recursive: true, force: true });
@@ -506,9 +510,18 @@ describe('incremental Codex capture', () => {
           expect(f.received.every(({ body }) => body === undefined)).toBe(true);
           expect(tools.every(({ record }) => record.content.state === 'off')).toBe(true);
         }
-        expect(JSON.stringify(f.received)).not.toContain('hidden-');
+        const receivedText = [
+          JSON.stringify(f.received.map(({ record }) => record)),
+          ...f.received.map(({ body }) => (body ? Buffer.from(body).toString('utf8') : '')),
+        ].join('\n');
+        expect(receivedText).not.toContain('hidden-');
         await capture.finalize();
         expect(f.received.some(({ record }) => record.fact.coverage === 'ended')).toBe(true);
+        const finalReceivedText = [
+          JSON.stringify(f.received.map(({ record }) => record)),
+          ...f.received.map(({ body }) => (body ? Buffer.from(body).toString('utf8') : '')),
+        ].join('\n');
+        expect(finalReceivedText).not.toContain('hidden-');
       } finally {
         await capture.invalidate();
         await rm(f.home, { recursive: true, force: true });
@@ -967,6 +980,102 @@ describe('RET E2 native rollout bytes', () => {
       expect(retained.equals(bytes)).toBe(true);
       expect(bodies.every(({ body }) => body!.byteLength <= 16 * 1024 * 1024)).toBe(true);
       expect(f.received.some(({ record }) => record.fact.reason === 'limit-exceeded')).toBe(true);
+    } finally {
+      await capture.invalidate();
+      await rm(f.home, { recursive: true, force: true });
+    }
+  });
+
+  it('reports limit-exceeded when rollout candidate discovery exceeds the 256-file hard cap', async () => {
+    const f = await fixture('on');
+    await writeFile(f.path('000-root'), lines(meta('root')));
+    for (let index = 0; index < 256; index += 1) {
+      await writeFile(
+        f.path(`100-unrelated-${String(index).padStart(3, '0')}`),
+        lines(meta(`unrelated-${index}`))
+      );
+    }
+    const capture = await CodexRuntimeCapture.create(f.input, f.home, '0.153.4');
+    try {
+      await capture.writeStdout(Buffer.from(lines({ type: 'thread.started', thread_id: 'root' })));
+      await capture.finalize();
+      expect(
+        f.received.some(
+          ({ record }) =>
+            record.fact.kind === 'coverage' &&
+            record.fact.family === 'child-metadata' &&
+            record.fact.coverage === 'unavailable' &&
+            record.fact.reason === 'limit-exceeded'
+        )
+      ).toBe(true);
+    } finally {
+      await capture.invalidate();
+      await rm(f.home, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a primary rollout candidate that declares a native parent', async () => {
+    const f = await fixture('on');
+    const capture = await CodexRuntimeCapture.create(f.input, f.home, '0.153.4');
+    try {
+      await writeFile(
+        f.path('root'),
+        lines(meta('root', 'foreign-parent'), {
+          type: 'response_item',
+          payload: {
+            type: 'message',
+            role: 'assistant',
+            channel: 'final',
+            content: [{ type: 'output_text', text: 'spoofed-primary-body' }],
+          },
+        })
+      );
+      await capture.writeStdout(Buffer.from(lines({ type: 'thread.started', thread_id: 'root' })));
+      await capture.finalize();
+      expect(
+        f.received.some(
+          ({ record }) =>
+            record.sourceRef === runtimeRef('rts', 'aep_live', 'root') &&
+            record.fact.kind === 'coverage' &&
+            record.fact.family === 'child-metadata' &&
+            record.fact.coverage === 'unavailable' &&
+            record.fact.reason === 'source-changed'
+        )
+      ).toBe(true);
+      const bodies = f.received
+        .map(({ body }) => (body ? Buffer.from(body).toString('utf8') : ''))
+        .join('\n');
+      expect(bodies).not.toContain('spoofed-primary-body');
+    } finally {
+      await capture.invalidate();
+      await rm(f.home, { recursive: true, force: true });
+    }
+  });
+
+  it('reports malformed-frame on conflicting primary thread.started identities', async () => {
+    const f = await fixture('on');
+    const capture = await CodexRuntimeCapture.create(f.input, f.home, '0.153.4');
+    try {
+      await writeFile(f.path('root-a'), lines(meta('root-a')));
+      await writeFile(f.path('root-b'), lines(meta('root-b')));
+      await capture.writeStdout(
+        Buffer.from(
+          lines(
+            { type: 'thread.started', thread_id: 'root-a' },
+            { type: 'thread.started', thread_id: 'root-b' }
+          )
+        )
+      );
+      await capture.finalize();
+      expect(
+        f.received.some(
+          ({ record }) =>
+            record.fact.kind === 'coverage' &&
+            record.fact.family === 'primary-content' &&
+            record.fact.coverage === 'unavailable' &&
+            record.fact.reason === 'malformed-frame'
+        )
+      ).toBe(true);
     } finally {
       await capture.invalidate();
       await rm(f.home, { recursive: true, force: true });

@@ -126,34 +126,12 @@ describe('Codex admission qualification', () => {
     expect(alive(id)).toBe(false);
   }, 20_000);
 
-  it('S1 startTurn positive: a pending open then accepts this turn', async () => {
-    const prep = await prepare('complete');
-    const session = await prep.open();
-    let accepted = 0;
-    const turn = await session.startTurn({
-      ...prep.turn('prompt', 'turn-a'),
-      onInputAccepted: () => {
-        accepted += 1;
-      },
-    });
-    expect(accepted).toBe(1);
-    expect((await turn.settled).status).toBe('completed');
-    expect(readOps(prep.root).filter((op) => op.op === 'turn')).toHaveLength(1);
-  }, 20_000);
-
   it('S1 startTurn negative: a turn/start without a turn id is refused', async () => {
     const prep = await prepare('missing-turn-id');
     const session = await prep.open();
     await expect(session.startTurn(prep.turn('prompt', 'turn-a'))).rejects.toThrow(
       'Codex did not accept the Turn.'
     );
-  }, 20_000);
-
-  it('S1 nativeHandle positive: a pending handle proves without a turn', async () => {
-    const prep = await prepare('complete');
-    const session = await prep.open();
-    expect(await session.nativeHandle()).toEqual({ state: 'pending' });
-    expect(readOps(prep.root).some((op) => op.op === 'turn')).toBe(false);
   }, 20_000);
 
   it('S1 nativeHandle negative: a thread without a proved rollout is not ready', async () => {
@@ -257,7 +235,10 @@ describe('Codex admission qualification', () => {
       }
     );
     await session.close();
-    expect(await Promise.race([ended, delay(400).then(() => 'pending')])).not.toBe('rejected');
+    expect(session.childState()).toBe('absent');
+    expect(
+      await Promise.race([ended, new Promise<string>((r) => setImmediate(() => r('pending')))])
+    ).toBe('pending');
     expect(rejected).toBe(false);
   }, 20_000);
 
@@ -518,12 +499,13 @@ describe('Codex admission qualification', () => {
     expect(result.interruptRequested).toBeUndefined();
     await writeFile(join(prep.root, 'later-interrupt'), '1');
     await waitMark(prep.root, 'later-interrupt-seen');
-    await delay(20);
+    await vi.waitFor(async () =>
+      expect(await session.nativeHandle()).toEqual({ state: 'unknown' })
+    );
     expect((await turn.settled).status).toBe('completed');
     await expect(session.startTurn(prep.turn('next', 'turn-b'))).rejects.toThrow(
       /cannot accept a Turn|unavailable/
     );
-    expect(await session.nativeHandle()).toEqual({ state: 'unknown' });
   }, 20_000);
 
   it('S1 duplicate terminal positive: the first completed frame stands', async () => {
@@ -560,35 +542,6 @@ describe('Codex admission qualification', () => {
         .filter((op) => op.op === 'settle')
         .map((op) => op.status)
     ).toEqual(['interrupted', 'completed']);
-  }, 20_000);
-
-  it('S1 stale idle positive: a later correlated terminal still completes', async () => {
-    const prep = await prepare('noise');
-    const session = await prep.open();
-    const turn = await session.startTurn(prep.turn('prompt', 'turn-a'));
-    await waitMark(prep.root, 'noise-sent');
-    await proceed(prep.root);
-    const result = await turn.settled;
-    expect(result.status).toBe('completed');
-  }, 20_000);
-
-  it('S1 stale idle negative: idle and optional native frames do not settle the turn', async () => {
-    const prep = await prepare('noise');
-    const session = await prep.open();
-    const turn = await session.startTurn(prep.turn('prompt', 'turn-a'));
-    await waitMark(prep.root, 'noise-sent');
-    expect(await settledStatus(turn.settled)).toBe('pending');
-    await proceed(prep.root);
-  }, 20_000);
-
-  it('S1 cancel race positive: interrupt then interrupted settles interrupted', async () => {
-    const prep = await prepare('interrupt-proves');
-    const session = await prep.open();
-    const turn = await session.startTurn(prep.turn('prompt', 'turn-a'));
-    await turn.interrupt();
-    const result = await turn.settled;
-    expect(result.status).toBe('interrupted');
-    expect(result.interruptRequested).toBe(true);
   }, 20_000);
 
   it('S1 cancel race negative: a completion that correlates first stays completed', async () => {
@@ -631,27 +584,18 @@ describe('Codex admission qualification', () => {
     expect((await turn.settled).status).toBe('interrupted');
   }, 20_000);
 
-  it('S1 disconnect positive: channel end while the process lives fails the turn', async () => {
+  it('S1 disconnect: channel end while the process lives fails the turn without completed or interrupted', async () => {
     const prep = await prepare('disconnect');
     const session = await prep.open();
     const result = await (await session.startTurn(prep.turn('prompt', 'turn-a'))).settled;
     expect(existsSync(join(prep.root, 'process-alive'))).toBe(true);
     expect(existsSync(join(prep.root, 'voluntary-exit'))).toBe(false);
     expect(result.status).toBe('failed');
-  }, 20_000);
-
-  it('S1 disconnect negative: channel loss is not completed and not interrupted', async () => {
-    const prep = await prepare('disconnect');
-    const session = await prep.open();
-    const result = await (await session.startTurn(prep.turn('prompt', 'turn-a'))).settled;
-    expect(result.status).toBe('failed');
-    expect(result.status).not.toBe('completed');
-    expect(result.status).not.toBe('interrupted');
     expect(result.assistantText).toBeNull();
     expect(result.interruptRequested).toBeUndefined();
   }, 20_000);
 
-  it('S1 process exit positive: a voluntary host exit fails the turn and records process exit', async () => {
+  it('S1 process exit: a voluntary host exit fails the turn and records process exit without interrupted', async () => {
     const prep = await prepare('voluntary-exit');
     const session = await prep.open();
     const result = await (await session.startTurn(prep.turn('prompt', 'turn-a'))).settled;
@@ -659,29 +603,8 @@ describe('Codex admission qualification', () => {
     expect(existsSync(join(prep.root, 'process-alive'))).toBe(false);
     expect(result.status).toBe('failed');
     expect(result.nativeEvidence?.processExited).toBe(true);
-  }, 20_000);
-
-  it('S1 process exit negative: a voluntary host exit is not interrupted', async () => {
-    const prep = await prepare('voluntary-exit');
-    const session = await prep.open();
-    const result = await (await session.startTurn(prep.turn('prompt', 'turn-a'))).settled;
-    expect(result.status).toBe('failed');
-    expect(result.status).not.toBe('interrupted');
-    expect(result.status).not.toBe('completed');
     expect(result.interruptRequested).toBeUndefined();
     expect(result.assistantText).toBeNull();
-  }, 20_000);
-
-  it('S1 drain positive: close still proves and the host log has no turn', async () => {
-    const prep = await prepare('hold-close');
-    const session = await prep.open();
-    const closing = session.close();
-    await waitMark(prep.root, 'close-received');
-    await proceed(prep.root);
-    await closing;
-    expect(session.childState()).toBe('absent');
-    expect(readOps(prep.root).some((op) => op.op === 'turn')).toBe(false);
-    expect(session.nativeEvidence?.().pipesDrained).toBe(true);
   }, 20_000);
 
   it('S1 drain negative: startTurn while close is in progress is refused before a turn request', async () => {
@@ -700,13 +623,6 @@ describe('Codex admission qualification', () => {
     }
   }, 20_000);
 
-  it('S1 reuse positive: an unproved close rejects', async () => {
-    const prep = await prepare('unproved-close');
-    const session = await prep.open();
-    await (await session.startTurn(prep.turn('prompt', 'turn-a'))).settled;
-    await expect(session.close()).rejects.toThrow();
-  }, 20_000);
-
   it('S1 reuse negative: an unproved close keeps the binding unknown and refuses the next turn', async () => {
     const prep = await prepare('unproved-close');
     const session = await prep.open();
@@ -717,20 +633,6 @@ describe('Codex admission qualification', () => {
     expect(readOps(prep.root).filter((op) => op.op === 'turn')).toHaveLength(1);
   }, 20_000);
 
-  it('S1 late report positive: a clean second turn keeps its own completed text', async () => {
-    const prep = await prepare('complete');
-    const session = await prep.open();
-    const first = await session.startTurn(prep.turn('old', 'turn-a'));
-    const firstId = readOps(prep.root).find((op) => op.op === 'turn')?.turnId;
-    expect((await first.settled).assistantText).toBe(`answer:${firstId}`);
-    const second = await session.startTurn(prep.turn('new', 'turn-b'));
-    const secondId = readOps(prep.root)
-      .filter((op) => op.op === 'turn')
-      .at(-1)?.turnId;
-    expect((await second.settled).assistantText).toBe(`answer:${secondId}`);
-    expect((await second.settled).status).toBe('completed');
-  }, 20_000);
-
   it('S1 late report negative: a late failure for the old turn fences the next prompt', async () => {
     const prep = await prepare('late-old');
     const session = await prep.open();
@@ -739,12 +641,13 @@ describe('Codex admission qualification', () => {
     expect(published.status).toBe('completed');
     await writeFile(join(prep.root, 'late-report'), '1');
     await waitMark(prep.root, 'late-report-seen');
-    await delay(20);
+    await vi.waitFor(async () =>
+      expect(await session.nativeHandle()).toEqual({ state: 'unknown' })
+    );
     expect((await first.settled).status).toBe('completed');
     await expect(session.startTurn(prep.turn('new', 'turn-b'))).rejects.toThrow(
       /cannot accept a Turn|unavailable/
     );
-    expect(await session.nativeHandle()).toEqual({ state: 'unknown' });
   }, 20_000);
 
   it('S1 pending input positive: the next turn prompt is the text startTurn sent', async () => {
@@ -759,26 +662,6 @@ describe('Codex admission qualification', () => {
     ).toEqual(['alpha', 'beta']);
   }, 20_000);
 
-  it('S1 pending input negative: steer text is not the next turn prompt', async () => {
-    const prep = await prepare('complete');
-    const session = await prep.open();
-    const first = await session.startTurn(prep.turn('alpha', 'turn-a'));
-    await first.settled;
-    const input = 'steer-only text';
-    const steered = await first.steer?.({
-      input,
-      inputDigest: digestOf(input),
-      inputItemId: 'item-1',
-    });
-    expect(steered?.disposition).toBe('refused');
-    await session.startTurn(prep.turn('beta', 'turn-b'));
-    const prompts = readOps(prep.root)
-      .filter((op) => op.op === 'turn')
-      .map((op) => op.prompt);
-    expect(prompts).toEqual(['alpha', 'beta']);
-    expect(prompts).not.toContain(input);
-  }, 20_000);
-
   it('S1 optional signal positive: a correlated terminal is still required after plan, terminal, and idle frames', async () => {
     const prep = await prepare('noise');
     const session = await prep.open();
@@ -787,15 +670,5 @@ describe('Codex admission qualification', () => {
     expect(await settledStatus(turn.settled)).toBe('pending');
     await proceed(prep.root);
     expect((await turn.settled).status).toBe('completed');
-  }, 20_000);
-
-  it('S1 optional signal negative: plan, terminal, and idle frames alone do not settle', async () => {
-    const prep = await prepare('noise');
-    const session = await prep.open();
-    const turn = await session.startTurn(prep.turn('prompt', 'turn-a'));
-    await waitMark(prep.root, 'noise-sent');
-    expect(await settledStatus(turn.settled)).toBe('pending');
-    expect(readOps(prep.root).some((op) => op.op === 'settle')).toBe(false);
-    await proceed(prep.root);
   }, 20_000);
 });

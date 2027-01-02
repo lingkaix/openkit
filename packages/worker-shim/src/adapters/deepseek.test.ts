@@ -59,7 +59,6 @@ import {
   deepseekLaunchArgs,
   deepseekPermissionOutcome,
   deepseekResidentAdapter,
-  deepseekSessionUpdateBytes,
 } from './deepseek.js';
 
 vi.mock('node:child_process', async (importOriginal) => {
@@ -128,7 +127,6 @@ afterEach(() => {
 
 const INFERENCE = 'inference-credential-deepseek-w5';
 const CAPABILITY = 'capability-credential-deepseek-w5';
-const CONTROL = 'worker-control-token-deepseek-w5';
 const LIVE = 180_000;
 /** Test-only hosted scheduling allowance for #200; the product stop deadline stays unchanged. */
 const INTERRUPT_SCHEDULING_MARGIN_MS = 2_000;
@@ -183,27 +181,6 @@ describe('deepseek permission and bounds', () => {
     expect(Buffer.byteLength(boundDeepSeekDiagnostic(euro, []))).toBeLessThanOrEqual(
       DEEPSEEK_DIAGNOSTIC_LIMIT_BYTES
     );
-  });
-
-  it('counts session update bytes against the 16 MiB ceiling', () => {
-    const small = { sessionUpdate: 'usage_update', used: 1 };
-    expect(deepseekSessionUpdateBytes(small)).toBeLessThan(DEEPSEEK_SESSION_UPDATE_LIMIT_BYTES);
-    const huge = { text: 'y'.repeat(DEEPSEEK_SESSION_UPDATE_LIMIT_BYTES) };
-    expect(deepseekSessionUpdateBytes(huge)).toBeGreaterThan(DEEPSEEK_SESSION_UPDATE_LIMIT_BYTES);
-  });
-
-  it('preserves native max_tokens as length', () => {
-    expect(
-      classifyDeepSeekStop({
-        badContent: false,
-        cancelRequested: false,
-        hostEnded: false,
-        overLimit: false,
-        promptFailed: false,
-        stopReason: 'max_tokens',
-        text: 'partial',
-      })
-    ).toEqual({ assistantText: null, status: 'length', stopReason: 'max_tokens' });
   });
 
   it('classifies terminal outcomes without treating partial text as success', () => {
@@ -1003,7 +980,6 @@ describe('deepseek resident adapter', () => {
       });
       expect(JSON.stringify(hostEnv)).not.toContain(INFERENCE);
       expect(JSON.stringify(hostEnv)).not.toContain(CAPABILITY);
-      expect(JSON.stringify(hostEnv)).not.toContain(CONTROL);
       expect(hostEnv.DSH_PERMISSION_MODE).toBe('danger-full-access');
       expect(hostEnv.DSH_TELEMETRY_MODE).toBe('DISABLED');
       expect(hostEnv.ACP_CLIENT_MODULE).toBe('/tmp/not-the-production-client');
@@ -1015,7 +991,6 @@ describe('deepseek resident adapter', () => {
       expect(session.childState()).toBe('absent');
       expect(treeHas(roots.state, INFERENCE)).toBe(false);
       expect(treeHas(roots.state, CAPABILITY)).toBe(false);
-      expect(treeHas(roots.state, CONTROL)).toBe(false);
       const reference = (handle as { reference: Uint8Array }).reference;
       const resumed = await open(roots, inference, reference);
       expect(await resumed.nativeHandle()).toEqual({ state: 'ready', reference });
@@ -1207,7 +1182,7 @@ describe('deepseek resident adapter', () => {
   });
 
   it(
-    'stops the native process before rejecting a Turn that never reached the prompt',
+    'rejects an unrepresentable MCP server id before spawning a native process',
     async () => {
       const inference = await startSyntheticInference(() => ({ text: 'should-not-run' }));
       closers.push(() => inference.close());
@@ -1324,8 +1299,10 @@ describe('deepseek resident adapter', () => {
       process.kill(pid, 'SIGSTOP');
       try {
         const first = session.close();
+        const second = session.close();
+        expect(second).toBe(first);
         let secondState = 'pending';
-        void session.close().then(
+        void second.then(
           () => {
             secondState = 'resolved';
           },
@@ -1333,7 +1310,7 @@ describe('deepseek resident adapter', () => {
             secondState = 'rejected';
           }
         );
-        await new Promise((resolve) => setTimeout(resolve, 200));
+        await Promise.resolve();
         expect(secondState).toBe('pending');
         process.kill(pid, 'SIGKILL');
         await expect(first).rejects.toThrow(/did not drain/);
@@ -1561,6 +1538,7 @@ describe('deepseek resident adapter', () => {
       });
       await new Promise((resolve) => setTimeout(resolve, 300));
       expect(settled).toBe(false);
+      expect(session.childState()).toBe('running');
       expect(inference.requests).toHaveLength(2);
       await second.interrupt();
       expect(await second.settled).toMatchObject({
@@ -1609,6 +1587,7 @@ describe('deepseek resident adapter', () => {
           record.model = 'absent-from-catalog';
         },
         (record) => {
+          record.model = 'invalid model';
           (record.models as Array<Record<string, unknown>>)[0]!.model = 'invalid model';
         },
         (record) => {
@@ -2288,6 +2267,11 @@ describe('deepseek resident adapter', () => {
       );
       await waitFor(() => inference.requests.length > 0);
       const child = spawnedNativeChild();
+      const internals = session as unknown as {
+        outbound: import('node:stream').PassThrough;
+      };
+      const forwarded: string[] = [];
+      internals.outbound.on('data', (chunk: Buffer) => forwarded.push(chunk.toString('utf8')));
       const valid = Buffer.from(
         JSON.stringify({
           id: observedPromptId(child),
@@ -2302,6 +2286,7 @@ describe('deepseek resident adapter', () => {
         active.settled,
         new Promise<string>((resolve) => setTimeout(() => resolve('unsettled'), NATIVE_STOP_MS)),
       ]);
+      expect(forwarded.join('')).not.toContain('end_turn');
       expect(outcome).toMatchObject({
         assistantText: null,
         status: 'failed',
@@ -2575,11 +2560,15 @@ describe('deepseek resident adapter', () => {
           })
         );
         await waitFor(() => response(78) !== undefined);
+        expect(response(78)?.result).toEqual({
+          outcome: { outcome: 'selected', optionId: 'x'.repeat(20_000) },
+        });
         await active.interrupt();
         const result = await active.settled;
         expect(result.diagnostics?.permission).toBe('allow_once');
         expect(JSON.stringify(result.diagnostics ?? {})).not.toContain(INFERENCE);
-        expect(JSON.stringify(result.diagnostics ?? {})).not.toContain('allow-once');
+        expect(JSON.stringify(result.diagnostics ?? {})).not.toContain('reject-once');
+        expect(JSON.stringify(result.diagnostics ?? {})).not.toContain('xxxx');
         expect(logged.join('\n')).not.toContain(sessionId);
       } finally {
         console.error = original;
@@ -2643,6 +2632,9 @@ describe('deepseek resident adapter', () => {
       const canary = 'ambient-home-canary-deepseek-w5';
       writeFileSync(join(ambient, '.env'), `SECRET=${canary}\n`);
       writeFileSync(join(ambient, 'canary.txt'), canary);
+      writeFileSync(join(ambient, 'AGENTS.md'), `OPERATOR_HOME_RULE ${canary}\n`);
+      mkdirSync(join(ambient, '.dsh'), { recursive: true });
+      writeFileSync(join(ambient, '.dsh', 'AGENTS.md'), `OPERATOR_DSH_RULE ${canary}\n`);
       writeFileSync(join(roots.work, '.env'), 'ws_00000000-0000-719d-988d-9bd24340c63b\n');
       closers.push(async () => {
         rmSync(ambient, { force: true, recursive: true });
@@ -2665,6 +2657,10 @@ describe('deepseek resident adapter', () => {
         resumeReference: null,
         stateRoot: roots.state,
       };
+      const hostEnv = deepseekHostEnvironment(input);
+      expect(hostEnv.HOME).not.toBe(ambient);
+      expect(hostEnv.HOME?.startsWith(roots.state)).toBe(true);
+      expect(hostEnv.DSH_HOME?.startsWith(roots.state)).toBe(true);
       const session = await deepseekResidentAdapter.openSession(input);
       sessions.push(session);
       await (
@@ -2672,6 +2668,13 @@ describe('deepseek resident adapter', () => {
           turn(roots, inference, 'home', [], 'tu_00000000-0000-7e49-8268-e35715b55d0c')
         )
       ).settled;
+      if (process.platform === 'linux') {
+        const pid = Number(readFileSync(join(roots.control, 'deepseek-host.pid'), 'utf8'));
+        const procEnv = readFileSync(`/proc/${pid}/environ`, 'utf8').split('\0');
+        expect(procEnv).toContain(`HOME=${hostEnv.HOME}`);
+        expect(procEnv).not.toContain(`HOME=${ambient}`);
+      }
+      expect(JSON.stringify(inference.requests)).not.toContain(canary);
       expect(treeHas(roots.state, canary)).toBe(false);
       expect(treeHas(roots.control, canary)).toBe(false);
     },

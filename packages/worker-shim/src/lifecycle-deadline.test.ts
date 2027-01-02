@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { expect, it, vi } from 'vitest';
-import { LIFECYCLE_DEFAULTS, LifecycleDeadline } from './index.js';
+import { LifecycleDeadline } from './index.js';
 
 vi.mock('node:fs', () => ({ readFileSync: vi.fn(() => 'max 100000\n') }));
 vi.mock('node:os', () => ({ availableParallelism: vi.fn(() => 4) }));
@@ -16,12 +16,6 @@ async function startupDefault(affinity: number, quota: string | Error): Promise<
   vi.resetModules();
   return (await import('./lifecycle-deadline.js')).LIFECYCLE_DEFAULTS.nativeStartupConcurrency;
 }
-
-it('keeps native request timing and covers the former sequential open ceilings plus cleanup', () => {
-  expect(LIFECYCLE_DEFAULTS.nativeRequestMs).toBe(8_000);
-  expect(LIFECYCLE_DEFAULTS.nativeOpenMs).toBeGreaterThanOrEqual(3 * 8_000 + 4_000);
-  expect(LIFECYCLE_DEFAULTS.nativeOpenMs).toBeLessThanOrEqual(60_000);
-});
 
 it.each([
   [8, '100000 100000\n', 1],

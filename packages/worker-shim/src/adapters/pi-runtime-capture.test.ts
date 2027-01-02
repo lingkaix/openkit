@@ -156,7 +156,12 @@ describe('Pi capture backlog', () => {
       const offered = 4_096;
       try {
         for (let index = 0; index < offered; index += 1)
-          fixture.capture.observe(tool(`small-${index}`, `value-${index}`));
+          fixture.capture.observe(
+            tool(
+              `small-${index}`,
+              index === 0 ? 'prefix fixture-secret-value suffix' : `value-${index}`
+            )
+          );
         expect(fixture.accepted).toEqual(before);
       } finally {
         fixture.release();

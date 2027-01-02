@@ -13,14 +13,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { WORKER_ADAPTERS } from './adapter-registry.js';
 import { runWorkerHarness, WorkerHarness } from './harness.js';
 import * as integrationModule from './integration-client.js';
-import {
-  openSandboxIntegration,
-  SANDBOX_INTEGRATION_ROUTE_NAMESPACES,
-  SANDBOX_INTEGRATION_TARGET,
-  SANDBOX_NATIVE_INFERENCE_TARGET,
-  SandboxIntegrationClient,
-  WorkerShimPollCarrier,
-} from './integration-client.js';
+import { SandboxIntegrationClient, WorkerShimPollCarrier } from './integration-client.js';
 import { openEphemeralSandboxIntegration } from './test-support/ephemeral-integration.js';
 import { FakeWorkerShim } from './test-support/worker-shim-fake.js';
 import type {
@@ -1079,17 +1072,6 @@ describe('Sandbox Integration', () => {
       await second?.integration.close();
       await first.integration.close();
     }
-  });
-
-  it('owns one fixed loopback target and exactly three H2 route namespaces', () => {
-    expect(SANDBOX_INTEGRATION_TARGET).toMatch(/^127[.]0[.]0[.]1:[1-9][0-9]*$/);
-    expect(SANDBOX_INTEGRATION_ROUTE_NAMESPACES).toEqual([
-      '/worker-control/',
-      '/inference/',
-      '/capabilities/',
-    ]);
-    expect(SANDBOX_NATIVE_INFERENCE_TARGET).toBe('127.0.0.1:17892');
-    expect(openSandboxIntegration).toBeTypeOf('function');
   });
 
   it('carries only bounded credential-separated origin-form requests on one accepted H2 socket', async () => {

@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { setTimeout as delay } from 'node:timers/promises';
 
 import type { WorkerCanonicalEventRecord, WorkerLineage } from '@openkit/worker-protocol';
 import { describe, expect, it, vi } from 'vitest';
@@ -301,6 +300,7 @@ describe('WorkerControlClient', () => {
       lineage,
       token: 'token_control_1',
     });
+    client.enablePostLaunchRecovery();
 
     await expect(
       client.recordFinalStatus({
@@ -363,6 +363,7 @@ describe('WorkerControlClient', () => {
       lineage,
       token: 'token_control_1',
     });
+    client.enablePostLaunchRecovery();
 
     await expect(
       client.recordFinalStatus({
@@ -433,6 +434,7 @@ describe('WorkerControlClient', () => {
       lineage,
       token: 'token_control_1',
     });
+    client.enablePostLaunchRecovery();
 
     await expect(
       client.recordFinalStatus({
@@ -519,6 +521,7 @@ describe('WorkerControlClient', () => {
   });
 
   it('does not renew a pending event outage budget when independent heartbeats succeed', async () => {
+    vi.useFakeTimers();
     let now = 0;
     const clock = vi.spyOn(performance, 'now').mockImplementation(() => now);
     const controller = new AbortController();
@@ -563,11 +566,12 @@ describe('WorkerControlClient', () => {
             outcome = { error };
           }
         );
-      await delay(0);
+      await vi.advanceTimersByTimeAsync(0);
       expect(attempts).toHaveLength(1);
       await client.recordHeartbeat({ status: 'running' });
       now = 300_001;
-      await delay(300);
+      await vi.advanceTimersByTimeAsync(250);
+      await pending;
       expect(outcome).toMatchObject({
         error: { message: 'Worker control outage budget expired.' },
       });
@@ -576,6 +580,7 @@ describe('WorkerControlClient', () => {
       controller.abort();
       await pending;
       clock.mockRestore();
+      vi.useRealTimers();
     }
   });
 

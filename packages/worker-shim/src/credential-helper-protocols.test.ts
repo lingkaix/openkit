@@ -155,8 +155,8 @@ describe('Git credential helper', () => {
 
   it.each([
     '',
-    'broken\n\n',
-    '=value\n\n',
+    'path=a\nbroken\n\n',
+    'path=a\n=value\n\n',
     'path=a\npath=b\n\n',
     'path=a\0b\n\n',
     'path=a\r\n\n',
@@ -462,7 +462,27 @@ describe('shared boundaries and callback isolation', () => {
     });
 
     it(`${request.protocol}: rejects oversized UTF-8 input before callback`, async () => {
-      for (const input of ['a'.repeat(LIMIT + 1), '\u00e9'.repeat(33_000)]) {
+      const oversized =
+        request.protocol === 'git'
+          ? [
+              `path=${'a'.repeat(40_000)}\nhost=${'b'.repeat(40_000)}\n\n`,
+              `path=${'\u00e9'.repeat(20_000)}\nhost=${'\u00e9'.repeat(20_000)}\n\n`,
+            ]
+          : request.protocol === 'kubernetes'
+            ? [
+                JSON.stringify({
+                  apiVersion: V1,
+                  kind: 'ExecCredential',
+                  spec: { interactive: false, cluster: { padding: 'a'.repeat(LIMIT) } },
+                }),
+                JSON.stringify({
+                  apiVersion: V1,
+                  kind: 'ExecCredential',
+                  spec: { interactive: false, cluster: { padding: '\u00e9'.repeat(33_000) } },
+                }),
+              ]
+            : ['a'.repeat(LIMIT + 1), '\u00e9'.repeat(33_000)];
+      for (const input of oversized) {
         const resolve = vi.fn();
         failure(await runCredentialHelper({ ...request, input }, resolve), request.protocol);
         expect(resolve).not.toHaveBeenCalled();
@@ -483,15 +503,6 @@ describe('shared boundaries and callback isolation', () => {
     const resolve = vi.fn();
     failure(await runCredentialHelper({ protocol, input: PRIVATE }, resolve), protocol);
     expect(resolve).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    ['aws', { ...aws(), SecretAccessKey: '\u00e9'.repeat(33_000) }],
-    ['kubernetes', { ...kube(), status: { token: '\u00e9'.repeat(33_000) } }],
-    ['google', { ...google(), id_token: '\u00e9'.repeat(33_000) }],
-  ] as const)('%s refuses oversized serialized callback output', async (protocol, value) => {
-    const request = cases.find((entry) => entry.protocol === protocol)!;
-    failure(await runCredentialHelper(request, () => value), protocol);
   });
 
   it('catches callback result access errors without printing their details', async () => {

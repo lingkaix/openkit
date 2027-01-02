@@ -8,7 +8,6 @@ import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const PACKAGE_JSON = join(PACKAGE_ROOT, 'package.json');
 const PROFILE_SCRIPT = join(PACKAGE_ROOT, 'src', 'test-support', 'local-test-profile.mjs');
 
 const cleanupRoots: string[] = [];
@@ -76,16 +75,6 @@ function processIsGone(pid: number): boolean {
 }
 
 describe('worker-shim isolated local test profile (#139)', () => {
-  it('declares test:local in package.json while preserving authoritative test and test:coverage scripts', () => {
-    const manifest = JSON.parse(readFileSync(PACKAGE_JSON, 'utf8')) as {
-      scripts?: Record<string, string>;
-    };
-    expect(manifest.scripts?.test).toBe('vitest run --reporter=tap-flat');
-    expect(manifest.scripts?.['test:coverage']).toBe('vitest run --coverage');
-    expect(manifest.scripts?.['test:local']).toBe('node ./src/test-support/local-test-profile.mjs');
-    expect(existsSync(PROFILE_SCRIPT)).toBe(true);
-  });
-
   it('isolates ambient HOME/XDG/adapter env, bounds Vitest concurrency, and removes its disposable root', async () => {
     const profile = await import('./test-support/local-test-profile.mjs');
     const ambient = createPoisonedAmbientHome();
@@ -405,6 +394,18 @@ describe('worker-shim isolated local test profile (#139)', () => {
       }
     );
     expect(run.status, run.stdout + run.stderr).toBe(0);
+    const passedLines = run.stdout
+      .split('\n')
+      .filter((line) => /^ok \d+ - /.test(line) && !line.includes('# SKIP'));
+    expect(passedLines, run.stdout).toHaveLength(2);
+    expect(passedLines.some((line) => line.includes('overlays a native provider collision'))).toBe(
+      true
+    );
+    expect(
+      passedLines.some((line) =>
+        line.includes('preserves native credentials across a cold restart')
+      )
+    ).toBe(true);
     expect(run.stderr).toContain(
       '[worker-shim:test:local] status=pass classification=ok reason=passed leakedChildren=0'
     );

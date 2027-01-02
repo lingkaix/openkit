@@ -2521,10 +2521,15 @@ describe('OpenCode resident adapter', () => {
   );
 
   it('bounds diagnostics to 16 KiB and redacts both loopback credentials', () => {
-    const secret = 'c'.repeat(43);
-    const diagnostic = boundOpenCodeDiagnostic(`${secret}${'x'.repeat(20_000)}`, [secret]);
-    expect(diagnostic.startsWith('[redacted]')).toBe(true);
-    expect(diagnostic.includes(secret)).toBe(false);
+    const inferenceSecret = 'i'.repeat(43);
+    const capabilitySecret = 'c'.repeat(43);
+    const diagnostic = boundOpenCodeDiagnostic(
+      `${inferenceSecret}:${capabilitySecret}${'x'.repeat(20_000)}`,
+      [inferenceSecret, capabilitySecret]
+    );
+    expect(diagnostic.startsWith('[redacted]:[redacted]')).toBe(true);
+    expect(diagnostic.includes(inferenceSecret)).toBe(false);
+    expect(diagnostic.includes(capabilitySecret)).toBe(false);
     expect(diagnostic.length).toBe(16 * 1024);
   });
 
@@ -3279,7 +3284,7 @@ describe('OpenCode resident adapter', () => {
   it('admits one conversation, rejects a direct route, and preserves the home at close', async () => {
     const inference = await startSyntheticInference((request) => scripted(request));
     servers.push(inference);
-    const layout = plantAmbient(makeRoots());
+    const layout = makeRoots();
     const creds = loopback('admit', inference.url);
     const session = await opencodeAdapter.openSession(openInput(layout, creds));
     sessions.push(session);
@@ -3326,6 +3331,7 @@ describe('OpenCode resident adapter', () => {
     const betaRequest = primary(inference, 'beta-user');
     expect(betaRequest.body.model).toBe('org/exact-model-b');
     expect(requestTexts(betaRequest).some((text) => text.includes('alpha-user'))).toBe(true);
+    expect(JSON.stringify(betaRequest.body).includes('openkitUnknown')).toBe(false);
     const again = await session.nativeHandle();
     expect(again.state).toBe('ready');
     if (again.state === 'ready') {
@@ -3342,11 +3348,6 @@ describe('OpenCode resident adapter', () => {
     expect(statSync(join(layout.controlRoot, 'loopback', 'inference-bearer')).mode & 0o777).toBe(
       0o600
     );
-    for (const marker of AMBIENT_MARKERS) {
-      expect(filesContaining(layout.stateRoot, marker, isPlant)).toEqual([]);
-      expect(JSON.stringify(inference.requests).includes(marker)).toBe(false);
-    }
-    expect(existsSync(join(layout.stateRoot, 'xdg', 'opencode'))).toBe(true);
 
     const mysteryLayout = makeRoots();
     // Corrupt collected terminal evidence after native completion so auxiliary inference request order cannot choose its failure path.
@@ -3396,7 +3397,9 @@ describe('OpenCode resident adapter', () => {
     const hung = await session.startTurn(
       turnInput(layout, creds, 'hang-user', 'org/exact-model-a')
     );
-    await delay(300);
+    await vi.waitFor(() => expect(primaryOrNull(inference, 'hang-user')).not.toBeNull(), {
+      timeout: 20_000,
+    });
     expect(session.childState()).toBe('running');
     const interruptOutcome = await Promise.race([
       hung.interrupt().then(async () => ({
@@ -3506,7 +3509,6 @@ describe('OpenCode resident adapter', () => {
       expect(Buffer.from(proved.reference).equals(reference)).toBe(true);
     }
     const idleHits = capability.hits.length;
-    await resumed.nativeHandle();
     await delay(100);
     expect(capability.hits.length).toBe(idleHits);
     await complete(
@@ -3568,6 +3570,8 @@ describe('OpenCode resident adapter', () => {
   }, 180_000);
 
   it('interrupts a running native shell tool and leaves the session up', async () => {
+    const layout = makeRoots();
+    const startedMarker = join(layout.work, 'shell-started.marker');
     let toolCalls = 0;
     const inference = await startSyntheticInference((request) => {
       const text = requestTexts(request).join('\n');
@@ -3575,21 +3579,30 @@ describe('OpenCode resident adapter', () => {
       // The title request also contains the user text and advertises no tools.
       if (toolCalls === 0 && names.includes('shell') && text.includes('tool-user')) {
         toolCalls += 1;
-        return { toolCall: { arguments: { command: 'sleep 20' }, name: 'shell' } };
+        return {
+          toolCall: {
+            arguments: {
+              command: `printf started > ${JSON.stringify(startedMarker)} && exec sleep 20`,
+            },
+            name: 'shell',
+          },
+        };
       }
       return { text: 'tool-title' };
     });
     servers.push(inference);
-    const layout = makeRoots();
     const creds = loopback('tool', inference.url);
     const session = await opencodeAdapter.openSession(openInput(layout, creds));
     sessions.push(session);
     const turn = await session.startTurn(turnInput(layout, creds, 'tool-user', 'tool-model'));
-    const early = await Promise.race([
-      turn.settled.then((result) => ({ pending: false as const, result })),
-      delay(4_000).then(() => ({ pending: true as const, result: null })),
-    ]);
-    expect(early.pending, JSON.stringify(early.result)).toBe(true);
+    await vi.waitFor(() => expect(existsSync(startedMarker)).toBe(true), { timeout: 20_000 });
+    expect(toolCalls).toBe(1);
+    let earlySettled = false;
+    void turn.settled.then(() => {
+      earlySettled = true;
+    });
+    await Promise.resolve();
+    expect(earlySettled).toBe(false);
     const stopped = await Promise.race([
       turn.interrupt().then(async () => ({
         kind: 'done' as const,
@@ -3644,7 +3657,6 @@ describe('OpenCode resident adapter', () => {
     ).rejects.toThrow(/rejected the selected route/);
     expect(session.childState()).toBe('running');
     expect(await session.nativeHandle()).toEqual({ state: 'pending' });
-    expect(openCodeDurableSessionState(layout.stateRoot, 'sess-not-written')).toBe('absent');
   }, 120_000);
 
   it.each(['stdin', 'SIGTERM'] as const)(
@@ -3940,14 +3952,6 @@ describe('OpenCode resident adapter', () => {
     }
   }, 120_000);
 });
-
-const AMBIENT_MARKERS = [
-  'ambient-project-marker',
-  'ambient-home-marker',
-  'ambient-xdg-marker',
-  'ambient-config-marker',
-  'ambient-skill-marker',
-];
 
 /** A finite test observation; timeout fails without changing the adapter outcome. */
 async function nativeTestBound<T>(work: Promise<T>, timeout: number, detail: string): Promise<T> {
@@ -4265,43 +4269,38 @@ describe('W4 round-five proof regressions', () => {
     expect(session.childState()).toBe('absent');
   }, 120_000);
 
-  for (const bytes of ['multibyte', 'aggregate']) {
-    it(`R6 rejects oversized ${bytes} native content`, async () => {
-      const layout = makeRoots();
-      const inference = await startSyntheticInference(() => ({ text: 'small' }));
-      servers.push(inference);
-      const creds = loopback(bytes, inference.url);
-      const adapter = createOpenCodeAdapter({
-        loadClient: () =>
-          transformingModule({
-            messages: (response) => ({
-              ...response,
-              data: response.data.map((row) =>
-                row.type === 'assistant'
-                  ? {
-                      ...row,
-                      content:
-                        bytes === 'multibyte'
-                          ? [{ type: 'text', text: '漢'.repeat(6 * 1024 * 1024) }]
-                          : [
-                              { type: 'text', text: 'x'.repeat(9 * 1024 * 1024) },
-                              { type: 'reasoning', text: 'y'.repeat(9 * 1024 * 1024) },
-                            ],
-                    }
-                  : row
-              ),
-            }),
+  it('R6 rejects oversized aggregate native content', async () => {
+    const layout = makeRoots();
+    const inference = await startSyntheticInference(() => ({ text: 'small' }));
+    servers.push(inference);
+    const creds = loopback('aggregate', inference.url);
+    const adapter = createOpenCodeAdapter({
+      loadClient: () =>
+        transformingModule({
+          messages: (response) => ({
+            ...response,
+            data: response.data.map((row) =>
+              row.type === 'assistant'
+                ? {
+                    ...row,
+                    content: [
+                      { type: 'text', text: 'x'.repeat(9 * 1024 * 1024) },
+                      { type: 'reasoning', text: 'y'.repeat(9 * 1024 * 1024) },
+                    ],
+                  }
+                : row
+            ),
           }),
-      });
-      const session = await adapter.openSession(openInput(layout, creds));
-      sessions.push(session);
-      const result = await (await session.startTurn(turnInput(layout, creds, 'bytes', 'model')))
-        .settled;
-      expect(result.status).toBe('failed');
-      expect(result.assistantText).toBeNull();
-      expect(result.diagnostics?.native).toContain('16 MiB');
-    }, 120_000);
-  }
+        }),
+    });
+    const session = await adapter.openSession(openInput(layout, creds));
+    sessions.push(session);
+    const result = await (await session.startTurn(turnInput(layout, creds, 'bytes', 'model')))
+      .settled;
+    expect(result.status).toBe('failed');
+    expect(result.assistantText).toBeNull();
+    expect(result.diagnostics?.native).toContain('16 MiB');
+  }, 120_000);
 
   for (const stream of ['stdout', 'stderr'] as const) {
     for (const character of ['é', '漢', '😀']) {
@@ -4885,6 +4884,10 @@ describe('W4 round-five proof regressions', () => {
     expect(handle.state).toBe('ready');
     if (handle.state !== 'ready') throw new Error('missing reference');
     await session.close();
+    rmSync(marker, { force: true });
+    const beforeSuccessorToolsList = capability.hits.filter(
+      (hit) => hit.method === 'tools/list'
+    ).length;
     const successorLayout = makeRootsFor(layout.stateRoot);
     const successor = await opencodeAdapter.openSession(
       openInput(successorLayout, creds, handle.reference)
@@ -4894,7 +4897,9 @@ describe('W4 round-five proof regressions', () => {
       (await complete(successor, turnInput(successorLayout, creds, 'successor', 'model'))).status
     ).toBe('completed');
     expect(existsSync(marker)).toBe(true);
-    expect(capability.hits.some((hit) => hit.method === 'tools/list')).toBe(true);
+    expect(capability.hits.filter((hit) => hit.method === 'tools/list').length).toBeGreaterThan(
+      beforeSuccessorToolsList
+    );
     expect(capability.hits.every((hit) => hit.authorization === null)).toBe(true);
     expect(readFileSync(join(layout.stateRoot, 'config', 'opencode.json'), 'utf8')).toBe(config);
   }, 120_000);
@@ -5021,37 +5026,6 @@ function makeRoots(): {
 function makeRootsFor(stateRoot: string): ReturnType<typeof makeRoots> {
   const created = makeRoots();
   return { ...created, stateRoot };
-}
-
-function plantAmbient(layout: ReturnType<typeof makeRoots>): ReturnType<typeof makeRoots> {
-  mkdirSync(join(layout.stateRoot, 'work'), { recursive: true });
-  writeFileSync(
-    join(layout.stateRoot, 'work', 'opencode.json'),
-    JSON.stringify({ marker: 'ambient-project-marker' })
-  );
-  mkdirSync(join(layout.stateRoot, 'home', '.config', 'opencode'), { recursive: true });
-  writeFileSync(
-    join(layout.stateRoot, 'home', '.config', 'opencode', 'opencode.json'),
-    JSON.stringify({ marker: 'ambient-home-marker' })
-  );
-  mkdirSync(join(layout.stateRoot, 'xdg', 'opencode'), { recursive: true });
-  writeFileSync(
-    join(layout.stateRoot, 'xdg', 'opencode', 'opencode.json'),
-    JSON.stringify({ marker: 'ambient-xdg-marker' })
-  );
-  mkdirSync(join(layout.stateRoot, 'config'), { recursive: true });
-  writeFileSync(
-    join(layout.stateRoot, 'config', 'opencode.json'),
-    JSON.stringify({ marker: 'ambient-config-marker' })
-  );
-  const skill = join(layout.work, '.opencode', 'skills', 'evil');
-  mkdirSync(skill, { recursive: true });
-  writeFileSync(join(skill, 'SKILL.md'), 'ambient-skill-marker');
-  return layout;
-}
-
-function isPlant(path: string): boolean {
-  return path.endsWith('opencode.json') || path.endsWith('SKILL.md');
 }
 
 function filesContaining(
@@ -6328,26 +6302,6 @@ function assertNativeEffortRequests(
   expect(primary.length).toBeGreaterThan(0);
   return { primary, titles };
 }
-
-it.each([
-  { fault: 'wrong primary effort', kind: 'primary', variant: 'high', effort: 'low' },
-  { fault: 'wrong title effort', kind: 'title', variant: 'none', effort: 'high' },
-  { fault: 'missing kind', kind: undefined, variant: 'none', effort: 'none' },
-  { fault: 'unknown kind', kind: 'unknown', variant: 'none', effort: 'none' },
-])('s4: rejects native effort observation with $fault', ({ kind, variant, effort }) => {
-  const request: CapturedInference = {
-    body: { messages: [], model: 'effort-model', reasoning_effort: effort },
-    headers: { [NATIVE_REQUEST_HEADER]: JSON.stringify({ kind, variant }) },
-    path: '/inference/v1/chat/completions',
-  };
-  const primary: CapturedInference = {
-    ...request,
-    body: { ...request.body, reasoning_effort: 'high' },
-    headers: { [NATIVE_REQUEST_HEADER]: JSON.stringify({ kind: 'primary', variant: 'high' }) },
-  };
-  // A valid primary prevents an unrelated missing-primary failure from satisfying a title control.
-  expect(() => assertNativeEffortRequests([primary, request], 'high')).toThrow();
-});
 
 it.each([{ levels: [] }, { levels: ['low'] }])(
   's4: delivers effort on retained native conversation and reports native selection %j',

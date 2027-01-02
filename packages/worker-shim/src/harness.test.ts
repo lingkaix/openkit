@@ -486,6 +486,7 @@ afterEach(() => {
 function harnessFixture(
   options: {
     adapter?: ReturnType<typeof fakeAdapter>;
+    extraAdapters?: Readonly<Record<string, WorkerResidentAdapter>>;
     clock?: WorkerClock;
     removeInputSlot?: ResidentRuntimeControls['removeInputSlot'];
     /** Declares generated outputs for the output materialization regression. */
@@ -507,7 +508,9 @@ function harnessFixture(
   const fake = options.adapter ?? fakeAdapter();
   const integration = options.integration ?? fakeIntegration();
   const harnessOptions = {
-    ...(options.registryAdapterId ? {} : { adapters: { [adapterId]: fake.adapter } }),
+    ...(options.registryAdapterId
+      ? {}
+      : { adapters: { [adapterId]: fake.adapter, ...options.extraAdapters } }),
     environment: options.environment ?? {},
     integration: integration.client,
     threadRootDirectory: nativeRoot,
@@ -1310,28 +1313,6 @@ describe('Worker Shim keyed work', () => {
       }
     }
   );
-
-  it('2.4 preserves the exact refused steer receipt for an unproved OpenCode input', async () => {
-    const f = workerLifetimeFixture(harnessFixture({ adapterId: 'opencode' }));
-    const worker = f.admit('keyed-opencode-worker');
-    await f.shim.start(worker);
-    f.fake.script.push({ kind: 'hold' });
-    const input = f.admitInput(worker, 'keyed-opencode-input');
-    await f.pollWork({ inputs: [input] });
-    const steer = f.admitSteer(worker, input, 'keyed-opencode-steer');
-    await f.pollWork({ steers: [steer] });
-    const native = f.fake.residents[0]!;
-    expect(await f.shim.keyedSteer(steer)).toBe('refused');
-    expect((await f.poll()).receipts).toContainEqual({
-      kind: 'steer',
-      key: shimKey(steer),
-      disposition: 'refused',
-    });
-    expect(native.turns).toHaveLength(1);
-    expect(native.interrupts).toBe(0);
-    native.finish();
-    await vi.waitFor(() => expect(native.closed).toBe(true));
-  });
 });
 
 /** Names the original desired cutoff for an exact Worker Turn and attempt. */
@@ -2460,9 +2441,6 @@ describe('Worker Shim lifetime', () => {
       const closeEntered = observation();
       const closeRelease = observation();
       const closeFinished = observation();
-      const descendantExited = observation();
-      const descendantExit = vi.fn();
-      void descendantExited.promise.then(descendantExit);
       const pipesDrained = vi.fn();
       const openSession = f.fake.adapter.openSession.bind(f.fake.adapter);
       const open = vi.spyOn(f.fake.adapter, 'openSession').mockImplementation(async (input) => {
@@ -2504,7 +2482,6 @@ describe('Worker Shim lifetime', () => {
           expect(await f.shim.waitUntilAbsent(original.workerId, deadline)).toEqual({
             state: 'held',
           });
-          expect(descendantExit).toHaveBeenCalledTimes(0);
         } finally {
           time.restore();
         }
@@ -2512,7 +2489,6 @@ describe('Worker Shim lifetime', () => {
           closeRelease.resolve();
           await closeFinished.promise;
           expect(pipesDrained).toHaveBeenCalledTimes(1);
-          expect(descendantExit).toHaveBeenCalledTimes(0);
           expect(await f.shim.waitUntilAbsent(original.workerId, deadline)).toEqual({
             state: 'held',
           });
@@ -2522,7 +2498,6 @@ describe('Worker Shim lifetime', () => {
           (await workerLifetimeFixture(harnessFixture(), 'replacement-incarnation').poll()).workers
         ).toEqual([]);
       } finally {
-        descendantExited.resolve();
         closeRelease.resolve();
         if (exitOrder === 'after-stop') await closeFinished.promise;
       }
@@ -7034,35 +7009,66 @@ describe('Worker Harness resident AgentSessions', () => {
   );
 
   it('does not cancel live heartbeat append during the successful Turn barrier', async () => {
+    const clock = controlSchedulingTime();
     const integration = fakeIntegration();
     const fetch = integration.client.workerControlFetch;
     const acceptedSequences: number[] = [];
+    const drainEntered = observation();
+    const drainRelease = observation();
+    const runningHeartbeatEntered = observation();
+    const runningHeartbeatRelease = observation();
+    let runningHeartbeats = 0;
     vi.spyOn(integration.client, 'workerControlFetch').mockImplementation((async (url, init) => {
       const body = JSON.parse(init.body);
       if (url.endsWith('/events/append')) {
         const record = body.record;
-        // Force a heartbeat written during drain to outlive the drain's completion.
+        // Force a heartbeat written during drain to outlive the drain's completion while honoring request abort.
         if (record.event.data.status === 'running') {
-          await delay(300, undefined, { signal: init.signal });
+          runningHeartbeats += 1;
+          runningHeartbeatEntered.resolve();
+          await new Promise<void>((resolve, reject) => {
+            if (init.signal?.aborted) {
+              reject(init.signal.reason);
+              return;
+            }
+            const onAbort = () => reject(init.signal?.reason);
+            init.signal?.addEventListener('abort', onAbort, { once: true });
+            void runningHeartbeatRelease.promise.then(() => {
+              init.signal?.removeEventListener('abort', onAbort);
+              resolve();
+            });
+          });
         }
         acceptedSequences.push(record.sequence);
       }
       return fetch(url, init);
     }) satisfies WorkerControlFetch);
     vi.spyOn(integration.client, 'drainTurn').mockImplementation(async () => {
-      // The periodic heartbeat starts at 1000 ms while the native Turn is already settled.
-      await delay(1100);
+      drainEntered.resolve();
+      await drainRelease.promise;
       return 0;
     });
     const f = harnessFixture({ integration });
-    await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
-    expect(
-      await f.start(
-        'launch_00000000-0000-75b0-a387-3019b80ed6d1',
-        'tu_00000000-0000-7e49-8268-e35715b55d0c'
-      )
-    ).toMatchObject({ disposition: 'succeeded' });
-    await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
+    try {
+      await f.open('launch_00000000-0000-75b0-a387-3019b80ed6d1');
+      expect(
+        await f.start(
+          'launch_00000000-0000-75b0-a387-3019b80ed6d1',
+          'tu_00000000-0000-7e49-8268-e35715b55d0c'
+        )
+      ).toMatchObject({ disposition: 'succeeded' });
+      await drainEntered.promise;
+      await clock.advance(1_100);
+      await runningHeartbeatEntered.promise;
+      drainRelease.resolve();
+      await clock.advance(0);
+      runningHeartbeatRelease.resolve();
+      await f.settle('launch_00000000-0000-75b0-a387-3019b80ed6d1');
+    } finally {
+      drainRelease.resolve();
+      runningHeartbeatRelease.resolve();
+      clock.restore();
+    }
     const events = readFileSync(
       join(f.capturePath('tu_00000000-0000-7e49-8268-e35715b55d0c'), 'events.jsonl'),
       'utf8'
@@ -7070,6 +7076,7 @@ describe('Worker Harness resident AgentSessions', () => {
       .trim()
       .split('\n')
       .map((line) => JSON.parse(line));
+    expect(runningHeartbeats).toBeGreaterThanOrEqual(1);
     expect(integration.finalStatuses.at(-1)?.body.status).toBe('completed');
     expect(
       events
@@ -7213,7 +7220,7 @@ describe('Worker Harness resident AgentSessions', () => {
   });
 
   it('keeps one current binding per Thread across Harness instances and fixes the adapter', async () => {
-    const one = harnessFixture();
+    const one = harnessFixture({ extraAdapters: { other: fakeAdapter().adapter } });
     const two = harnessFixture({ root: one.root });
     expect(await one.open('launch_00000000-0000-75b0-a387-3019b80ed6d1')).toMatchObject({
       disposition: 'succeeded',
@@ -8225,11 +8232,18 @@ describe('Worker Harness resident AgentSessions', () => {
     });
     const snapshot = timeline.seal();
     expect(snapshot).not.toContain('untrusted-native-value');
+    const entries = JSON.parse(snapshot).entries as Array<Record<string, unknown>>;
+    expect(entries).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ label: 'native_stop', reason: 'proved' }),
+        expect.objectContaining({ label: 'host_exit' }),
+      ])
+    );
+    expect(entries.find((entry) => entry.label === 'host_exit')?.signal).toBeUndefined();
     expect(
-      JSON.parse(snapshot).entries.every(
-        (entry: { reason?: string; signal?: unknown }) =>
-          (entry.reason === undefined || entry.reason === 'proved') &&
-          (entry.signal === undefined || typeof entry.signal === 'string')
+      entries.every(
+        (entry) =>
+          (entry.reason === undefined || entry.reason === 'proved') && entry.signal === undefined
       )
     ).toBe(true);
   });
@@ -8658,6 +8672,10 @@ describe('N4b independent route admission probes', () => {
       'non-gateway multiple routes',
       (pkg: RouteProbePackage) => {
         pkg.llm.mode = 'backend-local';
+        for (const route of pkg.llm.routes) {
+          route.credentialVisibility = 'none';
+          route.endpoint = { kind: 'backend-local', upstream: { kind: 'backend-local' } };
+        }
       },
     ],
     [

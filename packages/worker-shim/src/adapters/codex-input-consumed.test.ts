@@ -29,5 +29,9 @@ it('ignores prewarm, child and compaction requests with identical current text',
       input: [message(input)],
       openkit_runtime_hint: { ...hint, ...other },
     });
+  await observe('/worker-control/event-append', {
+    input: [message(input)],
+    openkit_runtime_hint: hint,
+  });
   expect(append).not.toHaveBeenCalled();
 });

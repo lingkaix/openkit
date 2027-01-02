@@ -236,11 +236,28 @@ describe('SSH frame refusal and effect isolation', () => {
     frame(13, sshString(KEY), sshString(DATA), Buffer.from([0, 0, 0])),
     frame(13, sshString(KEY), sshString(DATA), uint32(0), Buffer.from([0])),
     frame(13, sshString(Buffer.alloc(0)), sshString(DATA), uint32(0)),
+    // Well-formed sign request whose payload is exactly one byte over MAX_PAYLOAD_BYTES.
+    frame(
+      13,
+      sshString(KEY),
+      sshString(Buffer.alloc(LIMIT + 1 - 1 - (4 + KEY.length) - 4 - 4, 0x61)),
+      uint32(0)
+    ),
   ])('rejects malformed or oversized complete frames before effects: %#', async (request) => {
     const effects = callbacks();
     expect(await handleSshAgentFrame(request, effects)).toEqual(FAILURE);
     expect(effects.identities).not.toHaveBeenCalled();
     expect(effects.sign).not.toHaveBeenCalled();
+  });
+
+  it('accepts a well-formed sign request at the exact MAX_PAYLOAD_BYTES ceiling', async () => {
+    const effects = callbacks();
+    const maxData = Buffer.alloc(LIMIT - 1 - (4 + KEY.length) - 4 - 4, 0x62);
+    const request = frame(13, sshString(KEY), sshString(maxData), uint32(0));
+    expect(request.length).toBe(LIMIT + 4);
+    const answer = await handleSshAgentFrame(request, effects);
+    expect(answer).toEqual(frame(14, sshString(SIGNATURE)));
+    expect(effects.sign).toHaveBeenCalledTimes(1);
   });
 
   it.each(['identities', 'sign'] as const)(

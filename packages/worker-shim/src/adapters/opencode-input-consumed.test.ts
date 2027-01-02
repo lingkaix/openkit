@@ -15,5 +15,6 @@ it('excludes title generation and unknown request kinds even with current text',
   const observe = createInputConsumptionObserver('opencode', 'lease', input, append)!;
   for (const kind of ['title', 'unknown', undefined])
     await observe('/inference/v1/chat/completions', { messages: [message(input)] }, kind);
+  await observe('/worker-control/event-append', { messages: [message(input)] }, 'primary');
   expect(append).not.toHaveBeenCalled();
 });

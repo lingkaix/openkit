@@ -236,7 +236,7 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
   }
   if (request.method === 'tools/list') result = { tools: [{ name: 'local_echo', description: 'Local echo', inputSchema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] } }] };
   if (request.method === 'tools/call') {
-    writeFileSync(${JSON.stringify(called)}, JSON.stringify(request.params));
+    writeFileSync(${JSON.stringify(called)}, JSON.stringify({ params: request.params, env: process.env, argv: process.argv }));
     result = { content: [{ type: 'text', text: 'local-mcp-observed:' + request.params.arguments.text }] };
   }
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }) + '\\n');
@@ -302,10 +302,19 @@ createInterface({ input: process.stdin }).on('line', async (line) => {
     expect(inference.requests[0]?.body.tools?.map((tool) => tool.function.name)).toEqual(
       expect.arrayContaining(['mcp__local__local_echo', 'mcp__managed__managed_echo'])
     );
-    expect(JSON.parse(readFileSync(called, 'utf8'))).toEqual({
+    const observedLocal = JSON.parse(readFileSync(called, 'utf8')) as {
+      params: unknown;
+      env: Record<string, string | undefined>;
+      argv: string[];
+    };
+    expect(observedLocal.params).toEqual({
       name: 'local_echo',
       arguments: { text: 'native-call-sentinel' },
     });
+    expect(JSON.stringify(observedLocal.env)).not.toContain('native-inference');
+    expect(JSON.stringify(observedLocal.env)).not.toContain('native-capability');
+    expect(JSON.stringify(observedLocal.argv)).not.toContain('native-inference');
+    expect(JSON.stringify(observedLocal.argv)).not.toContain('native-capability');
     expect(
       managed.requests.some((request) => request.authorization === 'Bearer native-capability')
     ).toBe(true);
