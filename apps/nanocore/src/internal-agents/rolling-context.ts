@@ -580,22 +580,6 @@ function capacity(): InternalAgentProviderError {
     'Required internal Agent history cannot fit with verified source continuity.'
   );
 }
-/** Fixed verifier names make source failures diagnosable without disclosing exception or source bytes. */
-export function internalContextSourceUnavailable(
-  check:
-    | 'assertCurrent'
-    | 'readTurnRetrievalTraces'
-    | 'readThreadRetrievalTraces'
-    | 'assertConversationRetrievalTraceReadable'
-    | 'assertKnowledgeRetrievalTraceReadable'
-    | 'assertKnowledgeRetrievalSelectionReadable'
-    | 'resolveWorkspaceKnowledgeRetrievalPages'
-): InternalAgentProviderError {
-  return new InternalAgentProviderError(
-    'internal_agent_context_source_unavailable',
-    `Required internal context source verification failed: ${check}.`
-  );
-}
 
 function invalidSummary(): InternalAgentProviderError {
   return new InternalAgentProviderError(
