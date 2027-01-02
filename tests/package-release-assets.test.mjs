@@ -164,7 +164,7 @@ test('packaging ignores and preserves a stale local administrator command', (t) 
   assert.match(readFileSync(join(repoRoot, cli), 'utf8'), /stale checkout/u);
 });
 
-test('packaged administrator CLI describes current App-update operations', () => {
+test('packaged administrator CLI describes current App-update operations and names its release', () => {
   const repoRoot = mkdtempSync(join(tmpdir(), 'openkit-ops-skill-app-update-archive-'));
   const extractDir = mkdtempSync(join(tmpdir(), 'openkit-ops-skill-app-update-extract-'));
   try {
@@ -204,6 +204,23 @@ test('packaged administrator CLI describes current App-update operations', () =>
       assert.equal(envelope.command, 'ops.describe');
       assert.equal(envelope.data.id, operationId);
     }
+    // A Server of another protocol is refused with the release of the CLI, which only packaging knows.
+    const server = `globalThis.fetch = async () =>
+      Response.json({ protocolVersion: '99.0.0', capabilities: [], eventFamilies: [] });`;
+    const doctor = spawnSync(
+      process.execPath,
+      ['--import', `data:text/javascript,${encodeURIComponent(server)}`, packagedCli, 'doctor'],
+      {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          OPENKIT_NANOCORE_URL: 'http://nanocore.example',
+          OPENKIT_NANOCORE_TOKEN: '',
+        },
+      }
+    );
+    assert.equal(doctor.status, 3, doctor.stderr);
+    assert.ok(JSON.parse(doctor.stdout).error.message.includes(`This CLI is from ${tag}.`));
   } finally {
     rmSync(repoRoot, { force: true, recursive: true });
     rmSync(extractDir, { force: true, recursive: true });

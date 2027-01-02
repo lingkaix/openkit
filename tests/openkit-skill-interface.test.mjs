@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   chmodSync,
@@ -26,6 +26,7 @@ import * as appSchemas from '@openkit/app-api-schemas';
 import { createCoreClient } from '@openkit/core-client';
 import * as protocol from '@openkit/protocol';
 import { z } from 'zod';
+import { administratorCliCommand } from '../scripts/check-generated-files.mjs';
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const skillRoot = join(repoRoot, 'skills', 'openkit-ops');
@@ -3507,10 +3508,16 @@ test('credential keychains keep token material out of command arguments', async 
   }
 });
 
-test('doctor reports protocol compatibility, authorized update configuration and a newer stable release', async () => {
+const doctorEnv = {
+  OPENKIT_NANOCORE_URL: 'http://nanocore.example',
+  OPENKIT_NANOCORE_TOKEN: 'okt_FAKE_doctor',
+};
+
+/** A ready Server of one release, for doctor; the newest public release is v0.1.10. */
+function doctorServer(releaseTag) {
+  const endpoint = doctorEnv.OPENKIT_NANOCORE_URL;
   const observedAt = '2026-10-14T00:00:00.000Z';
   const releaseUrl = 'https://api.github.com/repos/lingkaix/openkit/releases/latest';
-  const endpoint = 'http://nanocore.example';
   const preflight = {
     observedAt,
     workspaceCount: 1,
@@ -3543,7 +3550,7 @@ test('doctor reports protocol compatibility, authorized update configuration and
       memory: { rssBytes: 1, heapUsedBytes: 1, heapTotalBytes: 1 },
       telemetry: { enabled: false, exportConfigured: false },
     },
-    build: { releaseTag: 'v0.1.9', sourceCommit: 'a'.repeat(40) },
+    build: { releaseTag, sourceCommit: 'a'.repeat(40) },
     gateway: { status: 'ok', endpoints: [], defaultModelId: null, titleModelId: null, models: [] },
     providers: { diagnostics: [], registry: [] },
     capabilities: [],
@@ -3583,12 +3590,7 @@ test('doctor reports protocol compatibility, authorized update configuration and
       body: 'Fixture release notes must not appear in doctor output.',
     },
   };
-  const result = await runCli(
-    ['doctor'],
-    { OPENKIT_NANOCORE_URL: endpoint, OPENKIT_NANOCORE_TOKEN: 'okt_FAKE_doctor' },
-    '{}',
-    [
-      dataModule(`
+  return dataModule(`
         const routes = ${JSON.stringify(routes)};
         globalThis.fetch = async (url, options) => {
           const authorization = new Headers(options.headers).get('authorization');
@@ -3598,9 +3600,11 @@ test('doctor reports protocol compatibility, authorized update configuration and
           if (!Object.hasOwn(routes, url)) throw new Error('Unexpected operation');
           return Response.json(routes[url]);
         };
-      `),
-    ]
-  );
+      `);
+}
+
+test('doctor reports protocol compatibility, authorized update configuration and a newer stable release', async () => {
+  const result = await runCli(['doctor'], doctorEnv, '{}', [doctorServer('v0.1.9')]);
   assert.equal(result.code, 0, result.stdout);
   const { data } = JSON.parse(result.stdout);
   assert.deepEqual(data.skillCompatibility, {
@@ -3619,6 +3623,79 @@ test('doctor reports protocol compatibility, authorized update configuration and
   });
   assert.doesNotMatch(result.stdout, /Fixture release notes|okt_FAKE_doctor/u);
   assert.equal(data.credentialStorageBackend, null);
+});
+
+/** Builds the CLI as the packaging of one release does. */
+function packagedCli(t, tag) {
+  const directory = mkdtempSync(join(tmpdir(), 'openkit-cli-release-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const executable = join(directory, 'openkit');
+  const [bin, ...args] = administratorCliCommand();
+  execFileSync(
+    bin,
+    [
+      ...args.filter((arg) => !arg.startsWith('--outfile=')),
+      `--outfile=${executable}`,
+      `--define:OPENKIT_CLI_RELEASE=${JSON.stringify(tag)}`,
+      '--log-level=error',
+    ],
+    { cwd: repoRoot }
+  );
+  return executable;
+}
+
+test('doctor names the release of the CLI and of the Server, and fails when they differ', async (t) => {
+  const packaged = packagedCli(t, 'v0.1.9');
+  const doctor = async (server, executable) => {
+    const result = await runCli(['doctor'], doctorEnv, '{}', [server], undefined, executable);
+    return { code: result.code, ...JSON.parse(result.stdout) };
+  };
+  const same = await doctor(doctorServer('v0.1.9'), packaged);
+  assert.equal(same.code, 0);
+  assert.deepEqual(same.data.releases, { cli: 'v0.1.9', server: 'v0.1.9', state: 'same' });
+
+  const other = await doctor(doctorServer('v0.1.10'), packaged);
+  assert.equal(other.code, 3);
+  assert.equal(other.error.code, 'incompatible_contract');
+  assert.deepEqual(other.error.details.releases, { cli: 'v0.1.9', server: 'v0.1.10' });
+  assert.equal(other.error.details.skillCompatibility.reason, 'release-mismatch');
+  assert.match(other.error.message, /Install the openkit-ops Skill of v0\.1\.10\./u);
+
+  // A missing release is no proof of a difference: a CLI or a Server from source, or a denied read.
+  const denied = dataModule(`
+    globalThis.fetch = async (url) =>
+      url.endsWith('/api/meta')
+        ? Response.json(${JSON.stringify({
+          protocolVersion: protocol.PROTOCOL_VERSION,
+          capabilities: [],
+          eventFamilies: [],
+        })})
+        : Response.json({ code: 'deployment_admin_required', message: 'Denied.' }, { status: 403 });
+  `);
+  for (const [server, executable, releases] of [
+    [doctorServer('v0.1.10'), cliPath, { cli: null, server: 'v0.1.10' }],
+    [doctorServer(null), packaged, { cli: 'v0.1.9', server: null }],
+    [denied, packaged, { cli: 'v0.1.9', server: null }],
+  ]) {
+    const unknown = await doctor(server, executable);
+    assert.equal(unknown.code, 0, JSON.stringify(unknown));
+    assert.deepEqual(unknown.data.releases, { ...releases, state: 'unknown' });
+  }
+});
+
+test('a CLI that does not know an answer says that the Server may be from another release', async (t) => {
+  const result = await runCli(
+    ['ops', 'call', 'vault.status', '--input', '-'],
+    { ...doctorEnv, OPENKIT_NANOCORE_TOKEN: '' },
+    '{}',
+    [commandResponseModule(200, { state: 'of a later release' })],
+    undefined,
+    packagedCli(t, 'v0.1.9')
+  );
+  assert.equal(result.code, 3);
+  const { error } = JSON.parse(result.stdout);
+  assert.equal(error.code, 'incompatible_contract');
+  assert.match(error.message, /This CLI is from v0\.1\.9\. .*may be from different releases\./u);
 });
 
 test('the bundled CLI rejects obsolete os-keychain Vault responses', async () => {

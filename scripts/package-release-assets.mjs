@@ -115,7 +115,7 @@ function packageOperationsSkill(repoRoot, ref, tag, outputDir) {
       cwd: source,
       message: 'Unable to install selected release inputs',
     });
-    run('pnpm', ['bundle:openkit'], {
+    run('pnpm', ['bundle:openkit', `--define:OPENKIT_CLI_RELEASE=${JSON.stringify(tag)}`], {
       cwd: source,
       message: 'Unable to bundle the administrator CLI',
     });

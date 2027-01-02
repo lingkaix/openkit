@@ -19,6 +19,11 @@ import {
 } from './openkit-secrets.mjs';
 
 const INTERFACE_VERSION = packageMetadata.version;
+/** The release that packaged this file; the packaging sets it. A CLI from source has none. */
+const CLI_RELEASE = typeof OPENKIT_CLI_RELEASE === 'string' ? OPENKIT_CLI_RELEASE : null;
+const RELEASE_ADVICE = `${
+  CLI_RELEASE ? `This CLI is from ${CLI_RELEASE}. ` : ''
+}The CLI and the Server may be from different releases. Use the openkit-ops Skill of the release that the Server runs.`;
 const DEFAULT_ENDPOINT = 'http://127.0.0.1:3000';
 const LATEST_RELEASE_URL = 'https://api.github.com/repos/lingkaix/openkit/releases/latest';
 const RELEASE_TAG = /^v(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})(-[\dA-Za-z.-]+)?$/u;
@@ -242,15 +247,20 @@ async function doctor(env, state, destination) {
     serverProtocolVersion: meta.protocolVersion,
   };
   if (meta.protocolVersion !== PROTOCOL_VERSION) {
-    throw new CliFailure('incompatible_contract', 'NanoCore protocol is incompatible.', 3, {
-      actual: meta.protocolVersion,
-      expected: PROTOCOL_VERSION,
-      skillCompatibility: {
-        ...contract,
-        state: 'incompatible',
-        reason: 'protocol-version-mismatch',
-      },
-    });
+    throw new CliFailure(
+      'incompatible_contract',
+      `NanoCore protocol is incompatible. ${RELEASE_ADVICE}`,
+      3,
+      {
+        actual: meta.protocolVersion,
+        expected: PROTOCOL_VERSION,
+        skillCompatibility: {
+          ...contract,
+          state: 'incompatible',
+          reason: 'protocol-version-mismatch',
+        },
+      }
+    );
   }
   const [diagnostics, preflight] = await Promise.allSettled([
     client.operations['diagnostics.app']({}),
@@ -266,6 +276,18 @@ async function doctor(env, state, destination) {
   if (!readiness) limits.push('app-readiness-unavailable');
   if (preflight.status === 'rejected') limits.push('maintenance-preflight-unavailable');
   const runningRelease = app?.build?.releaseTag ?? null;
+  const releases = { cli: CLI_RELEASE, server: runningRelease };
+  if (CLI_RELEASE && runningRelease && CLI_RELEASE !== runningRelease) {
+    throw new CliFailure(
+      'incompatible_contract',
+      `This CLI is from ${CLI_RELEASE} and the Server runs ${runningRelease}. Install the openkit-ops Skill of ${runningRelease}.`,
+      3,
+      {
+        releases,
+        skillCompatibility: { ...contract, state: 'incompatible', reason: 'release-mismatch' },
+      }
+    );
+  }
   const publication = await observeLatestRelease(runningRelease);
   return {
     interfaceVersion: INTERFACE_VERSION,
@@ -274,6 +296,7 @@ async function doctor(env, state, destination) {
       state: limits.length ? 'compatible-with-limits' : 'compatible',
       limits,
     },
+    releases: { ...releases, state: CLI_RELEASE && runningRelease ? 'same' : 'unknown' },
     nodeVersion: process.versions.node,
     endpoint,
     authentication: credential?.source ?? 'unauthenticated-local',
@@ -637,7 +660,7 @@ function classifyFailure(error) {
   if (error instanceof ProtocolValidationError) {
     return {
       code: 'incompatible_contract',
-      message: error.message,
+      message: `${error.message} ${RELEASE_ADVICE}`,
       details: { path: error.path },
       exitCode: 3,
     };
