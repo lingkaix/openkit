@@ -310,6 +310,7 @@ describe('boot phase runner', () => {
       message: 'Rebuilt 1 workspace index set(s).',
       blocks: [],
     };
+    const expectedInformational = structuredClone(informational);
     const result = await runBootPhases({
       bootId: 'boot_index_rebuilt',
       phases: [
@@ -332,7 +333,7 @@ describe('boot phase runner', () => {
     expect(result.readiness.acceptingProductWork).toBe(true);
     expect(result.readiness.subsystems.storage).toEqual({
       state: 'ready',
-      reasons: [informational],
+      reasons: [expectedInformational],
     });
   });
 
@@ -347,6 +348,8 @@ describe('boot phase runner', () => {
       message: 'Rebuilt 1 workspace index set(s).',
       blocks: [],
     };
+    const expectedDegraded = structuredClone(degraded);
+    const expectedInformational = structuredClone(informational);
     const result = await runBootPhases({
       bootId: 'boot_index_after_degraded',
       phases: [
@@ -368,7 +371,7 @@ describe('boot phase runner', () => {
     expect(result.readiness.overall).toBe('degraded');
     expect(result.readiness.subsystems.storage).toEqual({
       state: 'degraded',
-      reasons: [degraded, informational],
+      reasons: [expectedDegraded, expectedInformational],
     });
   });
 
@@ -383,6 +386,8 @@ describe('boot phase runner', () => {
       message: 'Server work storage is unavailable: closed.',
       blocks: ['product_work'],
     };
+    const expectedInformational = structuredClone(informational);
+    const expectedFailed = structuredClone(failed);
     const result = await runBootPhases({
       bootId: 'boot_index_then_failed',
       phases: [
@@ -405,7 +410,7 @@ describe('boot phase runner', () => {
     expect(result.readiness.acceptingProductWork).toBe(false);
     expect(result.readiness.subsystems.storage).toEqual({
       state: 'failed',
-      reasons: [informational, failed],
+      reasons: [expectedInformational, expectedFailed],
     });
   });
 });

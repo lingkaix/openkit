@@ -14,7 +14,7 @@ import {
 import { Hono, type MiddlewareHandler } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WORKER_ADAPTERS } from '../../../packages/worker-shim/src/adapter-registry.js';
-import { withMainLoopOperation } from './main-loop-observer.js';
+import { startMainLoopObserver, withMainLoopOperation } from './main-loop-observer.js';
 import {
   captureTelemetryContext,
   createHttpTelemetryMiddleware,
@@ -136,7 +136,17 @@ describe('telemetry lifecycle', () => {
       expect.stringContaining('"event":"main_loop_long_task"')
     );
     const count = warn.mock.calls.length;
-    withMainLoopOperation('thread.read', () => 'after shutdown');
+    withMainLoopOperation('thread.read', () => {
+      const end = performance.now() + 110;
+      while (performance.now() < end) {}
+    });
+    // Flush any observer left running after shutdown; if shutdown stopped it, this starts a fresh silent observer with zero prior records.
+    const probe = startMainLoopObserver({ emit: () => {} });
+    try {
+      probe.flush();
+    } finally {
+      probe.stop();
+    }
     expect(warn).toHaveBeenCalledTimes(count);
   });
 
@@ -359,14 +369,29 @@ describe('telemetry lifecycle', () => {
   });
 
   it('keeps product requests succeeding when export fails', async () => {
+    const baseExporter = failingExporter();
+    let exportedSpanCount = 0;
+    let shutdownAttempts = 0;
+    const observedExporter: SpanExporter = {
+      export(spans, resultCallback) {
+        exportedSpanCount += spans.length;
+        baseExporter.export(spans, resultCallback);
+      },
+      shutdown() {
+        shutdownAttempts += 1;
+        return baseExporter.shutdown();
+      },
+    };
     startTelemetry({
       bootId: TEST_BOOT_ID,
       env: { OTEL_EXPORTER_OTLP_ENDPOINT: VALID_ENDPOINT },
-      exporter: failingExporter(),
+      exporter: observedExporter,
     });
     const response = await httpApp().request('/items/abc', { method: 'POST' });
     expect(response.status).toBe(200);
+    expect(exportedSpanCount).toBeGreaterThanOrEqual(1);
     await expect(shutdownTelemetry()).resolves.toBeUndefined();
+    expect(shutdownAttempts).toBe(1);
   });
 
   it('disables only external export for unsupported header env without leaking values', async () => {
@@ -374,7 +399,19 @@ describe('telemetry lifecycle', () => {
     vi.spyOn(console, 'warn').mockImplementation((message: unknown) => {
       warnings.push(String(message));
     });
-    const exporter = new InMemorySpanExporter();
+    const baseExporter = new InMemorySpanExporter();
+    let externalExportCalls = 0;
+    let exportedSpanCount = 0;
+    const observedExporter: SpanExporter = {
+      export(spans, resultCallback) {
+        externalExportCalls += 1;
+        exportedSpanCount += spans.length;
+        baseExporter.export(spans, resultCallback);
+      },
+      shutdown() {
+        return baseExporter.shutdown();
+      },
+    };
     expect(
       startTelemetry({
         bootId: TEST_BOOT_ID,
@@ -382,11 +419,16 @@ describe('telemetry lifecycle', () => {
           OTEL_EXPORTER_OTLP_ENDPOINT: VALID_ENDPOINT,
           OTEL_EXPORTER_OTLP_HEADERS: 'Authorization=secret-token',
         },
-        exporter,
+        exporter: observedExporter,
       })
     ).toEqual({ enabled: true, exportConfigured: true });
     await httpApp().request('/items/abc', { method: 'POST' });
-    expect(exporter.getFinishedSpans()).toEqual([]);
+    expect(baseExporter.getFinishedSpans()).toEqual([]);
+    await shutdownTelemetry();
+    expect(externalExportCalls).toBe(0);
+    expect(exportedSpanCount).toBe(0);
+    const localFiles = await fs.readdir(telemetryDirectory);
+    expect(localFiles.some((name) => name.endsWith('.jsonl.gz'))).toBe(true);
     expect(warnings).toEqual([
       'Telemetry export is disabled because OTEL_EXPORTER_OTLP_HEADERS is unsupported.',
     ]);
@@ -591,38 +633,54 @@ describe('worker queue-wait and dispatch telemetry (gh-219)', () => {
     ).toThrow(startupDispatchError);
     expect(() => afterStartFault.finish('cancelled')).not.toThrow();
 
-    // 2. Span completion/attribute/status faults preserve sync, Promise identity, and thrown error.
-    vi.spyOn(TracerProvider.prototype, 'getTracer').mockReturnValue({
-      startSpan: () =>
-        ({
-          spanContext: () => ({ traceId: '0'.repeat(32), spanId: '0'.repeat(16), traceFlags: 0 }),
-          setAttribute: () => {
-            throw new Error('attribute fault');
-          },
-          setStatus: () => {
-            throw new Error('status fault');
-          },
-          end: () => {
-            throw new Error('end fault');
-          },
-        }) as unknown as Span,
-    } as unknown as Tracer);
-    const afterEndFault = startTurnQueueWaitTelemetry({ turnId: 'tu_fault_2' });
-    expect(afterEndFault.runInDispatchContext(() => 'ok-2')).toBe('ok-2');
-    const endPromise = Promise.resolve('async-2');
-    expect(afterEndFault.runInDispatchContext(() => endPromise)).toBe(endPromise);
-    expect(await endPromise).toBe('async-2');
-    const failure = new Error('runner fault');
-    let caught: unknown;
-    try {
-      afterEndFault.runInDispatchContext(() => {
-        throw failure;
-      });
-    } catch (error) {
-      caught = error;
+    // 2. Span completion faults (setAttribute, setStatus, and end independently) preserve sync, Promise identity, and thrown error.
+    for (const [faultStage, turnId] of [
+      ['attribute', 'tu_fault_attr'],
+      ['status', 'tu_fault_status'],
+      ['end', 'tu_fault_end'],
+    ] as const) {
+      let statusCalled = false;
+      let endCalled = false;
+      vi.spyOn(TracerProvider.prototype, 'getTracer').mockReturnValue({
+        startSpan: () =>
+          ({
+            spanContext: () => ({ traceId: '0'.repeat(32), spanId: '0'.repeat(16), traceFlags: 0 }),
+            setAttribute: () => {
+              if (faultStage === 'attribute') throw new Error('attribute fault');
+            },
+            setStatus: () => {
+              statusCalled = true;
+              if (faultStage === 'status') throw new Error('status fault');
+            },
+            end: () => {
+              endCalled = true;
+              if (faultStage === 'end') throw new Error('end fault');
+            },
+          }) as unknown as Span,
+      } as unknown as Tracer);
+      const handle = startTurnQueueWaitTelemetry({ turnId });
+      expect(handle.runInDispatchContext(() => `ok-${faultStage}`)).toBe(`ok-${faultStage}`);
+      const endPromise = Promise.resolve(`async-${faultStage}`);
+      expect(handle.runInDispatchContext(() => endPromise)).toBe(endPromise);
+      expect(await endPromise).toBe(`async-${faultStage}`);
+      const failure = new Error(`runner fault ${faultStage}`);
+      let caught: unknown;
+      try {
+        handle.runInDispatchContext(() => {
+          throw failure;
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBe(failure);
+      expect(() => handle.finish('failure')).not.toThrow();
+      if (faultStage === 'status') expect(statusCalled).toBe(true);
+      if (faultStage === 'end') {
+        expect(statusCalled).toBe(true);
+        expect(endCalled).toBe(true);
+      }
     }
-    expect(caught).toBe(failure);
-    expect(() => afterEndFault.finish('failure')).not.toThrow();
+    const afterEndFault = startTurnQueueWaitTelemetry({ turnId: 'tu_fault_2' });
 
     // 3. Context frame fault before invocation still invokes dispatch once.
     vi.spyOn(AsyncLocalStorageContextManager.prototype, 'with').mockImplementationOnce(() => {

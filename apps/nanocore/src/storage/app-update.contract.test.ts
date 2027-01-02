@@ -21,6 +21,7 @@ import {
   createStorageFixture,
   initializeFixturePolicy,
   type StorageFixture,
+  seedFixtureUsers,
 } from './test-support/storage-fixture.js';
 
 const COMMIT = 'a'.repeat(40);
@@ -179,11 +180,7 @@ describe('App update contract (legacy:docs/specs/20260910-app_update_delivery.md
     const adminId = allocateEntityId('usr');
     const fixture = createStorageFixture([adminId]);
     fixtures.push(fixture);
-    fixture.core
-      .prepare(
-        `INSERT INTO users (id, display_name, email, status) VALUES (?, 'Admin', ?, 'active')`
-      )
-      .run(adminId, `${adminId}@example.test`);
+    seedFixtureUsers(fixture);
 
     const requestId = randomUUID();
     const unseenRequestId = randomUUID();
@@ -214,6 +211,15 @@ describe('App update contract (legacy:docs/specs/20260910-app_update_delivery.md
         },
         adminContext(adminId, { delivery: 'model' }) as never
       )
+    ).rejects.toMatchObject({ code: 'unsupported_operation', status: 403 });
+    await expect(
+      ops['app-update.start'](
+        { maintenanceConsent: true, requestId },
+        adminContext(adminId, { delivery: 'model' }) as never
+      )
+    ).rejects.toMatchObject({ code: 'unsupported_operation', status: 403 });
+    await expect(
+      ops['app-update.status']({ requestId }, adminContext(adminId, { delivery: 'model' }) as never)
     ).rejects.toMatchObject({ code: 'unsupported_operation', status: 403 });
 
     // Prepare returns complete approval summary.
@@ -303,11 +309,7 @@ describe('App update contract (legacy:docs/specs/20260910-app_update_delivery.md
     const adminId = allocateEntityId('usr');
     const fixture = createStorageFixture([adminId]);
     fixtures.push(fixture);
-    fixture.core
-      .prepare(
-        `INSERT INTO users (id, display_name, email, status) VALUES (?, 'Admin', ?, 'active')`
-      )
-      .run(adminId, `${adminId}@example.test`);
+    seedFixtureUsers(fixture);
 
     const otherRequestId = randomUUID();
     const targetRequestId = randomUUID();
@@ -377,11 +379,7 @@ describe('App update contract (legacy:docs/specs/20260910-app_update_delivery.md
     const adminId = allocateEntityId('usr');
     const fixture = createStorageFixture([adminId]);
     fixtures.push(fixture);
-    fixture.core
-      .prepare(
-        `INSERT INTO users (id, display_name, email, status) VALUES (?, 'Admin', ?, 'active')`
-      )
-      .run(adminId, `${adminId}@example.test`);
+    seedFixtureUsers(fixture);
     initializeFixturePolicy(fixture);
 
     // Missing in-flight counter fails closed (never defaults to 0).
@@ -558,11 +556,7 @@ describe('App update contract (legacy:docs/specs/20260910-app_update_delivery.md
     const adminId = allocateEntityId('usr');
     const fixture = createStorageFixture([adminId]);
     fixtures.push(fixture);
-    fixture.core
-      .prepare(
-        `INSERT INTO users (id, display_name, email, status) VALUES (?, 'Admin', ?, 'active')`
-      )
-      .run(adminId, `${adminId}@example.test`);
+    seedFixtureUsers(fixture);
 
     const closingThreadId = allocateEntityId('th');
     const runningThreadId = allocateEntityId('th');

@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { Buffer } from 'node:buffer';
-import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -115,10 +115,13 @@ describe('boot vault backend check', () => {
       const aliasPath = join(aliasRoot, 'data-root');
       const configuredKeyFilePath = useAlias ? join(aliasPath, 'vault.key') : keyFilePath;
       const masterKey = Buffer.alloc(32, 0x44);
+      const outsideKeyFilePath = join(aliasRoot, 'outside-vault.key');
+      const outsideKey = Buffer.alloc(32, 0x77);
       const vaultUnlockState = createVaultUnlockState({
         dataRoot,
       });
       writeFileSync(keyFilePath, masterKey, { mode: 0o600 });
+      writeFileSync(outsideKeyFilePath, outsideKey, { mode: 0o600 });
       if (useAlias) {
         symlinkSync(dataRoot, aliasPath, 'dir');
       }
@@ -141,10 +144,18 @@ describe('boot vault backend check', () => {
         expect.soft(vaultUnlockState.backend().health()).toMatchObject({
           state: 'locked',
         });
-        expect(existsSync(join(dataRoot, 'server', 'vault', 'header.json'))).toBe(false);
+        // Verify the refused unlock persisted no Core Vault key check: a different external key still initializes cleanly.
+        expect(
+          await checkBootVaultBackend({
+            keyFilePath: outsideKeyFilePath,
+            vaultUnlockState,
+          })
+        ).toEqual({ status: 'ok' });
+        expect(vaultUnlockState.backend().health()).toMatchObject({ state: 'available' });
       } finally {
         vaultUnlockState.lock();
         masterKey.fill(0);
+        outsideKey.fill(0);
         await close();
         rmSync(aliasRoot, { force: true, recursive: true });
       }

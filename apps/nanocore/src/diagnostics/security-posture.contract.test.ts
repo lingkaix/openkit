@@ -395,14 +395,14 @@ describe('Configuration posture report contract (gh-662; A-SEC-4, A-SEC-12)', ()
 
   it('Case 4: flags long-lived admin and non-admin tokens by total lifetime and clears them on revocation', async () => {
     const team = await seedHealthyServerRoot();
-    const core = await startCore({
+    let core = await startCore({
       dataRoot: team.dataRoot,
       mode: 'server',
       identified: true,
       releaseTag: RELEASE_TAG,
     });
     try {
-      const admin = await openSession(core, 'administrator');
+      let admin = await openSession(core, 'administrator');
       const longAdmin = ok(
         await core.call(
           'token.create',
@@ -449,10 +449,32 @@ describe('Configuration posture report contract (gh-662; A-SEC-4, A-SEC-12)', ()
         longLivedCount: 2,
       });
 
+      // Advance 60 days so the 120-day user token has only 60 days remaining (< 90d) while its total lifetime stays 120d (> 90d).
+      await core.stop();
+      core = await startCore({
+        dataRoot: team.dataRoot,
+        mode: 'server',
+        identified: true,
+        releaseTag: RELEASE_TAG,
+        daysLater: 60,
+      });
+      admin = await openSession(core, 'administrator');
+      const aged = ok(await core.call('diagnostics.security-posture', {}, admin.session));
+      expect(aged.tokenLifetime.accessTokens).toMatchObject({
+        longLivedAdminCount: 1,
+        longLivedCount: 2,
+      });
+
+      // Keep a short-lived (5-day) admin token active on Day 60 so admin keeps deployment authority after revoking longAdmin.
       ok(
         await core.call(
-          'credential.revoke',
-          { kind: 'access-token', id: longAdmin.record.tokenId },
+          'token.create',
+          {
+            scope: 'server-admin',
+            ownerUserId: admin.userId,
+            workspaceIds: [],
+            expiresAt: new Date(core.now() + 5 * DAY_MS).toISOString(),
+          },
           admin.session
         )
       );
@@ -460,6 +482,13 @@ describe('Configuration posture report contract (gh-662; A-SEC-4, A-SEC-12)', ()
         await core.call(
           'credential.revoke',
           { kind: 'access-token', id: longUser.record.tokenId },
+          admin.session
+        )
+      );
+      ok(
+        await core.call(
+          'credential.revoke',
+          { kind: 'access-token', id: longAdmin.record.tokenId },
           admin.session
         )
       );
@@ -500,6 +529,7 @@ describe('Configuration posture report contract (gh-662; A-SEC-4, A-SEC-12)', ()
       const drifted = await core.call('diagnostics.security-posture', {}, admin.session);
       expect(drifted.raw).not.toContain(keyFilePath);
       const body = ok(drifted);
+      expect(body.vaultFileMode.vaultHealth).toBe('available');
       expect(body.vaultFileMode.keyFile).toEqual({ state: 'invalid-mode', observedMode: '0644' });
       expect(body.findings).toEqual(
         expect.arrayContaining([
@@ -865,7 +895,7 @@ describe('Configuration posture report contract (gh-662; A-SEC-4, A-SEC-12)', ()
       await first.stop();
     }
 
-    // Same-day restart must NOT write a duplicate.
+    // Same-day restart must NOT write a duplicate; stopping sameDay awaits dailyPosture.stop() and its initial runOnce().
     const sameDay = await startCore({
       dataRoot: team.dataRoot,
       mode: 'server',
@@ -874,7 +904,7 @@ describe('Configuration posture report contract (gh-662; A-SEC-4, A-SEC-12)', ()
       daysLater: PAST_MIDNIGHT,
     });
     try {
-      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      ok(await sameDay.call('diagnostics.security-posture', {}, adminBearer));
       expect(await dailyPostureReports(sameDay, adminBearer, today)).toHaveLength(1);
     } finally {
       await sameDay.stop();

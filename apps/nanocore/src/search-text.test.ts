@@ -47,21 +47,21 @@ describe('search-text', () => {
   });
 
   it('enforces the 256-character and 32-term bounds without silent truncation', () => {
-    expect(parseSearchQuery('a'.repeat(MAX_SEARCH_QUERY_LENGTH)).ok).toBe(true);
-    expect(parseSearchQuery('a'.repeat(MAX_SEARCH_QUERY_LENGTH + 1))).toMatchObject({
+    expect(MAX_SEARCH_QUERY_LENGTH).toBe(256);
+    expect(MAX_SEARCH_QUERY_TERMS).toBe(32);
+    expect(parseSearchQuery('a'.repeat(256)).ok).toBe(true);
+    expect(parseSearchQuery('a'.repeat(257))).toMatchObject({
       ok: false,
       reason: 'too_long',
     });
-    const maxTerms = Array.from({ length: MAX_SEARCH_QUERY_TERMS }, (_, i) => `w${i}`).join(' ');
+    const maxTerms = Array.from({ length: 32 }, (_, i) => `w${i}`).join(' ');
     expect(parseSearchQuery(maxTerms).ok).toBe(true);
-    const tooManyTerms = Array.from({ length: MAX_SEARCH_QUERY_TERMS + 1 }, (_, i) => `w${i}`).join(
-      ' '
-    );
+    const tooManyTerms = Array.from({ length: 33 }, (_, i) => `w${i}`).join(' ');
     expect(parseSearchQuery(tooManyTerms)).toMatchObject({
       ok: false,
       reason: 'too_many_terms',
     });
-    expect(containsQuery('a'.repeat(300), 'a'.repeat(MAX_SEARCH_QUERY_LENGTH + 1))).toBe(false);
+    expect(containsQuery('a'.repeat(300), 'a'.repeat(257))).toBe(false);
   });
 
   it('matches words across fields without letting a quoted phrase bridge a field boundary', () => {

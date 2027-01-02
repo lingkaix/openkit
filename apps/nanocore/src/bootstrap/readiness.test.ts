@@ -317,6 +317,8 @@ describe('current subsystem readiness', () => {
         },
       },
     });
+    const expectedPolicy = structuredClone(snapshot.subsystems.policy);
+    const expectedScheduler = structuredClone(snapshot.subsystems.scheduler);
     const dataRoot = `/tmp/openkit-readiness-${randomUUID()}`;
     const current = computeCurrentReadiness({
       snapshot,
@@ -326,12 +328,13 @@ describe('current subsystem readiness', () => {
     });
     expect(current.acceptingProductWork).toBe(false);
     expect(current.overall).toBe('failed');
-    expect(current.subsystems.policy).toEqual(snapshot.subsystems.policy);
-    expect(current.subsystems.scheduler).toEqual(snapshot.subsystems.scheduler);
+    expect(current.subsystems.policy).toEqual(expectedPolicy);
+    expect(current.subsystems.scheduler).toEqual(expectedScheduler);
 
     const shutdown = createShutdownReadinessSnapshot(
       computeBootReadinessSnapshot({ bootId: 'boot_live_shutdown' })
     );
+    const expectedShutdownReasons = structuredClone(shutdown.subsystems.scheduler.reasons);
     const duringShutdown = computeCurrentReadiness({
       snapshot: shutdown,
       dataRoot,
@@ -339,9 +342,7 @@ describe('current subsystem readiness', () => {
       llmGatewayAvailable: true,
     });
     expect(duringShutdown.acceptingProductWork).toBe(false);
-    expect(duringShutdown.subsystems.scheduler.reasons).toEqual(
-      shutdown.subsystems.scheduler.reasons
-    );
+    expect(duringShutdown.subsystems.scheduler.reasons).toEqual(expectedShutdownReasons);
   });
 });
 

@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import {
+  ChatModeOutcomeSchema,
   OPERATION_DEFINITIONS,
   type OperationDefinition,
   operationMcpEligible,
@@ -239,17 +240,66 @@ describe('an outside agent of a person', () => {
     // outcomes that conversation.submit never emits in NanoCore.
     const chatSection = guide.match(/## Talk in a Chat\s+([\s\S]*?)(?=\n## |$)/)?.[1] ?? '';
     expect(chatSection.length).toBeGreaterThan(0);
-    const liveChatOutcomes = new Set(['answered', 'clarification-needed', 'accepted']);
+    const { id: guideWorkspaceId } = ok(
+      await shared.call('workspace.create', { name: 'Guide chat check' }, team.member.session)
+    );
+    const { id: chatThreadId } = ok(
+      await shared.call(
+        'thread.create',
+        { workspaceId: guideWorkspaceId, name: 'Guide chat check', visibility: 'private' },
+        team.member.session
+      )
+    );
+    const previousAnswer = provider.answer;
+    let answeredCall: Awaited<ReturnType<typeof shared.call>>;
+    let clarifyCall: Awaited<ReturnType<typeof shared.call>>;
+    try {
+      provider.answer = () => ({ text: 'Direct answer.' });
+      answeredCall = await shared.call(
+        'conversation.submit',
+        {
+          workspaceId: guideWorkspaceId,
+          threadId: chatThreadId,
+          targetRef: 'internal-role:assistant',
+          input: 'Say hello directly.',
+        },
+        team.member.session,
+        randomUUID()
+      );
+      let clarifyStep = 0;
+      provider.answer = () =>
+        clarifyStep++ === 0
+          ? { toolCalls: [{ name: 'goal_create', arguments: { intent: 'Plan the harbor.' } }] }
+          : { text: 'Shall I start this Goal?' };
+      clarifyCall = await shared.call(
+        'conversation.submit',
+        {
+          workspaceId: guideWorkspaceId,
+          threadId: chatThreadId,
+          targetRef: 'internal-role:assistant',
+          input: 'Create a Goal for the harbor.',
+        },
+        team.member.session,
+        randomUUID()
+      );
+    } finally {
+      provider.answer = previousAnswer;
+    }
+    const answeredBody = ok(answeredCall);
+    const clarifyBody = ok(clarifyCall);
+    expect(answeredBody.outcome).toBe('answered');
+    expect(clarifyBody.outcome).toBe('clarification-needed');
     const namedOutcomes = [...chatSection.matchAll(/"([a-z-]+)"/g)]
       .map(([, value]) => value)
       .filter((value): value is string => value !== undefined);
-    expect(namedOutcomes.length).toBeGreaterThan(0);
-    for (const outcome of namedOutcomes) {
-      expect(
-        liveChatOutcomes.has(outcome),
-        `openkit_guide Talk in a Chat names non-emitted outcome "${outcome}"`
-      ).toBe(true);
-    }
+    // Direct 'answered' and 'clarification-needed' outcomes are observed live above; 'accepted' is separately covered by contract/long-answers-keep-running.test.ts:306,329.
+    const expectedOutcomes = [
+      String(answeredBody.outcome),
+      String(clarifyBody.outcome),
+      'accepted',
+    ].sort();
+    expect([...new Set(namedOutcomes)].sort()).toEqual(expectedOutcomes);
+    expect(ChatModeOutcomeSchema.options).toEqual(expect.arrayContaining(expectedOutcomes));
   });
 
   it('works on a Goal as the guide says, and leaves its decisions to the person', async () => {
@@ -285,6 +335,11 @@ describe('an outside agent of a person', () => {
         return ended.refused ? ended.texts[0] : 'cancelled';
       })
       .toBe('cancelled');
+    const { answer: afterCancel } = await agent.read('goal.read', { workspaceId, threadId });
+    expect(afterCancel.goal).toMatchObject({
+      goalId,
+      disposition: { kind: 'cancelled' },
+    });
   });
 
   it('gives a change without a requestId of its own its identity beside the input', async () => {
@@ -320,10 +375,13 @@ describe('an outside agent of a person', () => {
     const unarchiveRequestId = randomUUID();
     expect((await agent.call('workspace.unarchive', { workspaceId })).refused).toBe(true);
     const first = await agent.call('workspace.unarchive', { workspaceId }, unarchiveRequestId);
-    expect([first.refused, first.texts]).toEqual([false, first.texts]);
-    expect(
-      (await agent.call('workspace.unarchive', { workspaceId }, unarchiveRequestId)).refused
-    ).toBe(false);
+    const second = await agent.call('workspace.unarchive', { workspaceId }, unarchiveRequestId);
+    expect(first.refused).toBe(false);
+    expect(second.refused).toBe(false);
+    expect(second.texts).toEqual(first.texts);
+    expect(ok(await core.call('workspace.read', { workspaceId }, owner.session)).status).toBe(
+      'active'
+    );
 
     const material = { workspaceId: team.workspaceId, name: 'x', requestId: randomUUID() };
     const { answer } = await agent.call('thread.update', material, randomUUID());
@@ -446,8 +504,10 @@ describe('the authority of a call', () => {
     const eligible = Object.keys(definitions).filter((id) =>
       operationMcpEligible(definitions[id]!)
     );
+    const excluded: string[] = [];
     for (const [id, definition] of Object.entries(definitions)) {
       if (eligible.includes(id)) continue;
+      excluded.push(id);
       const tool = definition.mutating ? agent.call : agent.read;
       const { answer } = await tool(id);
       expect(answer.code, id).toMatch(/^mcp_(secret_returning|streaming|person_only)_operation$/);
@@ -469,6 +529,15 @@ describe('the authority of a call', () => {
         `"id":"${id}"`
       );
     }
+    expect(excluded).toEqual(
+      expect.arrayContaining([
+        'token.create',
+        'token.rotate',
+        'vault.secret-reveal',
+        'artifact.download',
+        'bootstrap.consume',
+      ])
+    );
     expect((await agent.read('thread.create')).answer.code).toBe('unsupported_operation');
     expect((await agent.read('material.archive')).answer.code).toBe('unsupported_operation');
     expect((await agent.read('no.such-operation')).answer.code).toBe('unsupported_operation');
@@ -507,7 +576,9 @@ describe('the authority of a call', () => {
     const issued = await issue(shared, { ...own(), ownerUserId: owner.userId });
     const agent = await connect(shared, issued.token);
     const refused = await agent.read('material.revision-read', { workspaceId, ...read });
-    expect([refused.refused, refused.texts[0]!.includes(content)]).toEqual([true, false]);
+    expect(refused.refused).toBe(true);
+    expect(refused.texts.join('\n')).not.toContain(content);
+    expect(JSON.stringify(refused.answer)).not.toContain(content);
   });
 });
 
@@ -528,17 +599,31 @@ describe('what is recorded', () => {
       await shared.call('audit.server-list', { limit: 100 }, administrator.session)
     );
     const records = auditEvents.filter(
-      ({ action, summary }: { action: string; summary: string }) =>
-        action === 'remote-mcp.request' && summary.includes(tokenId)
+      ({
+        action,
+        authentication,
+      }: {
+        action: string;
+        authentication?: { credentialId?: string };
+      }) => action === 'remote-mcp.request' && authentication?.credentialId === tokenId
     );
+    expect(records).toHaveLength(6);
     expect(JSON.stringify(records)).not.toContain(secret);
-    for (const record of records)
+    for (const record of records) {
+      expect(record.summary).toContain(tokenId);
       expect(record).toMatchObject({
         actor: { kind: 'integration', responsibleUserId: member.userId },
         authentication: { credentialKind: 'token', credentialId: tokenId },
       });
+    }
     const of = (resource: string) =>
       records.find((record: { resource: string }) => record.resource === resource);
+    const mcpRecords = records.filter((record: { resource: string }) => record.resource === '/mcp');
+    expect(mcpRecords.map((record: { outcome: string }) => record.outcome).sort()).toEqual([
+      'failed',
+      'succeeded',
+      'succeeded',
+    ]);
     expect(of('operation:thread.create')).toMatchObject({ outcome: 'succeeded', requestId });
     expect(of('operation:workspace.read')).toMatchObject({ outcome: 'succeeded' });
     expect(of('operation:diagnostics.app')).toMatchObject({ outcome: 'denied' });

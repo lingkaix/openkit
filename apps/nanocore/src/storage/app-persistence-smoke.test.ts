@@ -74,7 +74,7 @@ const plan = JSON.parse(readFileSync(join(place, 'plan.json'), 'utf8'));
 const statePath = join(place, 'state.json');
 const state = existsSync(statePath)
   ? JSON.parse(readFileSync(statePath, 'utf8'))
-  : { lives: 0, name: null, users: [] };
+  : { lives: 0, name: null, users: [], seededBootConfig: null };
 const save = (next) => writeFileSync(statePath, JSON.stringify({ ...state, ...next }));
 const args = process.argv.slice(2);
 const refuse = (why) => {
@@ -95,13 +95,19 @@ if (args[0] === 'rm') {
   };
   const mount = args.map((arg) => arg.match(/^(?:--volume=)?(.*):\\/data\\/openkit$/)).find(Boolean);
   if (!mount) refuse('no data root is mounted');
-  if (state.lives === 0) cpSync(plan.dataRoot, mount[1], { recursive: true });
+  let seededBootConfig = state.seededBootConfig;
+  if (state.lives === 0) {
+    const bootPath = join(mount[1], 'config', 'boot.jsonc');
+    seededBootConfig = existsSync(bootPath) ? readFileSync(bootPath, 'utf8') : null;
+    cpSync(plan.dataRoot, mount[1], { recursive: true });
+  }
   const { lostFile } = plan.lives[state.lives];
   if (lostFile) rmSync(join(mount[1], lostFile));
   save({
     lives: state.lives + 1,
     name: valueOf('--name'),
     users: [...state.users, valueOf('--user')],
+    seededBootConfig,
   });
 } else if (args[0] === 'exec') {
   if (state.name === null || !args.includes(state.name)) refuse('no such container');
@@ -164,6 +170,7 @@ function runSmokeOnStandIn(plan: {
       stdout,
       /** The user of each container start, or null when the start names none. */
       users: state.users as readonly (string | null)[],
+      seededBootConfig: state.seededBootConfig as string | null,
       failures: [...stderr.matchAll(/^FAIL (.*?): /gm)].map(([, label]) => label),
       stderr,
     };
@@ -216,11 +223,21 @@ describe('app persistence smoke script', () => {
   }
 
   it('seeds a server config accepted by the current strict schema', () => {
-    const source = readFileSync(smokeScript, 'utf8');
-    const seededConfig = source.match(/cat >"\$\{config_path\}" <<'JSON'\n([\s\S]*?)\nJSON/);
+    const { status, stderr, seededBootConfig } = runSmokeOnStandIn({
+      dataRoot,
+      workspaceId,
+      lives: [
+        { answers, lostFile: null },
+        { answers, lostFile: null },
+      ],
+    });
 
-    expect(seededConfig?.[1]).toBeDefined();
-    expect(() => BootV1Schema.parse(JSON.parse(seededConfig?.[1] ?? ''))).not.toThrow();
+    expect(status, stderr).toBe(0);
+    expect(
+      seededBootConfig,
+      'smoke script must seed config/boot.jsonc before container start'
+    ).toBeTruthy();
+    expect(() => BootV1Schema.parse(JSON.parse(seededBootConfig!))).not.toThrow();
   });
 
   it('passes on the layout that Core makes, without the retired Workspace record file', async () => {

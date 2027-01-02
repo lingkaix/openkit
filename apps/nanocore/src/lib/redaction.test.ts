@@ -103,7 +103,8 @@ describe('a value that every reader of a Thread sees', () => {
       content: [{ type: 'text', text: '{ "author": "Ada", "count": 1.0 }' }],
       line: 'user=bob; note: the tokenizer is fast\n12',
     };
-    expect(redactInternalAgentValue(value)).toEqual(value);
+    const expected = structuredClone(value);
+    expect(redactInternalAgentValue(value)).toEqual(expected);
     expect(redactInternalAgentValue('a'.repeat(200_000))).toBe('a'.repeat(200_000));
   });
 });

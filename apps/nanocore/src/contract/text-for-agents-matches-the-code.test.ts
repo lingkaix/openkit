@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -35,6 +36,7 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { workerDelegation } from '../test-support/goal-work.js';
 import {
   expectMessageToolsOffered,
   lastMessageTextOf,
@@ -191,7 +193,7 @@ it('Knowledge Manager server messages and Tool guidance name only Tools offered 
   ).toThrow();
 });
 
-it('rolling context summaries and built-in role prompts name only wire Tools offered to each role (catches IA2, IA3)', () => {
+it('rolling context summaries and built-in role prompts name only wire Tools offered to each role (catches IA2, IA3)', async () => {
   // Faults caught:
   // IA2 — internalContextSummaryMessage previously taught dotted "thread.history.read" instead of
   // wire "thread_history_read" and emitted that instruction even for roles without the Tool.
@@ -258,27 +260,28 @@ it('rolling context summaries and built-in role prompts name only wire Tools off
     expectMessageToolsOffered(requestWithTools(ADMINISTRATION_TOOL_NAMES), [adminPrompt])
   ).toEqual(['administration_configuration_dispatch', 'nanohost_runtime-target']);
 
-  const goalTools = [
-    'goal.read',
-    'goal.card.create',
-    'goal.card.edit',
-    'goal.card.cancel',
-    'goal.change.propose',
-    'goal.graph',
-    'goal.entry.add',
-    'goal.completion.accept',
-    'knowledge.ask',
-    'knowledge.tell',
-    'goal.task.dispatch',
-    'agent.list',
-    'thread.items',
-    'turn.read',
-    'artifact.read',
-  ] as const;
+  const goalRequests: ModelRequest[] = [];
+  provider.answer = (request) => {
+    goalRequests.push(request);
+    return { text: 'Nothing to do.' };
+  };
+  const goalReqId = randomUUID();
+  const goalId = `g_${goalReqId}`;
+  const createdGoal = ok(
+    await core.call(
+      'goal.create',
+      {
+        workspaceId: team.workspaceId,
+        intent: 'Verify Coordinator wire tools match prompt',
+        delegation: workerDelegation(team.workspaceId, goalId),
+      },
+      team.owner.session,
+      goalReqId
+    )
+  );
+  await expect.poll(() => goalRequests.length, { timeout: 30_000 }).toBeGreaterThanOrEqual(1);
   expect(
-    expectMessageToolsOffered(requestWithTools(goalTools), [
-      assembleBuiltInSystemPrompt('goal-orchestrator'),
-    ])
+    expectMessageToolsOffered(goalRequests[0]!, [assembleBuiltInSystemPrompt('goal-orchestrator')])
   ).toEqual([
     'goal_change_propose',
     'goal_graph',
@@ -289,6 +292,21 @@ it('rolling context summaries and built-in role prompts name only wire Tools off
     'knowledge_tell',
     'goal_completion_accept',
   ]);
+  await expect
+    .poll(
+      async () => {
+        const latest = ok(await call('goal.read', { threadId: createdGoal.goal.threadId, goalId }));
+        const cancelReply = await call('goal.cancel', {
+          threadId: createdGoal.goal.threadId,
+          goalId,
+          expectedRevision: latest.goal.changeRevision,
+          reason: 'Done inspecting Coordinator tools.',
+        });
+        return cancelReply.status;
+      },
+      { timeout: 30_000 }
+    )
+    .toBe(200);
 
   const quickChatBase = ['workspace.dashboard', 'thread.history.read', 'knowledge.ask'] as const;
   const quickChatPrompt = BUILT_IN_SYSTEM_PROMPTS['quick-chat'];
@@ -381,14 +399,15 @@ it('every operation or API route named in APPROVED_STORAGE_REFUSALS exists and i
   // Fault caught: RS1 — a fixed refusal message naming a renamed, deleted, or unwired operation
   // or a non-existent /api/... route misleads operators and agents.
   const unavailable = new Set<string>(composeUnavailableOperations());
-  const families = new Set(Object.keys(OPERATION_DEFINITIONS).map((id) => id.split('.')[0]!));
+  const nonOperationDotted = new Set(['server.jsonc']);
   const verifiedOperations: string[] = [];
 
   for (const [code, { message }] of Object.entries(APPROVED_STORAGE_REFUSALS)) {
-    for (const [id, family] of message.matchAll(
-      /\b([a-z][a-z-]*)\.[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*\b/g
+    const withoutRoutes = message.replace(/\/api\/[A-Za-z0-9/_-]+(?:\.[A-Za-z0-9_-]+)*/g, ' ');
+    for (const [id] of withoutRoutes.matchAll(
+      /\b([a-z][a-z-]*\.[a-z][a-z0-9-]*(?:\.[a-z][a-z0-9-]*)*)\b/g
     )) {
-      if (!families.has(family!)) continue;
+      if (nonOperationDotted.has(id)) continue;
       expect(
         Object.hasOwn(OPERATION_DEFINITIONS, id),
         `APPROVED_STORAGE_REFUSALS.${code} names unknown operation ${id}`
@@ -400,10 +419,23 @@ it('every operation or API route named in APPROVED_STORAGE_REFUSALS exists and i
       verifiedOperations.push(id);
     }
     for (const [route] of message.matchAll(/\/api\/[A-Za-z0-9/_-]+(?:\.[A-Za-z0-9_-]+)*/g)) {
-      expect(
-        route.startsWith('/api/app/operations/') || route === '/api/openapi.json',
-        `APPROVED_STORAGE_REFUSALS.${code} names unexpected API route ${route}`
-      ).toBe(true);
+      if (route.startsWith('/api/app/operations/')) {
+        const opId = route.slice('/api/app/operations/'.length);
+        expect(
+          Object.hasOwn(OPERATION_DEFINITIONS, opId),
+          `APPROVED_STORAGE_REFUSALS.${code} names unknown operation route ${route}`
+        ).toBe(true);
+        expect(
+          unavailable.has(opId),
+          `APPROVED_STORAGE_REFUSALS.${code} names unwired operation route ${route}`
+        ).toBe(false);
+        verifiedOperations.push(opId);
+      } else {
+        expect(
+          route === '/api/openapi.json',
+          `APPROVED_STORAGE_REFUSALS.${code} names unexpected API route ${route}`
+        ).toBe(true);
+      }
     }
   }
   expect(verifiedOperations).toContain('administration.cleanup-read');

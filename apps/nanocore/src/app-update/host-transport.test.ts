@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -111,7 +111,7 @@ describe('app-update SSH transport', () => {
       })
     );
 
-    // Change configured target after boot, then prepare on the new target.
+    // Change configured target after boot, prepare on the new target, then switch the active target again before status/start.
     activeConfig = nextConfig;
     const prepared = await router.invoke({
       op: 'prepare',
@@ -119,8 +119,9 @@ describe('app-update SSH transport', () => {
       source: { appDigest: DIGEST, sourceCommit: COMMIT, tag: 'v0.1.0' },
     });
     expect(prepared.ok).toBe(true);
+    activeConfig = bootConfig;
 
-    // Both lowercase and uppercase status/start for that UUID route to the prepared target, never boot.
+    // Both lowercase and uppercase status/start for that UUID route to the prepared target, never the later active target.
     expect((await router.invoke({ op: 'status', requestId: lowerId })).ok).toBe(true);
     expect((await router.invoke({ op: 'status', requestId: upperId })).ok).toBe(true);
     expect(
@@ -137,22 +138,29 @@ describe('app-update SSH transport', () => {
   });
 
   it('keeps the SSH transport serving when the identity file is missing', async () => {
-    const transport = createSshAppUpdateHostTransport(
-      {
-        ...CONFIG,
-        identityFile: join(tmpdir(), 'openkit-missing-app-update-id'),
-        knownHostsFile: join(tmpdir(), 'openkit-missing-app-update-known-hosts'),
-      },
-      null
-    );
+    const dir = mkdtempSync(join(tmpdir(), 'openkit-app-update-missing-id-'));
+    const knownHostsFile = join(dir, 'known_hosts');
+    writeFileSync(knownHostsFile, '127.0.0.1 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExample\n');
+    try {
+      const transport = createSshAppUpdateHostTransport(
+        {
+          ...CONFIG,
+          identityFile: join(dir, 'openkit-missing-app-update-id'),
+          knownHostsFile,
+        },
+        null
+      );
 
-    await expect(
-      transport.invoke({ op: 'status', requestId: PREPARED_RECEIPT.requestId })
-    ).resolves.toEqual({
-      ok: false,
-      code: 'app_update_unavailable',
-      message: 'App-update SSH identity is not a usable regular file.',
-    });
+      await expect(
+        transport.invoke({ op: 'status', requestId: PREPARED_RECEIPT.requestId })
+      ).resolves.toEqual({
+        ok: false,
+        code: 'app_update_unavailable',
+        message: 'App-update SSH identity is not a usable regular file.',
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('classifies a linked identity as unavailable without throwing from transport creation', async () => {
