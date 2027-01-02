@@ -550,6 +550,9 @@ export const providerSubscriptionStorageOperations = defineOwnerStorageOperation
       const currentStanding = readSubscriptionStandingSettingsInTx(sql, pair);
       const nextStanding: SubscriptionAccountConfigV1 = {
         schemaVersion: 1,
+        ...(currentStanding?.requiredFeatures !== undefined
+          ? { requiredFeatures: currentStanding.requiredFeatures }
+          : {}),
         subscriptionProviderId: pair.subscriptionProviderId,
         accountSlotId: pair.accountSlotId,
         ...(payload.displayName !== undefined
@@ -572,6 +575,9 @@ export const providerSubscriptionStorageOperations = defineOwnerStorageOperation
           : currentStanding?.codexUseCredits !== undefined
             ? { codexUseCredits: currentStanding.codexUseCredits }
             : {}),
+        ...(currentStanding?.extensions !== undefined
+          ? { extensions: currentStanding.extensions }
+          : {}),
       };
       publishStandingDocumentInTx(sql, {
         pair,

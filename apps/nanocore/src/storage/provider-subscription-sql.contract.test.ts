@@ -1,3 +1,4 @@
+import { formatSubscriptionInstanceId } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
@@ -14,7 +15,16 @@ import {
   resolveActiveSubscriptionVaultBinding,
   resolveActiveSubscriptionVaultBindingInTx,
 } from '../llm/provider-subscription-sql.js';
+import {
+  applyStandingConfig,
+  disposeCores,
+  ok,
+  readStandingConfig,
+  seedTeam,
+  startCore,
+} from '../test-support/core-process.js';
 import { readSubscriptionBase } from '../test-support/runtime-config.js';
+import { placeVaultKey } from '../test-support/stored-credentials.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { coreDbPath } from './fs-layout.js';
@@ -275,6 +285,102 @@ describe('S2 provider_subscription_accounts SQL observations and Vault pair reso
       }
     } finally {
       await fixture.close();
+    }
+  });
+
+  it('preserves standing extensions and requiredFeatures across account rename and Codex settings edits', async () => {
+    try {
+      const team = await seedTeam();
+      await placeVaultKey(team.dataRoot);
+      const core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+      const adminAuth = team.administrator.session;
+      const pair = { subscriptionProviderId: 'openai-codex', accountSlotId: 'ext-slot' } as const;
+      const key = {
+        scopeKind: 'server' as const,
+        ownerId: 'server',
+        kind: 'subscription' as const,
+        instanceId: formatSubscriptionInstanceId(pair.subscriptionProviderId, pair.accountSlotId),
+      };
+
+      const absentHead = await readStandingConfig(core, adminAuth, key);
+      ok(
+        await core.call(
+          'provider-subscription.account-create',
+          { ...pair, expectedReadSet: absentHead.readSet },
+          adminAuth
+        )
+      );
+
+      const createdHead = await readStandingConfig(core, adminAuth, key);
+      const extensions = {
+        schemaVersion: 1,
+        futureNote: 'keep-across-edits',
+        nested: { flag: true },
+      };
+      const seededHead = await applyStandingConfig(
+        core,
+        adminAuth,
+        key,
+        {
+          schemaVersion: 1,
+          requiredFeatures: [],
+          subscriptionProviderId: pair.subscriptionProviderId,
+          accountSlotId: pair.accountSlotId,
+          displayName: 'Original Name',
+          codexAutoUseWeeklyReset: false,
+          extensions,
+        },
+        createdHead,
+        'Seed standing extensions on subscription account'
+      );
+
+      ok(
+        await core.call(
+          'provider-subscription.account-update',
+          { ...pair, displayName: 'Renamed Account', expectedReadSet: seededHead.readSet },
+          adminAuth
+        )
+      );
+      const afterRename = await readStandingConfig(core, adminAuth, key);
+      expect(afterRename.document).toEqual({
+        schemaVersion: 1,
+        requiredFeatures: [],
+        subscriptionProviderId: pair.subscriptionProviderId,
+        accountSlotId: pair.accountSlotId,
+        displayName: 'Renamed Account',
+        codexAutoUseWeeklyReset: false,
+        extensions,
+      });
+
+      ok(
+        await core.call(
+          'provider-subscription.codex-settings',
+          {
+            ...pair,
+            expectedReadSet: afterRename.readSet,
+            settings: {
+              codexAutoUseWeeklyReset: true,
+              codexAutoUseExpiringReset: true,
+              codexUseCredits: true,
+            },
+          },
+          adminAuth
+        )
+      );
+      const afterCodexEdit = await readStandingConfig(core, adminAuth, key);
+      expect(afterCodexEdit.document).toEqual({
+        schemaVersion: 1,
+        requiredFeatures: [],
+        subscriptionProviderId: pair.subscriptionProviderId,
+        accountSlotId: pair.accountSlotId,
+        displayName: 'Renamed Account',
+        codexAutoUseWeeklyReset: true,
+        codexAutoUseExpiringReset: true,
+        codexUseCredits: true,
+        extensions,
+      });
+    } finally {
+      await disposeCores();
     }
   });
 });
