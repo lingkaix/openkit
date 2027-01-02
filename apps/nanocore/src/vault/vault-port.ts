@@ -73,18 +73,6 @@ export function sessionApprovalBinding(
   return { grantId, field, secretVersion: currentPin };
 }
 
-/** Redacted holder and release input supplied by M2 to M4/M5 (contains no secret values or private places). */
-export interface VaultHolderReleaseInput {
-  readonly withValueLaunchIds: readonly string[];
-  readonly openWithValueLaunchIds: readonly string[];
-  readonly openSandboxesReadable: boolean;
-  readonly openSandboxWorkspaceIds: readonly string[];
-  readonly mediatedLaunchIds: readonly string[];
-  readonly programHolderCount: number;
-  readonly gatewayExposure: boolean;
-  readonly complete: boolean;
-}
-
 /** Input to `evaluateVaultAccess` (M2 -> P9 Vault access projection, strictly through Policy Kernel). */
 export interface EvaluateVaultAccessInput {
   readonly actor: Actor;

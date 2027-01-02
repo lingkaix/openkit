@@ -10,7 +10,6 @@ import {
   removePrivateTree,
 } from '@openkit/storage';
 import Database from 'better-sqlite3';
-import { eq } from 'drizzle-orm';
 import type { BetterSQLite3Database } from 'drizzle-orm/better-sqlite3';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { assertScopeAdmitted, isScopeAdmitted } from '../bootstrap/readiness.js';
@@ -550,15 +549,6 @@ export function readWorkspaceLifecycle(sqlite: Database.Database, workspaceId: s
 }
 
 export type WorkspaceLifecycleRow = NonNullable<ReturnType<typeof readWorkspaceLifecycle>>;
-
-/** Reads the registry status (`active`, `deleting`, `deleted`, or `retired`) via Drizzle without raw SQL. */
-export function readWorkspaceRegistryStatus(core: CoreDb, workspaceId: string) {
-  return core.db
-    .select({ status: schema.workspaceRegistry.status })
-    .from(schema.workspaceRegistry)
-    .where(eq(schema.workspaceRegistry.workspaceId, workspaceId))
-    .get()?.status;
-}
 
 export interface WorkspaceLifecycleProjectionEntry extends WorkspaceLifecycleRow {
   readonly workspaceId: string;

@@ -1,23 +1,12 @@
 import { resolve } from 'node:path';
 import type { CoreDb } from '../storage/db.js';
-import type {
-  AdvanceActiveVaultReferenceVersionInput,
-  CreateVaultReferenceInput,
-  CreateVaultReferenceResult,
-  RevokeVaultReferenceInput,
-  VaultReferenceRecord,
-} from './vault-native-codecs.js';
-import {
-  advanceVaultReferenceOffMain,
-  createVaultReferenceOffMain,
-  revokeVaultReferenceOffMain,
-} from './vault-storage.js';
+import type { RevokeVaultReferenceInput, VaultReferenceRecord } from './vault-native-codecs.js';
+import { revokeVaultReferenceOffMain } from './vault-storage.js';
 
 export {
   type AdvanceActiveVaultReferenceVersionInput,
   type CreateVaultReferenceInput,
   type CreateVaultReferenceResult,
-  getVaultReference,
   type RebindWorkspaceVaultReferenceInput,
   type RevokeVaultReferenceInput,
   type VaultReferenceRecord,
@@ -36,26 +25,6 @@ export function reserveProviderKeyWrite(dataRoot: string, secretRef: string): ((
   return () => {
     providerApiKeyWrites.delete(key);
   };
-}
-
-/**
- * Creates one non-secret vault reference and reports whether this call inserted it.
- */
-export async function createVaultReferenceWithInsertEvidence(
-  coreDb: DataRootOwner,
-  input: CreateVaultReferenceInput
-): Promise<CreateVaultReferenceResult> {
-  return createVaultReferenceOffMain(coreDb.dataRoot, input);
-}
-
-/**
- * Advances an active vault reference to a later material version.
- */
-export async function advanceActiveVaultReferenceVersion(
-  coreDb: DataRootOwner,
-  input: AdvanceActiveVaultReferenceVersionInput
-): Promise<VaultReferenceRecord> {
-  return advanceVaultReferenceOffMain(coreDb.dataRoot, input);
 }
 
 /**

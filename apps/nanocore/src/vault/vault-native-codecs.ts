@@ -14,7 +14,6 @@ import {
 } from '@openkit/protocol';
 import { VAULT_OPERATION_IDS } from '@openkit/protocol/operations';
 import { OpenKitAccessTokenScopeSchema } from '@openkit/protocol/retained';
-import type { CoreDb } from '../storage/db.js';
 import type {
   VaultGrantLifetime,
   VaultGrantOwnerScope,
@@ -26,13 +25,6 @@ import type {
   VaultUseResolvingPath,
 } from '../storage/schema/index.js';
 import { type VaultHolderPlace, VaultHolderPlaceSchema } from './program-place.js';
-import {
-  type VaultOrigin,
-  type VaultOwner,
-  vaultOrigin,
-  vaultRow,
-  vaultRows,
-} from './vault-homes.js';
 
 /** Explicit metadata on one User-owned harness refresh family; no material or use authority. */
 export interface HarnessLoginMetadata {
@@ -354,25 +346,6 @@ export interface RebindWorkspaceVaultReferenceInput {
 }
 
 /**
- * Reads one vault reference by id.
- *
- * @param coreDb Open Core database handle.
- * @param referenceId Vault reference id.
- * @param only Restrict the read to a known owner. Without one, absence requires a complete search.
- * @returns Vault reference record, or null.
- */
-export function getVaultReference(
-  coreDb: CoreDb,
-  referenceId: string,
-  only?: VaultOwner
-): VaultReferenceRecord | null {
-  const row = only
-    ? vaultRows(coreDb, referenceById, [referenceId], only)[0]
-    : vaultRow(coreDb, referenceById, referenceId);
-  return row ? mapVaultReferenceRow(row as unknown as VaultReferenceRow) : null;
-}
-
-/**
  * Validates owner-scope identity fields.
  *
  * @param input Vault reference creation input.
@@ -410,38 +383,6 @@ export function assertVaultReferenceScope(
     if (input.ownerScope !== 'user' || !isEntityId('usr', input.userId))
       throw new Error('Harness Logins require a canonical User-owned reference.');
   }
-}
-
-/**
- * Returns the common vault reference SELECT clause.
- *
- * @returns SQL SELECT fragment.
- */
-export function vaultReferenceSelectSql(): string {
-  return `SELECT
-    reference_id,
-    display_name,
-    secret_kind,
-    backend_locator,
-    status,
-    current_version,
-    fields_json,
-    workers_may_hold,
-    people_may_see,
-    destinations_json,
-    expires_at,
-    created_by_json,
-    ended_at,
-    ended_by_json,
-    ended_reason,
-    login_provider,
-    login_account_id,
-    login_quarantined,
-    login_observations_json,
-    credential_writer_json,
-    created_at,
-    updated_at
-    FROM vault_references`;
 }
 
 /**
@@ -727,59 +668,6 @@ export class VaultGrantNarrowingError extends Error {
 }
 
 /**
- * Reads one vault grant by id.
- *
- * @param coreDb Open Core database handle.
- * @param grantId Vault grant id.
- * @returns Vault grant record, or null.
- */
-export function getVaultGrant(coreDb: CoreDb, grantId: string): VaultGrantRecord | null {
-  const row = vaultRow(coreDb, `${vaultGrantSelectSql()} WHERE grant_id = ?`, grantId);
-  return row ? linkedVaultGrant(coreDb, row as unknown as VaultGrantRow) : null;
-}
-
-const referenceById = `${vaultReferenceSelectSql()} WHERE reference_id = ?`;
-type ReferenceReader = {
-  origin: VaultOrigin;
-  read: (id: string) => Record<string, unknown> | undefined;
-};
-
-/** Never follow a reused reference id to a different owner or generation. */
-function linkedVaultGrant(
-  core: CoreDb,
-  row: VaultGrantRow,
-  selected?: Map<string, ReferenceReader>
-): VaultGrantRecord {
-  const grant = mapVaultGrantRow(row);
-  if (grant.issuance === 'target') {
-    const id = row.reference_owner_id;
-    const scope = row.reference_scope;
-    if (!id || !scope) throw new Error('Vault grant reference owner unavailable.');
-    const reader = selected?.get(id);
-    const direct =
-      reader?.read(grant.vaultReferenceId) ??
-      vaultRows(core, referenceById, [grant.vaultReferenceId], {
-        ownerScope: scope,
-        workspaceId: scope === 'workspace' ? id : null,
-        userId: scope === 'user' ? id : null,
-      })[0];
-    // A miss on the recorded owner may diagnose a move, never authorize it.
-    const ref = direct
-      ? mapVaultReferenceRow(direct as unknown as VaultReferenceRow)
-      : getVaultReference(core, grant.vaultReferenceId);
-    if (!ref) throw new Error('Vault grant reference owner unavailable.');
-    const origin = (direct && reader?.origin) || vaultOrigin(core, ref);
-    if (
-      origin.scope !== row.reference_scope ||
-      origin.id !== row.reference_owner_id ||
-      origin.generation !== row.reference_generation
-    )
-      throw new Error('Vault grant reference origin changed.');
-  }
-  return grant;
-}
-
-/**
  * Validates owner-scope identity fields.
  *
  * @param input Vault grant creation input.
@@ -819,41 +707,8 @@ export function assertAllowedInjectionPaths(allowedInjectionPaths: readonly stri
   }
 }
 
-/**
- * Returns the common vault grant SELECT clause.
- *
- * @returns SQL SELECT fragment.
- */
 export const REPLACEMENT_COLUMNS =
   'replacement_program, replacement_release, replacement_connection, replacement_account, replacement_author';
-export function vaultGrantSelectSql(): string {
-  return `SELECT schema_version AS schemaVersion,
-    grant_id,
-    issuance,
-    vault_reference_id,
-    reference_scope,
-    reference_owner_id,
-    reference_generation,
-    subject_summary,
-    target_agent_id,
-    target_launch_id,
-    target_capability_id,
-    allowed_injection_paths,
-    lifetime,
-    policy_decision_id,
-    approval_id,
-    status,
-    created_at,
-    expires_at,
-    field,
-    destination,
-    connection_id,
-    ${REPLACEMENT_COLUMNS},
-    ended_at,
-    ended_by_json,
-    ended_reason
-    FROM vault_grants`;
-}
 
 /**
  * Maps one storage row into a vault grant record.

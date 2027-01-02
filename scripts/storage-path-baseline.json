@@ -119,9 +119,6 @@
   "vault/vault-home-readers.ts": {
     "native-database": 4
   },
-  "vault/vault-homes.ts": {
-    "native-database": 6
-  },
   "vault/vault-portable.ts": {
     "native-database": 1
   },

@@ -1,6 +1,5 @@
 export {
   type CreateVaultGrantInput,
-  getVaultGrant,
   type NarrowVaultGrantConstraints,
   type RevokeVaultGrantInput,
   VaultGrantNarrowingError,
