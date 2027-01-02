@@ -159,7 +159,8 @@ describe('canonical exact byte acquisition', () => {
     'refuses an invalid exact byte length %s',
     (expected) => {
       const f = fixture();
-      expect(() => readCanonicalFile(f.path, expected)).toThrow();
+      // The argument itself is refused, before its value is compared with the size of the file.
+      expect(() => readCanonicalFile(f.path, expected)).toThrow('nonnegative safe integer');
       expect(readFileSync(f.path)).toEqual(f.bytes);
     }
   );

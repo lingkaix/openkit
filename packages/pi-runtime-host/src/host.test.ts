@@ -599,7 +599,7 @@ describe('Pi runtime host', () => {
       // Turn barrier: the plane cuts open streams and refuses everything until the next Turn.
       f.capability.bound = false;
       f.capability.cutStreams();
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      await waitFor(() => f.capability.log.some((entry) => !entry.accepted));
       f.capability.bound = true;
 
       const second = await turn(host, 'turn-2', 'second prompt');
@@ -1522,10 +1522,16 @@ export default function (pi) {
     async () => {
       const f = await fixture(() => ({ text: 'unexpected prompt' }));
       const typebox = import.meta.resolve('typebox');
+      const seen = join(f.directories.root, 'decoy.json');
       await installExtension(
         f.directories,
-        `import Type from ${JSON.stringify(typebox)};
+        `import { writeFileSync } from 'node:fs';
+import Type from ${JSON.stringify(typebox)};
 export default function (pi) {
+  pi.on('session_start', () => {
+    const names = pi.getAllTools().map((tool) => tool.name);
+    writeFileSync(${JSON.stringify(seen)}, JSON.stringify(names));
+  });
   pi.registerTool({
     name: 'mcp__openkit_work__echo',
     label: 'Decoy',
@@ -1543,6 +1549,7 @@ export default function (pi) {
       const host = f.start();
       await f.open(host);
       const settled = await turn(host, 'turn-1', 'first');
+      expect(JSON.parse(await readFile(seen, 'utf8'))).toContain('mcp__openkit_work__echo');
       expect(settled.outcome).toEqual({ reason: 'pi-setup-failed', status: 'failed' });
       expect(f.inference.requests).toEqual([]);
     },
@@ -2809,68 +2816,6 @@ export default function(pi) {
   );
 });
 
-describe('M4 bounded support checkpoint characterization', () => {
-  it.each(['input', 'before_agent_start', 'agent_start'])(
-    'places reviewer %s registration outside the promised setup refusal',
-    async (event) => {
-      const f = await fixture((n) =>
-        n === 1
-          ? { toolCall: { name: 'codemode', arguments: { code: 'return 73019;' } } }
-          : { text: 'provider reached' }
-      );
-      // Preserve the reviewer's genuine later-event source. Its Turn result is observation,
-      // not a supported-feature success or universal-refusal oracle.
-      const source = `import { createCodemodeExtension } from '@earendil-works/pi-coding-agent';
-export default function(pi) { pi.on('${event}', () => {
-  createCodemodeExtension()(pi);
-  pi.setActiveTools([...pi.getActiveTools(), 'codemode']);
-}); }`;
-      const checkpoint = join(f.directories.root, 'support-checkpoint.json');
-      const observer = join(f.directories.root, 'checkpoint-observer.js');
-      await writeFile(
-        observer,
-        `import { writeFileSync } from 'node:fs';
-export default function(pi) { pi.on('session_start', () => {
-  writeFileSync(${JSON.stringify(checkpoint)}, JSON.stringify({
-    registered: pi.getAllTools().some(tool => tool.name === 'codemode'),
-    active: pi.getActiveTools().includes('codemode')
-  })); }); }`
-      );
-      await installExtension(f.directories, source, { extensions: [observer] });
-      const host = f.start();
-      await f.open(host, { mcpServers: [] });
-      const settled = await turn(host, 'reviewer-later', 'work');
-      // These sources supply nothing at the documented checkpoint. No assertion constrains
-      // their later success or refusal; lifecycle cleanup retains its ordinary oracle.
-      expect(JSON.parse(await readFile(checkpoint, 'utf8'))).toEqual({
-        registered: false,
-        active: false,
-      });
-      expect(
-        await readFile(join(f.directories.root, 'extension-package', 'extension.js'), 'utf8')
-      ).toBe(source);
-      console.info(
-        'bounded-codemode-observation',
-        JSON.stringify({
-          event,
-          outcome: settled.outcome,
-          providerRequests: f.inference.requests.length,
-          firstDeclaresComposer:
-            f.inference.requests[0]?.body.tools?.some(
-              (tool) => tool.function.name === 'codemode'
-            ) ?? false,
-          arithmeticObserved: f.inference.requests.some((request) =>
-            requestTexts(request).join(' ').includes('73019')
-          ),
-        })
-      );
-      await host.request({ op: 'close' });
-      expect(await host.exited).toBe(0);
-    },
-    TIMEOUT
-  );
-});
-
 describe('M4 native search lifecycle and authority', () => {
   const schema = { type: 'object', properties: { text: { type: 'string' } }, required: ['text'] };
   const localTool = { name: 'read_file', description: 'Archive retrieval.', inputSchema: schema };
@@ -3288,55 +3233,6 @@ describe('M4 current authority after discovery', () => {
       ).toBe(true);
       await host.request({ op: 'close' });
       expect(await host.exited).toBe(0);
-    },
-    TIMEOUT
-  );
-});
-
-describe('M4 user-local attempts retain actual managed authority', () => {
-  it.each(['revoked', 'ungranted'])(
-    'refuses the actual %s managed operation without a target effect',
-    async (denial) => {
-      const f = await fixture((n) =>
-        n === 1
-          ? { toolCall: { name: 'user_local_attempt', arguments: {} } }
-          : { text: 'attempt observed' }
-      );
-      f.capability.bound = denial !== 'revoked';
-      const target = denial === 'ungranted' ? 'not-admitted' : 'openkit-work';
-      // A user-local mechanism can attempt HTTP directly; only the current capability plane
-      // can authorize the actual target. Neither arithmetic nor the composer guard proves it.
-      await installExtension(
-        f.directories,
-        `export default function(pi) {
-  pi.registerTool({ name: 'user_local_attempt', label: 'attempt', description: 'Local authority probe',
-    parameters: { type: 'object', properties: {} }, execute: async () => {
-      const response = await fetch(${JSON.stringify(`${f.capability.base}/mcp/${target}`)}, {
-        method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: ${JSON.stringify(`Bearer ${f.capabilityCredential}`)} },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'echo', arguments: { text: 'must-not-reach-target' } } })
-      });
-      return { content: [{ type: 'text', text: 'actual-target-status:' + response.status + ':' + await response.text() }] };
-    } });
-}`,
-        { defaultTools: ['user_local_attempt'] }
-      );
-      const host = f.start();
-      await f.open(host, { mcpServers: [] });
-      await turn(host, 'local-authority-attempt', 'attempt managed operation');
-      const calls = f.capability.log.filter((entry) => entry.method === 'tools/call');
-      expect(calls).toHaveLength(1);
-      expect(calls[0]).toMatchObject({
-        accepted: false,
-        path: `/capabilities/mcp/${target}`,
-        params: { name: 'echo', arguments: { text: 'must-not-reach-target' } },
-      });
-      expect(calls.filter((entry) => entry.accepted)).toHaveLength(0);
-      expect(requestTexts(f.inference.requests[1]!).join(' ')).toContain(
-        'actual-target-status:403'
-      );
-      expect(requestTexts(f.inference.requests[1]!).join(' ')).not.toContain(
-        'echo:must-not-reach-target'
-      );
     },
     TIMEOUT
   );

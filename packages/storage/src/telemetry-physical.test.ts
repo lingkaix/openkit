@@ -159,9 +159,9 @@ describe('current telemetry filesystem headroom', () => {
     ['fractional', 0.5],
     ['unsafe integer', Number.MAX_SAFE_INTEGER + 1],
     ['unknown', Number.NaN],
-  ] as const)('refuses a %s reserve', async (_label, reserve) => {
+  ] as const)('refuses a %s reserve although the space is enough', async (_label, reserve) => {
     const { root } = await fixture();
-    filesystemCapacity();
+    filesystemCapacity({ bavail: 2n ** 60n });
     expect(await hasTelemetryHeadroom({ readReserveBytes: () => reserve }, root, 1)).toBe(false);
   });
 

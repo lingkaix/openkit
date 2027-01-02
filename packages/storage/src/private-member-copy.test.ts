@@ -1,11 +1,11 @@
 // openkit-test-platform: posix
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   appendFile,
   type FileHandle,
   link,
   lstat,
-  mkdir,
   mkdtemp,
   open,
   readdir,
@@ -91,11 +91,16 @@ describe('private member verification and copy', () => {
     await expect(
       verifyPrivateFileCopy(f.source, { ...f.expected, byteLength: f.bytes.length + 1 }, f.output)
     ).rejects.toThrow();
-    const directory = join(f.root, 'directory');
-    await mkdir(directory);
-    await expect(
-      verifyPrivateFileCopy(directory, { ...f.expected, byteLength: 0 }, f.output)
-    ).rejects.toThrow();
+    // A named pipe has one link and no bytes, so only its kind is wrong.
+    const pipe = join(f.root, 'pipe');
+    execFileSync('mkfifo', [pipe]);
+    const empty = {
+      byteLength: 0,
+      contentDigest: `sha256:${createHash('sha256').update('').digest('hex')}`,
+    };
+    await expect(verifyPrivateFileCopy(pipe, empty, f.output)).rejects.toThrow(
+      'not the declared regular file'
+    );
     const alias = join(f.root, 'alias');
     await symlink(f.source, alias);
     await expect(verifyPrivateFileCopy(alias, f.expected, f.output)).rejects.toThrow();

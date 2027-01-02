@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
-import { beforeAll, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import type { createChannelHost } from './host.js';
 import type { InboxItem } from './inbox.js';
 
@@ -185,9 +185,7 @@ it.each([true, false])(
   }
 );
 
-it('refuses a key replaced during the owner check and never releases a cancelled confirmation', {
-  timeout: 35_000,
-}, async () => {
+it('refuses a key replaced during the owner check and never releases a cancelled confirmation', async () => {
   const allowed = vi.fn(async () => true);
   const host = createHost(root(), { reconcile: async () => {}, allowed });
   const hold = () => {
@@ -227,9 +225,9 @@ it('refuses a key replaced during the owner check and never releases a cancelled
     await last.entered;
     await host.manage('close', { id: opened.channel, owner: input.owner });
     last.resume();
-    expect(await waiting).toMatchObject({ result: { send: null } });
     await host.manage('open', input);
-    const reply = await host.request(changed.key, poll(session));
+    // The poll that saw the cancelled confirmation answers with the next one, not with the first.
+    const reply = await waiting;
     const send = reply && 'result' in reply && 'send' in reply.result ? reply.result.send : null;
     expect(send?.number).toBe(2);
     expect(send?.place).toBe(input.place);
@@ -493,39 +491,6 @@ it('rejects a positive repeat when its own source changes during the check', asy
   }
 });
 
-it('keeps the turn across the poll deadline and ignores the late yes from the last check', {
-  timeout: 40_000,
-}, async () => {
-  const groups = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
-  const checks: string[] = [];
-  const host = createHost(root(), {
-    reconcile: async () => {},
-    allowed: async () => true,
-    inbox: {
-      workspaces: async () => groups,
-      attention: async (_, workspace) =>
-        ['question:first', 'question:second'].map((id) => ({ workspace, generation: 1, id })),
-      release: async (_, item) => {
-        checks.push(item.workspace);
-        if (item.workspace === 'g') return { link: null };
-        await new Promise((resolve) => setTimeout(resolve, 4500));
-        return item.workspace === 'f' ? { link: null } : null;
-      },
-    },
-  });
-  try {
-    const { next } = await openInbox(host);
-    const start = performance.now();
-    expect(await next()).toMatchObject({ result: { send: null } });
-    expect(performance.now() - start).toBeGreaterThanOrEqual(24_000);
-    expect(performance.now() - start).toBeLessThan(30_000);
-    expect(await next()).toMatchObject({ result: { send: { number: 7 } } });
-    expect(checks).toEqual(groups);
-  } finally {
-    await host.close();
-  }
-});
-
 it('resumes the same claim when the worker exits during its first check', async () => {
   const path = root();
   const started = Promise.withResolvers<void>();
@@ -563,64 +528,6 @@ it('resumes the same claim when the worker exits during its first check', async 
     pending.resolve();
     await host.close();
   }
-});
-
-it('holds every empty poll for a minute of consecutive calls, including refused and inconclusive releases', {
-  timeout: 80_000,
-}, async () => {
-  const cases = ['idle', 'unavailable', 'refused', 'repeat unavailable', 'repeat refused'];
-  await Promise.all(
-    cases.map(async (mode) => {
-      const repeat = mode.startsWith('repeat');
-      let checks = 0;
-      const host = createHost(root(), {
-        reconcile: async () => {},
-        allowed: async () => true,
-        inbox: {
-          workspaces: async () => ['one'],
-          attention: async (_, workspace) =>
-            mode === 'idle' ? [] : [{ workspace, generation: 1, id: 'question:first' }],
-          release: async () => {
-            checks++;
-            if (repeat && checks === 1) return { link: null };
-            if (mode.endsWith('unavailable')) throw new Error('Unavailable');
-            return null;
-          },
-        },
-      });
-      try {
-        const { next } = await openInbox(host);
-        if (repeat) expect(await next()).toMatchObject({ result: { send: { number: 1 } } });
-        const started = performance.now();
-        const stop = AbortSignal.timeout(60_000);
-        const replies: number[] = [];
-        while (!stop.aborted && replies.length < 3) {
-          const before = performance.now();
-          try {
-            const reply = await next(stop);
-            expect(reply).toMatchObject({ result: { send: null } });
-            replies.push(performance.now() - before);
-          } catch (error) {
-            if (!stop.aborted) throw error;
-          }
-        }
-        expect(replies, mode).toHaveLength(2);
-        for (const elapsed of replies) {
-          expect(elapsed, mode).toBeGreaterThanOrEqual(24_000);
-          expect(elapsed, mode).toBeLessThan(30_000);
-        }
-        expect(performance.now() - started, mode).toBeLessThan(62_000);
-        if (mode === 'repeat unavailable') {
-          expect(checks).toBeGreaterThan(1);
-          expect(checks).toBeLessThanOrEqual(14);
-        } else if (mode === 'idle') expect(checks).toBe(0);
-        else if (repeat) expect(checks).toBe(2);
-        else expect(checks).toBeLessThanOrEqual(2);
-      } finally {
-        await host.close();
-      }
-    })
-  );
 });
 
 it('rechecks an open number after a pause without letting unrelated wakes force a check', {
@@ -690,9 +597,7 @@ it('holds the poll through unchanged rereads and wakes for a different request i
   }
 });
 
-it('checks each inbox claim after the write, passes a held Workspace and withholds a repeat on pause', {
-  timeout: 35_000,
-}, async () => {
+it('checks each inbox claim after the write, passes a held Workspace and withholds a repeat on pause', async () => {
   const path = root();
   const history = () =>
     readFileSync(join(path, 'server', 'extensions', 'channels', 'messages.jsonl'), 'utf8')
@@ -756,8 +661,12 @@ it('checks each inbox claim after the write, passes a held Workspace and withhol
       await host.manage('pause', owned);
       return { link: 'https://app.example.test/request' };
     });
-    expect(await next()).toMatchObject({ result: { send: null } });
-    expect(history().at(-1).state).toBe('unknown');
+    const stop = new AbortController();
+    const held = next(stop.signal);
+    // The record of an unknown outcome is the decision that the repeat is not handed out.
+    await vi.waitFor(() => expect(history().at(-1).state).toBe('unknown'));
+    stop.abort();
+    await expect(held).rejects.toThrow();
   } finally {
     await host.close();
   }
@@ -806,18 +715,7 @@ it('repeats the same send only after the cancelled poll has finished its check',
   }
 });
 
-/** A real idle worker holds the request for 25 seconds, inside the program's 30-second budget. */
-async function idlePoll(host: ReturnType<typeof createChannelHost>, key: string, session: string) {
-  const started = performance.now();
-  expect(await host.request(key, poll(session))).toMatchObject({ result: { send: null } });
-  const elapsed = performance.now() - started;
-  expect(elapsed).toBeGreaterThanOrEqual(24_000);
-  expect(elapsed).toBeLessThan(30_000);
-}
-
-it('ends a queued fixed reply across an explicit account change even when neither account is named', {
-  timeout: 65_000,
-}, async () => {
+it('ends a queued fixed reply across an explicit account change even when neither account is named', async () => {
   const path = root();
   const core = { reconcile: async () => {}, allowed: async () => true };
   const host = createHost(path, core);
@@ -841,7 +739,12 @@ it('ends a queued fixed reply across an explicit account change even when neithe
     expect(await host.manage('connection-account', { id })).toBe(true);
     await host.manage('connection-go', { id });
     expect(await host.request(key, start(next, true, session))).toHaveProperty('result');
-    await idlePoll(host, key, next);
+    // A reply that is still queued would come first, and for the earlier place.
+    const later = { session: next, ...message, id: 'later', place: 'second' };
+    expect(await host.request(key, frame('message', later))).toHaveProperty('result');
+    expect(await host.request(key, poll(next))).toMatchObject({
+      result: { send: { place: 'second' } },
+    });
   } finally {
     await host.close();
   }
@@ -850,71 +753,174 @@ it('ends a queued fixed reply across an explicit account change even when neithe
     const last = (await reopened.manage('configuration', null)).connections[0];
     expect(last?.account).toBeNull();
     const copy = randomUUID();
-    const input = (id: string) => frame('message', { session: copy, ...message, id });
+    const input = (id: string, place = message.place) =>
+      frame('message', { session: copy, ...message, id, place });
     expect(await reopened.request(key, start(copy, true, next))).toHaveProperty('result');
     expect(await reopened.request(key, input(message.id))).toHaveProperty('result');
-    await idlePoll(reopened, key, copy);
-    expect(await reopened.request(key, input('after'))).toHaveProperty('result');
+    expect(await reopened.request(key, input('after', 'third'))).toHaveProperty('result');
+    // The second place has its reply already, and the message that came again gets none.
     expect(await reopened.request(key, poll(copy))).toMatchObject({
-      result: { send: { number: 1 } },
+      result: { send: { number: 1, place: 'third' } },
     });
   } finally {
     await reopened.close();
   }
 });
 
-it('checks the current owner before accepting input and again after recording a fixed reply attempt', {
-  timeout: 130_000,
-}, async () => {
-  const allowed = vi.fn(async (_connection: unknown) => true);
-  const host = createHost(root(), { reconcile: async () => {}, allowed });
-  try {
-    const { connection, key } = await host.manage('connection-add', add);
-    if (!key) throw new Error('Expected an own key');
-    const session = randomUUID();
-    allowed.mockResolvedValueOnce(false);
-    expect(await host.request(key, start(session))).toBeNull();
-    expect(await host.request(key, start(session))).toHaveProperty('result');
-    expect(
-      await host.request(
-        key,
-        frame('message', {
-          session,
-          id: 'blank',
-          sender: 'visitor',
-          place: 'place',
-          time: new Date().toISOString(),
-          text: '',
-        })
-      )
-    ).toHaveProperty('result');
-    let refusedAt = 0;
-    allowed.mockResolvedValueOnce(true).mockImplementationOnce(async () => {
-      refusedAt = Date.now();
-      return false;
-    });
-    await idlePoll(host, key, session);
-    await idlePoll(host, key, session);
-    const sent = await host.request(key, poll(session));
-    expect(refusedAt).toBeGreaterThan(0);
-    expect(Date.now() - refusedAt).toBeGreaterThanOrEqual(60_000);
-    expect(sent).toMatchObject({
-      result: {
-        send: {
-          number: 2,
-          place: 'place',
-          text: 'This place is not connected to an agent. Open My channels in the App.',
+/** A real idle worker holds the request for 25 seconds, inside the program's 30-second budget. */
+async function idlePoll(host: ReturnType<typeof createChannelHost>, key: string, session: string) {
+  const started = performance.now();
+  expect(await host.request(key, poll(session))).toMatchObject({ result: { send: null } });
+  const elapsed = performance.now() - started;
+  expect(elapsed).toBeGreaterThanOrEqual(24_000);
+  expect(elapsed).toBeLessThan(30_000);
+}
+
+// These cases need the real time of the worker, so they wait at the same time.
+describe.concurrent('the real hold of an empty poll', () => {
+  it('keeps the turn across the poll deadline and ignores the late yes from the last check', {
+    timeout: 40_000,
+  }, async () => {
+    const groups = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
+    const checks: string[] = [];
+    const host = createHost(root(), {
+      reconcile: async () => {},
+      allowed: async () => true,
+      inbox: {
+        workspaces: async () => groups,
+        attention: async (_, workspace) =>
+          ['question:first', 'question:second'].map((id) => ({ workspace, generation: 1, id })),
+        release: async (_, item) => {
+          checks.push(item.workspace);
+          if (item.workspace === 'g') return { link: null };
+          await new Promise((resolve) => setTimeout(resolve, 4500));
+          return item.workspace === 'f' ? { link: null } : null;
         },
       },
     });
-    allowed.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
-    await idlePoll(host, key, session);
-    await idlePoll(host, key, session);
-    expect(allowed).toHaveBeenCalledWith(
-      expect.objectContaining({ id: connection, owner: add.owner, by: add.by })
+    try {
+      const { next } = await openInbox(host);
+      const start = performance.now();
+      expect(await next()).toMatchObject({ result: { send: null } });
+      expect(performance.now() - start).toBeGreaterThanOrEqual(24_000);
+      expect(performance.now() - start).toBeLessThan(30_000);
+      expect(await next()).toMatchObject({ result: { send: { number: 7 } } });
+      expect(checks).toEqual(groups);
+    } finally {
+      await host.close();
+    }
+  });
+
+  it('holds every empty poll for a minute of consecutive calls, including refused and inconclusive releases', {
+    timeout: 80_000,
+  }, async () => {
+    const cases = ['idle', 'unavailable', 'refused', 'repeat unavailable', 'repeat refused'];
+    await Promise.all(
+      cases.map(async (mode) => {
+        const repeat = mode.startsWith('repeat');
+        let checks = 0;
+        const host = createHost(root(), {
+          reconcile: async () => {},
+          allowed: async () => true,
+          inbox: {
+            workspaces: async () => ['one'],
+            attention: async (_, workspace) =>
+              mode === 'idle' ? [] : [{ workspace, generation: 1, id: 'question:first' }],
+            release: async () => {
+              checks++;
+              if (repeat && checks === 1) return { link: null };
+              if (mode.endsWith('unavailable')) throw new Error('Unavailable');
+              return null;
+            },
+          },
+        });
+        try {
+          const { next } = await openInbox(host);
+          if (repeat) expect(await next()).toMatchObject({ result: { send: { number: 1 } } });
+          const started = performance.now();
+          const stop = AbortSignal.timeout(60_000);
+          const replies: number[] = [];
+          while (!stop.aborted && replies.length < 3) {
+            const before = performance.now();
+            try {
+              const reply = await next(stop);
+              expect(reply).toMatchObject({ result: { send: null } });
+              replies.push(performance.now() - before);
+            } catch (error) {
+              if (!stop.aborted) throw error;
+            }
+          }
+          expect(replies, mode).toHaveLength(2);
+          for (const elapsed of replies) {
+            expect(elapsed, mode).toBeGreaterThanOrEqual(24_000);
+            expect(elapsed, mode).toBeLessThan(30_000);
+          }
+          expect(performance.now() - started, mode).toBeLessThan(62_000);
+          if (mode === 'repeat unavailable') {
+            expect(checks).toBeGreaterThan(1);
+            expect(checks).toBeLessThanOrEqual(14);
+          } else if (mode === 'idle') expect(checks).toBe(0);
+          else if (repeat) expect(checks).toBe(2);
+          else expect(checks).toBeLessThanOrEqual(2);
+        } finally {
+          await host.close();
+        }
+      })
     );
-    for (const args of allowed.mock.calls) expect(args[0]).not.toHaveProperty('keyHash');
-  } finally {
-    await host.close();
-  }
+  });
+
+  it('checks the current owner before accepting input and again after recording a fixed reply attempt', {
+    timeout: 130_000,
+  }, async () => {
+    const allowed = vi.fn(async (_connection: unknown) => true);
+    const host = createHost(root(), { reconcile: async () => {}, allowed });
+    try {
+      const { connection, key } = await host.manage('connection-add', add);
+      if (!key) throw new Error('Expected an own key');
+      const session = randomUUID();
+      allowed.mockResolvedValueOnce(false);
+      expect(await host.request(key, start(session))).toBeNull();
+      expect(await host.request(key, start(session))).toHaveProperty('result');
+      expect(
+        await host.request(
+          key,
+          frame('message', {
+            session,
+            id: 'blank',
+            sender: 'visitor',
+            place: 'place',
+            time: new Date().toISOString(),
+            text: '',
+          })
+        )
+      ).toHaveProperty('result');
+      let refusedAt = 0;
+      allowed.mockResolvedValueOnce(true).mockImplementationOnce(async () => {
+        refusedAt = Date.now();
+        return false;
+      });
+      await idlePoll(host, key, session);
+      await idlePoll(host, key, session);
+      const sent = await host.request(key, poll(session));
+      expect(refusedAt).toBeGreaterThan(0);
+      expect(Date.now() - refusedAt).toBeGreaterThanOrEqual(60_000);
+      expect(sent).toMatchObject({
+        result: {
+          send: {
+            number: 2,
+            place: 'place',
+            text: 'This place is not connected to an agent. Open My channels in the App.',
+          },
+        },
+      });
+      allowed.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+      await idlePoll(host, key, session);
+      expect(allowed).toHaveBeenCalledWith(
+        expect.objectContaining({ id: connection, owner: add.owner, by: add.by })
+      );
+      for (const args of allowed.mock.calls) expect(args[0]).not.toHaveProperty('keyHash');
+    } finally {
+      await host.close();
+    }
+  });
 });

@@ -44,7 +44,8 @@ describe('HostRequestSchema', () => {
   });
 
   it.each([
-    ['a direct provider URL', { inferenceBaseUrl: 'https://api.example.com/v1' }],
+    ['a direct provider URL', { inferenceBaseUrl: 'http://api.example.com/v1' }],
+    ['a loopback URL that is not http', { inferenceBaseUrl: 'https://127.0.0.1:17892/v1' }],
     ['a non-loopback capability URL', { capabilityBaseUrl: 'http://10.0.0.1:17892/capabilities' }],
     ['a URL with user info', { inferenceBaseUrl: 'http://user@127.0.0.1:17892/inference/v1' }],
     ['a malformed credential', { inferenceCredential: 'short' }],
@@ -81,10 +82,10 @@ describe('HostRequestSchema', () => {
   });
 
   it('rejects an empty prompt and an unknown operation', () => {
-    expect(
-      HostRequestSchema.safeParse({ id: 2, op: 'turn', prompt: '', turnId: 't' }).success
-    ).toBe(false);
-    expect(HostRequestSchema.safeParse({ id: 2, op: 'steer' }).success).toBe(false);
+    const turn = { id: 2, op: 'turn', prompt: 'work', turnId: 't' };
+    expect(HostRequestSchema.safeParse(turn).success).toBe(true);
+    expect(HostRequestSchema.safeParse({ ...turn, prompt: '' }).success).toBe(false);
+    expect(HostRequestSchema.safeParse({ ...turn, op: 'turn-again' }).success).toBe(false);
   });
 });
 

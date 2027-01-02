@@ -91,17 +91,6 @@ async function fixture() {
   return { root, sourcePath, destinationPath };
 }
 
-/** Supplies both exact current identities required by replacement admission. */
-async function replacementFixture() {
-  const f = await fixture();
-  await writeFile(f.destinationPath, 'Previous destination bytes.', { mode: 0o640 });
-  return {
-    ...f,
-    sourceProof: await fileProof(f.sourcePath),
-    destinationIdentity: await identity(f.destinationPath),
-  };
-}
-
 afterEach(async () => {
   faults.sync = false;
   faults.syncCalls = 0;
@@ -357,24 +346,10 @@ describe('snapshot Storage byte primitives', () => {
     expect(await readFile(f.destinationPath)).toEqual(original);
   });
 
-  it('synchronizes exact identity-bound regular files', async () => {
-    const f = await replacementFixture();
-
-    await syncVerifiedFile({
-      path: f.sourcePath,
-      expectedIdentity: f.sourceProof.identity,
-      expectedBytes: original.length,
-      expectedMtimeMs: f.sourceProof.expectedMtimeMs,
-      expectedCtimeMs: f.sourceProof.expectedCtimeMs,
-      expectedMode: f.sourceProof.expectedMode,
-    });
-  });
-
-  it('does not acknowledge an exact-file synchronization failure', async () => {
+  it('acknowledges the synchronization of an exact file only when it succeeds', async () => {
     const f = await fixture();
     const sourceProof = await fileProof(f.sourcePath);
-    faults.sync = true;
-    await expect(
+    const synchronize = () =>
       syncVerifiedFile({
         path: f.sourcePath,
         expectedIdentity: sourceProof.identity,
@@ -382,8 +357,10 @@ describe('snapshot Storage byte primitives', () => {
         expectedMtimeMs: sourceProof.expectedMtimeMs,
         expectedCtimeMs: sourceProof.expectedCtimeMs,
         expectedMode: sourceProof.expectedMode,
-      })
-    ).rejects.toThrow('Injected durable-byte synchronization failure.');
+      });
+    await expect(synchronize()).resolves.toBeUndefined();
+    faults.sync = true;
+    await expect(synchronize()).rejects.toThrow('Injected durable-byte synchronization failure.');
     faults.sync = false;
     expect(await identity(f.sourcePath)).toBe(sourceProof.identity);
     expect(await readFile(f.sourcePath)).toEqual(original);
