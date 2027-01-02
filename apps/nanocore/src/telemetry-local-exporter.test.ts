@@ -497,6 +497,43 @@ describe('local telemetry through the production SDK lifecycle', () => {
       'turn-after-permission-restored'
     );
   });
+
+  it('leaves local telemetry empty across repeated fast polls while recording failed and mutating requests', async () => {
+    const app = productApp();
+    app.get('/api/health', (c) => c.json({ ok: true }));
+    app.post('/api/app/operations/attention.list', (c) => c.json({ items: [] }));
+
+    start();
+    for (let index = 0; index < 50; index += 1) {
+      expect((await app.request('/api/health')).status).toBe(200);
+      expect(
+        (await app.request('/api/app/operations/attention.list', { method: 'POST' })).status
+      ).toBe(200);
+    }
+    await shutdownTelemetry();
+    expect(await segmentFiles()).toEqual([]);
+
+    start();
+    for (let index = 0; index < 50; index += 1) {
+      expect((await app.request('/api/health')).status).toBe(200);
+      expect(
+        (await app.request('/api/app/operations/attention.list', { method: 'POST' })).status
+      ).toBe(200);
+    }
+    expect((await app.request('/missing')).status).toBe(404);
+    expect((await app.request('/items/one', { method: 'POST' })).status).toBe(201);
+    await shutdownTelemetry();
+
+    const spans = requestSpans(await readRequests(await segmentFiles()));
+    const httpSpans = spans.filter((span) => span.name === 'http.server.request');
+    expect(httpSpans).toHaveLength(2);
+    expect(
+      httpSpans.map(
+        (span) =>
+          span.attributes.find((attribute) => attribute.key === 'http.response.status_code')?.value
+      )
+    ).toEqual([{ intValue: 404 }, { intValue: 201 }]);
+  });
 });
 
 /**

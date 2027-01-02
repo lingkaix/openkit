@@ -561,4 +561,65 @@ describe('M8 governed operations, optional Telemetry separation, evaluation/expo
       await core.stop();
     }
   });
+
+  // A-EVD-4, A-EVD-19
+  it('suppresses fast successful public probes and read polls while recording failed and mutating requests', async () => {
+    const team = await seedTeam();
+    const probe = await startOtlpProbe(200);
+    const core = await startCore({
+      dataRoot: team.dataRoot,
+      mode: 'server',
+      env: { OTEL_EXPORTER_OTLP_ENDPOINT: probe.endpoint },
+    });
+    const bootOutputLength = core.output().length;
+    try {
+      const { workspaceId, owner } = team;
+      for (let index = 0; index < 8; index += 1) {
+        expect((await core.request('/health', { method: 'GET' })).status).toBe(200);
+        expect((await core.request('/api/health', { method: 'GET' })).status).toBe(200);
+        expect((await core.request('/api/meta', { method: 'GET' }, owner.session)).status).toBe(
+          200
+        );
+        ok(await core.call('attention.list', { workspaceId }, owner.session));
+        ok(await core.call('conversation.navigation', { workspaceId }, owner.session));
+      }
+      const denied = await core.call('workspace.export', { workspaceId }, owner.session);
+      expect(denied.status).toBe(403);
+      ok(
+        await core.call('thread.create', { workspaceId, name: 'Recorded mutation' }, owner.session)
+      );
+    } finally {
+      await core.stop();
+      await probe.close();
+    }
+
+    type ExportedHttpSpan = {
+      name: string;
+      attributes: Array<{ key: string; value: { intValue?: number; stringValue?: string } }>;
+    };
+    const statusOf = (span: ExportedHttpSpan) =>
+      span.attributes.find((attribute) => attribute.key === 'http.response.status_code')?.value
+        .intValue;
+    const routeOf = (span: ExportedHttpSpan) =>
+      span.attributes.find((attribute) => attribute.key === 'http.route')?.value.stringValue;
+
+    const httpSpans = probe.payloads
+      .filter(({ path }) => path === '/v1/traces')
+      .flatMap(({ body }) => JSON.parse(body).resourceSpans)
+      .flatMap((resource) => resource.scopeSpans)
+      .flatMap((scope) => scope.spans)
+      .filter((span: ExportedHttpSpan) => span.name === 'http.server.request');
+    const bootHealthFailures = httpSpans.filter((span) => statusOf(span) === 503);
+    expect(bootHealthFailures.every((span) => routeOf(span) === '/api/health')).toBe(true);
+    const steadySpans = httpSpans.filter((span) => statusOf(span) !== 503);
+    expect(steadySpans.map(statusOf)).toEqual([403, 200]);
+    const stdoutHttpLines = core
+      .output()
+      .slice(bootOutputLength)
+      .split('\n')
+      .filter((line) => line.includes('nanocore http.server.request'));
+    expect(stdoutHttpLines).toHaveLength(2);
+    expect(stdoutHttpLines[0]).toContain('status=403');
+    expect(stdoutHttpLines[1]).toContain('status=200');
+  });
 });

@@ -11,7 +11,7 @@
 - `openapi.ts` holds the source catalog of the App API routes. The running server registers its routes from it, and [the OpenAPI document](../openapi/README.md) is generated from it.
 - `storage-worker-entry.ts` is the storage worker. It joins the operations that each owner registers in `storage-operations/`. `storage/file-worker-entry.ts` joins each owner's file handlers in the file worker.
 - `http-server-options.ts` holds the receive and idle deadlines of the App listener. The HTTP/2 listener for a NanoHost is separate (`nanohost-listener.ts`) and has no idle limit.
-- `telemetry.ts` records spans and durations of requests and process stages. `telemetry-local-exporter.ts` writes them to files that Core may drop, below `server/logs/`. They are never product records, audit or evidence, and low disk space stops them first.
+- `telemetry.ts` records process-stage durations and HTTP response-handoff spans for failed, slow (current default `1000` ms), and mutating requests while omitting fast successful reads and calls on the three host and Worker transport loops (`/api/nanohost/transport/objects/exchange`, `/worker-control/heartbeat`, `/worker-control/harness/poll`). `telemetry-local-exporter.ts` writes them to files that Core may drop, below `server/logs/`. They are never product records, audit or evidence, and low disk space stops them first.
 - `openkit-operator.ts` and `openkit-restore.ts` are the commands for a stopped server.
 
 ## Entry for outside agents

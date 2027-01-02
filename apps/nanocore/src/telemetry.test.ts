@@ -11,7 +11,7 @@ import {
   type SpanExporter,
   TracerProvider,
 } from '@opentelemetry/sdk-trace';
-import { Hono } from 'hono';
+import { Hono, type MiddlewareHandler } from 'hono';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WORKER_ADAPTERS } from '../../../packages/worker-shim/src/adapter-registry.js';
 import { withMainLoopOperation } from './main-loop-observer.js';
@@ -168,7 +168,10 @@ describe('telemetry lifecycle', () => {
       `00-${initiation.spanContext().traceId}-${initiation.spanContext().spanId}-01`
     );
     queueWait.finish('success');
-    expect(exporter.getFinishedSpans()).toHaveLength(3);
+    expect(exporter.getFinishedSpans().map((span) => span.name)).toEqual([
+      'worker.turn.dispatch',
+      'worker.queue.wait',
+    ]);
   });
 
   it.each([
@@ -207,13 +210,14 @@ describe('telemetry lifecycle', () => {
     });
     const app = httpApp();
     const response = await app.request('/items/abc?secret=1', {
+      method: 'POST',
       headers: { 'x-openkit-request-id': 'untrusted-caller-header' },
     });
 
     expect(response.status).toBe(200);
     const span = soleSpan(exporter);
     expect(span.name).toBe('http.server.request');
-    expect(span.attributes['http.request.method']).toBe('GET');
+    expect(span.attributes['http.request.method']).toBe('POST');
     expect(span.attributes['http.route']).toBe('/items/:id');
     expect(span.attributes['http.response.status_code']).toBe(200);
     expect(span.attributes['openkit.http.response_phase']).toBe('handoff');
@@ -224,7 +228,7 @@ describe('telemetry lifecycle', () => {
     expect(JSON.stringify(span.attributes)).not.toContain('/items/abc');
     expect(JSON.stringify(span.attributes)).not.toContain('secret=1');
     expect(logs).toEqual([
-      `nanocore http.server.request method=GET route=/items/:id status=200 phase=handoff trace_id=${span.spanContext().traceId}`,
+      `nanocore http.server.request method=POST route=/items/:id status=200 phase=handoff trace_id=${span.spanContext().traceId}`,
     ]);
   });
 
@@ -244,7 +248,7 @@ describe('telemetry lifecycle', () => {
       message: 'session token okt_canary leaked',
     });
     leaked.end();
-    const response = await httpApp().request('/items/abc');
+    const response = await httpApp().request('/items/abc', { method: 'POST' });
     expect(response.status).toBe(200);
     const span = soleSpan(exporter);
     expect(span.name).toBe('http.server.request');
@@ -284,7 +288,7 @@ describe('telemetry lifecycle', () => {
       logs.push(String(message));
     });
     try {
-      const response = await httpApp().request('/items/abc');
+      const response = await httpApp().request('/items/abc', { method: 'POST' });
       expect(response.status).toBe(200);
       expect(foreign.getFinishedSpans()).toEqual([]);
       expect(logs).toEqual([]);
@@ -313,7 +317,7 @@ describe('telemetry lifecycle', () => {
       expect(JSON.stringify(span.attributes)).not.toContain('/v1/*');
     }
     exporter.reset();
-    const matched = await app.request('/api/items/abc');
+    const matched = await app.request('/api/items/abc', { method: 'POST' });
     expect(matched.status).toBe(200);
     expect(soleSpan(exporter).attributes['http.route']).toBe('/api/items/:id');
   });
@@ -325,7 +329,7 @@ describe('telemetry lifecycle', () => {
       env: { OTEL_EXPORTER_OTLP_ENDPOINT: VALID_ENDPOINT },
       exporter: first,
     });
-    await httpApp().request('/items/abc');
+    await httpApp().request('/items/abc', { method: 'POST' });
     expect(first.getFinishedSpans()).toHaveLength(1);
     await shutdownTelemetry();
 
@@ -337,7 +341,7 @@ describe('telemetry lifecycle', () => {
         exporter: disabled,
       })
     ).toEqual({ enabled: false, exportConfigured: false });
-    await httpApp().request('/items/abc');
+    await httpApp().request('/items/abc', { method: 'POST' });
     expect(disabled.getFinishedSpans()).toEqual([]);
     await shutdownTelemetry();
 
@@ -347,7 +351,7 @@ describe('telemetry lifecycle', () => {
       env: { OTEL_EXPORTER_OTLP_ENDPOINT: VALID_ENDPOINT },
       exporter: restarted,
     });
-    await httpApp().request('/items/abc');
+    await httpApp().request('/items/abc', { method: 'POST' });
     expect(restarted.getFinishedSpans()).toHaveLength(1);
   });
 
@@ -357,7 +361,7 @@ describe('telemetry lifecycle', () => {
       env: { OTEL_EXPORTER_OTLP_ENDPOINT: VALID_ENDPOINT },
       exporter: failingExporter(),
     });
-    const response = await httpApp().request('/items/abc');
+    const response = await httpApp().request('/items/abc', { method: 'POST' });
     expect(response.status).toBe(200);
     await expect(shutdownTelemetry()).resolves.toBeUndefined();
   });
@@ -378,7 +382,7 @@ describe('telemetry lifecycle', () => {
         exporter,
       })
     ).toEqual({ enabled: true, exportConfigured: true });
-    await httpApp().request('/items/abc');
+    await httpApp().request('/items/abc', { method: 'POST' });
     expect(exporter.getFinishedSpans()).toEqual([]);
     expect(warnings).toEqual([
       'Telemetry export is disabled because OTEL_EXPORTER_OTLP_HEADERS is unsupported.',
@@ -423,6 +427,7 @@ describe('telemetry lifecycle', () => {
     try {
       startTelemetry({ bootId: TEST_BOOT_ID });
       await httpApp().request('/items/abc', {
+        method: 'POST',
         headers: { 'x-openkit-request-id': 'untrusted-caller-header' },
       });
       await shutdownTelemetry();
@@ -713,9 +718,361 @@ function httpApp(): Hono {
   app.use('/api/*', async (_c, next) => next());
   app.use('/v1/*', async (_c, next) => next());
   app.get('/items/:id', (c) => c.json({ ok: true }));
+  app.post('/items/:id', (c) => c.json({ ok: true }));
   app.get('/api/items/:id', (c) => c.json({ ok: true }));
+  app.post('/api/items/:id', (c) => c.json({ ok: true }));
   return app;
 }
+
+describe('bounded HTTP telemetry classification', () => {
+  it('suppresses fast successful reads and transport-loop calls while recording failed, slow, and mutating requests', async () => {
+    const exporter = new InMemorySpanExporter();
+    const logs: string[] = [];
+    vi.spyOn(console, 'info').mockImplementation((message: unknown) => {
+      logs.push(String(message));
+    });
+    startTelemetry({
+      bootId: TEST_BOOT_ID,
+      env: { OTEL_EXPORTER_OTLP_ENDPOINT: VALID_ENDPOINT },
+      exporter,
+    });
+
+    let clockMs = 10_000;
+    let simulatedLatencyMs = 5;
+    let forcedStatus: 200 | 401 | 500 = 200;
+    let capturedDispatch: ReturnType<typeof startTurnQueueWaitTelemetry> | undefined;
+
+    const app = new Hono();
+    const configureMiddleware = createHttpTelemetryMiddleware as (options?: {
+      readonly slowRequestMs?: number;
+      readonly nowMs?: () => number;
+    }) => MiddlewareHandler;
+    app.use(configureMiddleware({ slowRequestMs: 1_000, nowMs: () => clockMs }));
+    app.use('/api/*', async (_c, next) => next());
+    app.get('/health', (c) => {
+      clockMs += simulatedLatencyMs;
+      return c.json({ ok: true }, forcedStatus);
+    });
+    app.on(['GET', 'HEAD', 'OPTIONS'], '/api/health', (c) => {
+      clockMs += simulatedLatencyMs;
+      if (c.req.method === 'OPTIONS' && forcedStatus === 200) {
+        return c.body(null, 204);
+      }
+      return c.json({ ok: true }, forcedStatus);
+    });
+    app.get('/api/meta', (c) => {
+      clockMs += simulatedLatencyMs;
+      return c.json({ mode: 'server' }, forcedStatus);
+    });
+    app.get('/items/:id', (c) => {
+      clockMs += simulatedLatencyMs;
+      return c.json({ ok: true }, forcedStatus);
+    });
+    app.get('/api/items/:id', (c) => {
+      clockMs += simulatedLatencyMs;
+      return c.json({ ok: true }, forcedStatus);
+    });
+    app.post('/api/channels/program', (c) => {
+      clockMs += simulatedLatencyMs;
+      return c.json({ ok: true }, 200);
+    });
+    app.post('/api/nanohost/transport/objects/exchange', (c) => {
+      clockMs += simulatedLatencyMs;
+      return c.json({ ok: forcedStatus < 400 }, forcedStatus);
+    });
+    app.post('/worker-control/heartbeat', (c) => {
+      clockMs += simulatedLatencyMs;
+      return c.json({ ok: forcedStatus < 400 }, forcedStatus);
+    });
+    app.post('/worker-control/harness/poll', (c) => {
+      clockMs += simulatedLatencyMs;
+      if (forcedStatus === 200) {
+        return c.body(null, 204);
+      }
+      return c.json({ ok: false }, forcedStatus);
+    });
+    app.post('/api/app/operations/:operationId', (c) => {
+      clockMs += simulatedLatencyMs;
+      if (c.req.param('operationId') === 'thread.create') {
+        capturedDispatch = startTurnQueueWaitTelemetry({ turnId: 'tu_mutating_parent' });
+        capturedDispatch.finish('success');
+      }
+      return c.json({ ok: true }, forcedStatus);
+    });
+
+    const transportLoops = [
+      { route: '/api/nanohost/transport/objects/exchange', okStatus: 200 },
+      { route: '/worker-control/heartbeat', okStatus: 200 },
+      { route: '/worker-control/harness/poll', okStatus: 204 },
+    ] as const;
+
+    for (let index = 0; index < 60; index += 1) {
+      expect((await app.request('/health')).status).toBe(200);
+      expect((await app.request('/api/health')).status).toBe(200);
+      for (const loop of transportLoops) {
+        expect((await app.request(loop.route, { method: 'POST' })).status).toBe(loop.okStatus);
+      }
+    }
+    for (let index = 0; index < 40; index += 1) {
+      expect((await app.request('/api/meta')).status).toBe(200);
+      expect((await app.request('/api/health', { method: 'HEAD' })).status).toBe(200);
+      expect((await app.request('/api/health', { method: 'OPTIONS' })).status).toBe(204);
+      expect(
+        (await app.request('/api/app/operations/attention.list', { method: 'POST' })).status
+      ).toBe(200);
+      expect(
+        (await app.request('/api/app/operations/conversation.navigation', { method: 'POST' }))
+          .status
+      ).toBe(200);
+    }
+    expect((await app.request('/api/channels/program', { method: 'POST' })).status).toBe(200);
+
+    expect(exporter.getFinishedSpans()).toEqual([]);
+    expect(logs).toEqual([]);
+
+    // 1. Failed GET records route template and status without caller headers, path params, or query secrets.
+    forcedStatus = 500;
+    const failedGet = await app.request('/api/items/secret-id?token=secret-query', {
+      headers: { 'x-openkit-request-id': 'caller-secret' },
+    });
+    expect(failedGet.status).toBe(500);
+    const failedGetSpan = soleSpan(exporter);
+    expect(failedGetSpan.attributes['http.request.method']).toBe('GET');
+    expect(failedGetSpan.attributes['http.route']).toBe('/api/items/:id');
+    expect(failedGetSpan.attributes['http.response.status_code']).toBe(500);
+    expect(JSON.stringify(failedGetSpan.attributes)).not.toContain('secret-id');
+    expect(JSON.stringify(failedGetSpan.attributes)).not.toContain('secret-query');
+    expect(JSON.stringify(failedGetSpan.attributes)).not.toContain('caller-secret');
+    expect(logs).toEqual([
+      `nanocore http.server.request method=GET route=/api/items/:id status=500 phase=handoff trace_id=${failedGetSpan.spanContext().traceId}`,
+    ]);
+
+    // 2. Slow GET (>= 1000 ms) records accurate timestamps, route template, and redaction.
+    exporter.reset();
+    logs.length = 0;
+    forcedStatus = 200;
+    simulatedLatencyMs = 1_000;
+    const slowGet = await app.request('/items/slow-secret?token=slow-query');
+    expect(slowGet.status).toBe(200);
+    const slowSpan = soleSpan(exporter);
+    expect(slowSpan.attributes['http.request.method']).toBe('GET');
+    expect(slowSpan.attributes['http.route']).toBe('/items/:id');
+    expect(slowSpan.attributes['http.response.status_code']).toBe(200);
+    const slowDurationMs =
+      (slowSpan.endTime[0] - slowSpan.startTime[0]) * 1_000 +
+      (slowSpan.endTime[1] - slowSpan.startTime[1]) / 1_000_000;
+    expect(slowDurationMs).toBeGreaterThanOrEqual(1_000);
+    expect(JSON.stringify(slowSpan.attributes)).not.toContain('slow-secret');
+    expect(JSON.stringify(slowSpan.attributes)).not.toContain('slow-query');
+    expect(logs).toHaveLength(1);
+
+    // 3. Failed and slow calls on each of the three transport-loop routes are recorded with redaction.
+    for (const loop of transportLoops) {
+      exporter.reset();
+      logs.length = 0;
+      simulatedLatencyMs = 5;
+      forcedStatus = 500;
+      const failedLoop = await app.request(`${loop.route}?token=loop-secret`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer loop-secret' },
+      });
+      expect(failedLoop.status).toBe(500);
+      const failedLoopSpan = soleSpan(exporter);
+      expect(failedLoopSpan.attributes['http.request.method']).toBe('POST');
+      expect(failedLoopSpan.attributes['http.route']).toBe(loop.route);
+      expect(failedLoopSpan.attributes['http.response.status_code']).toBe(500);
+      expect(JSON.stringify(failedLoopSpan.attributes)).not.toContain('loop-secret');
+      expect(logs).toEqual([
+        `nanocore http.server.request method=POST route=${loop.route} status=500 phase=handoff trace_id=${failedLoopSpan.spanContext().traceId}`,
+      ]);
+
+      exporter.reset();
+      logs.length = 0;
+      simulatedLatencyMs = 1_000;
+      forcedStatus = 200;
+      const slowLoop = await app.request(`${loop.route}?token=slow-loop-secret`, {
+        method: 'POST',
+      });
+      expect(slowLoop.status).toBe(loop.okStatus);
+      const slowLoopSpan = soleSpan(exporter);
+      expect(slowLoopSpan.attributes['http.request.method']).toBe('POST');
+      expect(slowLoopSpan.attributes['http.route']).toBe(loop.route);
+      expect(slowLoopSpan.attributes['http.response.status_code']).toBe(loop.okStatus);
+      const loopDurationMs =
+        (slowLoopSpan.endTime[0] - slowLoopSpan.startTime[0]) * 1_000 +
+        (slowLoopSpan.endTime[1] - slowLoopSpan.startTime[1]) / 1_000_000;
+      expect(loopDurationMs).toBeGreaterThanOrEqual(1_000);
+      expect(JSON.stringify(slowLoopSpan.attributes)).not.toContain('slow-loop-secret');
+      expect(logs).toEqual([
+        `nanocore http.server.request method=POST route=${loop.route} status=${loop.okStatus} phase=handoff trace_id=${slowLoopSpan.spanContext().traceId}`,
+      ]);
+    }
+
+    // 4. Failed read operation (>= 400) and prototype-named operation paths are recorded.
+    exporter.reset();
+    logs.length = 0;
+    simulatedLatencyMs = 5;
+    forcedStatus = 401;
+    expect(
+      (await app.request('/api/app/operations/attention.list', { method: 'POST' })).status
+    ).toBe(401);
+    expect(soleSpan(exporter).attributes['http.response.status_code']).toBe(401);
+    exporter.reset();
+    forcedStatus = 200;
+    expect((await app.request('/api/app/operations/toString', { method: 'POST' })).status).toBe(
+      200
+    );
+    expect(soleSpan(exporter).attributes['http.response.status_code']).toBe(200);
+
+    // 5. Mutating operation starts its span upfront so child Turn spans inherit traceId and parentSpanId.
+    exporter.reset();
+    logs.length = 0;
+    expect(
+      (await app.request('/api/app/operations/thread.create', { method: 'POST' })).status
+    ).toBe(200);
+    const mutatingSpans = exporter.getFinishedSpans();
+    const httpSpan = mutatingSpans.find((span) => span.name === 'http.server.request')!;
+    const dispatchSpan = mutatingSpans.find((span) => span.name === 'worker.turn.dispatch')!;
+    expect(httpSpan).toBeDefined();
+    expect(dispatchSpan.spanContext().traceId).toBe(httpSpan.spanContext().traceId);
+    expect(dispatchSpan.parentSpanContext?.spanId).toBe(httpSpan.spanContext().spanId);
+    expect(logs).toEqual([
+      `nanocore http.server.request method=POST route=/api/app/operations/:operationId status=200 phase=handoff trace_id=${httpSpan.spanContext().traceId}`,
+    ]);
+  });
+
+  it('invokes HTTP handlers once and preserves responses and thrown errors across context and observer faults', async () => {
+    startTelemetry({ bootId: TEST_BOOT_ID, env: {} });
+    let clockMs = 5_000;
+    let latencyMs = 5;
+    let handlerCalls = 0;
+    const handlerFailure = new Error('owned-http-handler-failure');
+    let shouldThrow = false;
+
+    const configureMiddleware = createHttpTelemetryMiddleware as (options?: {
+      readonly slowRequestMs?: number;
+      readonly nowMs?: () => number;
+    }) => MiddlewareHandler;
+    const middleware = configureMiddleware({ slowRequestMs: 1_000, nowMs: () => clockMs });
+    const app = new Hono();
+    app.use(middleware);
+    app.get('/probe', (c) => {
+      handlerCalls += 1;
+      clockMs += latencyMs;
+      return c.json({ ok: 'get' }, 200);
+    });
+    app.post('/mutate', (c) => {
+      handlerCalls += 1;
+      clockMs += latencyMs;
+      return c.json({ ok: 'post' }, 201);
+    });
+
+    // 1. Upfront and deferred startSpan faults still run the handler once and return the exact Response.
+    const tracerSpy = vi.spyOn(TracerProvider.prototype, 'getTracer').mockReturnValue({
+      startSpan: () => {
+        throw new Error('startSpan fault');
+      },
+    } as unknown as Tracer);
+    handlerCalls = 0;
+    const postStartFault = await app.request('/mutate', { method: 'POST' });
+    expect(handlerCalls).toBe(1);
+    expect(postStartFault.status).toBe(201);
+    expect(await postStartFault.json()).toEqual({ ok: 'post' });
+
+    handlerCalls = 0;
+    latencyMs = 1_500;
+    const slowGetStartFault = await app.request('/probe');
+    expect(handlerCalls).toBe(1);
+    expect(slowGetStartFault.status).toBe(200);
+    expect(await slowGetStartFault.json()).toEqual({ ok: 'get' });
+    tracerSpy.mockRestore();
+    latencyMs = 5;
+
+    // 2. Context manager pre-invocation and frame-exit faults never skip or repeat next().
+    const preFaultWith = vi
+      .spyOn(AsyncLocalStorageContextManager.prototype, 'with')
+      .mockImplementation(() => {
+        throw new Error('context pre-invocation fault');
+      });
+    handlerCalls = 0;
+    expect((await app.request('/mutate', { method: 'POST' })).status).toBe(201);
+    expect(handlerCalls).toBe(1);
+    handlerCalls = 0;
+    expect((await app.request('/probe')).status).toBe(200);
+    expect(handlerCalls).toBe(1);
+    preFaultWith.mockRestore();
+
+    const originalWith = AsyncLocalStorageContextManager.prototype.with;
+    const exitFaultWith = vi
+      .spyOn(AsyncLocalStorageContextManager.prototype, 'with')
+      .mockImplementation(function (
+        this: AsyncLocalStorageContextManager,
+        ...args: Parameters<typeof originalWith>
+      ) {
+        try {
+          return originalWith.apply(this, args);
+        } finally {
+          // biome-ignore lint/correctness/noUnsafeFinally: injected frame-exit fault after invocation.
+          throw new Error('context frame-exit fault');
+        }
+      } as never);
+    handlerCalls = 0;
+    expect((await app.request('/mutate', { method: 'POST' })).status).toBe(201);
+    expect(handlerCalls).toBe(1);
+    handlerCalls = 0;
+    latencyMs = 1_500;
+    expect((await app.request('/probe')).status).toBe(200);
+    expect(handlerCalls).toBe(1);
+
+    // Direct middleware invocation verifies exact thrown handler error preservation across frame-exit and observer faults.
+    const brokenObserverTracer = vi.spyOn(TracerProvider.prototype, 'getTracer').mockReturnValue({
+      startSpan: () =>
+        ({
+          isRecording: () => true,
+          spanContext: () => ({
+            traceId: 'a'.repeat(32),
+            spanId: 'b'.repeat(16),
+            traceFlags: 1,
+          }),
+          setAttribute: () => {
+            throw new Error('setAttribute fault');
+          },
+          end: () => {
+            throw new Error('span.end fault');
+          },
+        }) as unknown as Span,
+    } as unknown as Tracer);
+    const consoleFault = vi.spyOn(console, 'info').mockImplementation(() => {
+      throw new Error('console.info fault');
+    });
+
+    for (const method of ['GET', 'POST'] as const) {
+      shouldThrow = true;
+      handlerCalls = 0;
+      const fakeContext = {
+        req: { method, path: method === 'GET' ? '/probe' : '/mutate', routePath: '/probe' },
+        res: new Response(null, { status: 500 }),
+      };
+      await expect(
+        middleware(fakeContext as never, async () => {
+          handlerCalls += 1;
+          clockMs += 1_500;
+          if (shouldThrow) throw handlerFailure;
+        })
+      ).rejects.toBe(handlerFailure);
+      expect(handlerCalls).toBe(1);
+    }
+
+    shouldThrow = false;
+    handlerCalls = 0;
+    expect((await app.request('/mutate', { method: 'POST' })).status).toBe(201);
+    expect(handlerCalls).toBe(1);
+
+    consoleFault.mockRestore();
+    brokenObserverTracer.mockRestore();
+    exitFaultWith.mockRestore();
+  });
+});
 
 /** Returns the single finished span. */
 function soleSpan(exporter: InMemorySpanExporter): ReadableSpan {

@@ -1,8 +1,8 @@
+import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { RELEASE_ADAPTER_KINDS } from '@openkit/worker-protocol';
 import {
   type Context,
   type Histogram,
-  INVALID_SPAN_CONTEXT,
   ROOT_CONTEXT,
   type Span,
   SpanKind,
@@ -44,6 +44,13 @@ export interface TelemetryConfiguration {
 
 const UNKNOWN_HTTP_ROUTE = 'unknown';
 const HTTP_RESPONSE_HANDOFF = 'handoff';
+const DEFAULT_SLOW_HTTP_REQUEST_MS = 1_000;
+const APP_OPERATION_ROUTE_PREFIX = '/api/app/operations/';
+const QUIET_TRANSPORT_LOOP_POST_PATHS = new Set<string>([
+  '/api/nanohost/transport/objects/exchange',
+  '/worker-control/heartbeat',
+  '/worker-control/harness/poll',
+]);
 const TRACES_PATH = 'v1/traces';
 const STAGE_DURATION_METRIC = 'openkit.turn.stage.duration';
 const STAGE_DIMENSIONS = [
@@ -739,43 +746,120 @@ export function withLifecycleStageTelemetry<T>(
   return result!;
 }
 
+/** Options for HTTP telemetry classification and deterministic slow-threshold testing. */
+export interface HttpTelemetryMiddlewareOptions {
+  /** Minimum elapsed duration in milliseconds for recording an otherwise quiet request (default 1000). */
+  readonly slowRequestMs?: number | undefined;
+  /** Optional monotonic millisecond clock override for deterministic tests. */
+  readonly nowMs?: (() => number) | undefined;
+}
+
 /**
- * Records bounded HTTP-boundary spans without URL, query, body, header, or error leakage.
+ * Records bounded HTTP-boundary spans and correlated handoff lines while suppressing fast
+ * successful reads and transport-loop calls.
  *
- * Product handlers do not branch on telemetry enablement; a non-recording span is used when disabled.
- * Correlation uses the server-owned span trace id, not caller header bytes.
+ * Product handlers run at most once and preserve their exact returned Response or thrown error across
+ * context-manager and span/log observer faults. No URL, query, body, header, or error content is recorded.
  *
- * @returns Hono middleware that ends the span at response handoff.
+ * @param options Optional slow-request threshold and clock override.
+ * @returns Hono middleware that classifies and ends the span at response handoff.
  */
-export function createHttpTelemetryMiddleware(): MiddlewareHandler {
+export function createHttpTelemetryMiddleware(
+  options?: HttpTelemetryMiddlewareOptions
+): MiddlewareHandler {
+  const slowRequestMs =
+    options?.slowRequestMs !== undefined &&
+    Number.isFinite(options.slowRequestMs) &&
+    options.slowRequestMs >= 0
+      ? options.slowRequestMs
+      : DEFAULT_SLOW_HTTP_REQUEST_MS;
+  const nowMs = options?.nowMs ?? defaultMonotonicEpochMs;
+
   return async (c, next) => {
+    const method = c.req.method;
+    const path = c.req.path;
     // The connection program address has no request log, including when tracing is on.
-    if (c.req.method === 'POST' && c.req.path === '/api/channels/program') return next();
-    const span = activeProvider
-      ? activeProvider.getTracer(SERVICE_NAME).startSpan(
+    if (method === 'POST' && path === '/api/channels/program') return next();
+
+    const quietRoute = isQuietHttpTelemetryRoute(method, path);
+    const startedAtMs = safeNowMs(nowMs);
+    const manager = activeContextManager;
+
+    let upfrontSpan: Span | undefined;
+    if (!quietRoute && activeProvider) {
+      try {
+        upfrontSpan = activeProvider.getTracer(SERVICE_NAME).startSpan(
           'http.server.request',
           {
             kind: SpanKind.SERVER,
+            ...(startedAtMs !== undefined ? { startTime: startedAtMs } : {}),
             attributes: {
-              'http.request.method': c.req.method,
+              'http.request.method': method,
             },
           },
           ROOT_CONTEXT
-        )
-      : trace.wrapSpanContext(INVALID_SPAN_CONTEXT);
-
-    const handle = async () => {
-      try {
-        await next();
-        recordHttpHandoff(span, c.req.method, matchedRoutes(c), c.res.status);
-      } catch (error) {
-        recordHttpHandoff(span, c.req.method, matchedRoutes(c), c.res.status || 500);
-        throw error;
+        );
+      } catch {
+        upfrontSpan = undefined;
       }
+    }
+
+    let requestContext = ROOT_CONTEXT;
+    if (upfrontSpan) {
+      try {
+        requestContext = trace.setSpan(ROOT_CONTEXT, upfrontSpan);
+      } catch {
+        requestContext = ROOT_CONTEXT;
+      }
+    }
+
+    let handlerInvoked = false;
+    const invokeNextOnce = (): Promise<void> => {
+      if (handlerInvoked) return Promise.resolve();
+      handlerInvoked = true;
+      return next();
     };
-    return activeContextManager
-      ? activeContextManager.with(trace.setSpan(ROOT_CONTEXT, span), handle)
-      : handle();
+
+    let handlerError: { readonly thrown: unknown } | undefined;
+    try {
+      if (manager) {
+        await runWithContextSafely(manager, requestContext, invokeNextOnce);
+      } else {
+        await invokeNextOnce();
+      }
+    } catch (error) {
+      handlerError = { thrown: error };
+    }
+
+    const endedAtMs = safeNowMs(nowMs);
+    const fastCompleted =
+      startedAtMs !== undefined &&
+      endedAtMs !== undefined &&
+      Math.max(0, endedAtMs - startedAtMs) < slowRequestMs;
+    const rawStatus = typeof c.res?.status === 'number' ? c.res.status : undefined;
+    const status =
+      handlerError !== undefined
+        ? rawStatus !== undefined && rawStatus >= 400
+          ? rawStatus
+          : 500
+        : (rawStatus ?? 200);
+    const shouldRecord =
+      !quietRoute || handlerError !== undefined || status >= 400 || !fastCompleted;
+
+    if (shouldRecord) {
+      observeHttpSettlementSafely({
+        context: c,
+        method,
+        status,
+        upfrontSpan,
+        startedAtMs,
+        endedAtMs,
+      });
+    }
+
+    if (handlerError !== undefined) {
+      throw handlerError.thrown;
+    }
   };
 }
 
@@ -1004,24 +1088,103 @@ function isValidOtlpEndpoint(value: string | undefined): boolean {
   }
 }
 
-/** Ends the HTTP span at response handoff and emits one product-safe correlated diagnostic. */
-function recordHttpHandoff(
-  span: Span,
-  method: string,
-  matchedRoutes: readonly { path: string }[],
-  status: number
-): void {
-  const route = matchedRouteTemplate(matchedRoutes);
-  span.setAttribute('http.route', route);
-  span.setAttribute('http.response.status_code', status);
-  span.setAttribute('openkit.http.response_phase', HTTP_RESPONSE_HANDOFF);
-  if (span.isRecording()) {
-    const { traceId } = span.spanContext();
-    console.info(
-      `nanocore http.server.request method=${method} route=${route} status=${status} phase=${HTTP_RESPONSE_HANDOFF} trace_id=${traceId}`
+function defaultMonotonicEpochMs(): number {
+  return performance.timeOrigin + performance.now();
+}
+
+function safeNowMs(nowMs: () => number): number | undefined {
+  try {
+    const value = nowMs();
+    return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isQuietHttpTelemetryRoute(method: string, path: string): boolean {
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return true;
+  }
+  if (method !== 'POST') {
+    return false;
+  }
+  if (QUIET_TRANSPORT_LOOP_POST_PATHS.has(path)) {
+    return true;
+  }
+  if (path.startsWith(APP_OPERATION_ROUTE_PREFIX)) {
+    const id = path.slice(APP_OPERATION_ROUTE_PREFIX.length);
+    return (
+      Object.hasOwn(OPERATION_DEFINITIONS, id) &&
+      OPERATION_DEFINITIONS[id as keyof typeof OPERATION_DEFINITIONS].mutating === false
     );
   }
-  span.end();
+  return false;
+}
+
+/** Ends the HTTP span at response handoff and emits one product-safe correlated diagnostic without escaping faults. */
+function observeHttpSettlementSafely(input: {
+  readonly context: Parameters<MiddlewareHandler>[0];
+  readonly method: string;
+  readonly status: number;
+  readonly upfrontSpan: Span | undefined;
+  readonly startedAtMs: number | undefined;
+  readonly endedAtMs: number | undefined;
+}): void {
+  let span = input.upfrontSpan;
+  if (!span && activeProvider) {
+    try {
+      span = activeProvider.getTracer(SERVICE_NAME).startSpan(
+        'http.server.request',
+        {
+          kind: SpanKind.SERVER,
+          ...(input.startedAtMs !== undefined ? { startTime: input.startedAtMs } : {}),
+          attributes: {
+            'http.request.method': input.method,
+          },
+        },
+        ROOT_CONTEXT
+      );
+    } catch {
+      span = undefined;
+    }
+  }
+  if (!span) return;
+
+  let route = UNKNOWN_HTTP_ROUTE;
+  try {
+    route = matchedRouteTemplate(matchedRoutes(input.context));
+  } catch {
+    route = UNKNOWN_HTTP_ROUTE;
+  }
+
+  try {
+    span.setAttribute('http.route', route);
+    span.setAttribute('http.response.status_code', input.status);
+    span.setAttribute('openkit.http.response_phase', HTTP_RESPONSE_HANDOFF);
+  } catch {
+    // Attribute faults never suppress span closure or replace handler settlement.
+  }
+
+  try {
+    if (span.isRecording()) {
+      const { traceId } = span.spanContext();
+      console.info(
+        `nanocore http.server.request method=${input.method} route=${route} status=${input.status} phase=${HTTP_RESPONSE_HANDOFF} trace_id=${traceId}`
+      );
+    }
+  } catch {
+    // Console faults never suppress span closure or replace handler settlement.
+  }
+
+  try {
+    if (input.endedAtMs !== undefined) {
+      span.end(input.endedAtMs);
+    } else {
+      span.end();
+    }
+  } catch {
+    // Span end faults never replace handler settlement.
+  }
 }
 
 /** Returns the last concrete matched route template, or the fixed unknown label. */
