@@ -135,6 +135,12 @@ const ANSWER_AFTER_ADMISSION: Readonly<Record<string, readonly [status: number, 
   'catalog.skill-purge': [409, 'conflict'],
   'catalog.skill-remove': [409, 'conflict'],
   'catalog.skill-select': [409, 'conflict'],
+  'provider-subscription.account-create': [404, 'provider_subscription_provider_not_found'],
+  'provider-subscription.account-delete': [404, 'provider_subscription_provider_not_found'],
+  'provider-subscription.account-logout': [404, 'provider_subscription_provider_not_found'],
+  'provider-subscription.account-update': [404, 'provider_subscription_provider_not_found'],
+  'provider-subscription.login-cancel': [404, 'provider_subscription_provider_not_found'],
+  'provider-subscription.login-start': [404, 'provider_subscription_provider_not_found'],
   'vault.provider-api-key-set': [409, 'provider_api_key_reference_changed'],
 };
 
@@ -179,10 +185,10 @@ it('requires current administrator authority for every supply command', async ()
     });
     await refused(core, { authorization: `Bearer ${issued.token}` }, needsAdministrator);
   }
-  await refused(
-    core,
-    { authorization: `Bearer ${team.setup.token}` },
-    () => 'workspace_access_denied'
+  await refused(core, { authorization: `Bearer ${team.setup.token}` }, (id) =>
+    id.startsWith('provider-subscription.')
+      ? 'supply_delegation_required'
+      : 'workspace_access_denied'
   );
   expect(await supplyState(core)).toEqual(before);
   await core.stop();
@@ -1712,11 +1718,24 @@ it('enforces administrator and workspace.configure authority on a Workspace bund
   await restrictedCore.stop();
 }, 120_000);
 
-// A-POL-45, A-POL-65, A-POL-75, A-POL-79: subscription requires human administrator identity.
-it('requires human administrator identity for subscription single and bundle publication including preview and replay', async () => {
+// Subscription configuration follows supply: a signed-in administrator or a delegated administrator Token.
+it('admits a delegated administrator to subscription publication and refuses an administrator Token without that permission', async () => {
   const { administrator } = team;
   const core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
   const delegatedOperator = await openOperator(core, administrator);
+  const plainIssued = ok(
+    await core.call(
+      'token.create',
+      {
+        scope: 'server-admin',
+        workspaceIds: [],
+        ownerUserId: administrator.userId,
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      },
+      administrator.session
+    )
+  ) as { token: string };
+  const plainAdmin: Caller = { authorization: `Bearer ${plainIssued.token}` };
 
   const subInstanceId = formatSubscriptionInstanceId('openai-codex', 'primary');
   const subKey = {
@@ -1734,7 +1753,7 @@ it('requires human administrator identity for subscription single and bundle pub
   const subDoc1Text = JSON.stringify(subDoc1, null, 2);
   const subBefore = await readStandingConfig(core, administrator.session, subKey);
 
-  // Single config.apply: delegated server-admin Token (supply class, not human) is refused before write.
+  // Single config.apply: an administrator Token without supply permission is refused before write.
   const delegatedSingle = await callBound(
     core,
     'config.apply',
@@ -1744,12 +1763,13 @@ it('requires human administrator identity for subscription single and bundle pub
       expectedReadSet: subBefore.readSet,
       text: subDoc1Text,
       remove: false,
-      reason: 'Delegated operator must not publish subscription.',
+      reason: 'An administrator Token without supply permission must not publish subscription.',
     },
-    delegatedOperator
+    plainAdmin
   );
   expect(delegatedSingle.status).toBe(403);
-  expect(delegatedSingle.body?.code).not.toBe('bound_input_conflict');
+  expect(delegatedSingle.body?.code).toBe('supply_delegation_required');
+  expect(String(delegatedSingle.body?.message)).not.toMatch(/Workspace/);
   expect((await readStandingConfig(core, administrator.session, subKey)).currentRevisionId).toBe(
     subBefore.currentRevisionId
   );
@@ -1777,7 +1797,7 @@ it('requires human administrator identity for subscription single and bundle pub
   const delegatedSingleReplay = await core.call(
     'config.apply',
     subSinglePayload,
-    delegatedOperator,
+    plainAdmin,
     subSingleReqId
   );
   expect(delegatedSingleReplay.status).toBe(403);
@@ -1832,7 +1852,7 @@ it('requires human administrator identity for subscription single and bundle pub
   const subBundleReqId = randomUUID();
   const { command: subBundlePayload, preview: humanPreview } = await reviewBundle(
     core,
-    administrator.session,
+    delegatedOperator,
     {
       expectedReadSets: { [`subscription/${subInstanceId}`]: beforeBundle.readSet },
       scopeKind: 'server' as const,
@@ -1846,22 +1866,22 @@ it('requires human administrator identity for subscription single and bundle pub
   );
 
   // Server preview (dryRun: true) and commit (dryRun: false) checked separately.
-  const delegatedSubPreview = await callBound(
+  const plainSubPreview = await callBound(
     core,
     'config.bundle-apply',
     { ...subBundlePayload, dryRun: true, requestId: randomUUID() },
-    delegatedOperator
+    plainAdmin
   );
-  expect(delegatedSubPreview.status).toBe(403);
-  expect(delegatedSubPreview.body?.code).not.toBe('bound_input_conflict');
-  const delegatedSubCommit = await callBound(
+  expect(plainSubPreview.status).toBe(403);
+  expect(plainSubPreview.body?.code).toBe('supply_delegation_required');
+  const plainSubCommit = await callBound(
     core,
     'config.bundle-apply',
     { ...subBundlePayload, requestId: randomUUID() },
-    delegatedOperator
+    plainAdmin
   );
-  expect(delegatedSubCommit.status).toBe(403);
-  expect(delegatedSubCommit.body?.code).not.toBe('bound_input_conflict');
+  expect(plainSubCommit.status).toBe(403);
+  expect(plainSubCommit.body?.code).toBe('supply_delegation_required');
   expect((await readStandingConfig(core, administrator.session, subKey)).currentRevisionId).toBe(
     beforeBundle.currentRevisionId
   );
@@ -1887,20 +1907,533 @@ it('requires human administrator identity for subscription single and bundle pub
     (await readStandingConfig(core, administrator.session, subKey)).document?.displayName
   ).toBe('Primary Codex');
 
-  // Replay of committed bundle: delegated operator refused with zero evidence; human replays cleanly.
-  const delegatedBundleReplay = await core.call(
+  // Replay of committed bundle: plain admin Token refused with zero evidence; human replays cleanly.
+  const plainBundleReplay = await core.call(
     'config.bundle-apply',
     subBundlePayload,
-    delegatedOperator,
+    plainAdmin,
     subBundleReqId
   );
-  expect(delegatedBundleReplay.status).toBe(403);
-  expect(delegatedBundleReplay.raw).not.toContain(committedBundleRev!);
-  expect(delegatedBundleReplay.raw).not.toContain('Primary Codex');
+  expect(plainBundleReplay.status).toBe(403);
+  expect(plainBundleReplay.body?.code).toBe('supply_delegation_required');
+  expect(plainBundleReplay.raw).not.toContain(committedBundleRev!);
+  expect(plainBundleReplay.raw).not.toContain('Primary Codex');
   const humanBundleReplay = ok(
     await core.call('config.bundle-apply', subBundlePayload, administrator.session, subBundleReqId)
   ) as { results: Array<{ revisionId: string | null }> };
   expect(humanBundleReplay.results[0]?.revisionId).toBe(committedBundleRev);
+  await core.stop();
+}, 120_000);
+
+it('lets a delegated administrator set up a subscription account and keeps spending with the signed-in person', async () => {
+  const { administrator } = team;
+  const dataRoot = await copyRoot(team.dataRoot);
+  await placeVaultKey(dataRoot);
+  const core = await startCore({ dataRoot, mode: 'server' });
+  const delegated = await openOperator(core, administrator);
+  const plainIssued = ok(
+    await core.call(
+      'token.create',
+      {
+        scope: 'server-admin',
+        workspaceIds: [],
+        ownerUserId: administrator.userId,
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      },
+      administrator.session
+    )
+  ) as { token: string };
+  const plainAdmin: Caller = { authorization: `Bearer ${plainIssued.token}` };
+  const readSet = (
+    await readStandingConfig(core, administrator.session, {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'subscription',
+      instanceId: formatSubscriptionInstanceId('xai', 'agent-slot'),
+    })
+  ).readSet;
+  const create = {
+    expectedReadSet: readSet,
+    subscriptionProviderId: 'xai',
+    accountSlotId: 'agent-slot',
+    displayName: 'Agent slot',
+  };
+  const refused = await core.call('provider-subscription.account-create', create, plainAdmin);
+  expect(refused.status).toBe(403);
+  expect(refused.body?.code).toBe('supply_delegation_required');
+  expect(String(refused.body?.message)).not.toMatch(/Workspace/);
+  const created = ok(
+    await core.call('provider-subscription.account-create', create, delegated)
+  ) as { status: string };
+  expect(created.status).toBe('logged_out');
+  const byPerson = ok(
+    await core.call(
+      'provider-subscription.account-create',
+      {
+        ...create,
+        accountSlotId: 'person-slot',
+        expectedReadSet: (
+          await readStandingConfig(core, administrator.session, {
+            scopeKind: 'server',
+            ownerId: 'server',
+            kind: 'subscription',
+            instanceId: formatSubscriptionInstanceId('xai', 'person-slot'),
+          })
+        ).readSet,
+      },
+      administrator.session
+    )
+  ) as { status: string };
+  expect(byPerson.status).toBe('logged_out');
+  const spendKey = {
+    scopeKind: 'server',
+    ownerId: 'server',
+    kind: 'subscription',
+    instanceId: formatSubscriptionInstanceId('openai-codex', 'spend'),
+  } as const;
+  const spend = ok(
+    await core.call(
+      'provider-subscription.account-create',
+      {
+        expectedReadSet: (await readStandingConfig(core, administrator.session, spendKey)).readSet,
+        subscriptionProviderId: 'openai-codex',
+        accountSlotId: 'spend',
+        displayName: 'Spend',
+      },
+      delegated
+    )
+  ) as { status: string };
+  expect(spend.status).toBe('logged_out');
+  const codexReadSet = (await readStandingConfig(core, administrator.session, spendKey)).readSet;
+  for (const [operation, input] of [
+    [
+      'provider-subscription.account-use-reset',
+      {
+        subscriptionProviderId: 'openai-codex',
+        accountSlotId: 'spend',
+        redeemRequestId: randomUUID(),
+      },
+    ],
+    [
+      'provider-subscription.codex-settings',
+      {
+        subscriptionProviderId: 'openai-codex',
+        accountSlotId: 'spend',
+        settings: { codexUseCredits: false },
+        expectedReadSet: codexReadSet,
+      },
+    ],
+    [
+      'provider-subscription.login-import',
+      {
+        subscriptionProviderId: 'xai',
+        accountSlotId: 'agent-slot',
+        credential: { type: 'oauth', access: 'a', refresh: 'b', expires: 1 },
+      },
+    ],
+  ] as const) {
+    const denied = await core.call(operation, input, delegated);
+    expect(denied.status, operation).toBe(403);
+    expect(denied.body?.code, operation).toBe('human_session_required');
+    expect(String(denied.body?.message), operation).not.toMatch(/manage supply/);
+  }
+  await core.stop();
+}, 120_000);
+
+it('keeps Codex subscription spending choices with a signed-in person across single apply, bundle apply, rollback, and replay while letting a delegated administrator publish unchanged settings', async () => {
+  const { administrator } = team;
+  const dataRoot = await copyRoot(team.dataRoot);
+  await placeVaultKey(dataRoot);
+  const core = await startCore({ dataRoot, mode: 'server' });
+  const delegated = await openOperator(core, administrator);
+
+  const primaryInstance = formatSubscriptionInstanceId('openai-codex', 'primary');
+  const primaryKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'subscription' as const,
+    instanceId: primaryInstance,
+  };
+  const siblingInstance = formatSubscriptionInstanceId('xai', 'sibling');
+  const siblingKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'subscription' as const,
+    instanceId: siblingInstance,
+  };
+  const freshInstance = formatSubscriptionInstanceId('openai-codex', 'fresh-non-default');
+  const freshKey = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'subscription' as const,
+    instanceId: freshInstance,
+  };
+
+  // Seed initial slot with default spending values as a signed-in person (rev1), then set explicit
+  // codexAutoUseWeeklyReset: false as a signed-in person (rev2) so we can test both omission and rollback.
+  const baseBefore = await readStandingConfig(core, administrator.session, primaryKey);
+  const rev1Doc = {
+    schemaVersion: 1,
+    subscriptionProviderId: 'openai-codex',
+    accountSlotId: 'primary',
+    displayName: 'Primary v1',
+    codexAutoUseWeeklyReset: true,
+    codexAutoUseExpiringReset: true,
+    codexUseCredits: false,
+  };
+  const rev1 = ok(
+    await callBound(
+      core,
+      'config.apply',
+      {
+        requestId: randomUUID(),
+        key: primaryKey,
+        expectedReadSet: baseBefore.readSet,
+        text: JSON.stringify(rev1Doc, null, 2),
+        remove: false,
+        reason: 'Create initial Codex slot.',
+      },
+      administrator.session
+    )
+  ) as { revisionId: string };
+
+  const afterRev1 = await readStandingConfig(core, administrator.session, primaryKey);
+  const humanSpendReqId = randomUUID();
+  const rev2Doc = {
+    ...rev1Doc,
+    displayName: 'Primary v2',
+    codexAutoUseWeeklyReset: false,
+  };
+  const humanSinglePayload = {
+    requestId: humanSpendReqId,
+    key: primaryKey,
+    expectedReadSet: afterRev1.readSet,
+    text: JSON.stringify(rev2Doc, null, 2),
+    remove: false,
+    reason: 'Disable automatic weekly reset as human.',
+  };
+  ok(await callBound(core, 'config.apply', humanSinglePayload, administrator.session));
+  const afterRev2 = await readStandingConfig(core, administrator.session, primaryKey);
+
+  // 1. Single config.apply with delegated Token: unrelated displayName change preserving explicit false commits!
+  const agentSingleDoc = {
+    ...rev2Doc,
+    displayName: 'Primary renamed by agent',
+  };
+  const agentSingleRes = ok(
+    await callBound(
+      core,
+      'config.apply',
+      {
+        requestId: randomUUID(),
+        key: primaryKey,
+        expectedReadSet: afterRev2.readSet,
+        text: JSON.stringify(agentSingleDoc, null, 2),
+        remove: false,
+        reason: 'Rename slot without changing spending settings.',
+      },
+      delegated
+    )
+  ) as { revisionId: string };
+  const afterAgentSingle = await readStandingConfig(core, administrator.session, primaryKey);
+  expect(afterAgentSingle.currentRevisionId).toBe(agentSingleRes.revisionId);
+  expect(afterAgentSingle.document).toMatchObject({
+    displayName: 'Primary renamed by agent',
+    codexAutoUseWeeklyReset: false,
+    codexAutoUseExpiringReset: true,
+    codexUseCredits: false,
+  });
+
+  const buildServerBundle = (
+    entries: readonly { readonly instanceId: string; readonly path: string; readonly doc: object }[]
+  ) => {
+    const files: Record<string, string> = {};
+    const documents = entries.map(({ instanceId, path, doc }) => {
+      const text = JSON.stringify(doc, null, 2);
+      files[path] = text;
+      return {
+        kind: 'subscription' as const,
+        instanceId,
+        path,
+        documentVersion: 1,
+        byteLength: Buffer.byteLength(text, 'utf8'),
+        digest: `sha256:${createHash('sha256').update(text, 'utf8').digest('hex')}`,
+      };
+    });
+    return {
+      manifest: { schemaVersion: 1, scopeKind: 'server' as const, documents },
+      files,
+    };
+  };
+
+  // 2. Bundle config.bundle-apply with delegated Token: unchanged spending values really commit!
+  const siblingBefore = await readStandingConfig(core, administrator.session, siblingKey);
+  const agentBundleDoc = { ...agentSingleDoc, displayName: 'Primary bundled by agent' };
+  const siblingDoc = {
+    schemaVersion: 1,
+    subscriptionProviderId: 'xai',
+    accountSlotId: 'sibling',
+    displayName: 'Sibling v1',
+  };
+  const { manifest: allowedManifest, files: allowedFiles } = buildServerBundle([
+    { instanceId: primaryInstance, path: 'primary.json', doc: agentBundleDoc },
+    { instanceId: siblingInstance, path: 'sibling.json', doc: siblingDoc },
+  ]);
+  const allowedBundleReqId = randomUUID();
+  const { command: allowedBundle } = await reviewBundle(core, delegated, {
+    expectedReadSets: {
+      [`subscription/${primaryInstance}`]: afterAgentSingle.readSet,
+      [`subscription/${siblingInstance}`]: siblingBefore.readSet,
+    },
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    manifest: allowedManifest,
+    files: allowedFiles,
+    dryRun: false,
+    requestId: allowedBundleReqId,
+    reason: 'Update display names via bundle.',
+  });
+  ok(await core.call('config.bundle-apply', allowedBundle, delegated, allowedBundleReqId));
+  // Delegated Token can legitimately replay its own non-spending bundle commit.
+  ok(await core.call('config.bundle-apply', allowedBundle, delegated, allowedBundleReqId));
+  const afterAgentBundle = await readStandingConfig(core, administrator.session, primaryKey);
+  const afterSiblingBundle = await readStandingConfig(core, administrator.session, siblingKey);
+  expect(afterAgentBundle.document).toMatchObject({
+    displayName: 'Primary bundled by agent',
+    codexAutoUseWeeklyReset: false,
+    codexAutoUseExpiringReset: true,
+    codexUseCredits: false,
+  });
+  expect(afterSiblingBundle.document).toMatchObject({ displayName: 'Sibling v1' });
+
+  // 3. Delegated Token refused on single config.apply when changing codexUseCredits.
+  const changeCredits = await callBound(
+    core,
+    'config.apply',
+    {
+      requestId: randomUUID(),
+      key: primaryKey,
+      expectedReadSet: afterAgentBundle.readSet,
+      text: JSON.stringify({ ...agentBundleDoc, codexUseCredits: true }, null, 2),
+      remove: false,
+      reason: 'Attempt to enable credits with token.',
+    },
+    delegated
+  );
+  expect(changeCredits.status).toBe(403);
+  expect(changeCredits.body).toMatchObject({
+    code: 'human_session_required',
+    message: 'Only a signed-in person can change Use credits.',
+  });
+
+  // 4. Delegated Token refused when omitting codexAutoUseWeeklyReset after explicit false (omission reverts to default true).
+  const omittedWeekly = {
+    schemaVersion: 1,
+    subscriptionProviderId: 'openai-codex',
+    accountSlotId: 'primary',
+    displayName: 'Primary omitting weekly',
+    codexAutoUseExpiringReset: true,
+    codexUseCredits: false,
+  };
+  const omitRefused = await callBound(
+    core,
+    'config.apply',
+    {
+      requestId: randomUUID(),
+      key: primaryKey,
+      expectedReadSet: afterAgentBundle.readSet,
+      text: JSON.stringify(omittedWeekly, null, 2),
+      remove: false,
+      reason: 'Attempt to omit explicit false weekly reset.',
+    },
+    delegated
+  );
+  expect(omitRefused.status).toBe(403);
+  expect(omitRefused.body).toMatchObject({
+    code: 'human_session_required',
+    message: 'Only a signed-in person can change Auto-use weekly reset.',
+  });
+
+  // 5. Delegated Token refused when creating a new slot with a non-default spending value.
+  const freshBefore = await readStandingConfig(core, administrator.session, freshKey);
+  const newNonDefault = await callBound(
+    core,
+    'config.apply',
+    {
+      requestId: randomUUID(),
+      key: freshKey,
+      expectedReadSet: freshBefore.readSet,
+      text: JSON.stringify(
+        {
+          schemaVersion: 1,
+          subscriptionProviderId: 'openai-codex',
+          accountSlotId: 'fresh-non-default',
+          displayName: 'Fresh',
+          codexUseCredits: true,
+        },
+        null,
+        2
+      ),
+      remove: false,
+      reason: 'Attempt to create slot with credits enabled.',
+    },
+    delegated
+  );
+  expect(newNonDefault.status).toBe(403);
+  expect(newNonDefault.body).toMatchObject({
+    code: 'human_session_required',
+    message: 'Only a signed-in person can change Use credits.',
+  });
+  expect(
+    (await readStandingConfig(core, administrator.session, freshKey)).currentRevisionId
+  ).toBeNull();
+
+  // 6. Delegated Token refused when rolling back to rev1 where codexAutoUseWeeklyReset was true.
+  const rollbackRefused = await callBound(
+    core,
+    'config.apply',
+    {
+      requestId: randomUUID(),
+      key: primaryKey,
+      expectedReadSet: afterAgentBundle.readSet,
+      text: JSON.stringify(rev1Doc, null, 2),
+      remove: false,
+      rollbackSourceRevisionId: rev1.revisionId,
+      reason: 'Attempt rollback that flips weekly reset back to true.',
+    },
+    delegated
+  );
+  expect(rollbackRefused.status).toBe(403);
+  expect(rollbackRefused.body).toMatchObject({
+    code: 'human_session_required',
+    message: 'Only a signed-in person can change Auto-use weekly reset.',
+  });
+  expect(
+    (await readStandingConfig(core, administrator.session, primaryKey)).currentRevisionId
+  ).toBe(afterAgentBundle.currentRevisionId);
+
+  // 7. Delegated Token refused when replaying the human's earlier spending-changing single config.apply.
+  const singleReplayRefused = await core.call(
+    'config.apply',
+    humanSinglePayload,
+    delegated,
+    humanSpendReqId
+  );
+  expect(singleReplayRefused.status).toBe(403);
+  expect(singleReplayRefused.body).toMatchObject({
+    code: 'human_session_required',
+    message: 'Only a signed-in person can change Auto-use weekly reset.',
+  });
+
+  // 8. Delegated Token refused as a whole on bundle apply when one member changes codexAutoUseExpiringReset.
+  const { manifest: spendingManifest, files: spendingFiles } = buildServerBundle([
+    {
+      instanceId: primaryInstance,
+      path: 'primary.json',
+      doc: { ...agentBundleDoc, codexAutoUseExpiringReset: false },
+    },
+    {
+      instanceId: siblingInstance,
+      path: 'sibling.json',
+      doc: { ...siblingDoc, displayName: 'Should not commit' },
+    },
+  ]);
+  const humanBundleReqId = randomUUID();
+  const { command: spendingBundle } = await reviewBundle(core, administrator.session, {
+    expectedReadSets: {
+      [`subscription/${primaryInstance}`]: afterAgentBundle.readSet,
+      [`subscription/${siblingInstance}`]: afterSiblingBundle.readSet,
+    },
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    manifest: spendingManifest,
+    files: spendingFiles,
+    dryRun: false,
+    requestId: humanBundleReqId,
+    reason: 'Disable expiring reset alongside sibling change.',
+  });
+  const bundleRefused = await callBound(
+    core,
+    'config.bundle-apply',
+    { ...spendingBundle, requestId: randomUUID() },
+    delegated
+  );
+  expect(bundleRefused.status).toBe(403);
+  expect(bundleRefused.body).toMatchObject({
+    code: 'human_session_required',
+    message: 'Only a signed-in person can change Auto-use expiring reset.',
+  });
+  // Neither bundle member committed.
+  expect(
+    (await readStandingConfig(core, administrator.session, primaryKey)).currentRevisionId
+  ).toBe(afterAgentBundle.currentRevisionId);
+  expect(
+    (await readStandingConfig(core, administrator.session, siblingKey)).currentRevisionId
+  ).toBe(afterSiblingBundle.currentRevisionId);
+
+  // 9. Signed-in human commits that bundle; delegated Token replaying that human bundle is refused too.
+  ok(
+    await core.call('config.bundle-apply', spendingBundle, administrator.session, humanBundleReqId)
+  );
+  const bundleReplayRefused = await core.call(
+    'config.bundle-apply',
+    spendingBundle,
+    delegated,
+    humanBundleReqId
+  );
+  expect(bundleReplayRefused.status).toBe(403);
+  expect(bundleReplayRefused.body).toMatchObject({
+    code: 'human_session_required',
+    message: 'Only a signed-in person can change Auto-use expiring reset.',
+  });
+
+  await core.stop();
+}, 120_000);
+
+it('explains that importing an existing login works only on the server machine without sending callers to the Web', async () => {
+  const { administrator, member } = team;
+  const dataRoot = await copyRoot(team.dataRoot);
+  await placeVaultKey(dataRoot);
+  const core = await startCore({ dataRoot, mode: 'server' });
+  const delegated = await openOperator(core, administrator);
+
+  const importInput = {
+    subscriptionProviderId: 'xai',
+    accountSlotId: 'primary',
+    credential: { type: 'oauth', access: 'a', refresh: 'b', expires: 1 },
+  };
+  const expectedMessage =
+    "An existing login can be brought in only on the server's own machine. You can start a new sign-in for this account instead.";
+
+  const byToken = await core.call('provider-subscription.login-import', importInput, delegated);
+  expect(byToken.status).toBe(403);
+  expect(byToken.body).toMatchObject({
+    code: 'human_session_required',
+    message: expectedMessage,
+  });
+  expect(String(byToken.body?.message)).not.toMatch(/\bWeb\b/);
+
+  const byHumanAdmin = await core.call(
+    'provider-subscription.login-import',
+    importInput,
+    administrator.session
+  );
+  expect(byHumanAdmin.status).toBe(403);
+  expect(byHumanAdmin.body).toMatchObject({
+    code: 'deployment_admin_required',
+    message: expectedMessage,
+  });
+  expect(String(byHumanAdmin.body?.message)).not.toMatch(/\bWeb\b/);
+
+  const byMember = await core.call(
+    'provider-subscription.login-import',
+    importInput,
+    member.session
+  );
+  expect(byMember.status).toBe(403);
+  expect(byMember.body?.code).toBe('deployment_admin_required');
+  expect(String(byMember.body?.message)).not.toContain('An existing login');
+
   await core.stop();
 }, 120_000);
 

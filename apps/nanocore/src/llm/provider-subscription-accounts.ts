@@ -153,6 +153,9 @@ type ProviderSubscriptionAccountErrorCode =
   | 'provider_subscription_codex_request_invalid'
   | 'config_revision_conflict'
   | 'provider_subscription_reset_conflict'
+  | 'provider_subscription_account_not_connected'
+  | 'provider_subscription_sign_in_again'
+  | 'provider_subscription_quota_unanswered'
   | 'recovery_required';
 
 /** Stable provider and account-slot identity. */
@@ -664,7 +667,7 @@ export class ProviderSubscriptionAccountManager {
     pair: ProviderSubscriptionAccountPair,
     signal?: AbortSignal,
     fresh = false
-  ): Promise<Pick<CodexAccountQuota, 'observedAt' | 'quota'>> {
+  ): Promise<Pick<CodexAccountQuota, 'observedAt' | 'quota'> & { gap: 'refresh' | 'wait' | null }> {
     const exactPair = requireCodexPair(this.requirePair(pair));
     signal?.throwIfAborted();
     const handle = await this.getPairHandle(exactPair);
@@ -681,25 +684,37 @@ export class ProviderSubscriptionAccountManager {
       return age >= 0 && age < 60_000 ? cached : undefined;
     };
     const cached = cachedObservation();
-    if (cached) return cached;
+    if (cached) return { ...cached, gap: null };
     const quota = await readCodexQuota(
       handle.credentials,
       async () => version !== undefined && (await handle.getCredentialVersion()) === version,
       signal
     );
-    if (version === undefined || (await handle.getCredentialVersion()) !== version)
-      return { observedAt, quota: null };
+    if (
+      version === undefined ||
+      (await handle.getCredentialVersion()) !== version ||
+      quota?.availability === 'account_unready'
+    )
+      return { observedAt, quota: null, gap: 'refresh' as const };
     if (quota?.availability === 'available') {
       if (pairState?.quotaResetGeneration !== quotaGeneration)
-        return cachedObservation() ?? { observedAt, quota: null };
+        return cachedObservation()
+          ? { ...cachedObservation()!, gap: null }
+          : { observedAt, quota: null, gap: 'refresh' as const };
       const observation = { version, observedAt, quota };
       this.codexQuotas.set(pairKey(exactPair), observation);
       await handle.observeQuota(version, quota.availability, true, signal);
       if (pairState?.quotaResetGeneration !== quotaGeneration)
-        return cachedObservation() ?? { observedAt, quota: null };
+        return cachedObservation()
+          ? { ...cachedObservation()!, gap: null }
+          : { observedAt, quota: null, gap: 'refresh' as const };
     }
     // A failed overlapping read cannot erase another call's fresh full-window proof.
-    return quota === null ? (cachedObservation() ?? { observedAt, quota }) : { observedAt, quota };
+    if (quota === null) {
+      const cached = cachedObservation();
+      return cached ? { ...cached, gap: null } : { observedAt, quota, gap: 'wait' as const };
+    }
+    return { observedAt, quota, gap: null };
   }
 
   /** Reads current-material xAI quota; only successful observations may be reused for one minute. */
@@ -707,7 +722,7 @@ export class ProviderSubscriptionAccountManager {
     pair: ProviderSubscriptionAccountPair,
     signal?: AbortSignal,
     fresh = false
-  ): Promise<Pick<XaiAccountQuota, 'observedAt' | 'quota'>> {
+  ): Promise<Pick<XaiAccountQuota, 'observedAt' | 'quota'> & { gap: 'refresh' | 'wait' | null }> {
     const exactPair = this.requirePair(pair);
     if (exactPair.subscriptionProviderId !== 'xai') throw codexRequestError();
     signal?.throwIfAborted();
@@ -722,12 +737,16 @@ export class ProviderSubscriptionAccountManager {
       return age >= 0 && age < 60_000 ? cached : undefined;
     };
     const cached = cachedObservation();
-    if (cached) return cached;
+    if (cached) return { ...cached, gap: null };
     const verifyVersion = async () =>
       version !== undefined && (await handle.getCredentialVersion()) === version;
     const quota = await readXaiQuota(handle.models, () => this.canonicalNow(), verifyVersion);
-    if (version === undefined || (await handle.getCredentialVersion()) !== version)
-      return { observedAt, quota: null };
+    if (
+      version === undefined ||
+      (await handle.getCredentialVersion()) !== version ||
+      quota?.availability === 'account_unready'
+    )
+      return { observedAt, quota: null, gap: 'refresh' as const };
     if (quota && quota.availability !== 'authentication_required') {
       await handle.observeQuota(version, quota.availability, true, signal);
     }
@@ -735,7 +754,11 @@ export class ProviderSubscriptionAccountManager {
       const observation: XaiAccountQuota = { version, observedAt, quota };
       this.xaiQuotas.set(pairKey(exactPair), observation);
     }
-    return quota === null ? (cachedObservation() ?? { observedAt, quota }) : { observedAt, quota };
+    if (quota === null || quota?.availability === 'temporarily_unavailable') {
+      const again = cachedObservation();
+      return again ? { ...again, gap: null } : { observedAt, quota: null, gap: 'wait' as const };
+    }
+    return { observedAt, quota, gap: null };
   }
 
   /**
@@ -852,14 +875,6 @@ export class ProviderSubscriptionAccountManager {
     return this.withPairFence(exactPair, async () => {
       options.signal?.throwIfAborted();
       const inspection = this.requireExistingOrdinaryInspection(await this.inspectPair(exactPair));
-      if (inspection.kind !== 'live') throw providerUnavailableError();
-      if (
-        options.expectedVersion !== undefined &&
-        options.expectedVersion !==
-          `${inspection.coreReference.referenceId}:${inspection.coreReference.currentVersion}`
-      )
-        throw providerUnavailableError();
-      const record = inspection.record;
       // Valid slot IDs contain underscores; use literal SQL prefix/suffix comparisons, not LIKE.
       const prefix = codexResetResourcePrefix(exactPair);
       const accountResource = `provider-subscription:${exactPair.subscriptionProviderId}:${exactPair.accountSlotId}`;
@@ -871,12 +886,34 @@ export class ProviderSubscriptionAccountManager {
       const prior = (auditCheck.prior ?? undefined) as CodexResetAuditRow | undefined;
       if (prior && !prior.resource.startsWith(prefix)) throw codexRequestError();
       if (prior && prior.outcome !== 'unknown') return resetAuditResult(exactPair, prior);
-      if (prior && auditCheck.replaced) throw resetConflictError();
-      if (auditCheck.pendingRequestId && auditCheck.pendingRequestId !== redeemRequestId)
-        throw resetConflictError();
+      if (prior) {
+        // A previously sent reset whose outcome is unknown must never claim "No reset was used."
+        if (
+          auditCheck.replaced ||
+          inspection.kind !== 'live' ||
+          (options.expectedVersion !== undefined &&
+            options.expectedVersion !==
+              `${inspection.coreReference.referenceId}:${inspection.coreReference.currentVersion}`)
+        ) {
+          return unknownResetAuditResult(exactPair, prior);
+        }
+      } else {
+        if (inspection.kind !== 'live') throw resetNotConnectedError();
+        if (
+          options.expectedVersion !== undefined &&
+          options.expectedVersion !==
+            `${inspection.coreReference.referenceId}:${inspection.coreReference.currentVersion}`
+        )
+          throw resetSignInAgainError();
+        if (auditCheck.pendingRequestId && auditCheck.pendingRequestId !== redeemRequestId)
+          throw resetConflictError();
+      }
+      const record = inspection.record;
       const credential = await this.resolveCredential(inspection.coreReference, pair);
-      if (typeof credential.accountId !== 'string' || !credential.accountId)
-        throw providerUnavailableError();
+      if (typeof credential.accountId !== 'string' || !credential.accountId) {
+        if (prior) return unknownResetAuditResult(exactPair, prior);
+        throw resetSignInAgainError();
+      }
       const presented: CodexPresentedCredential = {
         type: 'oauth',
         access: credential.access,
@@ -891,7 +928,9 @@ export class ProviderSubscriptionAccountManager {
           undefined,
           options.signal
         );
-        if (quota?.availability !== 'available') throw providerUnavailableError();
+        if (quota?.availability === 'authentication_required') throw resetSignInAgainError();
+        if (quota?.availability === 'account_unready') throw resetNotConnectedError();
+        if (quota?.availability !== 'available') throw resetQuotaUnansweredError();
         const weekly = quota.windows.find(
           (window) => window.limitWindowSeconds === 604_800 && window.usedPercent >= 100
         );
@@ -981,6 +1020,9 @@ export class ProviderSubscriptionAccountManager {
         [
           'provider_subscription_provider_unavailable',
           'provider_subscription_reset_conflict',
+          'provider_subscription_account_not_connected',
+          'provider_subscription_sign_in_again',
+          'provider_subscription_quota_unanswered',
         ].includes(error.code)
       )
         return false;
@@ -1311,9 +1353,11 @@ export class ProviderSubscriptionAccountManager {
         signal: login.controller.signal,
       };
 
+      let loginStage: 'provider' | 'save' = 'provider';
       login.task = Promise.resolve()
         .then(() => oauth.login(interaction))
         .then(async (credential) => {
+          loginStage = 'save';
           if (!login.interaction) {
             await this.clearPreAcceptLogin(exactPair, state, login);
             return;
@@ -1333,10 +1377,14 @@ export class ProviderSubscriptionAccountManager {
             await this.clearPreAcceptLogin(exactPair, state, login);
             return;
           }
+          const loginError =
+            loginStage === 'save'
+              ? 'OpenKit could not save this login. Check the account before starting another login.'
+              : 'The provider refused this login.';
           await this.withPairFence(exactPair, async () => {
             if (state.login === login && !login.settling) {
               state.login = null;
-              state.loginError = 'Provider subscription login failed.';
+              state.loginError = loginError;
             }
           });
         });
@@ -2654,6 +2702,21 @@ function resetAuditResult(
   };
 }
 
+function unknownResetAuditResult(
+  pair: ProviderSubscriptionAccountPair & { readonly subscriptionProviderId: 'openai-codex' },
+  row: CodexResetAuditRow
+): CodexAccountResetResult {
+  const creditId = decodeURIComponent(
+    row.resource.slice(codexResetResourcePrefix(pair).length).split(':')[0]!
+  );
+  return {
+    ...pair,
+    redeemRequestId: row.requestId,
+    ...(creditId ? { creditId } : {}),
+    outcome: 'unknown',
+  };
+}
+
 /** Invalid native arguments remain a fixed redacted refusal. */
 function codexRequestError(): ProviderSubscriptionAccountError {
   return new ProviderSubscriptionAccountError(
@@ -3106,6 +3169,28 @@ function loginInteractionMismatchError(): ProviderSubscriptionAccountError {
   return new ProviderSubscriptionAccountError(
     'provider_subscription_login_interaction_mismatch',
     'Login interaction does not match the active interaction.'
+  );
+}
+
+/** The account has no live login, so no reset is sent. */
+function resetNotConnectedError(): ProviderSubscriptionAccountError {
+  return new ProviderSubscriptionAccountError(
+    'provider_subscription_account_not_connected',
+    'Connect the account. No reset was used.'
+  );
+}
+
+function resetSignInAgainError(): ProviderSubscriptionAccountError {
+  return new ProviderSubscriptionAccountError(
+    'provider_subscription_sign_in_again',
+    'Sign in again. No reset was used.'
+  );
+}
+
+function resetQuotaUnansweredError(): ProviderSubscriptionAccountError {
+  return new ProviderSubscriptionAccountError(
+    'provider_subscription_quota_unanswered',
+    'The quota service did not answer. Wait and try later. No reset was used.'
   );
 }
 

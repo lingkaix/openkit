@@ -8,10 +8,12 @@ import { checkCodexResetAuditOffMain } from '../capability/gateway-storage.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createGatewayModule, type GatewayModule } from '../composition/gateway.js';
 import { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
+import { createProviderSubscriptionOperationImplementations } from '../llm/provider-subscription-operation-implementations.js';
 import {
   deleteSubscriptionAccountOffMain,
   upsertSubscriptionObservationOffMain,
 } from '../llm/provider-subscription-sql.js';
+import type { AdmittedOperationContext } from '../operation-contract.js';
 import { openRuntimeConfig, readSubscriptionBase } from '../test-support/runtime-config.js';
 import {
   createWorkspaceFixture,
@@ -502,6 +504,249 @@ describe('the use of limit resets that expire soon', () => {
       expect(revoked.map(({ reference }) => reference.referenceId)).toEqual([ended[0]]);
     }
   );
+
+  it('tells the two login failures and the quota and reset refusals apart', async () => {
+    const accounts = gateway.providerSubscriptionAccountManager;
+    const ops = createProviderSubscriptionOperationImplementations({
+      accountManager: accounts,
+      boundProviderIds: () => [],
+    });
+    const userId = fixture.memberIds[0]!;
+    const context = {
+      kind: 'public',
+      actor: { kind: 'local', userId },
+      actorRef: { kind: 'user', id: userId },
+      caller: CORE_CALLER,
+      modelRole: null,
+    } as AdmittedOperationContext;
+    const openSlot = async (accountSlotId: string) => {
+      const pair = { subscriptionProviderId: PROVIDER, accountSlotId } as const;
+      await accounts.createAccount({
+        ...pair,
+        expectedReadSet: await readSubscriptionBase(fixture.dataRoot, pair),
+      });
+      return pair;
+    };
+    const refused = await openSlot('login-refused');
+    const refusedHandle = await accounts.getPairHandle(refused);
+    vi.spyOn(refusedHandle.models.getProvider(PROVIDER)!.auth.oauth!, 'login').mockImplementation(
+      async (interaction) => {
+        interaction.notify?.({
+          type: 'device_code',
+          userCode: 'REFUSED',
+          verificationUri: 'https://auth.example.invalid/device',
+        });
+        throw new Error('provider refused');
+      }
+    );
+    await ops['provider-subscription.login-start']({ ...refused, mode: 'device_code' }, context);
+    await vi.waitFor(async () => {
+      await expect(
+        ops['provider-subscription.account-status'](refused, context)
+      ).resolves.toMatchObject({
+        message: 'The provider refused this login.',
+        status: 'error',
+      });
+    });
+
+    const unsaved = await openSlot('login-unsaved');
+    const unsavedHandle = await accounts.getPairHandle(unsaved);
+    vi.spyOn(unsavedHandle.models.getProvider(PROVIDER)!.auth.oauth!, 'login').mockImplementation(
+      async (interaction) => {
+        interaction.notify?.({
+          type: 'device_code',
+          userCode: 'UNSAVED',
+          verificationUri: 'https://auth.example.invalid/device',
+        });
+        return {
+          type: 'oauth',
+          access: 'synthetic-access',
+          refresh: 'synthetic-refresh',
+          expires: Date.now() + 3_600_000,
+          accountId: unsaved.accountSlotId,
+        };
+      }
+    );
+    const save = vi
+      .spyOn(vaultStorage, 'createVaultReferenceOffMain')
+      .mockRejectedValueOnce(new Error('vault failed'));
+    try {
+      await ops['provider-subscription.login-start']({ ...unsaved, mode: 'device_code' }, context);
+      await vi.waitFor(async () => {
+        await expect(
+          ops['provider-subscription.account-status'](unsaved, context)
+        ).resolves.toMatchObject({
+          message:
+            'OpenKit could not save this login. Check the account before starting another login.',
+          status: 'error',
+        });
+      });
+    } finally {
+      save.mockRestore();
+    }
+
+    const bare = await openSlot('quota-bare');
+    await expect(ops['provider-subscription.account-quota'](bare, context)).rejects.toMatchObject({
+      code: 'provider_subscription_account_refresh',
+      status: 409,
+      message: 'Connect or refresh the account.',
+    });
+    vi.stubGlobal('fetch', () => Promise.reject(new Error('provider did not answer')));
+    await expect(
+      ops['provider-subscription.account-quota'](
+        { subscriptionProviderId: PROVIDER, accountSlotId: 'b-first' },
+        context
+      )
+    ).rejects.toMatchObject({
+      code: 'provider_subscription_provider_unanswered',
+      status: 503,
+      message: 'The provider did not answer. Wait and try later.',
+    });
+
+    const redeemRequestId = '00000000-0000-4000-8000-000000000010';
+    await expect(
+      ops['provider-subscription.account-use-reset']({ ...bare, redeemRequestId }, context)
+    ).rejects.toMatchObject({
+      code: 'provider_subscription_account_not_connected',
+      status: 409,
+      message: 'Connect the account. No reset was used.',
+    });
+    const unsigned = await accounts.getPairHandle({
+      subscriptionProviderId: PROVIDER,
+      accountSlotId: 'c-second',
+    });
+    await unsigned.credentials.modify(PROVIDER, async () => ({
+      type: 'oauth',
+      access: 'synthetic-access',
+      refresh: 'synthetic-refresh',
+      expires: Date.now() + 3_600_000,
+    }));
+    await expect(
+      ops['provider-subscription.account-use-reset'](
+        {
+          subscriptionProviderId: PROVIDER,
+          accountSlotId: 'c-second',
+          redeemRequestId: '00000000-0000-4000-8000-000000000011',
+        },
+        context
+      )
+    ).rejects.toMatchObject({
+      code: 'provider_subscription_sign_in_again',
+      status: 409,
+      message: 'Sign in again. No reset was used.',
+    });
+    await expect(
+      ops['provider-subscription.account-use-reset'](
+        {
+          subscriptionProviderId: PROVIDER,
+          accountSlotId: 'b-first',
+          redeemRequestId: '00000000-0000-4000-8000-000000000012',
+        },
+        context
+      )
+    ).rejects.toMatchObject({
+      code: 'provider_subscription_quota_unanswered',
+      status: 503,
+      message: 'The quota service did not answer. Wait and try later. No reset was used.',
+    });
+  });
+
+  it('answers a repeated reset request from its earlier record even after the account is signed out', async () => {
+    const accounts = gateway.providerSubscriptionAccountManager;
+    const ops = createProviderSubscriptionOperationImplementations({
+      accountManager: accounts,
+      boundProviderIds: () => [],
+    });
+    const userId = fixture.memberIds[0]!;
+    const context = {
+      kind: 'public',
+      actor: { kind: 'local', userId },
+      actorRef: { kind: 'user', id: userId },
+      caller: CORE_CALLER,
+      modelRole: null,
+    } as AdmittedOperationContext;
+
+    const lostPair = { subscriptionProviderId: PROVIDER, accountSlotId: 'b-first' } as const;
+    const lostRequestId = randomUUID();
+    const first = ops['provider-subscription.account-use-reset'](
+      { ...lostPair, redeemRequestId: lostRequestId },
+      context
+    );
+    (await nextCall('usage', 'b-first')).answer();
+    (await nextCall('rate-limit-reset-credits', 'b-first')).answer();
+    (await nextCall('rate-limit-reset-credits/consume', 'b-first')).loseAnswer();
+    await expect(first).resolves.toMatchObject({
+      redeemRequestId: lostRequestId,
+      outcome: 'unknown',
+    });
+
+    // Repeating the same redeemRequestId while the quota/reset service is silent must still report
+    // unknown and never claim "No reset was used."
+    const silentRepeat = ops['provider-subscription.account-use-reset'](
+      { ...lostPair, redeemRequestId: lostRequestId },
+      context
+    );
+    (await nextCall('rate-limit-reset-credits/consume', 'b-first')).loseAnswer();
+    await expect(silentRepeat).resolves.toMatchObject({
+      ...lostPair,
+      redeemRequestId: lostRequestId,
+      outcome: 'unknown',
+    });
+
+    // Sign out the account after the sent reset's answer was lost.
+    await ops['provider-subscription.account-logout'](lostPair, context);
+
+    // Repeating the same redeemRequestId must report unknown, never "No reset was used."
+    const beforeRepeat = calls.length;
+    await expect(
+      ops['provider-subscription.account-use-reset'](
+        { ...lostPair, redeemRequestId: lostRequestId },
+        context
+      )
+    ).resolves.toMatchObject({
+      ...lostPair,
+      redeemRequestId: lostRequestId,
+      outcome: 'unknown',
+    });
+    expect(calls).toHaveLength(beforeRepeat);
+
+    // A brand-new redeemRequestId on the signed-out account has no earlier record, so it says No reset was used.
+    await expect(
+      ops['provider-subscription.account-use-reset'](
+        { ...lostPair, redeemRequestId: randomUUID() },
+        context
+      )
+    ).rejects.toMatchObject({
+      code: 'provider_subscription_account_not_connected',
+      message: 'Connect the account. No reset was used.',
+    });
+
+    // A reset whose result was known also returns that known result after the account is signed out.
+    const knownPair = { subscriptionProviderId: PROVIDER, accountSlotId: 'c-second' } as const;
+    const knownRequestId = randomUUID();
+    const confirmed = ops['provider-subscription.account-use-reset'](
+      { ...knownPair, redeemRequestId: knownRequestId },
+      context
+    );
+    (await nextCall('usage', 'c-second')).answer();
+    (await nextCall('rate-limit-reset-credits', 'c-second')).answer();
+    (await nextCall('rate-limit-reset-credits/consume', 'c-second')).answer();
+    const settled = await confirmed;
+    expect(settled).toMatchObject({
+      ...knownPair,
+      redeemRequestId: knownRequestId,
+      outcome: 'reset',
+    });
+    await ops['provider-subscription.account-logout'](knownPair, context);
+    const beforeKnownRepeat = calls.length;
+    await expect(
+      ops['provider-subscription.account-use-reset'](
+        { ...knownPair, redeemRequestId: knownRequestId },
+        context
+      )
+    ).resolves.toEqual(settled);
+    expect(calls).toHaveLength(beforeKnownRepeat);
+  });
 });
 
 /** Counts the uses of files by this thread. The workers with the files have their own `fs`. */

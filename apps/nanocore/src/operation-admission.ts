@@ -46,6 +46,7 @@ import {
   evaluateActionAuthority,
 } from './policy/action-conditions.js';
 import { admittedPolicyWrites, readAdmittedWorkspacePolicy } from './policy/admitted-document.js';
+import { subscriptionSpendingRefusalMessage } from './policy/config-publication-authority.js';
 import {
   type AdmittedConfigAuthority,
   type ConfigScopeAuthorityDecision,
@@ -53,7 +54,11 @@ import {
   type ResolvedConfigScopeAuthority,
   resolveConfigScopeAuthority,
 } from './policy/config-scope-authority.js';
-import { SELF_PROTECTIVE_OPERATIONS } from './policy/default-policy.js';
+import {
+  LOGIN_IMPORT_LOCAL_ONLY_MESSAGE,
+  SELF_PROTECTIVE_OPERATIONS,
+  subscriptionAdmissionRefusal,
+} from './policy/default-policy.js';
 import { PolicyInterception } from './policy/interception.js';
 import {
   type AuthorityDataRoot,
@@ -538,6 +543,14 @@ function humanSessionRequired(id: OperationId | null): OperationError {
   return new OperationError('human_session_required', message, 403);
 }
 
+function subscriptionRefusal(
+  id: OperationId | null,
+  input: Record<string, unknown>
+): OperationError | null {
+  const refusal = subscriptionAdmissionRefusal(id, input);
+  return refusal ? new OperationError(refusal.code, refusal.message, 403) : null;
+}
+
 function requireCredential(
   id: OperationId | null,
   definition: OperationDefinition,
@@ -545,7 +558,9 @@ function requireCredential(
 ): void {
   if (takesCredential(definition, entry)) return;
   // The Token learns the way out only after scope authorization, so a caller without the
-  // underlying right still receives the ordinary refusal.
+  // underlying right still receives the ordinary refusal. Local-only login import defers public
+  // session and token callers to scope authorization for the same reason.
+  if (entry.kind === 'public' && id === 'provider-subscription.login-import') return;
   if (
     entry.kind === 'public' &&
     entry.actor.kind === 'token' &&
@@ -779,6 +794,14 @@ export async function prepareOperation(
         await entry.recheckEntry?.();
         return await use({ input, context });
       } catch (error) {
+        if (error instanceof OperationError && error.code === 'human_session_required') {
+          const spendingMessage = subscriptionSpendingRefusalMessage(error.storageCheck);
+          if (spendingMessage) {
+            throw new OperationError('human_session_required', spendingMessage, 403, {
+              cause: error,
+            });
+          }
+        }
         // A person whose session ended meanwhile learns that, not that the access is missing.
         if (entry.kind !== 'public') throw error;
         throw classifyUnusableCredentialDenial(owner, entry.actor, error);
@@ -979,13 +1002,18 @@ async function admit(
   const conversation = id === 'conversation.submit';
   if (!conversation) await requireExposure(owner, { ...call, entry });
   const admission = await admitScope(owner, { ...call, entry }, caller);
-  if (
-    entry.kind === 'public' &&
-    entry.actor.kind === 'token' &&
-    !takesCredential(definition, entry)
-  )
-    throw humanSessionRequired(id);
-  if (!(await permitsCaller(owner, id, definition, input, caller))) throw denied();
+  if (entry.kind === 'public' && !takesCredential(definition, entry)) {
+    if (id === 'provider-subscription.login-import') {
+      throw new OperationError(
+        entry.actor.kind === 'token' ? 'human_session_required' : 'deployment_admin_required',
+        LOGIN_IMPORT_LOCAL_ONLY_MESSAGE,
+        403
+      );
+    }
+    if (entry.actor.kind === 'token') throw humanSessionRequired(id);
+  }
+  if (!(await permitsCaller(owner, id, definition, input, caller)))
+    throw subscriptionRefusal(id, input) ?? denied();
   if (conversation) await requireExposure(owner, { ...call, entry }, admission.scope);
 
   const changed = definition.mutationTarget

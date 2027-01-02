@@ -62,7 +62,8 @@ export type XaiQuotaObservation =
       readonly windows: XaiQuotaWindow[];
     })
   | (XaiAccountDiscovery & { readonly availability: 'temporarily_unavailable' })
-  | { readonly availability: 'authentication_required' };
+  | { readonly availability: 'authentication_required' }
+  | { readonly availability: 'account_unready' };
 
 /** Validated lazy auto-top-up fields consumed by the App API route. */
 export interface XaiAutoTopupObservation {
@@ -138,7 +139,7 @@ export async function readXaiQuota(
   try {
     const apiKey = await resolveXaiApiKey(models);
     if (apiKey === null) {
-      return null;
+      return { availability: 'account_unready' };
     }
 
     const proveRejection = (absoluteDeadline: number) =>

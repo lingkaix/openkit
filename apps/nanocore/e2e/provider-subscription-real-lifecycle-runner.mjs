@@ -948,7 +948,11 @@ export async function runPublicSequence(fetcher, port, streamFacts) {
     providerListed: (providers.json?.providers ?? []).some(
       (entry) => entry?.subscriptionProviderId === SUBSCRIPTION_PROVIDER_ID
     ),
-    quota: { availability: quota.json?.availability ?? null, status: quota.status },
+    quota: {
+      availability: quota.json?.availability ?? null,
+      status: quota.status,
+      ...(typeof quota.json?.code === 'string' ? { code: quota.json.code } : {}),
+    },
   };
 }
 
@@ -1029,9 +1033,10 @@ export function assertLifecycleOutcomes(observations) {
   assert(observations.inference.errorEvents === 0, 'Real Codex stream reported an error event.');
   assert(observations.inference.outputNonEmpty, 'Real Codex stream produced no assistant output.');
   assert(
-    observations.quota.status === 200 &&
-      ['available', 'temporarily_unavailable'].includes(observations.quota.availability),
-    'Public quota read did not report an accepted availability.'
+    (observations.quota.status === 200 && observations.quota.availability === 'available') ||
+      (observations.quota.status === 503 &&
+        observations.quota.code === 'provider_subscription_provider_unanswered'),
+    'Public quota read did not report an available observation or a provider that did not answer.'
   );
   assert(
     observations.logout.status === 200 && observations.logout.value === 'logged_out',

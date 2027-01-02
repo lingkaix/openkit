@@ -139,12 +139,17 @@ export async function readCodexQuota(
   credentials: Pick<CredentialStore, 'read'>,
   verifyVersion?: () => Promise<boolean>,
   signal?: AbortSignal
-): Promise<CodexQuotaObservation | { readonly availability: 'authentication_required' } | null> {
+): Promise<
+  | CodexQuotaObservation
+  | { readonly availability: 'authentication_required' }
+  | { readonly availability: 'account_unready' }
+  | null
+> {
   let request: ReturnType<typeof startCodexRequest> | undefined;
   try {
     request = startCodexRequest(signal);
     const credential = await Promise.race([credentials.read('openai-codex'), request.deadline]);
-    if (!isRecord(credential)) return null;
+    if (!isRecord(credential)) return { availability: 'account_unready' as const };
     const { access, accountId, type } = credential;
     if (
       type !== 'oauth' ||
@@ -153,7 +158,7 @@ export async function readCodexQuota(
       typeof accountId !== 'string' ||
       accountId.length === 0
     )
-      return null;
+      return { availability: 'account_unready' as const };
 
     let quota: CodexQuotaObservation | undefined;
     for (const url of [CODEX_USAGE_URL, CODEX_RESETS_URL]) {

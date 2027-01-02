@@ -68,6 +68,10 @@ export const APPROVED_STORAGE_REFUSALS = {
   workspace_access_denied: { status: 403, message: 'Workspace access denied.' },
   pending_request_forbidden: { status: 403, message: 'Pending request access denied.' },
   forbidden: { status: 403, message: 'Operation is not permitted.' },
+  human_session_required: {
+    status: 403,
+    message: 'Only a signed-in person can do this. Sign in to OpenKit in the Web and do it there.',
+  },
   pending_request_not_found: { status: 404, message: 'Pending request not found.' },
   not_found: { status: 404, message: 'Requested record not found.' },
   conflict: { status: 409, message: 'Operation conflict.' },

@@ -2414,9 +2414,13 @@ test('accepts one complete passing lifecycle', () => {
   assert.doesNotThrow(() => assertLifecycleOutcomes(structuredClone(PASSING_OBSERVATIONS)));
 });
 
-test('accepts typed Codex quota unavailability after successful inference', () => {
+test('accepts a provider that did not answer quota after successful inference', () => {
   const observations = structuredClone(PASSING_OBSERVATIONS);
-  observations.quota = { availability: 'temporarily_unavailable', status: 200 };
+  observations.quota = {
+    availability: null,
+    code: 'provider_subscription_provider_unanswered',
+    status: 503,
+  };
 
   assert.doesNotThrow(() => assertLifecycleOutcomes(observations));
 });
@@ -2444,6 +2448,7 @@ test('rejects each individually falsified lifecycle assertion', () => {
       /no assistant output/,
     ],
     [{ quota: { availability: 'unsupported', status: 200 } }, /quota/],
+    [{ quota: { availability: 'authentication_required', status: 200 } }, /quota/],
     [{ logout: { status: 200, value: 'logged_in' } }, /logout/],
     [{ postLogout: { bodyMatchesExpected: true, errorCode: null, status: 200 } }, /HTTP 401/],
     [

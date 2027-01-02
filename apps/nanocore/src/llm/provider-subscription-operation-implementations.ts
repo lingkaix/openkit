@@ -1,6 +1,7 @@
 import type {
   PROVIDER_SUBSCRIPTION_OPERATION_DEFINITIONS,
   ProviderSubscriptionAccount,
+  ProviderSubscriptionQuota,
 } from '@openkit/app-api-schemas';
 import { ProviderSubscriptionsResponseSchema } from '@openkit/app-api-schemas';
 import {
@@ -64,6 +65,12 @@ const ERROR_RESPONSES = {
   provider_subscription_reset_conflict: [
     409,
     'A Codex reset result is unknown; retry its original request.',
+  ],
+  provider_subscription_account_not_connected: [409, 'Connect the account. No reset was used.'],
+  provider_subscription_sign_in_again: [409, 'Sign in again. No reset was used.'],
+  provider_subscription_quota_unanswered: [
+    503,
+    'The quota service did not answer. Wait and try later. No reset was used.',
   ],
   recovery_required: [
     409,
@@ -178,21 +185,11 @@ export function createProviderSubscriptionOperationImplementations(
         const pair = requirePair(input);
         await manager().reconcileAccount(pair);
         if (pair.subscriptionProviderId === 'openai-codex') {
-          const { quota, observedAt } = await manager().getCodexQuota(pair, context.signal, true);
-          return {
-            accountSlotId: pair.accountSlotId,
-            observedAt,
-            ...(quota ?? { availability: 'temporarily_unavailable' as const }),
-            subscriptionProviderId: pair.subscriptionProviderId,
-          };
+          const reading = await manager().getCodexQuota(pair, context.signal, true);
+          return presentQuota(pair, reading);
         }
-        const { quota, observedAt } = await manager().getXaiQuota(pair, context.signal, true);
-        return {
-          accountSlotId: pair.accountSlotId,
-          observedAt,
-          subscriptionProviderId: pair.subscriptionProviderId,
-          ...(quota ?? { availability: 'temporarily_unavailable' as const }),
-        };
+        const reading = await manager().getXaiQuota(pair, context.signal, true);
+        return presentQuota(pair, reading);
       }),
     'provider-subscription.account-auto-topup': (input, context) =>
       runAccountOperation(manager(), context, async () => {
@@ -229,6 +226,40 @@ function requireProvider(value: string): SubscriptionProviderId {
 }
 
 /** Admits only an exact valid provider-slot pair before account, Vault or provider effects. */
+function presentQuota(
+  pair: ProviderSubscriptionAccountPair,
+  reading: {
+    readonly observedAt: string;
+    readonly quota: { readonly availability: string } | null;
+    readonly gap: 'refresh' | 'wait' | null;
+  }
+): ProviderSubscriptionQuota {
+  if (reading.gap === 'refresh') {
+    throw new OperationError(
+      'provider_subscription_account_refresh',
+      'Connect or refresh the account.',
+      409
+    );
+  }
+  if (
+    reading.gap === 'wait' ||
+    reading.quota == null ||
+    reading.quota.availability === 'temporarily_unavailable'
+  ) {
+    throw new OperationError(
+      'provider_subscription_provider_unanswered',
+      'The provider did not answer. Wait and try later.',
+      503
+    );
+  }
+  return {
+    accountSlotId: pair.accountSlotId,
+    observedAt: reading.observedAt,
+    subscriptionProviderId: pair.subscriptionProviderId,
+    ...reading.quota,
+  } as ProviderSubscriptionQuota;
+}
+
 function requirePair(input: {
   subscriptionProviderId: string;
   accountSlotId: string;

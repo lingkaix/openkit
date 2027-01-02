@@ -31,9 +31,17 @@ import {
   classifyDataRootConfigAuthority,
   parseStrictBootJsonc,
 } from '../config/boot-config.js';
-import { serverRuntimeKindDescriptor } from '../config/config-kind-descriptors.js';
+import {
+  serverRuntimeKindDescriptor,
+  subscriptionKindDescriptor,
+} from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
-import { readConfigHeadInTx } from '../config/config-spine-sql.js';
+import {
+  hasConfigTables,
+  listConfigRequestEvidenceInTx,
+  readConfigHeadInTx,
+  readConfigRevisionInTx,
+} from '../config/config-spine-sql.js';
 import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {
   StorageOperationRefusalError,
@@ -449,6 +457,91 @@ function refuse(check: string, cause?: unknown): never {
   );
 }
 
+/**
+ * Single owner of the Codex subscription spending settings that stay with a signed-in person
+ * across single publication, bundle publication, rollback, and replay.
+ */
+const SUBSCRIPTION_SPENDING_FIELDS = [
+  {
+    field: 'codexUseCredits',
+    defaultValue: false,
+    check: 'subscription-spending-use-credits',
+    plainName: 'Use credits',
+  },
+  {
+    field: 'codexAutoUseWeeklyReset',
+    defaultValue: true,
+    check: 'subscription-spending-auto-weekly-reset',
+    plainName: 'Auto-use weekly reset',
+  },
+  {
+    field: 'codexAutoUseExpiringReset',
+    defaultValue: true,
+    check: 'subscription-spending-auto-expiring-reset',
+    plainName: 'Auto-use expiring reset',
+  },
+] as const;
+
+/** Maps a subscription-spending storage check to the plain-language human-only refusal sentence. */
+export function subscriptionSpendingRefusalMessage(check: string | undefined): string | null {
+  const entry = SUBSCRIPTION_SPENDING_FIELDS.find((item) => item.check === check);
+  return entry ? `Only a signed-in person can change ${entry.plainName}.` : null;
+}
+
+function assertSubscriptionSpendingUnchangedInTx(
+  sql: ConfigSqlHandle,
+  key: ConfigEntityKey,
+  revision: NonNullable<
+    ReturnType<
+      typeof readConfigHeadInTx<Awaited<ReturnType<typeof subscriptionKindDescriptor.readBodyInTx>>>
+    >
+  >
+): void {
+  if (revision.removed || !revision.document) return;
+  const previous = revision.predecessorId
+    ? readConfigRevisionInTx(sql, subscriptionKindDescriptor, key, revision.predecessorId)
+    : null;
+  const before = previous && !previous.removed ? previous.document : null;
+  const after = revision.document;
+  for (const { field, defaultValue, check } of SUBSCRIPTION_SPENDING_FIELDS) {
+    const beforeVal = before?.[field] ?? defaultValue;
+    const afterVal = after[field] ?? defaultValue;
+    if (beforeVal !== afterVal) {
+      throw new StorageOperationRefusalError('human_session_required', {
+        owner: 'Policy',
+        check,
+        stage: 'authorize',
+      });
+    }
+  }
+}
+
+function assertPriorSubscriptionRequestSpendingInTx(
+  tx: StorageReadContext['tx'],
+  input: Pick<ConfigPublicationAuthorityInput, 'operation' | 'scopeKind' | 'key' | 'requestId'>
+): void {
+  if (input.scopeKind !== 'server' || !hasConfigTables(tx)) return;
+  const requestKey = `${input.operation}:server:server:${input.requestId}`;
+  const rows = listConfigRequestEvidenceInTx(
+    tx,
+    { scopeKind: 'server', ownerId: 'server' },
+    input.operation,
+    requestKey
+  );
+  const sql = readOnlyConfigSql(tx);
+  for (const row of rows) {
+    if (row.kind !== 'subscription' || row.removed !== 0) continue;
+    const key: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'subscription',
+      instanceId: row.instance_id,
+    };
+    const revision = readConfigRevisionInTx(sql, subscriptionKindDescriptor, key, row.revision_id);
+    if (revision) assertSubscriptionSpendingUnchangedInTx(sql, key, revision);
+  }
+}
+
 /** Replay authorizes the original operation and target without treating today's head as its base. */
 function currentAuthority(
   ctx: StorageReadContext,
@@ -653,6 +746,9 @@ export function authorizeConfigPublicationInTx(
   const authority = currentAuthority(ctx, input);
   const core = ctx.scope === 'core' ? ctx.tx : ctx.coreTx;
   const actor = toRuntimeActor(input.actor);
+  if (actor.kind === 'token' && core) {
+    assertPriorSubscriptionRequestSpendingInTx(core, input);
+  }
   const checked = new Map<string, string>();
   const checkedKeys: ConfigEntityKey[] = [];
   const { actorRef, operation, requestId, scopeKind } = input;
@@ -765,6 +861,14 @@ export function authorizeConfigPublicationInTx(
       return { decisionId, auditEventId };
     },
     beforeCommit() {
+      if (actor.kind === 'token' && scopeKind === 'server' && core && hasConfigTables(core)) {
+        const sql = readOnlyConfigSql(core);
+        for (const key of checkedKeys) {
+          if (key.kind !== 'subscription') continue;
+          const head = readConfigHeadInTx(sql, subscriptionKindDescriptor, key);
+          if (head) assertSubscriptionSpendingUnchangedInTx(sql, key, head);
+        }
+      }
       const finalInput =
         checkedKeys.length > 0
           ? {

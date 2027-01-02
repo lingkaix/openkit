@@ -146,13 +146,18 @@ export function configEntryLimits(operation: string, input: Readonly<Record<stri
   // Server bundles require Supply authority even if no individual member needs it.
   let supply = operation === 'config.bundle-apply' && input.scopeKind === 'server';
   let identity = false;
+  let subscription = false;
   for (const member of members) {
     if (!member || typeof member !== 'object' || !('kind' in member)) continue;
     const { kind } = member;
-    supply ||= kind === 'gateway' || kind === 'provider' || kind === 'supply.catalog';
-    identity ||= kind === 'subscription';
+    if (kind === 'subscription') subscription = true;
+    supply ||=
+      kind === 'gateway' ||
+      kind === 'provider' ||
+      kind === 'supply.catalog' ||
+      kind === 'subscription';
   }
-  return { supply, identity };
+  return { supply, identity, subscription };
 }
 
 /** A prior attachment can survive in a revision reason even when the current catalog is empty. */

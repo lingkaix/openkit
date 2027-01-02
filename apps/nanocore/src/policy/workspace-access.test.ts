@@ -884,7 +884,8 @@ function registerServerAccessTests() {
     it.each([
       'provider-subscription.account-use-reset',
       'provider-subscription.codex-settings',
-    ] as const)('limits %s to human callers like its subscription siblings', (operationId) => {
+      'provider-subscription.login-import',
+    ] as const)('limits %s to a signed-in person', (operationId) => {
       const base = {
         operationId,
         policyOperation: OPERATION_DEFINITIONS[operationId].policyOperation,
@@ -906,6 +907,103 @@ function registerServerAccessTests() {
           actor: { kind: 'session' },
         })
       ).toEqual([['identity', true]]);
+    });
+
+    it.each([
+      'provider-subscription.account-create',
+      'provider-subscription.account-update',
+      'provider-subscription.account-delete',
+      'provider-subscription.login-start',
+      'provider-subscription.login-cancel',
+      'provider-subscription.account-logout',
+    ] as const)('admits %s like other supply', (operationId) => {
+      const base = {
+        operationId,
+        policyOperation: OPERATION_DEFINITIONS[operationId].policyOperation,
+        input: {},
+        administrator: true,
+        principal: 'user:admin',
+      };
+      expect(
+        entryClasses({
+          ...base,
+          modelRole: null,
+          delegated: true,
+          actor: { kind: 'token', tokenScope: 'server-admin' },
+        })
+      ).toEqual([
+        ['administrator', true],
+        ['supply', true],
+      ]);
+      expect(
+        entryClasses({
+          ...base,
+          modelRole: null,
+          delegated: false,
+          actor: { kind: 'token', tokenScope: 'server-admin' },
+        })
+      ).toEqual([
+        ['administrator', true],
+        ['supply', false],
+      ]);
+      expect(
+        entryClasses({
+          ...base,
+          modelRole: null,
+          delegated: false,
+          actor: { kind: 'session' },
+        })
+      ).toEqual([
+        ['administrator', true],
+        ['supply', true],
+      ]);
+      for (const modelRole of ['worker', 'coordinator'] as const) {
+        expect(
+          entryClasses({
+            ...base,
+            modelRole,
+            delegated: true,
+            actor: { kind: 'token', tokenScope: 'server-admin' },
+          })
+        ).toEqual([
+          ['administrator', true],
+          ['supply', false],
+        ]);
+      }
+    });
+
+    it('follows supply for a subscription configuration document', () => {
+      const input = {
+        key: { scopeKind: 'server', ownerId: 'server', kind: 'subscription', instanceId: 'slot' },
+      };
+      const base = {
+        operationId: 'config.apply' as const,
+        policyOperation: OPERATION_DEFINITIONS['config.apply'].policyOperation,
+        input,
+        modelRole: null,
+        administrator: true,
+        principal: 'user:admin',
+      };
+      expect(
+        entryClasses({
+          ...base,
+          delegated: true,
+          actor: { kind: 'token', tokenScope: 'server-admin' },
+        })
+      ).toEqual([
+        ['administrator', true],
+        ['supply', true],
+      ]);
+      expect(
+        entryClasses({
+          ...base,
+          delegated: false,
+          actor: { kind: 'session' },
+        })
+      ).toEqual([
+        ['administrator', true],
+        ['supply', true],
+      ]);
     });
 
     it.each([

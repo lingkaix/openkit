@@ -220,12 +220,14 @@ describe('readXaiQuota', () => {
     expect(fetchSpy.mock.calls.map(([url]) => String(url))).toEqual([USER_URL, BILLING_URL]);
   });
 
-  it('returns null without requests when auth is unusable', async () => {
+  it('returns the unready account without requests when auth is unusable', async () => {
     const fetchSpy = vi
       .spyOn(globalThis, 'fetch')
       .mockRejectedValue(new Error('xAI quota must not perform a network request.'));
 
-    await expect(readXaiQuota(models(''), () => NOW)).resolves.toBeNull();
+    await expect(readXaiQuota(models(''), () => NOW)).resolves.toEqual({
+      availability: 'account_unready',
+    });
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 

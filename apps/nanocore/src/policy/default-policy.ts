@@ -328,6 +328,12 @@ export const SUPPLY_OPERATION_IDS = [
   'catalog.light-app-history-import',
   'catalog.light-app-select',
   'catalog.light-app-pin',
+  'provider-subscription.account-create',
+  'provider-subscription.account-delete',
+  'provider-subscription.account-update',
+  'provider-subscription.login-start',
+  'provider-subscription.login-cancel',
+  'provider-subscription.account-logout',
 ] as const satisfies readonly ApiOperationId[];
 
 const SUPPLY_OPERATIONS: ReadonlySet<ApiOperationId> = new Set(SUPPLY_OPERATION_IDS);
@@ -358,15 +364,9 @@ const IDENTITY_ENTRY_OPERATION_IDS = [
   'nanohost.token-issue',
   'nanohost.token-rotate',
   'nanohost.token-rotation-abort',
-  'provider-subscription.account-create',
-  'provider-subscription.account-delete',
-  'provider-subscription.account-update',
   'provider-subscription.account-use-reset',
   'provider-subscription.codex-settings',
   'provider-subscription.login-import',
-  'provider-subscription.login-start',
-  'provider-subscription.login-cancel',
-  'provider-subscription.account-logout',
   'vault.binding-replace',
   'vault.binding-revoke',
   'vault.login-release',
@@ -718,4 +718,48 @@ export function entryClasses({
       ceremony.owner && (human || (serverAdmin && ceremony.bootstrap)),
     ]);
   return classes;
+}
+
+const SUBSCRIPTION_SUPPLY_REFUSAL = {
+  code: 'supply_delegation_required',
+  message:
+    'Sign in to OpenKit, or use an administrator Token the server owner has allowed to manage supply.',
+} as const;
+
+export const LOGIN_IMPORT_LOCAL_ONLY_MESSAGE =
+  "An existing login can be brought in only on the server's own machine. You can start a new sign-in for this account instead.";
+
+const SUBSCRIPTION_PERSON_REFUSAL = {
+  code: 'human_session_required',
+  message: 'Only a signed-in person can do this. Sign in to OpenKit in the Web and do it there.',
+} as const;
+
+/**
+ * The sentence for a subscription call that failed its entry class.
+ * Spending and Codex credit settings stay with the signed-in person.
+ * Bringing in an existing login works only on the server's own machine.
+ * Setting up the account follows supply. Other supply failures keep their own refusal.
+ */
+export function subscriptionAdmissionRefusal(
+  operationId: string | null,
+  input: Readonly<Record<string, unknown>>
+):
+  | typeof SUBSCRIPTION_SUPPLY_REFUSAL
+  | typeof SUBSCRIPTION_PERSON_REFUSAL
+  | { readonly code: 'human_session_required'; readonly message: string }
+  | null {
+  if (operationId === 'provider-subscription.login-import') {
+    return { code: 'human_session_required', message: LOGIN_IMPORT_LOCAL_ONLY_MESSAGE };
+  }
+  if (operationId?.startsWith('provider-subscription.')) {
+    if (SUPPLY_OPERATIONS.has(operationId as ApiOperationId)) return SUBSCRIPTION_SUPPLY_REFUSAL;
+    if (IDENTITY_ENTRY_OPERATIONS.has(operationId as ApiOperationId))
+      return SUBSCRIPTION_PERSON_REFUSAL;
+  }
+  if (
+    (operationId === 'config.apply' || operationId === 'config.bundle-apply') &&
+    configEntryLimits(operationId, input)?.subscription
+  )
+    return SUBSCRIPTION_SUPPLY_REFUSAL;
+  return null;
 }
