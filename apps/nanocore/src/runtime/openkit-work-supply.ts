@@ -222,7 +222,7 @@ export const OPENKIT_WORK_TOOL_DEFINITIONS = [
   },
   {
     name: 'work.artifact.submit',
-    description: `Submit one finished file from an eligible output root. Before writing, choose one of the exact eligible roots appended to this Tool description and write the file inside it. Finish writing first. Success returns the durable Artifact id; correction or a new file version uses a new requestId. Any file media type and exact binary bytes are admitted up to ${formatWholeNumber(MAX_ARTIFACT_FILE_BYTES)} bytes per file. Material proposals separately require their supported UTF-8 text format.`,
+    description: `Submit one finished file from an eligible output root. Before writing, choose one of the exact eligible roots appended to this Tool description and write the file inside it. Finish writing first. Success returns the durable Artifact id; correction or a new file version uses a new requestId. Any file media type and exact binary bytes are admitted up to ${formatWholeNumber(MAX_ARTIFACT_FILE_BYTES)} bytes per file. Material proposals separately require their supported UTF-8 text format. A file that you wrote is not in the file list of the Workspace until this Tool returned its artifactId. Say that a file was saved in the Workspace only after that.`,
     inputSchema: modelToolInputSchema(WorkSubmitArtifactArgsSchema),
   },
   {

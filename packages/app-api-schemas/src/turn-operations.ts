@@ -1,4 +1,5 @@
 import {
+  ArtifactIdSchema,
   InterruptTurnRequestSchema,
   ProductTurnSchema,
   StrictTurnReadProjectionSchema,
@@ -71,6 +72,43 @@ const ChildActivitySchema = z.union([
   }),
 ]);
 
+/**
+ * What the records say that the Worker of a Turn delivered, and never what its reply says. Computed
+ * at the read.
+ */
+export const TurnDeliveredFilesSchema = z
+  .object({
+    /**
+     * Files that this Turn submitted to the Workspace, with the title that the Worker chose. A title
+     * is not a path. Empty when no submission is recorded. Absent for a reader without current
+     * `artifact.read`.
+     */
+    submitted: z
+      .array(
+        z
+          .object({
+            artifactId: ArtifactIdSchema,
+            artifactVersion: z.number().int().positive(),
+            title: z.string(),
+          })
+          .strict()
+      )
+      .optional(),
+    /**
+     * Files that this Turn itself changed in the folder of its work. `unavailable` when this is not
+     * known, also when files of an earlier Turn cannot be told apart. `none` when nothing was
+     * collected for this Turn. Paths are in `sync.turn-changes`.
+     */
+    changedByTurn: z
+      .object({
+        status: z.enum(['changed', 'unchanged', 'unavailable', 'none']),
+        count: z.number().int().nonnegative().nullable(),
+      })
+      .strict(),
+  })
+  .strict();
+export type TurnDeliveredFiles = z.infer<typeof TurnDeliveredFilesSchema>;
+
 /** Only the authorized App read can disclose a preparation result. */
 export const AppTurnReadProjectionSchema = z.intersection(
   StrictTurnReadProjectionSchema.extend({
@@ -88,6 +126,8 @@ export const AppTurnReadProjectionSchema = z.intersection(
      * Agent did not name. Absent for a reader without current `workspace.read` and when unknown.
      */
     toolServersNotSupplied: z.array(z.string().min(1)).optional(),
+    /** Present for the Turn of a Worker when its records can be read. */
+    deliveredFiles: TurnDeliveredFilesSchema.optional(),
     /** The Worker is done, and Core repeats the write of its result until the storage takes it. */
     resultStorage: z
       .object({ state: z.literal('waiting'), endedAt: z.string().datetime() })

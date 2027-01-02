@@ -24,7 +24,7 @@ import {
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { resolveDelegatedBy } from '../auth/audit-attribution.js';
-import { artifactOriginThread } from '../history/artifact-version-records.js';
+import { artifactOriginThread, artifactVersionInfo } from '../history/artifact-version-records.js';
 import {
   GOAL_COORDINATOR_AGENT_ID,
   isAnsweredByCore,
@@ -121,7 +121,6 @@ import {
   requireOwnGoalDelegation,
 } from './goal-delegation.js';
 import {
-  artifactVersionInfo,
   assertKnowledgePagesAdmissibleInTx,
   assertThreadOpenToWholeWorkspaceInTx,
   assertValidUpstreamInputsInTx,

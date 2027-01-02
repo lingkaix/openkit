@@ -118,6 +118,41 @@ export function artifactOriginThread(
   )?.threadId;
 }
 
+/**
+ * What is recorded about one accepted version, or null when it has no record.
+ *
+ * A Turn also shows the files that a person attached to its message and the version that a person sent
+ * back; these are its input, so only `turnId` tells what a Turn produced. An Item that names a version
+ * without a record is damage, and a reader must not take it for a version of another Turn.
+ */
+export function artifactVersionInfo(
+  tx: StorageReadTx,
+  artifactId: string,
+  version: number
+): {
+  readonly version: number;
+  readonly contentDigest: string;
+  readonly threadId: string | null;
+  /** The Turn that produced this version. An import has none, and an edit has a Turn of its own. */
+  readonly turnId: string | null;
+} | null {
+  return (
+    tx.get<{
+      readonly version: number;
+      readonly contentDigest: string;
+      readonly threadId: string | null;
+      readonly turnId: string | null;
+    }>(
+      `SELECT accepted_version_id AS version, content_digest AS contentDigest,
+              thread_id AS threadId, turn_id AS turnId
+       FROM artifact_version_heads
+       WHERE artifact_id = ? AND accepted_version_id = ?`,
+      artifactId,
+      version
+    ) ?? null
+  );
+}
+
 /** The current version of every Artifact in this Workspace, oldest Artifact first. */
 export function listCurrentArtifacts(
   tx: StorageReadTx

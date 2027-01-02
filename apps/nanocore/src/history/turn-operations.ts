@@ -26,6 +26,7 @@ export interface TurnExecutionFacts {
   readonly resultStorage?: OperationOutput<'turn.read'>['resultStorage'];
   /** Present only for a caller who may read the Workspace now. */
   readonly toolServersNotSupplied?: OperationOutput<'turn.read'>['toolServersNotSupplied'];
+  readonly deliveredFiles?: OperationOutput<'turn.read'>['deliveredFiles'];
 }
 
 export type ReadTurnExecutionFacts = (
@@ -77,6 +78,7 @@ export function createTurnOperations(
         sandboxDrain,
         resultStorage,
         toolServersNotSupplied,
+        deliveredFiles,
       } = await readExecutionFacts(input, context, found);
       // The Turn can end after the first read. The one that belongs to the preparation is the answer.
       const turn = prepared?.turn ?? found;
@@ -91,6 +93,7 @@ export function createTurnOperations(
         ...(sandboxDrain && !turn.completedAt ? { sandboxDrain } : {}),
         ...(resultStorage && !turn.completedAt ? { resultStorage } : {}),
         ...(toolServersNotSupplied ? { toolServersNotSupplied } : {}),
+        ...(deliveredFiles ? { deliveredFiles } : {}),
       };
     },
     'evidence.bundle-list': async ({ workspaceId }, context) => ({

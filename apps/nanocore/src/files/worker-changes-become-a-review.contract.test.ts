@@ -13,6 +13,7 @@ import {
   completeTurn,
   endOfTask,
   openWorkers,
+  readTask,
   restart,
   seedWorkers,
   startTask,
@@ -164,6 +165,10 @@ describe('#1114 Worker file changes and non-Git review contract', () => {
     ]);
     expect(turnChanges.diffSummary).toEqual({ filesChanged: 2, additions: 3, deletions: 1 });
     expect(turnChanges.patchPayload?.text).toContain('+First line of notes');
+    expect((await readTask(core, task1, owner)).deliveredFiles).toEqual({
+      submitted: [],
+      changedByTurn: { status: 'changed', count: 2 },
+    });
     expect(turnChanges.review).toMatchObject({
       status: 'pending',
       canDecide: true,
@@ -380,6 +385,10 @@ describe('#1114 Worker file changes and non-Git review contract', () => {
     expect(cleanChanges.status).toBe('unchanged');
     expect(cleanChanges.changedPaths).toEqual([]);
     expect(cleanChanges.review).toBeNull();
+    expect((await readTask(core, cleanTask, owner)).deliveredFiles.changedByTurn).toEqual({
+      status: 'unchanged',
+      count: 0,
+    });
     expect(ok(await core.call('sync.review-list', { workspaceId }, owner.session)).items).toEqual(
       []
     );
@@ -413,6 +422,10 @@ describe('#1114 Worker file changes and non-Git review contract', () => {
     expect(credChanges.status).toBe('unavailable');
     expect(credChanges.unavailableCause).toBe('credential_in_files');
     expect(credChanges.review).toBeNull();
+    expect((await readTask(core, credTask, owner)).deliveredFiles.changedByTurn).toEqual({
+      status: 'unavailable',
+      count: null,
+    });
     expect(ok(await core.call('sync.review-list', { workspaceId }, owner.session)).items).toEqual(
       []
     );
@@ -1095,6 +1108,14 @@ describe('#1114 Worker file changes and non-Git review contract', () => {
       packageSnapshotId: `pkg_${collectionId}`,
     });
 
+    /** How many files one Turn changed, as the read of a Turn gets it. */
+    const changedBy = async (turnId: string) => {
+      const query = { kind: 'turn-deliveries' as const, threadId, turnId, mayReadArtifacts: false };
+      return client.read(target, filesSyncStorageOperations.ops.syncList, {
+        ...{ workspaceId, caller: CORE_CALLER, query },
+      });
+    };
+
     const id1 = mkId('col_b2_1', t1);
     await client.write(target, filesSyncStorageOperations.ops.baselinePublish, {
       workspaceId,
@@ -1209,6 +1230,11 @@ describe('#1114 Worker file changes and non-Git review contract', () => {
     expect(tc2.turnChangedPaths.map((p: { path: string }) => p.path)).toEqual(['b.txt']);
     expect(tc2.changedPaths.map((p: { path: string }) => p.path)).toEqual(['a.txt', 'b.txt']);
     expect(tc2.review.previouslyRefused).toEqual({ paths: ['a.txt'], reviewIds: [r1Id] });
+    expect(await changedBy(t2)).toEqual({ changedByTurn: { status: 'changed', count: 1 } });
+    // No Worker ran in this Turn, so it has no delivery to read.
+    expect(
+      ok(await core.call('turn.read', { workspaceId, threadId, turnId: t2 }, owner.session))
+    ).not.toHaveProperty('deliveredFiles');
 
     // N4-B2: timeline collectedFilesChanged counts THIS Turn's attributed files (1 for b.txt, not 2).
     const timelineAfterT2 = ok(
@@ -1266,6 +1292,7 @@ describe('#1114 Worker file changes and non-Git review contract', () => {
       expect.objectContaining({ path: 'b.txt', status: 'reverted' }),
     ]);
     expect(tc4.review).toBeNull();
+    expect(await changedBy(t4)).toEqual({ changedByTurn: { status: 'changed', count: 1 } });
     // N4-B2: an empty-revert Turn still counts the 1 file it reverted in timeline collectedFilesChanged.
     const timelineAfterT4 = ok(
       await core.call('thread.timeline', { workspaceId, threadId }, owner.session)

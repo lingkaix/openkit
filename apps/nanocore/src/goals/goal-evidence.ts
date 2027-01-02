@@ -8,7 +8,7 @@ import type {
 } from '@openkit/protocol/retained';
 import type { z } from 'zod';
 import { findCapabilityCallByIdInTx } from '../capability/gateway-storage.js';
-import { artifactOriginThread } from '../history/artifact-version-records.js';
+import { artifactOriginThread, artifactVersionInfo } from '../history/artifact-version-records.js';
 import {
   conversationHandoffItemId,
   conversationMessageId,
@@ -37,7 +37,6 @@ type EvidenceName = Pick<z.output<typeof GoalEvidenceSchema>, 'kind' | 'id'>;
 export type GoalUpstreamInput = z.output<typeof GoalUpstreamInputSchema>;
 type GoalEntry = NonNullable<Extract<Item, { type: 'status' }>['goalEntry']>;
 export type GoalReview = Extract<GoalEntry, { kind: 'review' }>;
-type ArtifactVersionName = { readonly artifactId: string; readonly artifactVersion: number };
 interface FoundEvidence {
   readonly digest: string;
   /** The Thread that it belongs to. Null means that it belongs to the whole Workspace. */
@@ -233,35 +232,6 @@ export function artifactHeadInfo(
   );
 }
 
-/** Reads one exact accepted Artifact version row, including its content digest and owning Thread. */
-export function artifactVersionInfo(
-  tx: StorageReadTx,
-  artifactId: string,
-  version: number
-): {
-  readonly version: number;
-  readonly contentDigest: string;
-  readonly threadId: string | null;
-  /** The Turn that produced this version. An import has none, and an edit has a Turn of its own. */
-  readonly turnId: string | null;
-} | null {
-  return (
-    tx.get<{
-      readonly version: number;
-      readonly contentDigest: string;
-      readonly threadId: string | null;
-      readonly turnId: string | null;
-    }>(
-      `SELECT accepted_version_id AS version, content_digest AS contentDigest,
-              thread_id AS threadId, turn_id AS turnId
-       FROM artifact_version_heads
-       WHERE artifact_id = ? AND accepted_version_id = ?`,
-      artifactId,
-      version
-    ) ?? null
-  );
-}
-
 function itemPlainTextForInput(item: Item): string {
   if ('text' in item && typeof item.text === 'string') return item.text;
   if (item.type === 'status') {
@@ -374,13 +344,6 @@ export function* goalItemsOfTurn(
 }
 
 /**
- * Tells whether the Turn itself produced this Artifact version. A Turn also shows the files that a
- * person attached to its message and the version that a person sent back; these are its input.
- */
-const producedBy = (tx: StorageReadTx, turnId: string, ref: ArtifactVersionName): boolean =>
-  artifactVersionInfo(tx, ref.artifactId, ref.artifactVersion)?.turnId === turnId;
-
-/**
  * The only reader of what a Worker handed in. The boundary is the completed Task Turn, never its
  * handoff. The answer is null when the Turn handed in nothing.
  *
@@ -445,7 +408,10 @@ export function judgesDelivery(
     review.cardRevision === attempt.cardRevision &&
     review.requirementRevision === attempt.requirementRevision &&
     isDeepStrictEqual(
-      (review.artifactRefs ?? []).filter((ref) => producedBy(tx, attempt.turnId, ref)),
+      (review.artifactRefs ?? []).filter(
+        (ref) =>
+          artifactVersionInfo(tx, ref.artifactId, ref.artifactVersion)?.turnId === attempt.turnId
+      ),
       delivery.resultRefs
     )
   );

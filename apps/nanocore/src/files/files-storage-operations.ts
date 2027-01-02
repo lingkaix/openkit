@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import type { TurnDeliveredFiles } from '@openkit/app-api-schemas';
 import { readRetainedV1 } from '@openkit/protocol';
 import type {
   StagedWorkspaceReview,
@@ -29,6 +30,7 @@ import {
   findPendingPlaceFileDeliveriesInTx,
   type PendingPlaceFileDeliveryReason,
 } from '../runtime/execution-turn-storage-ops.js';
+import { contentMount } from '../storage/content-body.js';
 import {
   ANSWERS_NO_RECORD,
   type ApprovedStorageRefusalCode,
@@ -48,6 +50,7 @@ import {
   type StorageCaller,
 } from '../storage/storage-caller.js';
 import { recordWorkspaceEvidenceBundle } from './evidence-bundle-records.js';
+import { changesByTurn, submittedFilesOfTurn } from './turn-deliveries.js';
 import {
   listWorkspaceApplyPlans,
   recordWorkspaceApplyPlanInDb,
@@ -294,6 +297,13 @@ export type FilesSyncListQuery =
   | { readonly kind: 'review'; readonly reviewId: string }
   | { readonly kind: 'review-decision-context'; readonly reviewId: string }
   | { readonly kind: 'turn-changes'; readonly threadId: string; readonly turnId: string }
+  | {
+      readonly kind: 'turn-deliveries';
+      readonly threadId: string;
+      readonly turnId: string;
+      /** Whether the caller may read Artifacts now. Without it the answer has no submitted files. */
+      readonly mayReadArtifacts: boolean;
+    }
   | { readonly kind: 'input-snapshots' }
   | { readonly kind: 'materializations' }
   | { readonly kind: 'output-manifests' }
@@ -1146,6 +1156,7 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
       | (WorkspaceSyncReviewItem & Partial<ReviewProjectionMeta>)
       | FilesSyncReviewDecisionContext
       | StoredTurnWorkspaceChanges
+      | TurnDeliveredFiles
       | WorkspaceInputSnapshot[]
       | WorkspaceMaterializationRecord[]
       | WorkerOutputManifest[]
@@ -1248,6 +1259,7 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
             };
           }
           case 'turn-changes':
+          case 'turn-deliveries': {
             if (!visibility.canReadThread(input.query.threadId)) {
               throw new StorageOperationRefusalError('not_found', {
                 owner: 'Files',
@@ -1255,7 +1267,7 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
                 stage: 'read',
               });
             }
-            return readTurnWorkspaceChangesInDb(
+            const changes = readTurnWorkspaceChangesInDb(
               db,
               ctx.tx,
               input.workspaceId,
@@ -1268,6 +1280,23 @@ export const filesSyncStorageOperations = defineOwnerStorageOperations('Files', 
                 nanohostUnavailable: ctx.nanohostUnavailable,
               }
             );
+            if (input.query.kind === 'turn-changes') return changes;
+            const { threadId, turnId, mayReadArtifacts } = input.query;
+            const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+            const contentRoot = ctx.dataRoot ? contentMount(ctx.dataRoot, owner).root : null;
+            return {
+              ...(mayReadArtifacts
+                ? {
+                    submitted: submittedFilesOfTurn(
+                      { tx: ctx.tx, owner, contentRoot },
+                      threadId,
+                      turnId
+                    ),
+                  }
+                : {}),
+              changedByTurn: changesByTurn(changes),
+            };
+          }
           case 'input-snapshots':
             return listWorkspaceInputSnapshots(ctx.tx, input.workspaceId).filter((snapshot) =>
               visibility.canReadInputSnapshot(snapshot.id)

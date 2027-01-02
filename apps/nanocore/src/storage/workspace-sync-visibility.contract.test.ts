@@ -1205,6 +1205,14 @@ describe('#1114 Workspace sync fail-closed and recovery visibility contract (B3 
     expect(tc2.turnAttribution).toBe('unavailable_prior_turn');
     expect(tc2.turnChangedPaths).toEqual([]);
     expect(tc2.changedPaths.map((p: { path: string }) => p.path)).toEqual(['ambiguous.txt']);
+    // The review shows the file, but nobody can say that this Turn changed it.
+    expect(
+      await client.read(target, filesSyncStorageOperations.ops.syncList, {
+        workspaceId,
+        caller: CORE_CALLER,
+        query: { kind: 'turn-deliveries', threadId, turnId: t2, mayReadArtifacts: false },
+      })
+    ).toEqual({ changedByTurn: { status: 'unavailable', count: null } });
   }, 120_000);
 
   it('resolves private-Thread repository inputs, earlier-release ids, exact context prefixes, and multi-Thread packages without a change set', async () => {

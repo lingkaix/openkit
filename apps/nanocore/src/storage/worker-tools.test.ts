@@ -17,6 +17,7 @@ import {
   eventually,
   type OutsideHost,
   openWorkers,
+  readTask,
   seedWorkers,
   WORKER_AGENT,
   type WorkerSeed,
@@ -87,7 +88,7 @@ const KNOWLEDGE = 'knowledge_ask';
 
 /**
  * The seed whose Policy lets a person approve each file that a Worker hands in and each question to the
- * Knowledge Manager, and takes away the Tool that asks a person.
+ * Knowledge Manager, takes away the Tool that asks a person, and lets the member read no Artifact.
  */
 let governed: WorkerSeed;
 beforeAll(async () => {
@@ -112,6 +113,16 @@ beforeAll(async () => {
   await arrangePolicy(dataRoot, administrator.userId, [
     rule('require_approval', SUBMIT, KNOWLEDGE),
     rule('prohibit', 'work_input_request'),
+    {
+      id: 'no-artifacts-for-the-member',
+      effect: 'prohibit',
+      scope: {
+        subjects: [{ kind: 'human', id: seed.team.member.userId }],
+        actions: ['artifact.read'],
+        resources: [{ kind: 'container', container: { ...container, kind: 'workspace' } }],
+      },
+      lifetime: { anchor: { owner: { kind: 'server' }, kind: 'server', id: 'server' } },
+    },
   ]);
   governed = { ...seed, team: { ...seed.team, dataRoot } };
 });
@@ -139,8 +150,10 @@ it('A-POL-118: a Worker is offered exactly the Tools that work, and where it may
     'work_peer_list',
     'work_peer_read',
   ]);
-  expect(tools.find(({ name }: { name: string }) => name === SUBMIT).description).toContain(
-    `/openkit/sessions/${worker.lineage.launchId}/outputs`
+  const { description } = tools.find(({ name }: { name: string }) => name === SUBMIT);
+  expect(description).toContain(`/openkit/sessions/${worker.lineage.launchId}/outputs`);
+  expect(description).toContain(
+    'A file that you wrote is not in the file list of the Workspace until this Tool returned its artifactId. Say that a file was saved in the Workspace only after that.'
   );
   expect(await use(worker, 'work_peer_list', {})).toEqual({ peers: [] });
   expect((await worker.tools('another-server')).status).toBe(404);
@@ -547,8 +560,95 @@ it('A-PRT-81, A-PRT-104: a submitted file is one Artifact with its Review, whate
   expect(turn.items).toContainEqual(
     expect.objectContaining({ type: 'artifact-reference', artifactId, artifactVersion: 1 })
   );
+  const submitted = [{ artifactId, artifactVersion: 1, title: 'Report' }];
+  expect(turn.deliveredFiles.submitted).toEqual(submitted);
   const reviews = await read('artifact.review-list', { artifactId });
   expect(reviews.reviews).toHaveLength(1);
+
+  // The Turn keeps naming what it delivered after a person wrote the next version.
+  await read('artifact.version-commit', {
+    threadId: task.threadId,
+    artifactId,
+    expectedArtifactVersion: 1,
+    title: 'Edited report',
+    summary: null,
+    content: { format: 'text', body: 'Edited' },
+  });
+  expect((await readTask(core, task, owner)).deliveredFiles.submitted).toEqual(submitted);
+});
+
+it('a file counts as delivered from the moment the Worker submits it', async () => {
+  const { core, files, task, worker, owner } = await run();
+  const delivered = async () => (await readTask(core, task, owner)).deliveredFiles.submitted;
+  files.set('report.md', Buffer.from('# Found'));
+  expect(await delivered()).toEqual([]);
+  const { artifactId } = await use(worker, SUBMIT, report(worker));
+  expect(await delivered()).toEqual([{ artifactId, artifactVersion: 1, title: 'Report' }]);
+});
+
+it('a file that a person gives to a Worker is not a delivery of that Worker, also when its reply says that it was saved', async () => {
+  const { core, host, files, task, worker, owner, read } = await run();
+  files.set('report.md', Buffer.from('# First'));
+  const { artifactId } = await use(worker, SUBMIT, report(worker));
+  accepted(await worker.finish());
+  await endOfTask(core, host, task, owner);
+
+  const { threadId } = task;
+  const { targets } = await read('conversation.targets', { threadId });
+  const { targetRef } = targets.find(({ kind }: { kind: string }) => kind === 'running-worker');
+  await read('conversation.submit', {
+    ...{ threadId, targetRef, input: 'Say what it is about.' },
+    artifactRefs: [{ artifactId, artifactVersion: 1 }],
+  });
+  const later = await eventually('the next Turn', async () => laterTurn(host, task), host);
+  const next = { ...task, turnId: later.lineage.turnId };
+  endWithCase(next, owner);
+  later.say('It is about birds. I saved it.');
+  accepted(await later.finish());
+
+  const turn = await endOfTask(core, host, next, owner);
+  expect(turn.items).toContainEqual(
+    expect.objectContaining({ type: 'artifact-reference', artifactId, artifactVersion: 1 })
+  );
+  expect(turn.items).toContainEqual(
+    expect.objectContaining({ type: 'assistant-message', text: 'It is about birds. I saved it.' })
+  );
+  expect(turn.deliveredFiles.submitted).toEqual([]);
+});
+
+it('a submitted file whose version record is lost is unknown, not missing', async () => {
+  const { core, host, files, task, worker, owner } = await runWorker(seed);
+  files.set('report.md', Buffer.from('# First'));
+  const { artifactId } = await use(worker, SUBMIT, report(worker));
+  accepted(await worker.finish());
+  const before = await endOfTask(core, host, task, owner);
+  expect(before.deliveredFiles.submitted).toHaveLength(1);
+
+  const { dataRoot } = core;
+  await core.stop();
+  const { dbPath } = await workspaceTarget(dataRoot, task.workspaceId, { access: 'read' });
+  await shutdownAllCoreStorageClients();
+  const db = new Database(dbPath, { fileMustExist: true });
+  try {
+    db.pragma('foreign_keys = OFF');
+    db.prepare('DELETE FROM artifact_version_heads WHERE artifact_id = ?').run(artifactId); // write-time-exception: damage-class setup loses one version record
+  } finally {
+    db.close();
+  }
+  const restarted = await startCore({ dataRoot, mode: 'server', identified: true });
+  const turn = await readTask(restarted, task, owner);
+  expect(turn.items).toContainEqual(
+    expect.objectContaining({ type: 'artifact-reference', artifactId, artifactVersion: 1 })
+  );
+  expect(turn).not.toHaveProperty('deliveredFiles');
+});
+
+it('a person who may read the Turn but no Artifact is not told that nothing was submitted', async () => {
+  const { core, task, owner } = await runGoverned();
+  expect((await readTask(core, task, owner)).deliveredFiles).toHaveProperty('submitted', []);
+  const { deliveredFiles } = await readTask(core, task, seed.team.member);
+  expect(deliveredFiles).toHaveProperty('changedByTurn');
+  expect(deliveredFiles).not.toHaveProperty('submitted');
 });
 
 it('A-VLT-17: a file outside the output directory, a missing file and one with a credential are refused', async () => {
