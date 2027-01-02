@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { cp, rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { cp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { HOST_SILENCE_MS } from '../hosts/nanohost-calls.js';
@@ -11,6 +12,7 @@ import {
   MOVABLE_CLOCK,
   ok,
   type Person,
+  type Reply,
   stopCores,
 } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -94,11 +96,7 @@ async function confirmArchiveStart(
   core: Core,
   workspaceId: string,
   session: Person['session']
-): Promise<{
-  readonly requestId: string;
-  readonly status: number;
-  readonly body: Record<string, unknown>;
-}> {
+): Promise<Reply & { readonly requestId: string }> {
   const unconfirmed = await core.call('workspace.archive', { workspaceId }, session, randomUUID());
   expect(unconfirmed.status).toBe(409);
   expect(unconfirmed.body.code).toBe('cascade_confirmation_required');
@@ -111,7 +109,36 @@ async function confirmArchiveStart(
     session,
     requestId
   );
-  return { requestId, status: started.status, body: started.body };
+  return { ...started, requestId };
+}
+
+/** Keeps Core from storing that the attempt of a Worker is closed, until the case lets it go. */
+async function holdAttemptClose() {
+  const directory = await fixtureRoot();
+  const gate = join(directory, 'closing');
+  const held = join(directory, 'held');
+  await writeFile(gate, '');
+  const source = `import { existsSync, writeFileSync } from 'node:fs';
+    import { isMainThread, Worker } from 'node:worker_threads';
+    if (isMainThread) {
+      const send = Worker.prototype.postMessage;
+      Worker.prototype.postMessage = function (request, ...rest) {
+        const pass = () => {
+          if (existsSync(${JSON.stringify(gate)})) setTimeout(pass, 20);
+          else send.call(this, request, ...rest);
+        };
+        if (request?.op !== 'execution.turn.attempt-update' || !request.payload.kind.startsWith('close')) {
+          return send.call(this, request, ...rest);
+        }
+        if (existsSync(${JSON.stringify(gate)})) writeFileSync(${JSON.stringify(held)}, '');
+        pass();
+      };
+    }`;
+  return {
+    env: { NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(source)}` },
+    isHeld: () => existsSync(held),
+    letGo: () => rm(gate),
+  };
 }
 
 /** Waits for W5 (`archived`) and zero held Sandboxes within `limitMs`, failing loudly on hang. */
@@ -305,8 +332,7 @@ describe('archiving a Workspace with a live Worker ends its Sandbox at once', ()
       owner.session,
       randomUUID()
     );
-    expect(archiveReply.status).toBe(409);
-    expect(archiveReply.body.code).toBe('workspace_lifecycle_conflict');
+    expect(ok(archiveReply).state).toBe('archiving');
     expect(await workspaceStatusOf(core, workspaceId, owner.session)).toBe('active');
 
     await crash({ core, host });
@@ -397,8 +423,7 @@ describe('archiving a Workspace with a live Worker ends its Sandbox at once', ()
     // Commit W4 while the Host collect transfer is open and unanswered.
     const archiveReply = await confirmArchiveStart(core, workspaceId, owner.session);
     const archiveRequestId = archiveReply.requestId;
-    expect(archiveReply.status).toBe(409);
-    expect(archiveReply.body.code).toBe('workspace_lifecycle_conflict');
+    expect(ok(archiveReply).state).toBe('archiving');
 
     // Restart Core while the open capture transfer is still unanswered and stops are blocked so
     // reconciliation enters settle() with workspaceLifecycleState='archiving' and an open transfer.
@@ -419,8 +444,7 @@ describe('archiving a Workspace with a live Worker ends its Sandbox at once', ()
       owner.session,
       archiveRequestId
     );
-    expect(replayWhileOpen.status).toBe(409);
-    expect(replayWhileOpen.body.code).toBe('workspace_lifecycle_conflict');
+    expect(ok(replayWhileOpen).state).toBe('archiving');
 
     // Once the Host proves the Sandbox stopped, Core records unavailable, commits W5, and next Task brings the files.
     host.stops = true;
@@ -482,8 +506,7 @@ describe('archiving a Workspace with a live Worker ends its Sandbox at once', ()
       owner.session,
       archiveRequestId
     );
-    expect(archiveReply.status).toBe(409);
-    expect(archiveReply.body.code).toBe('workspace_lifecycle_conflict');
+    expect(ok(archiveReply).state).toBe('archiving');
 
     // While Host is away, the stop cannot be proved so the Workspace stays visibly archiving.
     await new Promise((resolve) => setTimeout(resolve, 1_500));
@@ -493,8 +516,7 @@ describe('archiving a Workspace with a live Worker ends its Sandbox at once', ()
       owner.session,
       archiveRequestId
     );
-    expect(replayWhileAway.status).toBe(409);
-    expect(replayWhileAway.body.code).toBe('workspace_lifecycle_conflict');
+    expect(ok(replayWhileAway).state).toBe('archiving');
     const heldWhileAway = await heldSandboxes(core, seed);
     expect(heldWhileAway).toHaveLength(1);
     expect(heldWhileAway[0]?.state?.lifecycleState).toMatch(/^(open|closing)$/);
@@ -568,8 +590,7 @@ describe('archiving a Workspace with a live Worker ends its Sandbox at once', ()
     await new Promise((resolve) => setTimeout(resolve, 500));
 
     const archiveReply = await confirmArchiveStart(core, workspaceId, owner.session);
-    expect(archiveReply.status).toBe(409);
-    expect(archiveReply.body.code).toBe('workspace_lifecycle_conflict');
+    expect(ok(archiveReply).state).toBe('archiving');
 
     // Take the archive back (W9) while the Sandbox is still held, then release the Host.
     expect(
@@ -662,8 +683,9 @@ describe('archiving a Workspace with a live Worker ends its Sandbox at once', ()
     expect((await readTask(core, task, owner)).status).toBe('cancelled');
   }, 120_000);
 
-  it('archives a Workspace whose Task still waits for a Host, although no Host connects', async () => {
-    const { core, host } = await openBeforeTheHost(seed);
+  it('answers archiving for a Workspace whose Task still waits for a Host, and archives it although no Host connects', async () => {
+    const closing = await holdAttemptClose();
+    const { core, host } = await openBeforeTheHost(seed, undefined, { env: closing.env });
     const { workspaceId, owner } = seed.team;
     const queued = await startTask(core, workspaceId, owner);
     // Core gives this reason only after it has prepared all that it can without a Host.
@@ -671,8 +693,15 @@ describe('archiving a Workspace with a live Worker ends its Sandbox at once', ()
       .poll(async () => (await readTask(core, queued, owner)).startWait?.reason, PATIENCE)
       .toBe('no_host_connected');
 
+    // The Turn is cancelled at once. Its attempt is still open when Core answers.
+    const answer = await confirmArchiveStart(core, workspaceId, owner.session);
+    expect(ok(answer).state).toBe('archiving');
+    await expect.poll(closing.isHeld, ASKED).toBe(true);
+    expect((await readTask(core, queued, owner)).status).toBe('cancelled');
+    expect(await workspaceStatusOf(core, workspaceId, owner.session)).not.toBe('archived');
+    await closing.letGo();
+
     // One confirmation is enough: no Host connects, Core does not restart, and nobody asks again.
-    await confirmArchiveStart(core, workspaceId, owner.session);
     await expect
       .poll(() => workspaceStatusOf(core, workspaceId, owner.session), ASKED)
       .toBe('archived');

@@ -4184,16 +4184,16 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     );
     expect(freshThread.id).toBeTruthy();
 
-    // Workspace archive refuses with 409 while the restored Draining Sandbox still holds its claimed participant!
+    // The archive waits while the restored Draining Sandbox still holds its claimed participant.
     const blockedByDrainingArchive = await restoredCore.call(
       'workspace.archive',
       { workspaceId },
       restoredOwner.session
     );
-    expect(blockedByDrainingArchive.status).toBe(409);
+    expect(ok(blockedByDrainingArchive).state).toBe('archiving');
 
-    // On a clean second Workspace without an unresolved Sandbox, Workspace archive refuses while
-    // active Turns exist (409) and archives cleanly once they stop, blocking subsequent Thread creation (Issue #1034).
+    // On a clean second Workspace without an unresolved Sandbox, Workspace archive asks first while
+    // active Turns exist and archives cleanly once they stop, blocking subsequent Thread creation (Issue #1034).
     const cleanWsId = ok(
       await restoredCore.call(
         'workspace.create',
@@ -4220,7 +4220,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       { workspaceId: cleanWsId },
       restoredOwner.session
     );
-    expect(blockedCleanArchive.status).toBe(409);
+    expect(blockedCleanArchive.body.code).toBe('cascade_confirmation_required');
     ok(
       await restoredCore.call(
         'turn.interrupt',
@@ -4228,13 +4228,14 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
         restoredOwner.session
       )
     );
-    ok(
+    const archivedClean = ok(
       await restoredCore.call(
         'workspace.archive',
         { workspaceId: cleanWsId },
         restoredOwner.session
       )
     );
+    expect(archivedClean.state).toBe('archived');
     const afterArchive = await restoredCore.call(
       'thread.create',
       { workspaceId: cleanWsId, name: 'Blocked after archive', visibility: 'workspace' },

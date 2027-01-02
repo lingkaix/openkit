@@ -1647,7 +1647,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     const approved = granted.catch(() => undefined);
     // The archive is accepted, and waits for the call.
     const waits = await core.call('workspace.archive', { workspaceId }, owner.session);
-    expect(waits.body.code, waits.raw).toBe('workspace_lifecycle_conflict');
+    expect(ok(waits).state).toBe('archiving');
 
     return {
       ...{ core, start, received, answer, approved, statusOf },

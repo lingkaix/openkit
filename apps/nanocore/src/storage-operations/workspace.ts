@@ -7579,6 +7579,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     kind: 'read',
     op: 'workspace.lifecycle.drain-work-census',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (payload: unknown) => ({
       workspaceId: requireWorkspaceId(payload),
       caller: parseStorageCaller((payload as { caller?: unknown } | null)?.caller),
@@ -7596,7 +7597,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         })
         .parse(value),
     handler: (ctx, input: { workspaceId: string }) => ({
-      unfinishedWork: countUnfinishedWorkInTx(ctx.tx, input.workspaceId),
+      // W5 counts the same. An attempt can still close after its Turn has ended.
+      unfinishedWork:
+        countUnfinishedWorkInTx(ctx.tx, input.workspaceId) +
+        countUnclosedWorkspaceAttemptsInTx(ctx.coreTx!, input.workspaceId),
       cancelling: ctx.tx.get<{ n: number }>(
         "SELECT count(*) AS n FROM control_turns WHERE status='Cancelling'"
       )!.n,

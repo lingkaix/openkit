@@ -333,12 +333,12 @@ it.each(['allocating', 'lost'])(
       releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     });
     await seedSandbox(dataRoot, workspaceId, caller.userId, state);
-    await expect(archive()).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
+    expect((await archive()).state).toBe('archiving');
     expect(
       (await unarchiveWorkspaceOffMain(dataRoot, { workspaceId, caller, requestId: randomUUID() }))
         .state
     ).toBe('active');
-    await expect(archive()).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
+    expect((await archive()).state).toBe('archiving');
   }
 );
 
@@ -614,8 +614,8 @@ it('W9 admits only the delete chain on a blocked Archiving Workspace', async () 
           team.owner.session,
           requestId
         );
-      expect((await start()).body.code).toBe('workspace_lifecycle_conflict');
-      expect((await start()).body.code).toBe('workspace_lifecycle_conflict');
+      expect(ok(await start())).toMatchObject({ state: 'archiving', deletionPending: true });
+      expect(ok(await start())).toMatchObject({ state: 'archiving', deletionPending: true });
       expect((await core.call('workspace.read', target, person.session)).status).toBe(403);
       expect((await core.call('workspace.unarchive', target, team.member.session)).status).toBe(
         403
@@ -913,7 +913,7 @@ it('W5 resumes after boot before the T13 deadline without a new archive command'
     outcome: 'interrupted',
     abortDeadlineAt: new Date(deadline).toISOString(),
   });
-  await expect(archive()).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
+  expect((await archive()).state).toBe('archiving');
   await shutdownAllCoreStorageClients();
   await recoverWorkspaceLifecyclesOffMain(dataRoot);
   expect(await lifecycleState()).toBe('archiving');
@@ -954,7 +954,7 @@ describe('the stop of Core', () => {
   async function archiveDuring(...turnIds: readonly string[]) {
     const { shutdown, recovered } = startCoreWork();
     await recovered;
-    await expect(archive()).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
+    expect((await archive()).state).toBe('archiving');
     for (const turnId of turnIds) expect((await getTurn(history(), turnId)).completedAt).toBeNull();
     return shutdown;
   }
@@ -1119,7 +1119,7 @@ it('W4/W5 and W6 replay cannot affect later work or change the original request'
 
 it('T13 admits the known final Item while Archiving but still refuses ordinary work', async () => {
   const { turnId, item } = await openCall();
-  await expect(archive()).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
+  expect((await archive()).state).toBe('archiving');
   await expect(run()).rejects.toMatchObject({ code: 'workspace_frozen' });
   const final = {
     ...item,
@@ -1393,12 +1393,12 @@ it('deferred watchDrain archive-delete wakeup preserves destination admission on
       { workspaceId, action: 'workspace.archive' },
       caller
     );
-    await expect(
-      ops['workspace.archive']!(
+    expect(
+      await ops['workspace.archive']!(
         { workspaceId, deleteAfter: true, confirmCascadeDigest: preview.confirmationDigest },
         makePublicArchiveContext(randomUUID())
       )
-    ).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
+    ).toMatchObject({ state: 'archiving', deletionPending: true });
     expect(await lifecycleState()).toBe('archiving');
 
     const final = {
@@ -1545,7 +1545,7 @@ describe('a chat Agent that an archive stopped starts again with its next Turn',
       releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     });
     await seedSandbox(dataRoot, workspaceId, caller.userId, 'lost');
-    await expect(archive()).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
+    expect((await archive()).state).toBe('archiving');
     expect(await lifecycleState()).toBe('archiving');
     // [C-A2]
     expect(agentRow(threadId, 'chat', threadId)).toMatchObject({

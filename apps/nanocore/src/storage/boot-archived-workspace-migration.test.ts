@@ -785,8 +785,7 @@ describe('Core startup migrates archiving and archived Workspace databases (spri
       { workspaceId },
       owner.session
     );
-    expect(blockedArchive.status, blockedArchive.raw).toBe(409);
-    expect(blockedArchive.body?.code, blockedArchive.raw).toBe('workspace_lifecycle_conflict');
+    expect(ok(blockedArchive).state).toBe('archiving');
     await core.stop();
 
     const dbPath = workspaceGenerationPath(

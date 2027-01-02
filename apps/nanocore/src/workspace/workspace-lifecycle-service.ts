@@ -199,6 +199,8 @@ async function goOn(
       record = await continueArchiveDeletion(dataRoot, record, options);
     if (record?.lifecycleState === 'deleted')
       return !(await settleDeletedWorkspaces(dataRoot, workspaceId)).has(workspaceId);
+    // Something still runs: the same wake or the next attempt goes on.
+    if (record?.lifecycleState === 'archiving') return waits.get(client)?.has(workspaceId) ?? false;
     return !record?.deleteAfter;
   };
   try {
@@ -251,6 +253,7 @@ function watchDrain(
   return resume;
 }
 
+/** Archives the Workspace, or gives back its `archiving` record while the archive waits for work. */
 async function finishArchive(
   dataRoot: string,
   record: CoreWorkspaceRegistryRecord,
@@ -265,23 +268,23 @@ async function finishArchive(
       500
     );
   observeArchive(getCoreStorageClient(dataRoot), record);
-  const { evidence, actorUserId, requestId } = await measureWorkspaceDrainEvidenceOffMain(
+  const measured = await measureWorkspaceDrainEvidenceOffMain(
     dataRoot,
     record,
     activeDbGeneration,
     options?.fileAdmission
   );
+  if (!measured) return record;
+  const { evidence, actorUserId, requestId } = measured;
   const client = getCoreStorageClient(dataRoot);
   const operation = record.deleteAfter
     ? workspaceStorageOperations.ops.lifecycleArchiveForDeletion
     : workspaceStorageOperations.ops.lifecycleArchiveFinish;
   // A Worker may have ended before Vault could record it. Do the write before the freeze.
-  const checkExternal =
-    evidence.kind === 'drained' && !evidence.unfinishedHosting && !evidence.unfinishedWork
-      ? await requireWorkerEnds(dataRoot, record)
-      : undefined;
+  // Nothing runs any more, so an end that is still missing is a refusal and not a wait.
+  const checkExternal = await requireWorkerEnds(dataRoot, record);
   const w5 = await client.withWorkspaceFreeze(workspaceId, async () => {
-    await checkExternal?.();
+    await checkExternal();
     return client.write(coreTarget(dataRoot), operation, {
       caller,
       commit: {
@@ -345,12 +348,15 @@ async function requireWorkerEnds(dataRoot: string, record: CoreWorkspaceRegistry
   };
 }
 
+/** Gives back nothing while a Turn, other work or a Sandbox of the Workspace still runs. */
 async function measureWorkspaceDrainEvidenceOffMain(
   dataRoot: string,
   record: { readonly workspaceId: string; readonly registryRevision: number },
   generation: number,
   fileAdmission?: FileStorageAdmission
-): Promise<{ evidence: WorkspaceEdgeEvidence; requestId: string; actorUserId: string }> {
+): Promise<
+  { evidence: WorkspaceEdgeEvidence; requestId: string; actorUserId: string } | undefined
+> {
   const { workspaceId, registryRevision } = record;
   const client = getCoreStorageClient(dataRoot);
   const wsReadTarget = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
@@ -373,12 +379,7 @@ async function measureWorkspaceDrainEvidenceOffMain(
   });
   // An executor could finish after the drain write and before the subscription.
   if (waiting.length !== work.cancelling) resume?.();
-  if (waiting.length > 0)
-    throw new OperationError(
-      'workspace_lifecycle_conflict',
-      'Archive is waiting for an outstanding Turn effect.',
-      409
-    );
+  if (waiting.length > 0) return undefined;
   let unfinishedHosting = 0;
   assertScopeAdmitted(dataRoot, 'extension', 'nanohost');
   const hostStatus = await readCoreWorkspaceRegistryOffMain(dataRoot, { kind: 'nanohost-status' });
@@ -398,6 +399,7 @@ async function measureWorkspaceDrainEvidenceOffMain(
     );
     unfinishedHosting = hosting.unfinishedHosting;
   }
+  if (work.unfinishedWork || unfinishedHosting) return undefined;
   return {
     requestId,
     actorUserId,
@@ -615,8 +617,8 @@ export async function archiveWorkspaceOffMain(
             : 'OpenKit does not know whether the archive is accepted. The same request tells it, and accepts the archive if it is not.'
         );
       }
-      if (currentRecord.deleteAfter) goOnLater(client, input.workspaceId);
       if (
+        currentRecord.lifecycleState !== 'archiving' &&
         currentRecord.lifecycleState !== 'archived' &&
         currentRecord.lifecycleState !== 'deleted'
       ) {
@@ -626,11 +628,15 @@ export async function archiveWorkspaceOffMain(
           409
         );
       }
+      const isArchiving = currentRecord.lifecycleState === 'archiving';
+      // A Turn that still ends wakes the archive itself.
+      if (isArchiving ? !waits.get(client)?.has(input.workspaceId) : currentRecord.deleteAfter)
+        goOnLater(client, input.workspaceId);
       await notifyVaultEnding(dataRoot, {
         kind: 'workspace-closed',
         workspaceId: input.workspaceId,
         reason: currentRecord.lifecycleState === 'deleted' ? 'deleted' : 'archived',
-        outcome: 'stored',
+        outcome: isArchiving ? 'unknown' : 'stored',
       });
       return {
         workspaceId: input.workspaceId,

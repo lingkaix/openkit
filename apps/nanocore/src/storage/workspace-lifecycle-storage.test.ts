@@ -1530,15 +1530,14 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       { workspaceId: generalId, action: 'workspace.archive' },
       ownerCaller
     );
-    await expect(
-      archiveWorkspaceOffMain(dataRoot, {
-        requestId: randomUUID(),
-        caller: ownerCaller,
-        workspaceId: generalId,
-        modelRole: null,
-        confirmCascadeDigest: runningPreview.confirmationDigest,
-      })
-    ).rejects.toThrow();
+    const waits = await archiveWorkspaceOffMain(dataRoot, {
+      requestId: randomUUID(),
+      caller: ownerCaller,
+      workspaceId: generalId,
+      modelRole: null,
+      confirmCascadeDigest: runningPreview.confirmationDigest,
+    });
+    expect(waits.state).toBe('archiving');
     const whileRunning = await readCoreWorkspaceRegistryOffMain(dataRoot, {
       kind: 'registry',
       workspaceId: generalId,

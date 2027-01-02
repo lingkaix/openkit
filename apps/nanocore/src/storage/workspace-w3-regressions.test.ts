@@ -1041,15 +1041,15 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     }
 
     const hostedRequestId = randomUUID();
-    // Active claimed participant blocks archive -> Workspace stays Archiving.
-    await expect(
+    // A claimed participant holds the archive, and the Workspace stays Archiving.
+    const archiveHosted = () =>
       archiveWorkspaceOffMain(dataRoot, {
         modelRole: null,
         requestId: hostedRequestId,
         caller: admin,
         workspaceId: hostedWs.id,
-      })
-    ).rejects.toThrow();
+      });
+    expect((await archiveHosted()).state).toBe('archiving');
     const regArchiving = await readCoreWorkspaceRegistryOffMain(dataRoot, {
       kind: 'registry',
       workspaceId: hostedWs.id,
@@ -1153,14 +1153,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
           }),
         });
       });
-      await expect(
-        archiveWorkspaceOffMain(dataRoot, {
-          modelRole: null,
-          requestId: hostedRequestId,
-          caller: admin,
-          workspaceId: hostedWs.id,
-        })
-      ).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
+      expect((await archiveHosted()).state).toBe('archiving');
       store.write((tx) =>
         runLifecycleTransition(tx, {
           object: 'Sandbox',

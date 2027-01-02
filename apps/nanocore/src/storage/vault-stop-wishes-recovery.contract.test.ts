@@ -272,7 +272,7 @@ describe('the stored request to stop the Workers that have a secret', () => {
       body: { code: 'cascade_confirmation_required' },
     });
     const { confirmationDigest } = unconfirmed.body.details as { confirmationDigest: string };
-    expect((await archive({ confirmCascadeDigest: confirmationDigest })).status).toBe(409);
+    expect(ok(await archive({ confirmCascadeDigest: confirmationDigest })).state).toBe('archiving');
     const previewRestore = () =>
       restorePreview(core, { workspaceId, backupId }, administrator.session);
     const selected = await previewRestore();
