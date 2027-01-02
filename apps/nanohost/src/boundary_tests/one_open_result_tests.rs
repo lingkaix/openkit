@@ -13,7 +13,8 @@ use super::session_test_peer::FixtureRoot;
 use super::test_support::session_fixture::{
     CorePeer, CreateFault, HealthMode, Reply, StockGatewayPeer, admit, desired, exchange,
     join_fixture_create, next_exit, open_session, post_docker_container_create, sandbox,
-    sandbox_with_polling_worker, second_sandbox, status, third_sandbox_on_storage_two,
+    sandbox_with_polling_worker, second_sandbox, status, storage_two_target_dir,
+    third_sandbox_on_storage_two,
 };
 use crate::contract::{HostDesiredObject, HostObjectKind, HostObjectWant};
 use crate::epoch_runtime::{EpochCoordinator, GatewayHealthSignals, GatewayHealthWatchConfig};
@@ -213,6 +214,9 @@ fn a_stop_that_waits_past_its_bound_still_ends_its_sandbox_and_no_other() {
         coordinator.fixture_image_probe("/usr/bin/true".into());
         let (_, _, gateway) = sandbox_with_polling_worker(&mut coordinator, &root.0).await;
         let (stopping, name) = second_sandbox(&mut coordinator, &root.0);
+        let kept_file =
+            storage_two_target_dir(&root.0.join("volumes")).join("kept-across-stop.txt");
+        std::fs::write(&kept_file, b"volume bytes kept across proved stop").unwrap();
         gateway.leave_create_open(&name, CreateFault::AnswerLost);
         let stopping: HostDesiredObject = serde_json::from_value(stopping).unwrap();
         let mut session = open_session(&root.0, &root.0.join("receipts"), &coordinator);
@@ -313,6 +317,12 @@ fn a_stop_that_waits_past_its_bound_still_ends_its_sandbox_and_no_other() {
         for field in ["storageRef", "scopeDigest", "attachmentGeneration"] {
             assert_eq!(writer[field], stopping.spec["storage"][field]);
         }
+        let store = crate::durable_store::tests::test_store(&root.0.join("volumes"));
+        assert_eq!(store.inspect("storage-two", 2)["state"], "available");
+        assert_eq!(
+            std::fs::read(&kept_file).unwrap(),
+            b"volume bytes kept across proved stop"
+        );
         assert_eq!(phase(&mut session, &working_id), "running");
     });
 }
@@ -330,6 +340,9 @@ fn an_open_create_that_the_gateway_never_shows_frees_its_place_and_volume_for_th
         coordinator.fixture_image_probe("/usr/bin/true".into());
         let (working, _, gateway) = sandbox_with_polling_worker(&mut coordinator, &root.0).await;
         let (open, open_name) = second_sandbox(&mut coordinator, &root.0);
+        let kept_before_stop =
+            storage_two_target_dir(&root.0.join("volumes")).join("kept-before-stop.txt");
+        std::fs::write(&kept_before_stop, b"volume bytes kept across proved stop").unwrap();
         let (third, third_name) = third_sandbox_on_storage_two(&coordinator);
         gateway.leave_create_open(&open_name, CreateFault::NeverShown);
         let gateway = Arc::new(gateway);
@@ -448,23 +461,11 @@ fn an_open_create_that_the_gateway_never_shows_frees_its_place_and_volume_for_th
         let inspected = store.inspect("storage-two", 3);
         assert_eq!(inspected["state"], "attached");
         assert_eq!(inspected["attachment"]["sandboxId"], third_name);
-        let assoc_dir = std::fs::read_dir(&volumes_root)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .find(|dir| {
-                std::fs::read_to_string(dir.join("identity.json"))
-                    .ok()
-                    .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-                    .is_some_and(|meta| meta["storageRef"] == "storage-two")
-            })
-            .expect("storage-two association directory");
-        let target_dir = std::fs::read_dir(assoc_dir.join("volumes"))
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .find(|path| path.is_dir())
-            .expect("storage-two mounted target directory");
+        let target_dir = storage_two_target_dir(&volumes_root);
+        assert_eq!(
+            std::fs::read(&kept_before_stop).unwrap(),
+            b"volume bytes kept across proved stop"
+        );
         let written = target_dir.join("written-by-third.txt");
         std::fs::write(&written, b"new writer on freed volume").unwrap();
         assert_eq!(
@@ -802,6 +803,8 @@ fn unprovable_stops_fail_closed_and_keep_the_epoch_healthy() {
             assert!(session.handle_attempt_exit(stop_exit, None, None).is_ok());
             let entry = inventory_entry(&mut session, &open_obj.id);
             assert_eq!(entry["phase"], "unknown");
+            let store = crate::durable_store::tests::test_store(&root.0.join("volumes"));
+            assert_eq!(store.inspect("storage-two", 2)["state"], "attached");
             assert!(session.control.is_epoch_healthy());
             assert!(!root.0.join("fence-started").exists());
         });

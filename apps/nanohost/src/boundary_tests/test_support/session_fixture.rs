@@ -1,7 +1,7 @@
 //! Shared session/HTTP2 test fixtures for retained NanoHost Tier 1/2 boundary tests.
 #![allow(dead_code, unused_imports, unused_variables)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::poll_fn;
 use std::path::Path;
 use std::pin::Pin;
@@ -514,6 +514,10 @@ async fn serve_connection(
                         let mut script = script.lock().unwrap();
                         (script.as_mut())(&seen, &previous)
                     };
+                    let collect_object_id = path
+                        .ends_with("/collect-checks")
+                        .then(|| seen.body["objectId"].as_str().map(str::to_owned))
+                        .flatten();
                     log.lock().unwrap().push(seen);
                     changed.send_modify(|version| *version += 1);
                 let (status, payload) = match reply {
@@ -538,6 +542,9 @@ async fn serve_connection(
                             crate::contract::NANOHOST_TRANSPORT_REVISION_HEADER,
                             crate::contract::NANOHOST_TRANSPORT_REVISION.trim(),
                         );
+                    }
+                    if let Some(object_id) = collect_object_id {
+                        response = response.header("x-openkit-object-id", object_id);
                     }
 
                     let Ok(mut stream) =
@@ -1185,12 +1192,38 @@ pub(crate) enum HealthMode {
     WrongVersion(String),
 }
 
+/// What the Gateway reports about a created Sandbox that is not the one of the Create.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForeignReady {
+    NativeId,
+    Name,
+}
+
+/// How the Gateway leaves the byte stream into a Sandbox without a Worker that answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForwardFault {
+    /// It refuses each stream.
+    Refused,
+    /// It opens the stream, and nobody speaks on it.
+    Silent,
+}
+
+/// One of the two streams that the Host keeps open as long as a Sandbox runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum StandingStream {
+    /// The answer to `ExecSandbox`, where the Worker started.
+    Response,
+    /// `ForwardTcp`, which carries the requests of the Worker.
+    Route,
+}
+
 #[derive(Default)]
 pub(super) struct GatewayFaultConfig {
     /// The provider name of the Sandbox whose Create stays open, and how.
     create_fault: Option<(String, CreateFault)>,
-    /// Return a foreign native ID while proving readiness for this original.
-    pub(super) foreign_ready: Option<String>,
+    /// The Sandbox whose readiness carries a foreign identity, and which part is foreign.
+    foreign_ready: Option<(String, ForeignReady)>,
+    forward_fault: Option<ForwardFault>,
     /// `ForwardTcp` runs a Worker that polls Core with this body over nested H2, without end.
     worker_poll: Option<bytes::Bytes>,
     /// Behaviour of `/Health` RPC calls on fresh connections.
@@ -1200,13 +1233,31 @@ pub(super) struct GatewayFaultConfig {
 type GatewayCallRecord = (String, String, HashMap<String, String>);
 type LiveSandboxRecord = (String, HashMap<String, String>);
 
+/// Chronological bridge authorization event recorded by `StockGatewayPeer`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BridgeTokenEvent {
+    Issued {
+        sandbox: String,
+        token: String,
+    },
+    Forward {
+        sandbox: String,
+        token: Option<String>,
+    },
+    Revoked {
+        token: String,
+    },
+}
+
 /// Stock OpenShell gRPC protocol peer supporting Create/Get/List/Delete/Exec/SSH/ForwardTcp.
 pub(crate) struct StockGatewayPeer {
     pub(super) task: tokio::task::JoinHandle<()>,
     pub(crate) endpoint: String,
     calls: Arc<Mutex<Vec<GatewayCallRecord>>>,
     health_notify: Arc<tokio::sync::Notify>,
-    pub(super) revoked_tokens: Arc<Mutex<Vec<String>>>,
+    /// Chronological trace of SSH token issuance, ForwardTcp use, and revocation.
+    bridge_events: Arc<Mutex<Vec<BridgeTokenEvent>>>,
+    ended_streams: tokio::sync::watch::Sender<HashSet<(StandingStream, String)>>,
     /// How many polls of the Worker got a successful answer from Core.
     pub(crate) answered_polls: Arc<AtomicU64>,
 
@@ -1248,6 +1299,49 @@ impl StockGatewayPeer {
     /// Leaves the result of the Create of this Sandbox open.
     pub(crate) fn leave_create_open(&self, sandbox: &str, fault: CreateFault) {
         self.faults.lock().unwrap().create_fault = Some((sandbox.to_owned(), fault));
+    }
+
+    /// Reports the created Sandbox with a foreign identity when the Host asks if it is ready.
+    pub(crate) fn report_foreign_ready(&self, sandbox: &str, foreign: ForeignReady) {
+        self.faults.lock().unwrap().foreign_ready = Some((sandbox.to_owned(), foreign));
+    }
+
+    /// Stops reporting a foreign identity for GetSandbox calls.
+    pub(crate) fn clear_foreign_ready(&self) {
+        self.faults.lock().unwrap().foreign_ready = None;
+    }
+
+    /// Removes a recorded Sandbox from the stand-in Gateway state and returns its previous record.
+    pub(crate) fn remove_sandbox(&self, name: &str) -> Option<(String, HashMap<String, String>)> {
+        self.state.lock().unwrap().remove(name)
+    }
+
+    /// Leaves each later stream into a Sandbox without a Worker that answers.
+    pub(crate) fn fail_forwards(&self, fault: ForwardFault) {
+        self.faults.lock().unwrap().forward_fault = Some(fault);
+    }
+
+    /// Ends one standing stream of a running Sandbox from the side of the Gateway.
+    pub(crate) fn end_stream(&self, sandbox: &str, stream: StandingStream) {
+        self.ended_streams.send_modify(|ended| {
+            ended.insert((stream, sandbox.to_owned()));
+        });
+    }
+
+    pub(crate) fn forward_tokens(&self) -> Vec<Option<String>> {
+        self.bridge_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                BridgeTokenEvent::Forward { token, .. } => Some(token.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn bridge_events(&self) -> Vec<BridgeTokenEvent> {
+        self.bridge_events.lock().unwrap().clone()
     }
 
     /// Lets the Gateway answer every later call.
@@ -1359,6 +1453,17 @@ fn encode_sandbox_response(
     proto_len_field(0x0a, &sb)
 }
 
+/// How each authorization token of the Gateway begins.
+const TOKEN: &str = "s6-ssh-tok-";
+
+/// Takes the first complete gRPC message out of the received bytes.
+fn take_grpc_message(pending: &mut Vec<u8>) -> Option<Vec<u8>> {
+    let length = u32::from_be_bytes(pending.get(1..5)?.try_into().ok()?) as usize;
+    let message = pending.get(5..5 + length)?.to_vec();
+    pending.drain(..5 + length);
+    Some(message)
+}
+
 fn decode_proto_strings(mut buf: &[u8]) -> Vec<(u32, Vec<u8>)> {
     let mut fields = Vec::new();
     while !buf.is_empty() {
@@ -1421,6 +1526,28 @@ fn decode_proto_strings(mut buf: &[u8]) -> Vec<(u32, Vec<u8>)> {
     fields
 }
 
+/// Decodes `TcpForwardInit.sandbox` (field 1) and `TcpForwardInit.authorization_token` (field 7) from a `TcpForwardFrame` (field 1 = `init`).
+fn decode_forward_tcp_init(frame: &[u8]) -> (String, Option<String>) {
+    let init_fields = decode_proto_strings(frame)
+        .into_iter()
+        .find(|(field, _)| *field == 1)
+        .map(|(_, bytes)| decode_proto_strings(&bytes))
+        .unwrap_or_default();
+    let sandbox = init_fields
+        .iter()
+        .rev()
+        .find(|(field, _)| *field == 1)
+        .map(|(_, bytes)| String::from_utf8_lossy(bytes).into_owned())
+        .unwrap_or_default();
+    let token = init_fields
+        .iter()
+        .rev()
+        .find(|(field, _)| *field == 7)
+        .map(|(_, bytes)| String::from_utf8_lossy(bytes).into_owned())
+        .filter(|value| !value.is_empty());
+    (sandbox, token)
+}
+
 pub(super) async fn start_stock_gateway_peer(
     faults: GatewayFaultConfig,
 ) -> (openshell_sdk::OpenShellClient, StockGatewayPeer) {
@@ -1428,7 +1555,8 @@ pub(super) async fn start_stock_gateway_peer(
     let addr = listener.local_addr().unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let health_notify = Arc::new(tokio::sync::Notify::new());
-    let revoked_tokens = Arc::new(Mutex::new(Vec::new()));
+    let bridge_events = Arc::new(Mutex::new(Vec::new()));
+    let (ended_streams, ended_rx) = tokio::sync::watch::channel(HashSet::new());
     let answered_polls = Arc::new(AtomicU64::new(0));
     let faults = Arc::new(Mutex::new(faults));
     let exec_stream_alive = Arc::new(AtomicBool::new(false));
@@ -1436,7 +1564,7 @@ pub(super) async fn start_stock_gateway_peer(
 
     let calls_ref = Arc::clone(&calls);
     let health_notify_ref = Arc::clone(&health_notify);
-    let revoked_ref = Arc::clone(&revoked_tokens);
+    let bridge_events_ref = Arc::clone(&bridge_events);
     let answered_ref = Arc::clone(&answered_polls);
     let faults_ref = Arc::clone(&faults);
     let exec_alive_ref = Arc::clone(&exec_stream_alive);
@@ -1452,7 +1580,8 @@ pub(super) async fn start_stock_gateway_peer(
         while let Ok((socket, _)) = listener.accept().await {
             let calls_conn = Arc::clone(&calls_ref);
             let health_notify_conn = Arc::clone(&health_notify_ref);
-            let revoked_conn = Arc::clone(&revoked_ref);
+            let bridge_events_conn = Arc::clone(&bridge_events_ref);
+            let ended_conn = ended_rx.clone();
             let answered_conn = Arc::clone(&answered_ref);
             let faults_conn = Arc::clone(&faults_ref);
             let exec_alive_conn = Arc::clone(&exec_alive_ref);
@@ -1472,7 +1601,8 @@ pub(super) async fn start_stock_gateway_peer(
                     let method = req.uri().path().rsplit('/').next().unwrap_or("").to_owned();
                     let calls_req = Arc::clone(&calls_conn);
                     let health_notify_req = Arc::clone(&health_notify_conn);
-                    let revoked_req = Arc::clone(&revoked_conn);
+                    let bridge_events_req = Arc::clone(&bridge_events_conn);
+                    let mut ended_req = ended_conn.clone();
                     let answered_req = Arc::clone(&answered_conn);
                     let faults_req = Arc::clone(&faults_conn);
                     let exec_alive_req = Arc::clone(&exec_alive_conn);
@@ -1498,7 +1628,7 @@ pub(super) async fn start_stock_gateway_peer(
                             calls_req
                                 .lock()
                                 .unwrap()
-                                .push((method, name, HashMap::new()));
+                                .push((method, name.clone(), HashMap::new()));
                             let Ok(mut stream) = respond.send_response(
                                 http::Response::builder()
                                     .status(200)
@@ -1515,17 +1645,63 @@ pub(super) async fn start_stock_gateway_peer(
                             let _ = stream
                                 .send_data(bytes::Bytes::from(grpc_frame(&stdout_event)), false);
                             // Keep the ExecSandbox stream open like a live worker-shim until client closes/resets.
-                            let _ = std::future::poll_fn(|cx| stream.poll_reset(cx)).await;
+                            let ended = tokio::select! {
+                                _ = std::future::poll_fn(|cx| stream.poll_reset(cx)) => false,
+                                _ = ended_req.wait_for(|ended| {
+                                    ended.contains(&(StandingStream::Response, name.clone()))
+                                }) => true,
+                            };
+                            if ended {
+                                let mut trailers = http::HeaderMap::new();
+                                trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                                let _ = stream.send_trailers(trailers);
+                            }
                             exec_alive_req.store(false, Ordering::SeqCst);
                             return;
                         }
                         if method == "ForwardTcp" {
+                            let mut body = req.into_body();
+                            // The first message names the Sandbox and carries the authorization token.
+                            let mut pending = Vec::<u8>::new();
+                            let init = loop {
+                                if let Some(init) = take_grpc_message(&mut pending) {
+                                    break init;
+                                }
+                                let Some(Ok(chunk)) = body.data().await else {
+                                    return;
+                                };
+                                let _ = body.flow_control().release_capacity(chunk.len());
+                                pending.extend_from_slice(&chunk);
+                            };
+                            let (name, token) = decode_forward_tcp_init(&init);
+                            bridge_events_req
+                                .lock()
+                                .unwrap()
+                                .push(BridgeTokenEvent::Forward {
+                                    sandbox: name.clone(),
+                                    token,
+                                });
                             calls_req
                                 .lock()
                                 .unwrap()
-                                .push((method, String::new(), HashMap::new()));
-                            let worker_poll = faults_req.lock().unwrap().worker_poll.clone();
-                            let mut body = req.into_body();
+                                .push((method, name.clone(), HashMap::new()));
+                            let (worker_poll, forward_fault) = {
+                                let faults = faults_req.lock().unwrap();
+                                (faults.worker_poll.clone(), faults.forward_fault)
+                            };
+                            if forward_fault == Some(ForwardFault::Refused) {
+                                let _ = respond.send_response(
+                                    http::Response::builder()
+                                        .status(200)
+                                        .header("content-type", "application/grpc")
+                                        .header("grpc-status", "14")
+                                        .body(())
+                                        .unwrap(),
+                                    true,
+                                );
+                                return;
+                            }
+                            let worker_poll = worker_poll.filter(|_| forward_fault.is_none());
                             let Ok(mut stream) = respond.send_response(
                                 http::Response::builder()
                                     .status(200)
@@ -1607,25 +1783,25 @@ pub(super) async fn start_stock_gateway_peer(
                                     let _ = driver.await;
                                 })
                             });
-                            let mut pending = Vec::<u8>::new();
-                            while let Some(Ok(chunk)) = body.data().await {
-                                let _ = body.flow_control().release_capacity(chunk.len());
-                                pending.extend_from_slice(&chunk);
-                                while pending.len() >= 5 {
-                                    let msg_len = u32::from_be_bytes([
-                                        pending[1], pending[2], pending[3], pending[4],
-                                    ]) as usize;
-                                    if pending.len() < 5 + msg_len {
-                                        break;
-                                    }
-                                    let msg = pending[5..5 + msg_len].to_vec();
-                                    pending.drain(..5 + msg_len);
+                            loop {
+                                while let Some(msg) = take_grpc_message(&mut pending) {
                                     for (field, val) in decode_proto_strings(&msg) {
                                         if field == 2 {
                                             let _ = relay_write.write_all(&val).await;
                                         }
                                     }
                                 }
+                                let chunk = tokio::select! {
+                                    chunk = body.data() => chunk,
+                                    _ = ended_req.wait_for(|ended| {
+                                        ended.contains(&(StandingStream::Route, name.clone()))
+                                    }) => None,
+                                };
+                                let Some(Ok(chunk)) = chunk else {
+                                    break;
+                                };
+                                let _ = body.flow_control().release_capacity(chunk.len());
+                                pending.extend_from_slice(&chunk);
                             }
                             fwd_closed_req.store(true, Ordering::SeqCst);
                             drop(relay_write);
@@ -1818,10 +1994,17 @@ pub(super) async fn start_stock_gateway_peer(
                                 let guard = state_req.lock().unwrap();
                                 if let Some((id, labels)) = guard.get(&name) {
                                     let faults = faults_req.lock().unwrap();
-                                    let id = if faults.foreign_ready.as_ref() == Some(&name) {
-                                        "foreign-native-999"
-                                    } else {
-                                        id.as_str()
+                                    let foreign = faults
+                                        .foreign_ready
+                                        .as_ref()
+                                        .filter(|(sandbox, _)| *sandbox == name)
+                                        .map(|(_, foreign)| *foreign);
+                                    let (id, shown) = match foreign {
+                                        Some(ForeignReady::NativeId) => {
+                                            ("foreign-native-999", name.as_str())
+                                        }
+                                        Some(ForeignReady::Name) => (id.as_str(), "nh-foreign"),
+                                        None => (id.as_str(), name.as_str()),
                                     };
                                     // The phases of `openshell.proto`: 1 in creation, 2 ready, 3 error.
                                     let phase = match fault_of_this {
@@ -1832,7 +2015,7 @@ pub(super) async fn start_stock_gateway_peer(
                                     (
                                         "0",
                                         encode_sandbox_response(
-                                            id, &name, "default", labels, phase,
+                                            id, shown, "default", labels, phase,
                                         ),
                                     )
                                 } else {
@@ -1866,15 +2049,27 @@ pub(super) async fn start_stock_gateway_peer(
                                     .map(|(id, _)| id.clone())
                                     .unwrap_or_else(|| "missing".into());
                                 let tok = format!(
-                                    "s6-ssh-tok-{}",
+                                    "{TOKEN}{}",
                                     next_tok_req.fetch_add(1, Ordering::SeqCst)
                                 );
+                                bridge_events_req
+                                    .lock()
+                                    .unwrap()
+                                    .push(BridgeTokenEvent::Issued {
+                                        sandbox: name.clone(),
+                                        token: tok.clone(),
+                                    });
                                 let mut out = proto_len_field(0x0a, id.as_bytes());
                                 out.extend_from_slice(&proto_len_field(0x12, tok.as_bytes()));
                                 ("0", out)
                             }
                             "RevokeSshSession" => {
-                                revoked_req.lock().unwrap().push(name.clone());
+                                bridge_events_req
+                                    .lock()
+                                    .unwrap()
+                                    .push(BridgeTokenEvent::Revoked {
+                                        token: name.clone(),
+                                    });
                                 ("0", vec![0x10, 0x01])
                             }
                             _ => ("12", Vec::new()),
@@ -1923,7 +2118,8 @@ pub(super) async fn start_stock_gateway_peer(
             endpoint: format!("http://{addr}"),
             calls,
             health_notify,
-            revoked_tokens,
+            bridge_events,
+            ended_streams,
             answered_polls,
             exec_stream_alive,
             forward_stream_closed,
@@ -2022,4 +2218,139 @@ pub(crate) fn third_sandbox_on_storage_two(coordinator: &EpochCoordinator) -> (V
     let name = crate::contract::sandbox_name(third_id).unwrap();
     let create = create_command_for(coordinator, third_id, third_id, 4, "storage-two", 3);
     (standing(create, coordinator.physical_epoch()), name)
+}
+
+/// Returns the mounted target directory of `storage-two` inside `volumes_root`.
+pub(crate) fn storage_two_target_dir(volumes_root: &Path) -> std::path::PathBuf {
+    let assoc_dir = std::fs::read_dir(volumes_root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|dir| {
+            std::fs::read_to_string(dir.join("identity.json"))
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .is_some_and(|meta| meta["storageRef"] == "storage-two")
+        })
+        .expect("storage-two association directory");
+    std::fs::read_dir(assoc_dir.join("volumes"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.is_dir())
+        .expect("storage-two mounted target directory")
+}
+
+/// Starts a `CorePeer` serving `/worker-control/harness/poll` (204) and `/collect-checks` with `collect_checks_reply`, and binds it to `coordinator.outer_route_projection()`.
+pub(crate) async fn bind_collect_poll_peer(
+    coordinator: &EpochCoordinator,
+    collect_checks_reply: Value,
+) -> (
+    CorePeer,
+    tokio::task::JoinHandle<()>,
+    crate::session::SessionSender,
+) {
+    let peer = CorePeer::start(move |seen, _| {
+        if seen.path.ends_with("/worker-control/harness/poll") {
+            Reply::Status(204)
+        } else if seen.path.ends_with("/collect-checks") {
+            Reply::Json(collect_checks_reply.clone())
+        } else {
+            Reply::Status(404)
+        }
+    })
+    .await;
+    let authority = peer.url.strip_prefix("http://").unwrap().to_owned();
+    let stream = tokio::net::TcpStream::connect(&authority).await.unwrap();
+    let (send_req, conn) = h2::client::handshake(stream).await.unwrap();
+    let session_sender = crate::session::SessionSender::for_test(send_req.clone());
+    let driver = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let bound = coordinator.outer_route_projection().bind_transport(
+        1,
+        &peer.url,
+        Arc::new(AtomicU64::new(0)),
+        crate::exec_core::EpochCancelToken::new(),
+        move |req, eos| {
+            let client = send_req.clone();
+            async move {
+                let mut ready = client.ready().await.map_err(|_| "not ready")?;
+                ready.send_request(req, eos).map_err(|_| "send failed")
+            }
+        },
+    );
+    assert!(bound);
+    (peer, driver, session_sender)
+}
+
+/// Runs one live `TransferCollectWorkerDeps::run_attempt` (`run_transfer_collect_attempt`) through `AttemptRuntime` for the given `SandboxFacts`, optional `sandbox_facts` override, and provider views.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_live_collect_attempt(
+    coordinator: &EpochCoordinator,
+    poll_peer: &CorePeer,
+    session_sender: &crate::session::SessionSender,
+    spec_facts: &SandboxFacts,
+    req_id: String,
+    attempt_num: u64,
+    scan_root: std::path::PathBuf,
+    sandbox_facts: Option<SandboxFacts>,
+    provider_views: Vec<crate::exec_core::RevocableView>,
+) -> AttemptExitNotice {
+    let deps = crate::workers::TransferCollectWorkerDeps::for_session(
+        coordinator.openshell_client_handle(),
+        coordinator.physical_epoch().to_owned(),
+        coordinator.docker_socket_path().to_path_buf(),
+        coordinator.persistent_volumes_handle(),
+        scan_root,
+        Some((poll_peer.url.as_str(), session_sender)),
+    );
+    let spec = json!({
+        "operation": "collect",
+        "incarnationId": spec_facts.incarnation_id,
+        "sandboxId": spec_facts.sandbox_id,
+        "mode": "baseline",
+        "storageRef": spec_facts.storage.storage_ref,
+        "scopeDigest": spec_facts.storage.scope_digest,
+        "attachmentGeneration": spec_facts.storage.attachment_generation,
+        "workSlot": "slotA",
+        "collectionId": "col-live-proof",
+        "acceptedBase": null,
+        "lastCaptured": null,
+        "attemptNonce": format!("nonce-{req_id}"),
+        "hasCredentialChecks": true
+    });
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock::new());
+    let ctx = crate::exec_core::ExecCtx::bind(
+        crate::exec_core::AttemptId::for_test(attempt_num),
+        crate::exec_core::OwnerBudget::new(10_000, None, None),
+        clock.now(),
+        clock,
+        crate::exec_core::AttemptCancelHandle::new(),
+        crate::exec_core::EpochCancelToken::new(),
+    );
+    let grant = AttemptGrant::for_unit_test(
+        crate::exec_core::AttemptKey::new(
+            req_id,
+            crate::exec_core::AttemptId::for_test(attempt_num),
+        ),
+        HostObjectKind::Transfer,
+        AttemptOp::StartObject,
+        spec,
+        ctx,
+        sandbox_facts,
+    );
+    let mut loans = crate::exec_core::test_points::empty_loans_for_test();
+    loans.provider_secret_views = provider_views;
+    let (runtime, mut exit_rx, reaper_rx) =
+        crate::exec_core::AttemptRuntime::new(crate::exec_core::LaneConfig::new(1, 1));
+    runtime.spawn_reaper(reaper_rx);
+    assert!(matches!(
+        runtime.spawn(grant, loans, move |g, l, h| deps.run_attempt(g, l, h)),
+        crate::exec_core::SpawnOutcome::Registered { .. }
+    ));
+    tokio::time::timeout(Duration::from_secs(15), exit_rx.recv())
+        .await
+        .expect("collect attempt must finish")
+        .expect("exit notice")
 }

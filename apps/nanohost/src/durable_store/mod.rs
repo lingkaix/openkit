@@ -13,8 +13,8 @@ mod persistent_volume;
 
 #[cfg(test)]
 pub(crate) use collect_staging::{
-    CandidateBody, WorkspaceCandidate, delivery_headers, required_pair, store_directory,
-    validate_collect_command, validate_collect_value,
+    CandidateBody, WorkspaceCandidate, delivery_headers, required_pair, validate_collect_command,
+    validate_collect_value,
 };
 pub(crate) use collect_staging::{CollectCommand, WorkspaceCollectDelivery};
 
@@ -38,7 +38,7 @@ pub(crate) use oci_archive::{
 pub(crate) use oci_archive::{AcquisitionError, DeadlineReader, ImageIoStage, OciArchive};
 
 #[cfg(test)]
-pub(crate) use persistent_volume::{CollectionWorktree, IMAGE_SEED_REJECTED, ImageStorageLayout};
+pub(crate) use persistent_volume::{IMAGE_SEED_REJECTED, ImageStorageLayout};
 pub(crate) use persistent_volume::{PersistentVolumeStore, StorageWorkerDeps};
 
 #[cfg(test)]

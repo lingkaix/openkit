@@ -522,24 +522,6 @@ fn wait_state_with_ctx(
 }
 
 #[cfg(test)]
-fn wait_state(
-    group: &Path,
-    root: &Path,
-    deadline: Instant,
-    predicate: impl Fn((bool, bool)) -> bool,
-) -> Result<(), &'static str> {
-    loop {
-        if cgroup_state(group, root)?.is_none_or(&predicate) {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err("Sandbox cgroup transition unproved at deadline");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-#[cfg(test)]
 mod fixtures;
 
 #[cfg(test)]

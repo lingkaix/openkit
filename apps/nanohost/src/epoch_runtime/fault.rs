@@ -65,7 +65,6 @@ pub(super) fn trace_member_failure(failure: &MemberFailure) {
     let kind = match failure.observation() {
         MemberObservation::ExitCode(_) => "exit-code",
         MemberObservation::Signal(_) => "signal",
-        MemberObservation::Finished => "finished",
         MemberObservation::ProofUnavailable(_) => "proof-unavailable",
     };
     let mut observation = crate::observe::Observation::start(
@@ -163,22 +162,6 @@ pub enum EpochFault {
     DeleteOutcomeUncertain,
 }
 
-/// Required whole-process response to an epoch fault.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code))]
-pub enum EpochAction {
-    /// Stop the whole NanoHost process and its epoch members.
-    TerminateProcess,
-}
-
-impl EpochFault {
-    /// Returns the fail-closed action for this fault.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn action(&self) -> EpochAction {
-        EpochAction::TerminateProcess
-    }
-}
-
 /// The coordinator writes them. Stop observations borrow a snapshot of the original binding.
 #[derive(Default)]
 pub struct EpochIncarnationBindings {
@@ -191,8 +174,6 @@ pub struct EpochIncarnationBindings {
     pub(super) default_slots: usize,
     /// Machine-derived upper bound for concurrent Sandboxes on this Host.
     pub(super) machine_max_sandboxes: usize,
-    #[cfg(test)]
-    pub(super) stopped: BTreeMap<String, SandboxIncarnation>,
 }
 
 /// One Epoch-local original reservation, held even when the provider reply is lost.
@@ -431,14 +412,6 @@ impl<T> WatchedTask<T> {
             .run_cancellable(wait)
             .await
             .map_err(|_| "standing_monitor_join_timed_out")
-    }
-
-    /// Observes only a ready JoinError, without waiting, catching panics or reading payloads.
-    pub(super) fn record_join_failure(&self, member: MemberFailureSubject) {
-        if self.is_finished() {
-            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-            let _ = self.poll_completion(&mut context, member);
-        }
     }
 
     /// Delegates to the same join for startup and the nonblocking diagnostic observation.

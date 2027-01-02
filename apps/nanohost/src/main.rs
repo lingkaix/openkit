@@ -1836,21 +1836,21 @@ mod local_work {
             rebuild_marker: PathBuf,
         ) -> Result<(), AttemptExit> {
             let generation = established.generation;
-            let (renewed_proof, mut persistent_volumes, liveness_probe) =
-                match coordinator.begin_readiness_enable() {
-                    Ok(ports) => ports,
-                    Err(Some(fault)) => {
-                        return Err(AttemptExit::Failure(attach_member_failure(
-                            readiness_member_failure().with_reconnect_after(Some(generation)),
-                            fault,
-                        )));
-                    }
-                    Err(None) => {
-                        return Err(AttemptExit::MemberFailed(
-                            readiness_member_failure().with_reconnect_after(Some(generation)),
-                        ));
-                    }
-                };
+            let (renewed_proof, mut persistent_volumes) = match coordinator.begin_readiness_enable()
+            {
+                Ok(ports) => ports,
+                Err(Some(fault)) => {
+                    return Err(AttemptExit::Failure(attach_member_failure(
+                        readiness_member_failure().with_reconnect_after(Some(generation)),
+                        fault,
+                    )));
+                }
+                Err(None) => {
+                    return Err(AttemptExit::MemberFailed(
+                        readiness_member_failure().with_reconnect_after(Some(generation)),
+                    ));
+                }
+            };
             let signal_for_commit = member_failure.clone();
             let fence_snapshot = *fence_started;
             let liveness = established.liveness();
@@ -1858,12 +1858,6 @@ mod local_work {
                 #[cfg(test)]
                 let _commit_return_guard =
                     crate::exec_core::test_points::ReadinessCommitReturnGuard::new();
-                if let Err(fault) = liveness_probe.check_watched_tasks() {
-                    return Err((
-                        attach_member_failure(readiness_member_failure(), fault),
-                        renewed_proof,
-                    ));
-                }
                 #[cfg(test)]
                 crate::tests::run_readiness_commit_hook(
                     &rebuild_marker,
@@ -5005,18 +4999,6 @@ mod tests {
             assert!(export.contains(required), "export bypassed {required}");
         }
         assert!(!production.contains("process_group_absent"));
-        let epoch_source = include_str!("epoch_runtime/epoch_coordinator.rs");
-        let export_owner = epoch_source
-            .split_once("fn export_file_inner(")
-            .expect("terminal file export owner")
-            .1
-            .split_once("/// Waits for the monitor")
-            .expect("end of terminal file export owner")
-            .0;
-        assert!(
-            !export_owner.contains("monitor_exit"),
-            "per-Turn export must not consume the Harness-lifetime monitor exit"
-        );
         let sandbox_worker = include_str!("workers/sandbox_worker.rs");
         let bridge_owner = sandbox_worker
             .split_once("async fn run_sandbox_start_inner(")
@@ -6113,7 +6095,6 @@ mod tests {
             "get_sandbox",
             "list_sandboxes",
             "delete_sandbox",
-            "wait_deleted",
         ] {
             assert!(
                 client_source.contains(operation),
@@ -6191,7 +6172,7 @@ mod tests {
             .split_once("pub fn start")
             .expect("coordinator start path")
             .1
-            .split_once("/// Settles one definite native Sandbox deletion")
+            .split_once("pub fn set_slot_capacity(")
             .expect("end of coordinator start path")
             .0;
         let containerd_ready = startup

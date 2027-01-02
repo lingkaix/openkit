@@ -30,7 +30,7 @@ pub(crate) use sandbox_worker::{
 pub(crate) use workspace_collect::TransferCollectWorkerDeps;
 
 #[cfg(test)]
+pub(crate) use fixtures::build_sandbox_worker_deps;
+#[cfg(test)]
 #[cfg(target_os = "linux")]
 pub(crate) use fixtures::session_registry;
-#[cfg(test)]
-pub(crate) use fixtures::{build_sandbox_worker_deps, execute_collect};

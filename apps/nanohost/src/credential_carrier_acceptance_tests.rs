@@ -432,36 +432,97 @@ fn credential_carrier_import_refuses_short_long_and_wrong_digest_bodies() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn credential_carrier_capture_refuses_copied_plaintext_without_publishing_bytes() {
-    let fixture = Fixture::new();
-    use crate::epoch_runtime::EpochCoordinator;
-
-    let (coordinator, worktree) =
-        EpochCoordinator::admitted_collection_fixture(&fixture.root.join("collection")).await;
-    let material = synthetic();
-    fs::write(worktree.join(component()), &material).unwrap();
-    let request_id = "ac".repeat(32);
-    let input = json!({
-        "requestId":request_id, "storageRef":"storage-one", "scopeDigest":format!("sha256:{}", "b".repeat(64)),
-        "attachmentGeneration":1, "sandboxId":EpochCoordinator::COLLECTION_FIXTURE_ID, "workSlot":"slotA", "collectionId":"synthetic",
-        "mode":"baseline", "acceptedBase":null, "previousHead":null,
-        "checkValues":{"runtimeEnv":[String::from_utf8(material.clone()).unwrap()],
-            "loopbackDigests":[format!("{:x}", Sha256::digest(synthetic())), format!("{:x}", Sha256::digest(synthetic()))]}
-    });
-    let delivery = crate::workers::execute_collect(&coordinator, &request_id, &input);
-    let crate::durable_store::WorkspaceCollectDelivery::Json { body, .. } = delivery else {
-        panic!("credential-bearing capture published a candidate");
+#[test]
+fn credential_carrier_capture_refuses_copied_plaintext_without_publishing_bytes() {
+    use crate::boundary_tests::core_connection_loss_tests::on_a_wide_stack;
+    use crate::boundary_tests::session_test_peer::FixtureRoot;
+    use crate::boundary_tests::test_support::session_fixture::{
+        admit, bind_collect_poll_peer, next_exit, open_session, run_live_collect_attempt,
+        sandbox_with_polling_worker, second_sandbox, storage_two_target_dir,
     };
-    let output: Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(output["outcome"], "credential_hit");
-    assert!(
-        !body
-            .windows(material.len())
-            .any(|window| window == material),
-        "capture result disclosed material"
-    );
-    assert_no_plaintext(&fixture.root.join("collection/scans"), &material);
+    use crate::contract::HostDesiredObject;
+    use crate::epoch_runtime::EpochCoordinator;
+    use crate::exec_core::{ControlAction, ExecutorOutcome};
+
+    on_a_wide_stack(|| async {
+        let root = FixtureRoot::new("cred-capture");
+        let collect_root = root.0.clone();
+        let (mut coordinator, _) = EpochCoordinator::collection_fixture(&collect_root);
+        coordinator.fixture_empty_stop_daemon(&collect_root);
+        coordinator.fixture_invalidation_reports(&collect_root);
+        coordinator.fixture_image_probe("/usr/bin/true".into());
+        let material = synthetic();
+        let (poll_peer, poll_driver, session_sender) = bind_collect_poll_peer(
+            &coordinator,
+            json!({
+                "runtimeEnv": [String::from_utf8(material.clone()).unwrap()],
+                "loopbackDigests": [
+                    format!("{:x}", Sha256::digest(synthetic())),
+                    format!("{:x}", Sha256::digest(synthetic())),
+                ]
+            }),
+        )
+        .await;
+        let (_, _, _gateway) = sandbox_with_polling_worker(&mut coordinator, &collect_root).await;
+        let (second, _) = second_sandbox(&mut coordinator, &collect_root);
+        let second_obj: HostDesiredObject = serde_json::from_value(second).unwrap();
+        let mut session = open_session(&collect_root, &collect_root.join("receipts"), &coordinator);
+        let (grant, loans) = admit(&mut session, second_obj.clone());
+        assert!(
+            session
+                .apply_control_actions(
+                    vec![ControlAction::SpawnAttempt { grant, loans }],
+                    None,
+                    None
+                )
+                .is_ok()
+        );
+        let start_exit =
+            tokio::time::timeout(std::time::Duration::from_secs(15), next_exit(&mut session))
+                .await
+                .expect("Sandbox create must finish before credential capture");
+        assert!(session.handle_attempt_exit(start_exit, None, None).is_ok());
+        let facts = session
+            .control
+            .sandbox_facts(&second_obj.id)
+            .cloned()
+            .expect("running Sandbox must have SandboxFacts");
+
+        let worktree =
+            storage_two_target_dir(&collect_root.join("volumes")).join("worktrees/slotA");
+        fs::create_dir_all(&worktree).unwrap();
+        fs::write(worktree.join(component()), &material).unwrap();
+
+        let scan_root = collect_root.join("scans");
+        let notice = run_live_collect_attempt(
+            &coordinator,
+            &poll_peer,
+            &session_sender,
+            &facts,
+            "ac".repeat(32),
+            1,
+            scan_root.clone(),
+            Some(facts.clone()),
+            Vec::new(),
+        )
+        .await;
+        let ExecutorOutcome::Succeeded { result } = notice.outcome() else {
+            panic!(
+                "credential-bearing capture did not return a refusal JSON outcome: {:?}",
+                notice.outcome()
+            );
+        };
+        assert_eq!(result["outcome"], "credential_hit");
+        let body = serde_json::to_vec(result).unwrap();
+        assert!(
+            !body
+                .windows(material.len())
+                .any(|window| window == material),
+            "capture result disclosed material"
+        );
+        assert_no_plaintext(&scan_root, &material);
+        poll_driver.abort();
+    });
 }
 
 /// Bounded to the fixture's private scan output; the intentionally contaminated source is excluded.

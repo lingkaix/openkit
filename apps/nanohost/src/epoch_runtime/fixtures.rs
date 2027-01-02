@@ -3,7 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Guard holding the live session `StandingResourceVault` mutex on an off-loop OS thread until
 /// dropped or `max_hold` elapses (U8 long-held vault lock witness fixture).
@@ -53,82 +53,15 @@ pub fn hold_session_vault(max_hold: Duration) -> VaultHoldGuard {
     }
 }
 
-use openshell_sdk::{OpenShellClient, SandboxRef};
+use openshell_sdk::OpenShellClient;
 use prost_types::Struct;
 
-use super::credential_carrier::{CredentialCarrier, CredentialMountView, StorageMount};
+use super::credential_carrier::StorageMount;
 use super::fault::EpochFault;
 use super::openshell_client::{
-    WorkerBootstrapMonitor, dormant_provider_create_inner, dormant_provider_import_inner,
+    dormant_provider_create_inner, dormant_provider_import_inner,
     storage_driver_config_for_projection,
 };
-use super::sandbox_bridge::OpenSandboxBridge;
-
-/// Separates native absence after a failed create from an Epoch-invalidating fault.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LifecycleEffectError {
-    /// The existing fail-stop fault still owns the complete Epoch.
-    Epoch(EpochFault),
-    /// Native absence is proved; the coordinator exposes this only after credential and attachment cleanup.
-    CreateCleanupProved,
-}
-
-impl From<EpochFault> for LifecycleEffectError {
-    fn from(fault: EpochFault) -> Self {
-        Self::Epoch(fault)
-    }
-}
-
-/// Keep present folds the template, envelope, Volume writer and carrier into
-/// one contract. The current wire stages these two parts of the same order.
-pub enum KeepPresent<T, E, A, C> {
-    Provision {
-        template: T,
-        envelope: E,
-        attachment: A,
-    },
-    Carry(C),
-}
-
-/// Physical readiness and shim readiness have different observations on the
-/// current wire. A provision result has no proof about the carrier.
-pub enum Present<S, B, M> {
-    Provisioned(S),
-    Carried { bridge: B, monitor: M },
-}
-
-/// The current wire orders carrier close separately from physical deletion.
-/// The Sandbox name is an opaque address from the admitted incarnation.
-pub enum KeepAbsent<'a, B> {
-    Carrier(B),
-    Sandbox {
-        name: &'a str,
-        expected_native_id: &'a str,
-        timeout: Duration,
-    },
-}
-
-/// Stop refusals before observation or at the terminal Epoch boundary.
-#[derive(Debug)]
-pub enum StopIncarnationError {
-    /// The request cannot act on the admitted original.
-    Refused,
-    /// The original remains unproved and the Epoch must end without a Stop result.
-    #[allow(dead_code)]
-    Epoch(EpochFault),
-}
-
-#[derive(Default)]
-pub struct IncarnationResources {
-    pub sandbox: Option<SandboxRef>,
-    pub bridge: Option<OpenSandboxBridge>,
-    pub bootstrap: Option<WorkerBootstrapMonitor>,
-    pub credentials: Option<CredentialCarrier>,
-    pub credential_view: Option<CredentialMountView>,
-    pub providers: Vec<crate::contract::StaticProviderBinding>,
-}
-
-pub const INCARNATION_STOP_ALLOWANCE: Duration = Duration::from_secs(90);
 
 /// Existing lifecycle state with optional delete-only, host-observed diagnostics.
 pub struct LifecycleEffectOutput {
@@ -136,43 +69,6 @@ pub struct LifecycleEffectOutput {
     pub state: String,
     /// Available exact-container observations, never lifecycle authority.
     pub resource_summary: Option<serde_json::Value>,
-}
-
-/// Races one bounded async backend call against both an absolute `deadline` and optional `cancel` (G4, G8).
-pub(super) async fn race_cancel_deadline<F, T>(
-    fut: F,
-    deadline: Instant,
-    cancel: Option<(&AtomicBool, &tokio::sync::Notify)>,
-) -> Result<T, &'static str>
-where
-    F: std::future::Future<Output = T>,
-{
-    if cancel.is_some_and(|(flag, _)| flag.load(Ordering::SeqCst)) {
-        return Err("cancelled");
-    }
-    if Instant::now() >= deadline {
-        return Err("deadline exceeded");
-    }
-    let bound = crate::exec_core::ExecDeadline::from_std_deadline(deadline);
-    if let Some((flag, notify)) = cancel {
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        notified.as_mut().enable();
-        if flag.load(Ordering::SeqCst) {
-            return Err("cancelled");
-        }
-        tokio::select! {
-            biased;
-            () = &mut notified => Err("cancelled"),
-            _ = bound.wait_until_aborted() => Err("deadline exceeded"),
-            value = fut => Ok(value),
-        }
-    } else {
-        bound
-            .run_cancellable(fut)
-            .await
-            .map_err(|_| "deadline exceeded")
-    }
 }
 
 /// Builds the sole NanoHost-generated Docker bind envelope for retained volumes.
@@ -196,14 +92,6 @@ pub(crate) async fn dormant_provider_create(
     provider: openshell_sdk::raw::proto::Provider,
 ) -> Result<serde_json::Value, crate::contract::ProviderRefusal> {
     dormant_provider_create_inner(client, deployment, provider).await
-}
-
-/// Exercises the production completion point without exposing it as a runtime interface.
-pub(super) fn fixture_finished_watched_task(
-    tasks: &super::openshell_client::HarnessTaskHandles,
-) -> crate::contract::MemberFailure {
-    super::epoch_coordinator::finished_watched_task(tasks)
-        .expect("fixture must establish actual task completion")
 }
 
 pub mod tests {

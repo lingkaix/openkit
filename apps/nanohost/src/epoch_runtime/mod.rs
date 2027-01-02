@@ -32,13 +32,11 @@ pub(crate) use docker_image::DockerImageBackend;
 pub(crate) use docker_ingress::DockerIngressHandle;
 
 #[cfg(test)]
-pub(crate) use environment_provider::{
-    AbsenceProof, Absent, EnvironmentProvider, ProviderInventory,
-};
+pub(crate) use environment_provider::{AbsenceProof, Absent, EnvironmentProvider};
 #[cfg(test)]
 pub(crate) use fixtures::{
-    KeepAbsent, KeepPresent, LifecycleEffectError, LifecycleEffectOutput, Present,
-    dormant_provider_create, dormant_provider_import, storage_driver_config, tests,
+    LifecycleEffectOutput, dormant_provider_create, dormant_provider_import, storage_driver_config,
+    tests,
 };
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -56,19 +54,15 @@ pub(crate) use epoch_evidence::observe_recovery_at;
 #[cfg(test)]
 pub(crate) use epoch_evidence::{clear_fence_started_at, record_fence_started_at};
 
-#[cfg(test)]
-pub(crate) use fault::{
-    CreateCertaintyLossPoint, REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE, STARTUP_READINESS_HARD_LIMIT,
-};
 pub(crate) use fault::{EpochFault, MemberFailureSignal};
+#[cfg(test)]
+pub(crate) use fault::{REFERENCE_IMPORT_CLEANUP_PROVED_FAILURE, STARTUP_READINESS_HARD_LIMIT};
 
+#[cfg(test)]
+pub(crate) use openshell_client::observed_release_identity;
 pub(crate) use openshell_client::{
     IncarnationCreate, IncarnationCreateFailure, NanoHostOpenShellClient,
     StaticProviderActivationError,
-};
-#[cfg(test)]
-pub(crate) use openshell_client::{
-    LifecycleEffectKind, LifecycleEffectRequest, observed_release_identity,
 };
 
 #[cfg(test)]

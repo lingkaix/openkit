@@ -55,14 +55,6 @@ pub const MAX_INFERENCE_WRITE_BYTES: usize = 64 * 1024;
 #[cfg_attr(not(test), allow(dead_code))]
 pub const HTTP2_PRIORITY_ENABLED: bool = false;
 
-/// Normal bridge re-establishment target.
-#[cfg_attr(not(test), allow(dead_code))]
-pub const BRIDGE_REESTABLISH_TARGET: Duration = Duration::from_secs(30);
-
-/// Hard bridge re-establishment deadline.
-#[cfg_attr(not(test), allow(dead_code))]
-pub const BRIDGE_REESTABLISH_HARD_BOUND: Duration = Duration::from_secs(120);
-
 /// Streaming chunk size for file transfer and credential carrier writes.
 pub const CHUNK_BYTES: usize = 64 * 1024;
 
@@ -423,11 +415,8 @@ impl MemberFailureSubject {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberProofKind {
     WaitError,
-    LockFailure,
     MonitorDisconnected,
     HealthCheckFailed,
-    #[cfg(test)]
-    TasksAbsent,
 }
 
 impl MemberProofKind {
@@ -435,11 +424,8 @@ impl MemberProofKind {
     pub const fn token(self) -> &'static str {
         match self {
             Self::WaitError => "wait-error",
-            Self::LockFailure => "lock-failure",
             Self::MonitorDisconnected => "monitor-disconnected",
             Self::HealthCheckFailed => "health-check-failed",
-            #[cfg(test)]
-            Self::TasksAbsent => "tasks-absent",
         }
     }
 }
@@ -449,7 +435,6 @@ impl MemberProofKind {
 pub enum MemberObservation {
     ExitCode(u8),
     Signal(u8),
-    Finished,
     ProofUnavailable(MemberProofKind),
 }
 
@@ -486,7 +471,6 @@ impl MemberFailure {
             MemberObservation::Signal(signal) => {
                 format!("subject={subject} observation=signal signal={signal}")
             }
-            MemberObservation::Finished => format!("subject={subject} observation=finished"),
             MemberObservation::ProofUnavailable(kind) => format!(
                 "subject={subject} observation=proof-unavailable proof={}",
                 kind.token()

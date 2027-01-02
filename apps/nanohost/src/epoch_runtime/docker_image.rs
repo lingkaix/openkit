@@ -15,21 +15,8 @@ use std::time::{Duration, Instant};
 
 use crate::durable_store::{ImageStore, OciArchive, StoreError};
 
-/// Absolute hard bound shared by archive-name verification and one cold image load.
-pub const MID_EPOCH_IMPORT_TIMEOUT: Duration = Duration::from_secs(300);
-
 /// Separate per-command bound for small image metadata replies and post-load inspection.
 pub(super) const IMAGE_METADATA_TIMEOUT: Duration = Duration::from_secs(45);
-
-/// Attempt-local image import outcome.
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AttemptImportOutcome {
-    /// The exact digest was already present in the current private backend.
-    AlreadyPresent,
-    /// Verified store content was imported and re-verified.
-    Imported,
-}
 
 /// Fail-closed local image-import errors that do not invalidate a healthy epoch.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -51,24 +38,6 @@ impl From<StoreError> for ImageImportError {
     fn from(_: StoreError) -> Self {
         Self::Store
     }
-}
-
-/// Minimum private-backend image operations used by readiness and attempts.
-#[cfg_attr(not(test), allow(dead_code))]
-pub trait ImageBackend {
-    /// Returns whether the exact digest is already installed.
-    fn contains_digest(&mut self, digest: &str) -> Result<bool, ImageImportError>;
-
-    /// Imports verified inert content within the caller's hard bound.
-    fn import_verified(
-        &mut self,
-        digest: &str,
-        content: File,
-        timeout: Duration,
-    ) -> Result<(), ImageImportError>;
-
-    /// Returns the backend's exact installed image digest.
-    fn inspect_digest(&mut self, digest: &str) -> Result<String, ImageImportError>;
 }
 
 /// Captures one small Docker metadata reply under the build and per-command bounds.
@@ -155,37 +124,6 @@ fn run_image_metadata_command_cancellable(
     }
 }
 
-fn run_bounded_probe(command: Command, deadline: Instant) -> Result<bool, ImageImportError> {
-    run_bounded_probe_cancellable(command, deadline, None)
-}
-
-/// Waits for one presence probe through `ExecDeadline::spawn_pgid` (R5 / G8).
-fn run_bounded_probe_cancellable(
-    mut command: Command,
-    deadline: Instant,
-    cancelled: Option<&AtomicBool>,
-) -> Result<bool, ImageImportError> {
-    if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) || Instant::now() >= deadline {
-        return Err(ImageImportError::Probe);
-    }
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
-    let bound = crate::exec_core::ExecDeadline::from_std_deadline(deadline);
-    let registered = bound
-        .spawn_pgid(&mut command)
-        .map_err(|_| ImageImportError::Probe)?
-        .map_err(|_| ImageImportError::Probe)?;
-    let status = registered
-        .wait_blocking()
-        .map_err(|_| ImageImportError::Probe)?;
-    if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-        return Err(ImageImportError::Probe);
-    }
-    Ok(status.success())
-}
-
 /// Direct Docker CLI projection bound to the epoch-private socket.
 #[derive(Clone)]
 pub struct DockerImageBackend {
@@ -237,71 +175,10 @@ impl DockerImageBackend {
         }
         Ok(())
     }
-
-    /// Reads the selected manifest descriptor, never a configuration ID or mutable tag identity.
-    fn inspect_manifest(
-        &self,
-        reference: &str,
-        deadline: Instant,
-    ) -> Result<String, ImageImportError> {
-        self.inspect_manifest_cancellable(reference, deadline, None)
-    }
-
-    fn inspect_manifest_cancellable(
-        &self,
-        reference: &str,
-        deadline: Instant,
-        cancelled: Option<&AtomicBool>,
-    ) -> Result<String, ImageImportError> {
-        let mut command = self.command();
-        command.args([
-            "image",
-            "inspect",
-            "--format",
-            "{{.Descriptor.digest}}",
-            reference,
-        ]);
-        let output = run_image_metadata_command_cancellable(command, deadline, cancelled)?;
-        let digest = output.trim();
-        if !is_canonical_local_digest(digest) {
-            return Err(ImageImportError::DigestMismatch);
-        }
-        Ok(digest.to_string())
-    }
 }
 
 #[cfg(test)]
 mod fixtures;
-
-/// Aborts local archive validation promptly when cancellation is signalled before backend contact (G8).
-struct CancellableReadSeek<'a, R> {
-    inner: &'a mut R,
-    cancelled: Option<&'a AtomicBool>,
-}
-
-impl<R: Read> Read for CancellableReadSeek<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self
-            .cancelled
-            .is_some_and(|flag| flag.load(Ordering::SeqCst))
-        {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-        }
-        self.inner.read(buf)
-    }
-}
-
-impl<R: Seek> Seek for CancellableReadSeek<'_, R> {
-    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
-        if self
-            .cancelled
-            .is_some_and(|flag| flag.load(Ordering::SeqCst))
-        {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
-        }
-        self.inner.seek(pos)
-    }
-}
 
 /// Aborts local archive validation promptly when `ExecutionContext` aborts before backend contact (C7, A10).
 struct CancellableReadSeekExecCtx<'a, R> {
@@ -484,14 +361,6 @@ impl DockerImageBackend {
         }
         self.inspect_manifest_with_ctx(alias, ctx).map(Some)
     }
-}
-
-#[allow(clippy::enum_variant_names)]
-enum GatedLoadError {
-    CancelledBeforeContact,
-    DeadlineBeforeContact,
-    FailedBeforeContact,
-    FailedAfterContact,
 }
 
 impl DockerImageBackend {
@@ -687,142 +556,6 @@ impl crate::durable_store::ImageBackendOps for DockerImageBackend {
         )
         .map_err(|_| crate::durable_store::AcquisitionError::InvalidOciResult)
     }
-}
-
-impl DockerImageBackend {
-    /// Loads verified content without extending the caller's absolute deadline.
-    pub(super) fn import_verified_before(
-        &self,
-        content: File,
-        deadline: Instant,
-    ) -> Result<(), ImageImportError> {
-        self.import_verified_gated(content, deadline, None, None)
-            .map_err(|_| ImageImportError::Load)
-    }
-
-    /// Enforces `ImageLoadGate` after local archive validation, flips `backend_contacted`
-    /// exclusively upon `Command::spawn` returning `Ok(child)`, and actively kills and reaps
-    /// the spawned child on `CancelAttempt` or `deadline` (G2, G3, G4, G8, SUP-STAGE3-G8-B6-1213).
-    fn import_verified_gated(
-        &self,
-        mut content: File,
-        deadline: Instant,
-        cancelled: Option<&AtomicBool>,
-        backend_contacted: Option<&AtomicBool>,
-    ) -> Result<(), GatedLoadError> {
-        let deadline = deadline.min(Instant::now() + MID_EPOCH_IMPORT_TIMEOUT);
-        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-            return Err(GatedLoadError::CancelledBeforeContact);
-        }
-        if Instant::now() >= deadline {
-            return Err(GatedLoadError::DeadlineBeforeContact);
-        }
-        {
-            let mut reader = CancellableReadSeek {
-                inner: &mut content,
-                cancelled,
-            };
-            if OciArchive::verify_raw_import_names_before(&mut reader, deadline).is_err() {
-                return Err(
-                    if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-                        GatedLoadError::CancelledBeforeContact
-                    } else if Instant::now() >= deadline {
-                        GatedLoadError::DeadlineBeforeContact
-                    } else {
-                        GatedLoadError::FailedBeforeContact
-                    },
-                );
-            }
-        }
-        // Single ImageLoadGate immediately before physical backend spawn (G2).
-        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-            return Err(GatedLoadError::CancelledBeforeContact);
-        }
-        if Instant::now() >= deadline {
-            return Err(GatedLoadError::DeadlineBeforeContact);
-        }
-        let mut cmd = self.command();
-        cmd.args(["image", "load"])
-            .stdin(Stdio::from(content))
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit());
-        let bound = crate::exec_core::ExecDeadline::from_std_deadline(deadline);
-        let registered = bound
-            .spawn_pgid_notifying(&mut cmd, backend_contacted)
-            .map_err(|_| GatedLoadError::FailedBeforeContact)?
-            .map_err(|_| GatedLoadError::FailedBeforeContact)?;
-        let ok = registered
-            .wait_blocking()
-            .is_ok_and(|status| status.success())
-            && !cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst));
-        if ok {
-            Ok(())
-        } else {
-            Err(GatedLoadError::FailedAfterContact)
-        }
-    }
-}
-
-impl ImageBackend for DockerImageBackend {
-    /// Probes exact image presence without retrieval.
-    fn contains_digest(&mut self, digest: &str) -> Result<bool, ImageImportError> {
-        #[cfg(test)]
-        let budget = self.probe_budget;
-        #[cfg(not(test))]
-        let budget = IMAGE_METADATA_TIMEOUT;
-        let mut command = self.command();
-        command.args(["image", "inspect", digest]);
-        run_bounded_probe(command, Instant::now() + budget).map_err(|_| ImageImportError::Probe)
-    }
-
-    /// Loads an OCI archive into the private daemon within the hard bound.
-    fn import_verified(
-        &mut self,
-        _digest: &str,
-        content: File,
-        import_timeout: Duration,
-    ) -> Result<(), ImageImportError> {
-        self.import_verified_before(
-            content,
-            Instant::now() + import_timeout.min(MID_EPOCH_IMPORT_TIMEOUT),
-        )
-    }
-
-    /// Re-verifies the installed manifest digest through the private daemon.
-    fn inspect_digest(&mut self, digest: &str) -> Result<String, ImageImportError> {
-        let actual = self.inspect_manifest(digest, Instant::now() + IMAGE_METADATA_TIMEOUT)?;
-        if actual == digest {
-            Ok(actual)
-        } else {
-            Err(ImageImportError::DigestMismatch)
-        }
-    }
-}
-
-/// Imports one already-authorized attempt digest without changing epoch identity.
-///
-/// # Errors
-///
-/// Returns an attempt-local failure for store failure, backend failure, timeout,
-/// or post-import mismatch.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn import_attempt_image<B: ImageBackend>(
-    store: &ImageStore,
-    digest: &str,
-    backend: &mut B,
-) -> Result<AttemptImportOutcome, ImageImportError> {
-    let content = store.read_verified(digest)?;
-    if backend.contains_digest(digest)? {
-        if backend.inspect_digest(digest)? != digest {
-            return Err(ImageImportError::DigestMismatch);
-        }
-        return Ok(AttemptImportOutcome::AlreadyPresent);
-    }
-    backend.import_verified(digest, content, MID_EPOCH_IMPORT_TIMEOUT)?;
-    if backend.inspect_digest(digest)? != digest {
-        return Err(ImageImportError::DigestMismatch);
-    }
-    Ok(AttemptImportOutcome::Imported)
 }
 
 /// Returns whether an acquire reference is an exact local-only content digest.

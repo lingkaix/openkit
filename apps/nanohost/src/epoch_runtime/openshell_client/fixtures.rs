@@ -1,158 +1,23 @@
 //! Test-only fixtures for `epoch_runtime::openshell_client`.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use openshell_sdk::raw::proto::SandboxPolicy;
 use openshell_sdk::{OpenShellClient, SandboxRef, SandboxSpec};
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
 
 use crate::contract::{AddressError, BoundAddress, IncarnationRow, ProviderScope};
-use crate::exec_core::{EpochCancelToken, ExecDeadline, OwnerBudget, SystemClock};
+use crate::exec_core::ExecDeadline;
 
 use super::{
-    Absent, BRIDGE_REESTABLISH_HARD_BOUND, EpochFault, ExecSandboxInteractiveResult,
-    HarnessTaskHandles, IncarnationCreate, IncarnationCreateFailure, LifecycleEffectError,
-    LifecycleEffectRequest, LifecycleEffectResult, NanoHostOpenShellClient, OpenSandboxBridge,
-    OuterRouteProjection, ProviderInventory, StorageMount, WatchedTask, WorkerBootstrapCompletion,
-    WorkerBootstrapMonitor, WorkerBootstrapRequest,
+    Absent, EpochFault, IncarnationCreate, IncarnationCreateFailure, NanoHostOpenShellClient,
+    ProviderInventory, StorageMount,
 };
 
-impl WorkerBootstrapMonitor {
-    pub fn task_handles(&self) -> Option<HarnessTaskHandles> {
-        Some((self.response.clone(), self.bridge_route.clone()?))
-    }
-
-    /// Creates a real response-task monitor for coordinator lifecycle regressions.
-    pub(crate) fn from_test_task(
-        response: JoinHandle<Result<WorkerBootstrapCompletion, EpochFault>>,
-        bridge_route: WatchedTask<Result<(), h2::Error>>,
-    ) -> Self {
-        Self {
-            response: WatchedTask::new(response),
-            bridge_route: Some(bridge_route),
-        }
-    }
-}
-
 impl NanoHostOpenShellClient {
-    pub async fn remove_static_providers(
-        &self,
-        bindings: &[crate::contract::StaticProviderBinding],
-    ) -> Result<(), EpochFault> {
-        self.remove_static_providers_inner(bindings).await
-    }
-
-    pub(crate) async fn create_sandbox(
-        &self,
-        spec: SandboxSpec,
-        policy: SandboxPolicy,
-        attempt_lineage: &str,
-        storage_mounts: &[StorageMount],
-    ) -> Result<SandboxRef, LifecycleEffectError> {
-        self.create_sandbox_inner(spec, policy, attempt_lineage, storage_mounts)
-            .await
-    }
-
     pub(crate) async fn get_sandbox(&self, name: &str) -> Result<SandboxRef, EpochFault> {
         self.get_sandbox_inner(name).await
-    }
-
-    pub(crate) async fn delete_sandbox(
-        &self,
-        name: &str,
-        expected_native_id: Option<&str>,
-        timeout: Duration,
-    ) -> Result<(), EpochFault> {
-        self.delete_sandbox_inner(name, expected_native_id, timeout)
-            .await
-    }
-
-    pub(crate) async fn wait_deleted(
-        &self,
-        name: &str,
-        timeout: Duration,
-    ) -> Result<(), EpochFault> {
-        self.wait_deleted_inner(name, timeout).await
-    }
-
-    pub async fn open_sandbox_bridge(
-        &self,
-        sandbox_name: &str,
-        sandbox_id: &str,
-        sandbox_integration_binding_ref: String,
-        sandbox_binding_ref: String,
-        route_projection: OuterRouteProjection,
-    ) -> Result<(OpenSandboxBridge, WatchedTask<Result<(), h2::Error>>), EpochFault> {
-        let deadline = ExecDeadline::from_budget(
-            OwnerBudget::new(BRIDGE_REESTABLISH_HARD_BOUND.as_millis() as u64, None, None),
-            Arc::new(SystemClock::new()),
-            EpochCancelToken::new(),
-        );
-        self.open_sandbox_bridge_inner(
-            &deadline,
-            sandbox_name,
-            sandbox_id,
-            sandbox_integration_binding_ref,
-            sandbox_binding_ref,
-            route_projection,
-        )
-        .await
-    }
-
-    pub async fn execute_lifecycle_effect(
-        &self,
-        request: &LifecycleEffectRequest,
-        create: Option<(SandboxSpec, SandboxPolicy, Vec<StorageMount>)>,
-        bridge: Option<OpenSandboxBridge>,
-        worker_bootstrap: Option<WorkerBootstrapRequest>,
-        route_projection: Option<OuterRouteProjection>,
-        deletion_target: Option<(&str, Duration)>,
-    ) -> Result<LifecycleEffectResult, EpochFault> {
-        self.execute_lifecycle_effect_inner(
-            request,
-            create,
-            bridge,
-            worker_bootstrap,
-            route_projection,
-            deletion_target,
-        )
-        .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn exec_sandbox_interactive(
-        &self,
-        sandbox_name: &str,
-        command: &[String],
-        stdin: &mut (dyn Read + Send),
-        stdin_length: usize,
-        stdout: &mut (dyn Write + Send),
-        output_limit: usize,
-    ) -> Result<ExecSandboxInteractiveResult, EpochFault> {
-        self.exec_sandbox_interactive_inner(
-            None,
-            sandbox_name,
-            command,
-            stdin,
-            stdin_length,
-            stdout,
-            output_limit,
-        )
-        .await
-    }
-
-    pub async fn exec_sandbox_worker_bootstrap(
-        &self,
-        request: WorkerBootstrapRequest,
-        sandbox_name: &str,
-    ) -> Result<WorkerBootstrapMonitor, EpochFault> {
-        self.exec_sandbox_worker_bootstrap_inner(None, request, sandbox_name)
-            .await
     }
 
     pub(crate) async fn inspect_incarnation(
@@ -210,13 +75,6 @@ impl NanoHostOpenShellClient {
         .await
     }
 
-    pub async fn observe_create_rejection_scope(
-        &self,
-        bound: &BoundAddress<'_, '_>,
-    ) -> Result<Option<SandboxRef>, &'static str> {
-        self.observe_create_rejection_scope_inner(bound).await
-    }
-
     pub(crate) async fn inventory_incarnations(
         &self,
         scope: ProviderScope<'_>,
@@ -242,20 +100,6 @@ impl NanoHostOpenShellClient {
             original_attachment_generation,
         )
         .await
-    }
-
-    /// Reports the actual accepted identity before readiness polling in the stock fixture.
-    pub(crate) fn fixture_track_accepted_create(
-        &mut self,
-    ) -> mpsc::UnboundedReceiver<(String, String)> {
-        let (sender, receiver) = mpsc::unbounded_channel();
-        self.fixture_accepted_create = Some(sender);
-        receiver
-    }
-
-    /// Shortens only the test caller's accepted-Create readiness deadline.
-    pub fn fixture_create_ready_timeout(&mut self, timeout: Duration) {
-        self.ready_timeout = timeout;
     }
 
     /// Installs a fixture-owned channel at the external Gateway boundary.

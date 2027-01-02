@@ -2,14 +2,12 @@
 
 #![allow(dead_code, clippy::assertions_on_constants)]
 
-use std::collections::VecDeque;
 use std::future::Future;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Duration;
 
 use bytes::Bytes;
 use h2::server::SendResponse;
@@ -25,9 +23,8 @@ use super::fault::{WatchedTask, record_task_abort};
 use super::route_projection::OuterRouteProjection;
 #[cfg(test)]
 use crate::contract::{
-    BRIDGE_REESTABLISH_HARD_BOUND, BRIDGE_REESTABLISH_TARGET, CAPABILITY_IN_FLIGHT_BYTES,
-    HTTP2_PRIORITY_ENABLED, INFERENCE_IN_FLIGHT_BYTES, NANOHOST_CONTROL_IN_FLIGHT_BYTES,
-    OUTER_MAX_CONCURRENT_STREAMS, WORKER_CONTROL_IN_FLIGHT_BYTES,
+    CAPABILITY_IN_FLIGHT_BYTES, HTTP2_PRIORITY_ENABLED, INFERENCE_IN_FLIGHT_BYTES,
+    NANOHOST_CONTROL_IN_FLIGHT_BYTES, OUTER_MAX_CONCURRENT_STREAMS, WORKER_CONTROL_IN_FLIGHT_BYTES,
 };
 #[cfg(test)]
 use crate::contract::{
@@ -38,8 +35,6 @@ use crate::contract::{MemberFailureSubject, RouteFamily};
 use crate::exec_core::{FileStage, VerifiedFile};
 
 pub const FORWARD_FRAME_CHANNEL_CAPACITY: usize = 4;
-const PRODUCED_FACT_CAPACITY_BYTES: usize = 8 * 1024 * 1024;
-const PRODUCED_FACT_MAX_AGE: Duration = Duration::from_secs(300);
 const EFFECT_REFERENCE_MAX_BYTES: usize = 4096;
 pub const FILE_EFFECT_MAX_BYTES: u64 = crate::contract::Contract::EVIDENCE_BYTES;
 const FILE_EFFECT_HELPER: &str = "/usr/local/bin/openkit-file-effect";
@@ -537,60 +532,6 @@ pub struct BridgeBinding {
     pub supervisor_session_id: String,
 }
 
-/// Holds the predecessor fence before admitting one exact-lineage successor.
-pub struct BridgePredecessorFence {
-    binding: BridgeBinding,
-    predecessor_closed: bool,
-}
-
-impl BridgePredecessorFence {
-    /// Creates a fence for one still-open predecessor pair.
-    pub fn new(binding: BridgeBinding) -> Self {
-        Self {
-            binding,
-            predecessor_closed: false,
-        }
-    }
-
-    /// Records definite predecessor closure.
-    pub fn close_predecessor(&mut self) {
-        self.predecessor_closed = true;
-    }
-
-    /// Admits one exact-lineage successor only after predecessor closure.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error while the predecessor is open or the binding differs.
-    pub fn begin_successor(
-        &self,
-        binding: BridgeBinding,
-    ) -> Result<ActiveSandboxBridge, &'static str> {
-        if !self.predecessor_closed {
-            return Err("bridge predecessor remains open");
-        }
-        if binding != self.binding {
-            return Err("bridge successor binding mismatch");
-        }
-        Ok(ActiveSandboxBridge)
-    }
-}
-
-/// Observable single-pair, zero-replay successor state.
-pub struct ActiveSandboxBridge;
-
-impl ActiveSandboxBridge {
-    /// Returns the mandatory one current stock pair.
-    pub fn current_pair_count(&self) -> usize {
-        1
-    }
-
-    /// Returns the forbidden logical replay count.
-    pub fn replayed_request_count(&self) -> usize {
-        0
-    }
-}
-
 /// Bounded non-authoritative carriage evidence for one file or immutable reference effect.
 pub struct EffectCarriage {
     request_id: String,
@@ -946,76 +887,6 @@ pub fn stage_export(
     })
 }
 
-/// Bounded ordered epoch-local runtime-produced candidate facts.
-pub struct ProducedFactBuffer {
-    epoch_id: String,
-    facts: VecDeque<(Duration, Vec<u8>)>,
-    bytes: usize,
-    ended: bool,
-}
-
-impl ProducedFactBuffer {
-    /// Creates an empty buffer owned by one Runtime Epoch identity.
-    pub fn new(epoch_id: &str) -> Self {
-        Self {
-            epoch_id: epoch_id.to_string(),
-            facts: VecDeque::new(),
-            bytes: 0,
-            ended: false,
-        }
-    }
-
-    /// Appends one fact without exceeding the 8 MiB sandbox ceiling.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error after epoch end or before an append would exceed the ceiling.
-    pub fn push(&mut self, observed_at: Duration, fact: Vec<u8>) -> Result<(), &'static str> {
-        if self.ended {
-            return Err("produced-fact epoch ended");
-        }
-        let Some(bytes) = self.bytes.checked_add(fact.len()) else {
-            return Err("produced-fact buffer full");
-        };
-        if bytes > PRODUCED_FACT_CAPACITY_BYTES {
-            return Err("produced-fact buffer full");
-        }
-        self.bytes = bytes;
-        self.facts.push_back((observed_at, fact));
-        Ok(())
-    }
-
-    /// Removes all facts in insertion order while they remain inside the age bound.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error without dropping data when the oldest fact is 300 seconds old.
-    pub fn take(&mut self, now: Duration) -> Result<Vec<Vec<u8>>, &'static str> {
-        if self.facts.front().is_some_and(|(observed_at, _)| {
-            now.checked_sub(*observed_at)
-                .is_some_and(|age| age >= PRODUCED_FACT_MAX_AGE)
-        }) {
-            return Err("produced-fact buffer expired");
-        }
-        self.bytes = 0;
-        Ok(self.facts.drain(..).map(|(_, fact)| fact).collect())
-    }
-
-    /// Ends and clears the buffer only for its exact owning epoch.
-    pub fn end_epoch(&mut self, epoch_id: &str) {
-        if epoch_id == self.epoch_id {
-            self.facts.clear();
-            self.bytes = 0;
-            self.ended = true;
-        }
-    }
-
-    /// Returns whether no produced fact remains buffered.
-    pub fn is_empty(&self) -> bool {
-        self.facts.is_empty()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
@@ -1032,14 +903,13 @@ mod tests {
     use tokio::sync::{Notify, Semaphore, mpsc};
 
     use super::{
-        BRIDGE_REESTABLISH_TARGET, BridgeBinding, BridgePredecessorFence,
         CAPABILITY_IN_FLIGHT_BYTES, CONNECTION_RECEIVE_WINDOW_BYTES, EffectCarriage,
         FILE_EFFECT_MAX_BYTES, FileEffectKind, FileEffectPresence, FileEffectRequest,
         HTTP2_PRIORITY_ENABLED, INFERENCE_IN_FLIGHT_BYTES, MAX_INFERENCE_WRITE_BYTES,
         NANOHOST_CONTROL_IN_FLIGHT_BYTES, NESTED_MAX_CONCURRENT_STREAMS,
-        OUTER_MAX_CONCURRENT_STREAMS, PER_STREAM_RECEIVE_WINDOW_BYTES, ProducedFactBuffer,
-        RouteFamily, TcpForwardByteStream, WORKER_CONTROL_IN_FLIGHT_BYTES, route_family,
-        route_stream_limit, serve_sandbox_http2,
+        OUTER_MAX_CONCURRENT_STREAMS, PER_STREAM_RECEIVE_WINDOW_BYTES, RouteFamily,
+        TcpForwardByteStream, WORKER_CONTROL_IN_FLIGHT_BYTES, route_family, route_stream_limit,
+        serve_sandbox_http2,
     };
 
     #[test]
@@ -1751,66 +1621,6 @@ mod tests {
                 .expect_err("status must fail bytes")
                 .kind(),
             ErrorKind::ConnectionAborted
-        );
-    }
-
-    #[test]
-    fn wp4_produced_facts_are_ordered_bounded_and_epoch_local() {
-        let mut facts = ProducedFactBuffer::new("epoch-a");
-        facts
-            .push(Duration::ZERO, b"first".to_vec())
-            .expect("first fact");
-        facts
-            .push(Duration::from_secs(1), b"second".to_vec())
-            .expect("second fact");
-        assert_eq!(
-            facts
-                .take(Duration::from_secs(2))
-                .expect("facts inside age bound"),
-            vec![b"first".to_vec(), b"second".to_vec()]
-        );
-        assert!(
-            facts
-                .push(Duration::ZERO, vec![0_u8; 8 * 1024 * 1024 + 1])
-                .is_err()
-        );
-        let mut expired = ProducedFactBuffer::new("epoch-a");
-        expired
-            .push(Duration::ZERO, b"stale".to_vec())
-            .expect("stale fixture");
-        assert!(expired.take(Duration::from_secs(300)).is_err());
-        expired.end_epoch("epoch-a");
-        assert!(expired.is_empty());
-        assert!(
-            expired
-                .push(Duration::from_secs(1), b"late".to_vec())
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn wp4_successor_waits_for_exact_predecessor_closure_without_replay_or_second_pair() {
-        let binding = BridgeBinding {
-            epoch_id: "epoch-a".into(),
-            gateway_id: "gateway-a".into(),
-            lease_id: "lease-a".into(),
-            package_snapshot_id: "package-a".into(),
-            route_bindings_digest: "routes-a".into(),
-            sandbox_principal: "sandbox-a".into(),
-            supervisor_session_id: "supervisor-a".into(),
-        };
-        let mut fence = BridgePredecessorFence::new(binding.clone());
-        assert!(fence.begin_successor(binding.clone()).is_err());
-        fence.close_predecessor();
-        let successor = fence
-            .begin_successor(binding)
-            .expect("closed predecessor admits successor");
-        assert_eq!(successor.current_pair_count(), 1);
-        assert_eq!(successor.replayed_request_count(), 0);
-        assert_eq!(BRIDGE_REESTABLISH_TARGET, Duration::from_secs(30));
-        assert_eq!(
-            super::BRIDGE_REESTABLISH_HARD_BOUND,
-            Duration::from_secs(120)
         );
     }
 

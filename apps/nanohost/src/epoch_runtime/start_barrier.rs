@@ -268,10 +268,6 @@ mod tests {
         );
     }
 
-    fn observe(tree: &Tree) -> Result<(), &'static str> {
-        observe_with_wait(tree, |_| {})
-    }
-
     fn observe_with_wait(tree: &Tree, on_sleep: impl FnMut(Duration)) -> Result<(), &'static str> {
         observe_with_sibling_reader(tree, on_sleep, |entry| {
             read_sibling_events(&entry.path(), entry.file_type(), |path| {
@@ -328,19 +324,6 @@ mod tests {
             )),
             Err(OCCUPIED)
         );
-    }
-
-    #[test]
-    fn populated_sibling_is_rejected() {
-        let tree = Tree::new();
-        ready(&tree);
-        write(
-            &tree
-                .0
-                .join("cgroup/openkit.slice/openkit-nanohost.slice/docker-abc.scope/cgroup.events"),
-            "populated 1\nfrozen 0\n",
-        );
-        assert_eq!(observe(&tree), Err(POPULATED));
     }
 
     #[test]

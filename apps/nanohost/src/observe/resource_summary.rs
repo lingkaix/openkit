@@ -322,32 +322,6 @@ pub(super) async fn observe_credential_mounts_with_handle(
         .flatten()
 }
 
-/// Test-only no-handle entry point retained for legacy test fixtures; production always passes `&AttemptHandle`.
-#[cfg_attr(not(test), allow(dead_code))]
-pub async fn observe_credential_mounts(
-    ctx: &crate::exec_core::ExecCtx,
-    socket: &std::path::Path,
-    sandbox_id: &str,
-    sandbox_name: &str,
-) -> Option<serde_json::Value> {
-    #[cfg(test)]
-    {
-        let socket = socket.to_path_buf();
-        let sandbox_id = sandbox_id.to_owned();
-        let sandbox_name = sandbox_name.to_owned();
-        run_with_test_handle(ctx, move |handle| async move {
-            observe_credential_mounts_with_handle(&handle, &socket, &sandbox_id, &sandbox_name)
-                .await
-        })
-        .await
-    }
-    #[cfg(not(test))]
-    {
-        let _ = (ctx, socket, sandbox_id, sandbox_name);
-        None
-    }
-}
-
 /// Runs only bounded metadata commands through `AttemptHandle::run_blocking_capped` and
 /// `ExecCtx::spawn_pgid` (U5 / R2-3). Reads the absolute cap stored on `handle` (never recomputes).
 async fn docker_metadata(

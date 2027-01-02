@@ -7,10 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
-use std::time::Duration;
 
-use openshell_sdk::SandboxSpec;
-use openshell_sdk::raw::proto::SandboxPolicy;
 use tokio::runtime::Handle;
 
 use crate::contract::StorageAttachmentRequest;
@@ -18,10 +15,8 @@ use crate::durable_store::{ImageStore, PersistentVolumeStore};
 
 use super::{
     DockerImageBackend, EpochCoordinator, EpochFault, EpochIncarnationBindings, EpochMemberMonitor,
-    FenceCompletionLatch, LifecycleEffectError, LifecycleEffectKind, LifecycleEffectOutput,
-    LifecycleEffectRequest, MemberFailureSignal, NanoHostOpenShellClient, OuterRouteProjection,
-    StopIncarnationError, StorageMount, WorkerBootstrapRequest, observe_fresh_writer_renewal,
-    openshell_create_gateway_fixture_for,
+    FenceCompletionLatch, MemberFailureSignal, NanoHostOpenShellClient, OuterRouteProjection,
+    SandboxIncarnation, observe_fresh_writer_renewal, openshell_create_gateway_fixture_for,
 };
 
 pub(crate) struct FixtureDockerDaemon {
@@ -29,6 +24,7 @@ pub(crate) struct FixtureDockerDaemon {
     pub(crate) containers: Arc<Mutex<BTreeMap<String, BTreeMap<String, String>>>>,
     pub(crate) create_calls: Arc<std::sync::atomic::AtomicUsize>,
     pub(crate) delete_calls: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) request_order: Arc<Mutex<Vec<String>>>,
 }
 
 impl EpochCoordinator {
@@ -65,24 +61,6 @@ impl EpochCoordinator {
         self.fixture_storage_failure
     }
 
-    pub(crate) fn reserve_incarnation(
-        &mut self,
-        id: &str,
-        request: &LifecycleEffectRequest,
-        storage: &StorageAttachmentRequest,
-    ) -> Result<(), crate::contract::AddressError> {
-        self.reserve_incarnation_inner(id, request, storage)
-    }
-
-    pub(crate) fn stop_incarnation(
-        &mut self,
-        id: &str,
-        origin: &str,
-        name: &str,
-    ) -> Result<LifecycleEffectOutput, StopIncarnationError> {
-        tokio::task::block_in_place(|| self.stop_incarnation_inner(id, origin, name))
-    }
-
     /// Builds admitted metadata and a ready identity projection without a deployed Sandbox.
     pub(crate) fn collection_fixture(root: &Path) -> (Self, PathBuf) {
         Self::collection_fixture_for(root, "sandbox-one")
@@ -108,7 +86,6 @@ impl EpochCoordinator {
                     fence,
                     member_failure,
                     worker: None,
-                    harness_tasks: Arc::new(Mutex::new(None)),
                     inspection: None,
                     member_failure_signal: MemberFailureSignal::new(),
                     fence_completed_signal: FenceCompletionLatch::new(),
@@ -128,27 +105,19 @@ impl EpochCoordinator {
                 image_backend: DockerImageBackend::new(root.join("missing-docker")),
                 persistent_volumes,
                 enable_state: super::EpochEnableState::Done,
-                credential_carrier: None,
-                static_provider_bindings: Vec::new(),
                 physical_epoch: "hepoch_019af584-0000-7abc-8123-456789abcdef".into(),
                 startup_context: opentelemetry::trace::SpanContext::empty_context(),
                 run_root: root.join("epoch"),
                 epoch_root: root.to_path_buf(),
                 file_staging_root: root.join("file-transfer"),
-                bridge: None,
                 route_projection: OuterRouteProjection::new(),
-                current_sandbox: None,
-                live_sandboxes: BTreeMap::new(),
                 host_sequence: 0,
                 docker_ingress: None,
                 source_projection: None,
                 fixture_incarnation_bindings: EpochIncarnationBindings::default(),
                 fixture_stop_cgroup_root: None,
                 fixture_stop_daemon: None,
-                worker_bootstrap_monitor: None,
                 collection_scan_root: root.join("scans"),
-                collection_test_sandbox: Some(sandbox.into()),
-                fixture_settle_named_sandbox: false,
                 fixture_storage_failure: None,
                 fixture_storage_layout: None,
             },
@@ -166,27 +135,6 @@ impl EpochCoordinator {
         assert_eq!(crate::contract::sandbox_name(id).as_deref(), Ok(name));
         let (mut coordinator, worktree) = Self::collection_fixture_for(root, name);
         let request_id = "ab".repeat(32);
-        coordinator
-            .reserve_incarnation(
-                id,
-                &LifecycleEffectRequest::new(
-                    &request_id,
-                    "collection-fixture",
-                    name,
-                    LifecycleEffectKind::CreateSandbox,
-                ),
-                &StorageAttachmentRequest {
-                    storage_ref: "storage-one".into(),
-                    scope_digest: format!("sha256:{}", "b".repeat(64)),
-                    attachment_generation: 1,
-                    layout_digest: stored_layout().layout_digest(),
-                    targets: vec![StorageTargetBinding {
-                        target: "/workspace".into(),
-                        volume_ref: "storage-one-volume".into(),
-                    }],
-                },
-            )
-            .unwrap();
         let (client, _) = openshell_create_gateway_fixture_for(
             "ready-collection",
             name,
@@ -198,12 +146,26 @@ impl EpochCoordinator {
         coordinator
             .fixture_incarnation_bindings
             .admitted_slots
-            .get_mut(id)
-            .unwrap()
-            .native_id = Some(sandbox.id.clone());
-        // Legacy fixtures below mutate current_sandbox to exercise the observation guard.
-        coordinator.collection_test_sandbox = None;
-        coordinator.current_sandbox = Some(sandbox);
+            .insert(
+                id.to_owned(),
+                SandboxIncarnation {
+                    id: id.to_owned(),
+                    original_request: request_id,
+                    attempt: "collection-fixture".into(),
+                    storage: StorageAttachmentRequest {
+                        storage_ref: "storage-one".into(),
+                        scope_digest: format!("sha256:{}", "b".repeat(64)),
+                        attachment_generation: 1,
+                        layout_digest: stored_layout().layout_digest(),
+                        targets: vec![StorageTargetBinding {
+                            target: "/workspace".into(),
+                            volume_ref: "storage-one-volume".into(),
+                        }],
+                    },
+                    native_id: Some(sandbox.id),
+                    stop_deadline: None,
+                },
+            );
         (coordinator, worktree)
     }
 
@@ -281,9 +243,11 @@ impl EpochCoordinator {
         ));
         let create_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let delete_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let request_order = Arc::new(Mutex::new(Vec::<String>::new()));
         let containers_srv = Arc::clone(&containers);
         let creates_srv = Arc::clone(&create_calls);
         let deletes_srv = Arc::clone(&delete_calls);
+        let order_srv = Arc::clone(&request_order);
         let next_id = Arc::new(std::sync::atomic::AtomicUsize::new(1));
         self.fixture_stop_daemon = Some(crate::exec_core::spawn_epoch_standing_task(
             "fixture-stateful-stop-daemon",
@@ -293,22 +257,30 @@ impl EpochCoordinator {
                     let containers_c = Arc::clone(&containers_srv);
                     let creates_c = Arc::clone(&creates_srv);
                     let deletes_c = Arc::clone(&deletes_srv);
+                    let order_c = Arc::clone(&order_srv);
                     let next_c = Arc::clone(&next_id);
                     let service = hyper::service::service_fn(
                         move |request: http::Request<hyper::body::Incoming>| {
                             let containers_r = Arc::clone(&containers_c);
                             let creates_r = Arc::clone(&creates_c);
                             let deletes_r = Arc::clone(&deletes_c);
+                            let order_r = Arc::clone(&order_c);
                             let next_r = Arc::clone(&next_c);
                             async move {
                                 let method = request.method().clone();
                                 let path = request.uri().path().to_owned();
+                                let query = request.uri().query().unwrap_or("").to_owned();
+                                let is_docker_cli = request
+                                    .headers()
+                                    .get(http::header::USER_AGENT)
+                                    .and_then(|v| v.to_str().ok())
+                                    .is_some_and(|ua| ua.contains("Docker-Client"));
                                 let (status, body): (http::StatusCode, Vec<u8>) = match (
                                     &method,
                                     path.as_str(),
                                 ) {
-                                    (&http::Method::HEAD, "/_ping") => {
-                                        (http::StatusCode::OK, Vec::new())
+                                    (&http::Method::HEAD | &http::Method::GET, "/_ping") => {
+                                        (http::StatusCode::OK, b"OK".to_vec())
                                     }
                                     (&http::Method::POST, p)
                                         if p.ends_with("/containers/create") =>
@@ -350,6 +322,9 @@ impl EpochCoordinator {
                                         }
                                     }
                                     (&http::Method::GET, p) if p.ends_with("/containers/json") => {
+                                        if is_docker_cli || query.contains("filters=") {
+                                            order_r.lock().unwrap().push("docker-ls".into());
+                                        }
                                         let rows: Vec<serde_json::Value> = containers_r
                                             .lock()
                                             .unwrap()
@@ -367,6 +342,9 @@ impl EpochCoordinator {
                                     (&http::Method::GET, p)
                                         if p.contains("/containers/") && p.ends_with("/json") =>
                                     {
+                                        if is_docker_cli || p.starts_with("/v") {
+                                            order_r.lock().unwrap().push("docker-inspect".into());
+                                        }
                                         let id = p
                                             .rsplit("/containers/")
                                             .next()
@@ -378,7 +356,7 @@ impl EpochCoordinator {
                                             let out = serde_json::json!({
                                                 "Id": id,
                                                 "Config": { "Labels": labels },
-                                                "State": { "Status": "exited", "Running": false, "Pid": 0 },
+                                                "State": { "Status": "exited", "Running": false, "OOMKilled": false, "Pid": 0 },
                                             });
                                             (
                                                 http::StatusCode::OK,
@@ -391,6 +369,7 @@ impl EpochCoordinator {
                                     (&http::Method::DELETE, p) if p.contains("/containers/") => {
                                         let id = p.rsplit("/containers/").next().unwrap_or("");
                                         deletes_r.fetch_add(1, Ordering::SeqCst);
+                                        order_r.lock().unwrap().push("delete".into());
                                         if containers_r.lock().unwrap().remove(id).is_some() {
                                             (http::StatusCode::NO_CONTENT, Vec::new())
                                         } else {
@@ -425,6 +404,7 @@ impl EpochCoordinator {
             containers,
             create_calls,
             delete_calls,
+            request_order,
         }
     }
 
@@ -541,59 +521,13 @@ impl EpochCoordinator {
             .abort_handle()
     }
 
-    pub(crate) fn resolve_collection(
-        &self,
-        command: &crate::durable_store::CollectCommand,
-    ) -> Result<crate::durable_store::CollectionWorktree, &'static str> {
-        tokio::task::block_in_place(|| self.resolve_collection_inner(command))
-    }
-
-    pub(crate) fn provider_capture_check_values(
-        &self,
-        command: &crate::durable_store::CollectCommand,
-    ) -> Result<Vec<String>, &'static str> {
-        self.provider_capture_check_values_inner(command)
-    }
-
     pub(crate) fn inspect_storage(
         &self,
         storage_ref: &str,
         attachment_generation: u64,
     ) -> serde_json::Value {
-        self.inspect_storage_inner(storage_ref, attachment_generation)
-    }
-
-    pub(crate) fn delete_sandbox(
-        &mut self,
-        name: &str,
-        deletion_timeout: Duration,
-    ) -> Result<(), EpochFault> {
-        tokio::task::block_in_place(|| self.delete_sandbox_inner(name, deletion_timeout))
-    }
-
-    pub(crate) fn execute_lifecycle_effect(
-        &mut self,
-        request: &LifecycleEffectRequest,
-        create_spec: Option<SandboxSpec>,
-        create_policy: Option<SandboxPolicy>,
-        storage_mounts: Vec<StorageMount>,
-        worker_bootstrap: Option<WorkerBootstrapRequest>,
-    ) -> Result<LifecycleEffectOutput, LifecycleEffectError> {
-        tokio::task::block_in_place(|| {
-            self.execute_lifecycle_effect_inner(
-                request,
-                create_spec,
-                create_policy,
-                storage_mounts,
-                worker_bootstrap,
-            )
-        })
-    }
-
-    // Boundary-test fixture helpers for the six Epoch scenarios in boundary_tests/epoch_scenario_tests.rs.
-
-    pub(crate) fn fixture_create_ready_timeout(&mut self, timeout: Duration) {
-        self.client.fixture_create_ready_timeout(timeout);
+        self.persistent_volumes
+            .inspect(storage_ref, attachment_generation)
     }
 
     pub(crate) fn fixture_set_volumes(&mut self, volumes: PersistentVolumeStore) {
@@ -617,36 +551,10 @@ impl EpochCoordinator {
         Ok(())
     }
 
-    pub(crate) fn fixture_static_bindings(
-        &mut self,
-    ) -> &mut Vec<crate::contract::StaticProviderBinding> {
-        &mut self.static_provider_bindings
-    }
-
-    pub(crate) fn fixture_collection_scan_root(&self) -> &Path {
-        &self.collection_scan_root
-    }
-
-    pub(crate) fn fixture_set_client(&mut self, client: NanoHostOpenShellClient) {
-        self.client = client;
-    }
-
-    pub(crate) fn fixture_remove_credentials_after_absence(&mut self) -> Result<(), EpochFault> {
-        tokio::task::block_in_place(|| self.remove_credentials_after_absence())
-    }
-
-    pub(crate) fn fixture_clear_current_sandbox(&mut self) {
-        self.current_sandbox = None;
-    }
-
     pub(crate) fn fixture_set_startup_context(
         &mut self,
         context: opentelemetry::trace::SpanContext,
     ) {
         self.startup_context = context;
-    }
-
-    pub(crate) fn fixture_set_current_sandbox_name(&mut self, name: String) {
-        self.current_sandbox.as_mut().unwrap().name = name;
     }
 }

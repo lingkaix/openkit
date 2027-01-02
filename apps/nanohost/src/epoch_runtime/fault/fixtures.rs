@@ -18,9 +18,6 @@ impl CreateUncertainty {
             elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         }
     }
-    pub(crate) fn fixture_certainty_loss(&self) -> &CreateCertaintyLossPoint {
-        &self.certainty_loss
-    }
 }
 
 impl MemberFailureSignal {
